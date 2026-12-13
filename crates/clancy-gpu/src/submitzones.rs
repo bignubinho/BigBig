@@ -199,6 +199,7 @@ pub(crate) fn enter(place: Place) -> Opened {
 
 /// `Host::submit` until the guard goes: its first stage is the lock.
 pub(crate) fn submission() -> Opened {
+    crate::hitch::stage(Place::Lock as usize);
     let timed = timing();
     if timed {
         TIMED_STAGE.with(|t| t.set(Some((Place::Lock, Instant::now()))));
@@ -213,6 +214,7 @@ pub(crate) fn submission() -> Opened {
 
 impl Drop for Opened {
     fn drop(&mut self) {
+        crate::hitch::stage_end();
         if self.timed {
             if let Some((place, since)) = TIMED_STAGE.with(|t| t.take()) {
                 add(place, since);
@@ -233,6 +235,7 @@ impl Drop for Opened {
 
 /// The next stage of a submission (or the next part of a place).
 pub(crate) fn to(place: Place) {
+    crate::hitch::stage(place as usize);
     if timing() {
         TIMED_STAGE.with(|t| {
             if let Some((was, since)) = t.get() {

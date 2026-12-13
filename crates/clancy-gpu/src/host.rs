@@ -16078,6 +16078,15 @@ impl Host {
         over: &[std::sync::Arc<crate::resource::HostTexture>],
         frame: u64,
     ) -> Option<bool> {
+        // Hitch diagnostic: a frame presented long after the one before.
+        if crate::hitch::on() {
+            static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+            let now = std::time::Instant::now();
+            let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(before) = last.replace(now) {
+                crate::hitch::frame(now.duration_since(before).as_micros() as u64, 0);
+            }
+        }
         let _zone = clancy_tracy::zone!("present: copy and Present");
         let texture = &shown.texture;
         // SAFETY: a live resource.
