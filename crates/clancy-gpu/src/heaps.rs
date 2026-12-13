@@ -347,6 +347,7 @@ fn give(kind: usize, heap: usize, at: u64, len: u64) {
 /// leaves empty is released unless it is its kind's spare (module comment,
 /// "Heaps go back").
 fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
+    let retain = kind == Kind::Upload as usize && crate::perf_flags::upload_heap_retain();
     let released = {
         let mut pools = pools();
         let pool = &mut pools[kind];
@@ -364,8 +365,17 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
             len += n;
         }
         h.free.insert(at, len);
-        if h.empty() && (kind == Kind::Card as usize || kind == Kind::CardTiles as usize) {
+        if h.empty() && (kind == Kind::Card as usize || kind == Kind::CardTiles as usize || retain) {
             h.empty_since = Some(crate::host::now_ms());
+        }
+        let emptied = pool.heaps[heap].as_ref().is_some_and(Heap::empty);
+        if retain && emptied {
+            // Bounded burst reserve, capped in bytes (not heap count: a
+            // CLANCY_HEAP_MB=512 heap would make eight of them 4 GiB).
+            let kept: u64 = pool.heaps.iter().flatten().filter(|h| h.empty()).map(|_| heap_size()).sum();
+            if kept <= UPLOAD_RETAIN_BYTES {
+                return;
+            }
         }
         let other_empty = || pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty));
         if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && other_empty() {
@@ -389,6 +399,80 @@ fn release(kind: usize, released: Option<Heap>) {
         crate::hostmem::heap_of_pieces_gone(place, heap_size());
         COUNT[3].fetch_add(1, Ordering::Relaxed);
         drop(h);
+    }
+}
+
+/// Upload heaps kept empty across bursts with
+/// `CLANCY_UPLOAD_HEAP_RETAIN` (ported from the vodka launcher): at most
+/// this many bytes of empty upload heaps, the vodka's eight 128 MiB heaps
+/// stated in bytes so a larger `CLANCY_HEAP_MB` cannot multiply it.
+const UPLOAD_RETAIN_BYTES: u64 = 8 * (128 << 20);
+/// An empty upload heap past the second is let go after this long idle
+/// ([`second`]); under memory pressure all of them go at once.
+const UPLOAD_IDLE_MS: u64 = 10_000;
+
+fn trim_upload(empty: usize, since: Option<u64>, now: u64, pressure: bool) -> bool {
+    pressure || (empty > 2 && since.is_some_and(|t| now.saturating_sub(t) >= UPLOAD_IDLE_MS))
+}
+
+/// Once a second from the host's sweep: with `CLANCY_UPLOAD_HEAP_RETAIN`,
+/// trim the retained empty upload heaps — all of them while the card's
+/// non-local memory is past three quarters of its budget, else one cold
+/// spare per tick past the second. Releasing is done off the sweep's
+/// thread ([`retire_uploads`]).
+pub(crate) fn second() {
+    if !crate::perf_flags::upload_heap_retain() {
+        return;
+    }
+    let pressure = crate::host::host()
+        .and_then(|h| h.video_memory())
+        .is_some_and(|[_, _, budget, used]| budget > 0 && used > budget / 4 * 3);
+    let now = crate::host::now_ms();
+    let mut retired = Vec::new();
+    {
+        let mut pools = pools();
+        let pool = &mut pools[Kind::Upload as usize];
+        let empty = pool.heaps.iter().flatten().filter(|h| h.empty()).count();
+        for slot in &mut pool.heaps {
+            if slot.as_ref().is_some_and(|h| h.empty() && trim_upload(empty, h.empty_since, now, pressure)) {
+                retired.extend(slot.take());
+                if !pressure {
+                    break;
+                }
+            }
+        }
+    }
+    if !retired.is_empty() {
+        retire_uploads(retired);
+    }
+}
+
+/// Releasing a heap may block in the driver: a reaper thread with a
+/// bounded backlog, synchronous fallback when it is full or gone.
+fn retire_uploads(heaps: Vec<Heap>) {
+    use std::sync::{OnceLock, mpsc};
+    static REAPER: OnceLock<Option<mpsc::SyncSender<Vec<Heap>>>> = OnceLock::new();
+    let release_all = |batch: Vec<Heap>| {
+        for heap in batch {
+            release(Kind::Upload as usize, Some(heap));
+        }
+    };
+    let worker = REAPER.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel(1);
+        std::thread::Builder::new()
+            .name("bigbig-upload-release".into())
+            .spawn(move || rx.into_iter().for_each(release_all))
+            .ok()
+            .map(|_| tx)
+    });
+    match worker {
+        Some(tx) => match tx.try_send(heaps) {
+            Ok(()) => {}
+            Err(mpsc::TrySendError::Full(batch) | mpsc::TrySendError::Disconnected(batch)) => {
+                release_all(batch)
+            }
+        },
+        None => release_all(heaps),
     }
 }
 
@@ -651,6 +735,18 @@ pub(crate) fn counts() -> [u64; 5] {
 #[cfg(test)]
 mod spare_tests {
     use super::{SPARE_IDLE_MS, spare_idle};
+
+    #[test]
+    fn upload_bursts_hold_spares_only_while_useful() {
+        use super::{UPLOAD_IDLE_MS, UPLOAD_RETAIN_BYTES, trim_upload};
+        assert!(!trim_upload(3, Some(20), UPLOAD_IDLE_MS + 19, false));
+        assert!(trim_upload(3, Some(20), UPLOAD_IDLE_MS + 20, false));
+        assert!(!trim_upload(2, Some(20), UPLOAD_IDLE_MS + 20, false));
+        assert!(trim_upload(1, Some(20), 20, true));
+        // The cap is bytes: eight 128 MiB heaps, two at CLANCY_HEAP_MB=512.
+        assert_eq!(UPLOAD_RETAIN_BYTES, 8 * (128 << 20));
+        assert_eq!(UPLOAD_RETAIN_BYTES / (512 << 20), 2);
+    }
 
     #[test]
     fn a_spare_is_trimmed_only_after_staying_empty() {

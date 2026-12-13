@@ -222,6 +222,22 @@ pub(crate) fn gpu_detile() -> bool {
     })
 }
 
+/// Bounded upload heap reserve (`crate::heaps`), opt-in
+/// (`CLANCY_UPLOAD_HEAP_RETAIN=1` or `on`; ported from the vodka
+/// launcher, where it is on by default — here off until measured):
+/// empty upload heaps are kept across bursts up to a byte cap, trimmed
+/// once a second under memory pressure or after idle time. Off: one
+/// spare per kind, as before.
+#[inline]
+pub(crate) fn upload_heap_retain() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = opt_in_asked(std::env::var_os("CLANCY_UPLOAD_HEAP_RETAIN").as_deref());
+        tracing::info!(on, "perf: bounded upload heap reserve (CLANCY_UPLOAD_HEAP_RETAIN)");
+        on
+    })
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
