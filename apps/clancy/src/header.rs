@@ -12,13 +12,10 @@
 
 use std::path::Path;
 
-/// The release this executable was built as (`CLANCY_BUILD` at compile time),
-/// else Clancy's version (`v1.6.3`).
+/// The BIGBIG release this executable was built as. The upstream workspace
+/// version remains internal traceability, not the visible name.
 pub fn build_name() -> &'static str {
-    match option_env!("CLANCY_BUILD") {
-        Some(name) if !name.trim().is_empty() => name.trim(),
-        _ => concat!("v", env!("CARGO_PKG_VERSION")),
-    }
+    env!("BIGBIG_DISPLAY_VERSION_BUILT")
 }
 
 /// The source commit `build.rs` found (`CLANCY_COMMIT`, else git's), or

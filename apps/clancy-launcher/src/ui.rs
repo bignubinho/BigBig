@@ -1446,8 +1446,8 @@ impl App {
         let rect = ui.max_rect();
         let brand = paint_text(ui, pos2(rect.left() + 20.0, rect.top() + 10.0), Align2::LEFT_TOP, "BIGBIG", cond(25.0), c::ACCENT);
         let (sub, color) = match &self.check {
-            Check::New(r) => (format!("v{}  ·  {}", self.root.version, fmt(self.t("upd_banner"), &[&r.version_text()])), c::ACCENT),
-            _ => (format!("v{}  ·  {}", self.root.version, self.t("subtitle")), c::SUB),
+            Check::New(r) => (format!("{}  ·  {}", self.root.display_version, fmt(self.t("upd_banner"), &[&r.version_text()])), c::ACCENT),
+            _ => (format!("{}  ·  {}", self.root.display_version, self.t("subtitle")), c::SUB),
         };
         paint_text(ui, pos2(rect.left() + 23.0, brand.bottom() - 4.0), Align2::LEFT_TOP, &sub, desc(), color);
         // The language, then the status pill to its left.

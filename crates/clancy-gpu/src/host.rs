@@ -15359,7 +15359,7 @@ impl Meter {
             self.caption = Some(buffer);
         }
         let Some(caption) = &self.caption else { return };
-        let text = format!(" | Clancy {} {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame", build_name());
+        let text = format!(" | BIGBIG {} {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame", build_name());
         let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
         text.push(0);
         // Setting the text waits for the window's thread (a title thread,
@@ -15387,14 +15387,10 @@ impl Meter {
     }
 }
 
-/// The release this executable was built as, for the window's caption and the log: what
-/// `CLANCY_BUILD` said when it was compiled (a release build sets it, as `v1.2.4-amd`), or
-/// the version of the sources (`v` and the workspace's version) for any other build.
+/// The BIGBIG release this executable was built as, for the window's caption
+/// and the log. The upstream workspace version is not the visible name.
 pub fn build_name() -> &'static str {
-    match option_env!("CLANCY_BUILD") {
-        Some(name) if !name.trim().is_empty() => name.trim(),
-        _ => concat!("v", env!("CARGO_PKG_VERSION")),
-    }
+    crate::version::DISPLAY_VERSION
 }
 
 #[cfg(test)]
@@ -15406,6 +15402,8 @@ mod headline_tests {
         let name = super::build_name();
         assert!(!name.is_empty());
         assert_eq!(name, name.trim());
+        assert!(name.starts_with('V'));
+        assert_ne!(name, env!("CARGO_PKG_VERSION"));
     }
 
     #[test]

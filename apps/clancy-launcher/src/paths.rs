@@ -52,6 +52,20 @@ pub struct Root {
     /// A release folder (`bin\clancy.exe` beside the launcher): updates are offered.
     pub packaged: bool,
     pub version: String,
+    /// The BIGBIG version shown in the header (`V2.1`), without the git
+    /// describe that `VERSION` may carry after it for traceability.
+    pub display_version: String,
+}
+
+/// The visible BIGBIG version from a `VERSION` line: its first token, with
+/// one leading `v` removed only when the token is not already `V<major>.<minor>`.
+pub fn display_version_of(version: &str) -> String {
+    let first = version.trim().split_whitespace().next().unwrap_or_default();
+    if first.starts_with('V') && first[1..].chars().next().is_some_and(|c| c.is_ascii_digit()) {
+        first.to_owned()
+    } else {
+        first.trim_start_matches('v').to_owned()
+    }
 }
 
 impl Root {
@@ -86,7 +100,8 @@ impl Root {
             .and_then(|t| t.lines().next().map(|l| l.trim().to_owned()))
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| "0.0.0".to_owned());
-        Root { dir: dir.to_path_buf(), layer, packaged, version }
+        let display_version = display_version_of(&version);
+        Root { dir: dir.to_path_buf(), layer, packaged, version, display_version }
     }
 
     pub fn ini(&self) -> PathBuf {
@@ -494,6 +509,12 @@ pub fn stamp_now() -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn the_header_version_is_bigbigs_without_the_describe() {
+        assert_eq!(display_version_of("V2.1 (v1.8.3-29-gee09c07)"), "V2.1");
+        assert_eq!(display_version_of("V2.1"), "V2.1");
+        assert_eq!(display_version_of("v1.8.3"), "1.8.3");
+    }
     #[test]
     fn bytes_and_thousands() {
         assert_eq!(format_bytes(512), "512 bytes");
