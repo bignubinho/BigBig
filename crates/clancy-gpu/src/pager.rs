@@ -297,6 +297,39 @@ fn budget_from(from: u8) -> &'static str {
     }
 }
 
+/// What [`lower_budget`] writes for an `asked` target under the title's
+/// `own` pool budget: the pool budget to write (`None` keeps the title's
+/// native one, `CLANCY_POOL_NATIVE`), and the category scaling, which
+/// happens either way so the title's fit still thins mip admission to the
+/// asked target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LowerPlan {
+    pool: Option<u64>,
+    asked: u64,
+    own: u64,
+}
+
+impl LowerPlan {
+    /// One category budget scaled to the asked target, in 64 KiB as the
+    /// title counts.
+    fn category(&self, budget: u64) -> u64 {
+        ((u128::from(budget) * u128::from(self.asked) / u128::from(self.own)) as u64) & !0xFFFF
+    }
+}
+
+/// The plan for `asked` under `own`, or `None` where nothing is lowered
+/// (no own budget read, or the target is not below it: only ever lower).
+/// Without `pool_native` the pool is written down to `asked`, exactly as
+/// before the flag; with it the pool stays native and only the categories
+/// scale.
+fn lower_plan(asked: u64, own: u64, pool_native: bool) -> Option<LowerPlan> {
+    if own == 0 || asked >= own {
+        return None;
+    }
+    Some(LowerPlan { pool: (!pool_native).then_some(asked), asked, own })
+}
+
+
 /// The budget the launch asked for (`clancy run --stream-budget`) takes
 /// the place of the title's, with the category budgets lowered in its
 /// ratio. Where the launch asked for none and the adapter's dedicated
@@ -313,6 +346,15 @@ fn budget_from(from: u8) -> &'static str {
 /// priority owners of a category that is over its budget, and a hand-out
 /// past the pool's is refused. Lowering the pool's alone would refuse
 /// loads without telling the fit what to thin, hence the categories.
+///
+/// With `CLANCY_POOL_NATIVE=1` ([`crate::perf_flags::pool_native`], the
+/// vodka/rdna semantics) only the categories are scaled and the pool
+/// budget itself stays the title's own: the pool also admits loads the
+/// category fit cannot thin (geometry, material and LOD the title must
+/// have), and a lowered pool refuses those dry while driving, where no
+/// loan runs. Nothing is lent then either ([`LOWERED`] stays 0, so
+/// [`Locked::settle`] stands down): refusal comes only at the native cap,
+/// while the fit still holds mip admission to the asked target.
 ///
 /// Called from [`open`]: the title's init calls the pager's init right
 /// after it has set the budgets and has read the pool's for nothing but
@@ -339,7 +381,7 @@ fn lower_budget() {
     let t = title();
     // SAFETY: the title's pool budget, eight bytes in its mapped image.
     let own = unsafe { (t.budget as *const u64).read_volatile() };
-    if own == 0 || asked >= own {
+    let Some(plan) = lower_plan(asked, own, crate::perf_flags::pool_native()) else {
         tracing::warn!(
             asked_mb = asked >> 20,
             title_mb = own >> 20,
@@ -347,7 +389,7 @@ fn lower_budget() {
             source
         );
         return;
-    }
+    };
     let mut categories = [[0u64; 2]; CATEGORIES];
     for (i, c) in categories.iter_mut().enumerate() {
         let at = (t.categories + i * 8) as *mut u64;
@@ -356,24 +398,37 @@ fn lower_budget() {
         // them before a hand-out.
         unsafe {
             c[0] = at.read_volatile();
-            c[1] = ((u128::from(c[0]) * u128::from(asked) / u128::from(own)) as u64) & !0xFFFF;
+            c[1] = plan.category(c[0]);
             at.write_volatile(c[1]);
         }
     }
-    // SAFETY: the title's pool budget, as above.
-    unsafe { (t.budget as *mut u64).write_volatile(asked) };
-    OWN.store(own, Relaxed);
-    LOWERED.store(asked, Relaxed);
+    if let Some(pool) = plan.pool {
+        // SAFETY: the title's pool budget, as above.
+        unsafe { (t.budget as *mut u64).write_volatile(pool) };
+        OWN.store(own, Relaxed);
+        LOWERED.store(pool, Relaxed);
+    }
     BUDGET_FROM.store(from, Relaxed);
     let mb = |i: usize| categories.iter().map(|c| format!("{:.1}", c[i] as f64 / 1048576.0)).collect::<Vec<_>>().join(", ");
-    tracing::info!(
-        "streamed memory: the title's pool budget lowered from {} MB to {} MB ({}), its category budgets from {} MB to {} MB",
-        own >> 20,
-        asked >> 20,
-        source,
-        mb(0),
-        mb(1)
-    );
+    if plan.pool.is_some() {
+        tracing::info!(
+            "streamed memory: the title's pool budget lowered from {} MB to {} MB ({}), its category budgets from {} MB to {} MB",
+            own >> 20,
+            asked >> 20,
+            source,
+            mb(0),
+            mb(1)
+        );
+    } else {
+        tracing::info!(
+            "streamed memory: the title's native pool budget stays {} MB (CLANCY_POOL_NATIVE), its category budgets lowered from {} MB to {} MB for a {} MB target ({})",
+            own >> 20,
+            mb(0),
+            mb(1),
+            asked >> 20,
+            source
+        );
+    }
 }
 
 /// The arena `[base, base + len)` was reserved (in place of
@@ -596,7 +651,7 @@ impl Locked {
     /// budget was held to.
     fn settle(&self) -> Pause {
         let lowered = LOWERED.load(Relaxed);
-        if lowered == 0 {
+        if !settle_armed(lowered) {
             return Pause::Off;
         }
         let budget = self.budget();
@@ -676,6 +731,14 @@ enum Pause {
     /// The pause held, with the pool's `ceiling` ([`Locked::pause_ceiling`])
     /// that the budget was held to, and the card's `room` at its look.
     Held { ceiling: u64, room: u64 },
+}
+
+/// Whether [`Locked::settle`] has a lowered budget to hold the pool to:
+/// only where [`lower_budget`] wrote one down. With the native pool
+/// (`CLANCY_POOL_NATIVE`) nothing was lowered, so the settle and the loan
+/// stand down and refusal comes only at the title's own cap.
+fn settle_armed(lowered: u64) -> bool {
+    lowered != 0
 }
 
 /// The budget a hand-out of `asked` bytes raises the pool's to while the
@@ -1934,6 +1997,39 @@ mod tests {
         assert_eq!(auto_stream_budget(0, 5 << 30, 6 << 30, true), 2300 * MIB);
         assert_eq!(auto_stream_budget(0, 7 << 30, 8 << 30, true), 2800 * MIB);
         assert_eq!(auto_stream_budget(0, 4 << 30, 8 << 30, true), 2800 * MIB);
+    }
+
+    #[test]
+    fn pool_native_keeps_the_pool_and_scales_only_the_categories() {
+        const MIB: u64 = 1 << 20;
+        // Series X native pool, the asked target of the current config.
+        let plan = lower_plan(3500 * MIB, 6236 * MIB, true).expect("a lowering plan");
+        assert_eq!(plan.pool, None, "the native pool budget is not written");
+        // The fit still sees the asked target: categories scale in ratio.
+        assert_eq!(plan.category(6236 * MIB), 3500 * MIB);
+        assert_eq!(plan.category(1000 * MIB), (1000 * MIB * 3500 / 6236) & !0xFFFF);
+        assert!(plan.category(1000 * MIB) < 1000 * MIB);
+        // Nothing lowered, so no settle and no loan are armed.
+        assert!(!settle_armed(0));
+    }
+
+    #[test]
+    fn without_pool_native_the_pool_is_lowered_exactly_as_before() {
+        const MIB: u64 = 1 << 20;
+        let plan = lower_plan(3500 * MIB, 6236 * MIB, false).expect("a lowering plan");
+        assert_eq!(plan.pool, Some(3500 * MIB));
+        assert_eq!(plan.category(6236 * MIB), 3500 * MIB);
+        assert!(settle_armed(3500 * MIB));
+    }
+
+    #[test]
+    fn lower_plan_never_raises_and_needs_the_titles_own_budget() {
+        const MIB: u64 = 1 << 20;
+        for native in [false, true] {
+            assert_eq!(lower_plan(6236 * MIB, 6236 * MIB, native), None);
+            assert_eq!(lower_plan(7000 * MIB, 6236 * MIB, native), None);
+            assert_eq!(lower_plan(3500 * MIB, 0, native), None);
+        }
     }
 
     fn refused(budget: u64, budget_bytes: u64, room: u64, room_bytes: u64) -> Refused {

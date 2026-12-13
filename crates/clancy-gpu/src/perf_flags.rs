@@ -124,6 +124,24 @@ pub(crate) fn geometry_whole() -> bool {
     })
 }
 
+/// Opt-in (`CLANCY_POOL_NATIVE=1`, the vodka/rdna semantics): the stream
+/// budget scales only the title's category budgets, and its total pool
+/// budget stays native (`crate::pager` `lower_budget`). The pool also
+/// admits loads the category fit cannot thin (geometry, material and LOD
+/// the title must have); a lowered pool refuses those dry while driving,
+/// where no loan runs, and they retry behind the geometry already in.
+/// The categories still hold mip admission to the asked target.
+#[inline]
+pub(crate) fn pool_native() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("CLANCY_POOL_NATIVE")
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true"));
+        tracing::info!(on, "perf: native total pool, categories only scaled (CLANCY_POOL_NATIVE)");
+        on
+    })
+}
+
 /// The card memory budget, in bytes, from which [`geometry_whole`] is worth
 /// it. larp 4.7 uses 16 GiB of adapter memory; the RX 9070's DXGI budget is
 /// ~15.4 GB on a 16 GB card, so the budget gate is 15 GiB.
