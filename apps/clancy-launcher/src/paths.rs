@@ -189,7 +189,11 @@ pub fn game_running() -> bool {
         let mut more = Process32FirstW(snap, &mut entry) != 0;
         while more {
             let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
-            if String::from_utf16_lossy(&entry.szExeFile[..len]).eq_ignore_ascii_case("BigBig.exe") {
+            // The launcher itself is BIGBIG.exe and the game BigBig.exe: on Windows
+            // the names collide, so our own process is not "the game running".
+            if entry.th32ProcessID != std::process::id()
+                && String::from_utf16_lossy(&entry.szExeFile[..len]).eq_ignore_ascii_case("BigBig.exe")
+            {
                 found = true;
                 break;
             }
