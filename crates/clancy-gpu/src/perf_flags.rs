@@ -4,6 +4,35 @@
 
 use std::sync::OnceLock;
 
+/// Every flag this module reads, by name: the warm manifest's test checks
+/// each one is runtime-only (or explicitly excluded there), so a new flag
+/// cannot silently start cooling the manifest on every A/B toggle.
+pub(crate) const FLAGS: &[&str] = &[
+    "CLANCY_RECORD_PRIORITY",
+    "CLANCY_SECONDARY_BIAS",
+    "CLANCY_FAST_HEAP_TABLES",
+    "CLANCY_OPT_COPY_BATCH",
+    "CLANCY_OPT_VIEW_MIRROR",
+    "CLANCY_OPT_LIST_REUSE",
+    "CLANCY_OPT_RELEASE_HELD",
+    "CLANCY_FED_MAPPED",
+    "CLANCY_FED_GPU_UPLOAD",
+    "CLANCY_GEOMETRY_WHOLE",
+    "CLANCY_POOL_NATIVE",
+    "CLANCY_HEAP_COALESCE",
+    "CLANCY_OPT_FENCE_WAIT",
+    "CLANCY_BUFOBJ_MAPPED",
+    "CLANCY_OPT_SKIP_UNTOUCHED_LISTS",
+    "CLANCY_UPLOAD_ARENA_SHARED",
+    "CLANCY_UPLOAD_ARENA_AHEAD",
+    "CLANCY_GPU_DETILE",
+    "CLANCY_UPLOAD_HEAP_RETAIN",
+    "CLANCY_HEAP_GROW_ONE",
+    "CLANCY_FILLED_LEVELS",
+    "CLANCY_EARLY_TEXTURES",
+    "CLANCY_MIPS_READ_POOL",
+];
+
 #[inline]
 pub(crate) fn env_bool(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
     *cell.get_or_init(|| {

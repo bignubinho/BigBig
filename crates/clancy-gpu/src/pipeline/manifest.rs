@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging and this switch itself.
-const RUNTIME_ONLY: [&str; 31] = [
+const RUNTIME_ONLY: &[&str] = &[
     "CLANCY_PRELOAD",
     "CLANCY_KEEP_GRAPHICS_PIPELINES",
     "CLANCY_KEEP_DRAWN_PIPELINES",
@@ -97,6 +97,83 @@ const RUNTIME_ONLY: [&str; 31] = [
     "CLANCY_SUBMIT_AHEAD",
     "CLANCY_HITCH",
     "CLANCY_CULL_FIRST",
+    // BIGBIG streaming/texture admission (the launcher's `extra`): they
+    // change where bytes wait and which thread detiles them, never a
+    // pipeline's host description, so toggling one for an A/B keeps the
+    // warm manifest instead of paying a redescription on the first run.
+    "CLANCY_FILLED_LEVELS",
+    "CLANCY_EARLY_TEXTURES",
+    "CLANCY_GPU_DETILE",
+    "CLANCY_UPLOAD_ARENA_SHARED",
+    "CLANCY_UPLOAD_ARENA_AHEAD",
+    "CLANCY_UPLOAD_HEAP_RETAIN",
+    "CLANCY_HEAP_GROW_ONE",
+    "CLANCY_POOL_NATIVE",
+    "CLANCY_MIPS_READ_POOL",
+    // Threads, priority and queues: where and when work runs.
+    "CLANCY_PIPELINE_HOLD",
+    "CLANCY_PIPELINE_WORKERS",
+    "CLANCY_IN_WORLD_PIPELINE_WORKERS",
+    "CLANCY_PIPELINE_BACKGROUND_THREADS",
+    "CLANCY_PIPELINES_ALL",
+    "CLANCY_RECORD_PRIORITY",
+    "CLANCY_MMCSS",
+    "CLANCY_PRIORITY",
+    "CLANCY_CORES",
+    "CLANCY_ECOQOS",
+    "CLANCY_HELPER_PRIORITY",
+    "CLANCY_XMA_WORKERS",
+    "CLANCY_DSTORAGE_WORKERS",
+    "CLANCY_WAIT_SPIN_US",
+    "CLANCY_DYNAMIC_CHUNK",
+    "CLANCY_DESCRIPTOR_STRIPES",
+    "CLANCY_COPY_MEMO",
+    "CLANCY_DEFER_CACHED_COMPUTE",
+    "CLANCY_ONE_QUEUE",
+    "CLANCY_EVEN_PACING",
+    // The perf_flags optimizations (default-on and opt-in alike): upload,
+    // copy, mirror, list and residency paths, not descriptions. Not
+    // CLANCY_SECONDARY_BIAS: it sums into a sampler descriptor and stays
+    // in the identity until no description path is proven to read it.
+    "CLANCY_FAST_HEAP_TABLES",
+    "CLANCY_OPT_COPY_BATCH",
+    "CLANCY_OPT_VIEW_MIRROR",
+    "CLANCY_OPT_LIST_REUSE",
+    "CLANCY_OPT_RELEASE_HELD",
+    "CLANCY_OPT_FENCE_WAIT",
+    "CLANCY_OPT_SKIP_UNTOUCHED_LISTS",
+    "CLANCY_FED_MAPPED",
+    "CLANCY_FED_GPU_UPLOAD",
+    "CLANCY_BUFOBJ_MAPPED",
+    "CLANCY_PACK_COPIES",
+    "CLANCY_SPARE_TRIM",
+    "CLANCY_RESIDENCY_PRIORITY",
+    "CLANCY_STREAM_LOAN",
+    "CLANCY_STREAM_LOAN_PAST_ROOM",
+    // Memory sizes: heap and pool budgets, not descriptions.
+    "CLANCY_HEAP_MB",
+    "CLANCY_TEXHEAP_MB",
+    "CLANCY_TEXHEAP_SIZED",
+    "CLANCY_TILE_HEAPS",
+    "CLANCY_KEPT_MIPS_MB",
+    "CLANCY_HOST_RAM_FLOOR_MB",
+    "CLANCY_ALIAS_SHARE",
+    "CLANCY_ALIAS_SHARE_MIN",
+    "CLANCY_ALIAS_REUSE",
+    "CLANCY_ALIAS_INIT",
+    "CLANCY_ALIAS_WHOLE",
+    "CLANCY_ALIAS_OWN",
+    // Measurement and logging (CLANCY_METRICS carries a timestamped path
+    // from the launcher, so in the identity it changed every start), and
+    // the two knobs reserved for the preparing instrumentation/drain cap.
+    "CLANCY_METRICS",
+    "CLANCY_SUBMIT_TIMES",
+    "CLANCY_RECORD_STATS",
+    "CLANCY_PERF_OVERLAY",
+    "CLANCY_GPU_TIMING",
+    "CLANCY_SESSION_WATCH",
+    "CLANCY_PREP_TIMES",
+    "CLANCY_DRAIN_CAP_MB",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["CLANCY_PRELOAD_", "CLANCY_LOG_"];
@@ -733,6 +810,19 @@ mod tests {
             ("CLANCY_TRACY_FINE", "1"),
             ("CLANCY_TRACY_WAIT", "10"),
             ("CLANCY_SUBRENDER_WORKERS", "6"),
+            ("CLANCY_FILLED_LEVELS", "1"),
+            ("CLANCY_FILLED_LEVELS", "0"),
+            ("CLANCY_EARLY_TEXTURES", "1"),
+            ("CLANCY_GPU_DETILE", "1"),
+            ("CLANCY_UPLOAD_ARENA_SHARED", "1"),
+            ("CLANCY_UPLOAD_ARENA_AHEAD", "1"),
+            ("CLANCY_UPLOAD_HEAP_RETAIN", "1"),
+            ("CLANCY_HEAP_GROW_ONE", "1"),
+            ("CLANCY_POOL_NATIVE", "1"),
+            ("CLANCY_MIPS_READ_POOL", "1"),
+            ("CLANCY_MIPS_READ_POOL", "0"),
+            ("CLANCY_PIPELINES_ALL", "1"),
+            ("CLANCY_METRICS", "C:/runs/2026-12-13/metrics.csv"),
         ] {
             let mut recording = base.clone();
             recording.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
@@ -798,6 +888,45 @@ mod tests {
         assert!(decode(&bytes, &longer.identity()).is_none(), "a longer name changes the identity");
     }
 
+    /// Every perf flag is runtime-only, except the ones named here on
+    /// purpose: CLANCY_SECONDARY_BIAS sums into a sampler descriptor, so it
+    /// stays in the identity until no description path reads it. The other
+    /// exclusions are translation/title inputs: fast float and host float
+    /// change translation, mods can replace shaders, skipping pipelines is
+    /// kept conservative, and the title's own display/texture settings
+    /// change what the title asks for.
+    #[test]
+    fn perf_flags_are_runtime_only_except_the_named_exclusions() {
+        const EXCLUDED: &[&str] = &["CLANCY_SECONDARY_BIAS"];
+        for flag in crate::perf_flags::FLAGS.iter().copied() {
+            if EXCLUDED.contains(&flag) {
+                assert!(affects_blobs(OsStr::new(flag)), "{flag} must stay in the identity");
+                assert!(!RUNTIME_ONLY.contains(&flag), "{flag} is listed as runtime-only");
+            } else {
+                assert!(!affects_blobs(OsStr::new(flag)), "{flag} cools the warm manifest");
+            }
+        }
+        for input in [
+            "CLANCY_FAST_FP",
+            "CLANCY_HOST_FLOAT",
+            "CLANCY_NO_MODS",
+            "CLANCY_SKIP_PIPELINES",
+            "CLANCY_TEXTURE_DETAIL",
+            "CLANCY_RESOLUTION",
+            "CLANCY_UPSCALER",
+            "CLANCY_SHADER_REPLACE",
+            "CLANCY_GAME_DIR",
+        ] {
+            assert!(affects_blobs(OsStr::new(input)), "{input} is left out of the identity");
+            assert!(!RUNTIME_ONLY.contains(&input), "{input} is listed as runtime-only");
+        }
+        // No name is listed twice (a duplicate would hide a missing one).
+        let mut seen = std::collections::HashSet::new();
+        for knob in RUNTIME_ONLY.iter().copied() {
+            assert!(seen.insert(knob), "{knob} is listed twice");
+        }
+    }
+
     /// No runtime knob, by name or prefix, leaves out of the identity a
     /// variable a blob's name follows from: the translator's switches, the
     /// shader replacements, or the blobs' own switch.
@@ -812,7 +941,7 @@ mod tests {
             assert!(affects_blobs(OsStr::new(input)), "{input} is left out of the identity");
             assert!(!RUNTIME_ONLY.contains(&input), "{input} is listed as runtime-only");
         }
-        for knob in RUNTIME_ONLY {
+        for knob in RUNTIME_ONLY.iter().copied() {
             assert!(!affects_blobs(OsStr::new(knob)), "{knob}");
         }
         for place in PLACES {
