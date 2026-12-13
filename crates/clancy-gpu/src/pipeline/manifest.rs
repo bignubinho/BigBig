@@ -6,8 +6,9 @@
 //!
 //! A blob's name is a hash of the host description, which follows from the
 //! title pipeline's key only for one build of everything between them: the
-//! executable (translator, root signatures, the host's description of the
-//! state), the translation's settings ([`translation_settings`]), the
+//! sources between them (translator, its rules by hash, root signatures,
+//! the host's description of the state), the translation's settings
+//! ([`translation_settings`]), the
 //! shader replacements, the driver, the static samplers' places
 //! (`super::samplers`), the host's D3D12 runtime and the environment's
 //! switches. The file holds a hash of all of them ([`Parts`]); a file of
@@ -275,7 +276,8 @@ fn state(loaded: &Loaded) -> std::sync::MutexGuard<'_, State> {
 
 /// Reads the manifest of this build, if it is on (`make::listed`, before
 /// the listed pipelines are queued; until then every pipeline is made as
-/// without one). Hashes the executable, on the calling thread.
+/// without one). Hashes the translator's and description's sources
+/// ([`translator_identity`]), on the calling thread.
 pub(crate) fn load() {
     if MANIFEST.get().is_some() {
         return;
@@ -290,7 +292,7 @@ pub(crate) fn load() {
         return;
     };
     let began = std::time::Instant::now();
-    let Some(identity) = identity_now(dir) else { return };
+    let identity = identity_now(dir);
     let path = dir.join(FILE);
     let (entries, found) = match std::fs::read(&path) {
         Ok(bytes) => match decode(&bytes, &identity) {
@@ -501,13 +503,14 @@ fn to_hex(bytes: &[u8; 16]) -> String {
 struct Parts {
     /// The blobs' folder (adapter, driver and PIX mode, or vkd3d-proton's host).
     dir: Vec<u8>,
-    /// The translator's sources and the host pipeline description's epoch
-    /// ([`translator_identity`]): what a blob's name follows from. Not the
-    /// whole executable: a BIGBIG build that changes only submission, UI or
-    /// CPU paths keeps the manifest, so the next start stays warm.
-    exe: [u8; 32],
+    /// The translator's, rules' and host description's sources and the
+    /// description's epoch ([`translator_identity`]): what a blob's name
+    /// follows from. Not the whole executable: a BIGBIG build that changes
+    /// only submission, UI or CPU paths outside those sources keeps the
+    /// manifest, so the next start stays warm.
+    description: [u8; 32],
     /// The translation's settings ([`translation_settings`]); its sources
-    /// are in [`Parts::exe`].
+    /// are in [`Parts::description`].
     translation: [u8; 32],
     diagnostics: bool,
     /// The shader replacements (`crate::shader_replace::identity`).
@@ -535,7 +538,7 @@ impl Parts {
         };
         part(VERSION);
         part(&self.dir);
-        part(&self.exe);
+        part(&self.description);
         part(&self.translation);
         part(&[u8::from(self.diagnostics)]);
         part(&self.replacements);
@@ -556,32 +559,72 @@ impl Parts {
     }
 }
 
-/// This run's identity, `None` (no manifest) if the executable cannot be read.
-/// Bump when the host pipeline description's making changes (root
-/// signatures, state description, sampler places' meaning): manifests of
-/// an older epoch are then refused and written anew.
-const DESCRIPTION_EPOCH: u32 = 1;
+/// Bump when what a blob's name follows from changes outside the hashed
+/// sources ([`DESCRIPTION_SOURCES`], the translator's and rules'): a
+/// manifest of an older epoch is then refused and written anew.
+/// 2: the description's and rules' sources are in the hash, so a change
+/// to them no longer needs this bump to be seen.
+const DESCRIPTION_EPOCH: u32 = 2;
 
-/// What identifies the translator and the description's making: the BLAKE3
-/// of the translator's core sources (`clancy_shader::sources`, as the
-/// shader cache's `build` hashes them) and [`DESCRIPTION_EPOCH`].
-fn translator_identity() -> [u8; 32] {
+/// The sources whose change changes the host description or a blob's name
+/// without changing the translator's core sources: the description's
+/// making (`host`, `samplers`, `make`, `blobs`, `pipeline` itself) and
+/// the descriptor host it reads. Any edit to one of them, runtime-only
+/// or not, cools the manifest once: the price of not depending on a
+/// manual epoch bump being remembered.
+const DESCRIPTION_SOURCES: &[(&str, &str)] = &[
+    ("pipeline/host.rs", include_str!("host.rs")),
+    ("pipeline/samplers.rs", include_str!("samplers.rs")),
+    ("pipeline/make.rs", include_str!("make.rs")),
+    ("pipeline/blobs.rs", include_str!("blobs.rs")),
+    ("pipeline.rs", include_str!("../pipeline.rs")),
+    ("descriptor/host.rs", include_str!("../descriptor/host.rs")),
+];
+
+/// The BLAKE3 of `epoch` and of each labelled group of sources, line
+/// ends made LF first (a CRLF checkout builds the same code and must
+/// keep the same identity, as the shader cache's `build` hashes them).
+fn identity_of(epoch: u32, groups: &[(&str, &[&str])]) -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
     hash.update(b"bigbig translator identity\0");
-    hash.update(&DESCRIPTION_EPOCH.to_le_bytes());
-    for source in clancy_shader::sources() {
-        hash.update(&(source.len() as u64).to_le_bytes());
-        hash.update(source.as_bytes());
+    hash.update(&epoch.to_le_bytes());
+    for (label, sources) in groups {
+        hash.update(&(label.len() as u64).to_le_bytes());
+        hash.update(label.as_bytes());
+        hash.update(&(sources.len() as u64).to_le_bytes());
+        for source in *sources {
+            let source = crate::shader_cache::lf_line_ends(source);
+            hash.update(&(source.len() as u64).to_le_bytes());
+            hash.update(source.as_bytes());
+        }
     }
     *hash.finalize().as_bytes()
 }
 
-fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
-    let exe = translator_identity();
+/// What identifies the translator and the description's making: every
+/// source a blob's name follows from. The translator's core sources
+/// alone (as before) left the rules by hash, the scoped subsystems and
+/// the whole host description outside, so a change to any of them
+/// accepted another description's blobs in silence.
+fn translator_identity() -> [u8; 32] {
+    let description: Vec<&str> = DESCRIPTION_SOURCES.iter().map(|(_, source)| *source).collect();
+    identity_of(
+        DESCRIPTION_EPOCH,
+        &[
+            ("translator", clancy_shader::sources()),
+            ("scoped", clancy_shader::scoped_sources()),
+            ("rules", clancy_shader::rule_sources()),
+            ("description", &description),
+        ],
+    )
+}
+
+fn identity_now(dir: &Path) -> [u8; IDENTITY] {
+    let description = translator_identity();
     let host = crate::host::host();
     let parts = Parts {
         dir: dir.as_os_str().as_encoded_bytes().to_vec(),
-        exe,
+        description,
         translation: translation_settings(),
         diagnostics: cfg!(feature = "diagnostics"),
         replacements: crate::shader_replace::identity(),
@@ -592,7 +635,7 @@ fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
         modules: [module("d3d12.dll"), module("D3D12Core.dll")],
         env: blob_env(std::env::vars_os()),
     };
-    Some(parts.identity())
+    parts.identity()
 }
 
 /// The settings a translation runs with, as the shader cache's identity
@@ -605,9 +648,9 @@ fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
 /// (`host_float_bits`), whether the host is NVIDIA's (`host_nvidia`), every switch a translation reads
 /// (`clancy_shader::SWITCHES`) and the clean-up passes (`shader_opt`). This
 /// hashes the same settings, by the same accessors, the switches by name
-/// whatever their prefix, so none is left to [`blob_env`]; the sources, that
-/// file are in the executable's hash
-/// ([`Parts::exe`]). Not `build`'s hash itself: that file is left as it is.
+/// whatever their prefix, so none is left to [`blob_env`]; the sources are
+/// in [`Parts::description`]. Not `build`'s hash itself: that file is
+/// left as it is.
 /// An input added to `build` is to be added here.
 fn translation_settings() -> [u8; 32] {
     translation_settings_for(clancy_shader::emit::host_float_bits())
@@ -661,13 +704,6 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
         hash.update(b"CLANCY_RT_OMM=1\0");
     }
     *hash.finalize().as_bytes()
-}
-
-fn exe_hash() -> io::Result<[u8; 32]> {
-    let file = File::open(std::env::current_exe()?)?;
-    let mut hash = blake3::Hasher::new();
-    hash.update_reader(file)?;
-    Ok(*hash.finalize().as_bytes())
 }
 
 /// The loaded module `name`: its path, size and modification time, or that
@@ -732,7 +768,7 @@ mod tests {
     fn parts() -> Parts {
         Parts {
             dir: b"C:/cache/pipelines/blobs-windows-v1-x".to_vec(),
-            exe: [1; 32],
+            description: [1; 32],
             translation: [2; 32],
             diagnostics: false,
             replacements: [3; 32],
@@ -754,11 +790,30 @@ mod tests {
     }
 
     #[test]
+    fn the_source_identity_ignores_line_ends_and_sees_every_group() {
+        let groups: &[(&str, &[&str])] = &[("translator", &["a\nb\n"]), ("description", &["x"])];
+        let base = identity_of(2, groups);
+        assert_eq!(base, identity_of(2, groups), "deterministic");
+        // A CRLF checkout of the same sources is the same identity.
+        let crlf: &[(&str, &[&str])] = &[("translator", &["a\r\nb\r\n"]), ("description", &["x"])];
+        assert_eq!(base, identity_of(2, crlf));
+        // One byte in a description source, the epoch, a group's label
+        // or the groups' order: another identity each.
+        let changed: &[(&str, &[&str])] = &[("translator", &["a\nb\n"]), ("description", &["y"])];
+        assert_ne!(base, identity_of(2, changed));
+        assert_ne!(base, identity_of(3, groups));
+        let relabelled: &[(&str, &[&str])] = &[("translator", &["a\nb\n"]), ("rules", &["x"])];
+        assert_ne!(base, identity_of(2, relabelled));
+        let reordered: &[(&str, &[&str])] = &[("description", &["x"]), ("translator", &["a\nb\n"])];
+        assert_ne!(base, identity_of(2, reordered));
+    }
+
+    #[test]
     fn every_part_changes_the_identity() {
         type Flip = fn(&mut Parts);
         let flips: [(&str, Flip); 15] = [
             ("dir", |p| p.dir.push(b'2')),
-            ("exe", |p| p.exe[31] ^= 1),
+            ("description", |p| p.description[31] ^= 1),
             ("translation settings", |p| p.translation[0] ^= 1),
             ("diagnostics", |p| p.diagnostics = true),
             ("replacements", |p| p.replacements[5] ^= 1),

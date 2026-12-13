@@ -174,7 +174,7 @@ pub fn entry_digest(shader: &HostShader) -> [u8; 32] {
 
 /// `source` with every CRLF made LF, borrowed when it has none: the cache key must not
 /// depend on how the checkout stored line ends.
-fn lf_line_ends(source: &str) -> std::borrow::Cow<'_, str> {
+pub(crate) fn lf_line_ends(source: &str) -> std::borrow::Cow<'_, str> {
     if source.contains("\r\n") {
         std::borrow::Cow::Owned(source.replace("\r\n", "\n"))
     } else {

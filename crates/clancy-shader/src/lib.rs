@@ -113,6 +113,34 @@ pub fn scoped_sources() -> &'static [&'static str] {
     ]
 }
 
+/// The data files of the rules by hash (`emit/by_hash/*.rs` and
+/// `emit/sites/table.rs`), for identities that skip the per-program
+/// keys ([`emit::rules_for`]) and so must hash them whole: the warm
+/// manifest in `clancy-gpu`, which passes a pipeline over without
+/// describing it. Every file [`sources`] excludes as a data entry.
+pub fn rule_sources() -> &'static [&'static str] {
+    &[
+        include_str!("emit/by_hash/alike.rs"),
+        include_str!("emit/by_hash/batched_lane_reads.rs"),
+        include_str!("emit/by_hash/bounded_scalar_reads.rs"),
+        include_str!("emit/by_hash/chosen_samplers.rs"),
+        include_str!("emit/by_hash/code.rs"),
+        include_str!("emit/by_hash/counted_views.rs"),
+        include_str!("emit/by_hash/defrag_scan.rs"),
+        include_str!("emit/by_hash/exchanged_adds.rs"),
+        include_str!("emit/by_hash/fog_tile_bounds.rs"),
+        include_str!("emit/by_hash/half_wave_lds.rs"),
+        include_str!("emit/by_hash/idle_lds_reads.rs"),
+        include_str!("emit/by_hash/ordered_views.rs"),
+        include_str!("emit/by_hash/own_barriers.rs"),
+        include_str!("emit/by_hash/rounded_point_samples.rs"),
+        include_str!("emit/by_hash/rules.rs"),
+        include_str!("emit/by_hash/stripped_gone.rs"),
+        include_str!("emit/by_hash/whole.rs"),
+        include_str!("emit/sites/table.rs"),
+    ]
+}
+
 /// Crate source files outside shader translation (`emit::translate` /
 /// `emit::translate_quad_masked`): offline tests, host D3D12 test runner,
 /// DXIL validator wrapper, and the synthetic geometry shader `rect_list_gs`.
