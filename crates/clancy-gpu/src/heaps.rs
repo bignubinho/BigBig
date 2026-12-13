@@ -194,6 +194,20 @@ impl HeapCreation {
         notice
     }
 
+    /// Whether an attempt would be allowed now, without beginning it
+    /// ([`take`]'s miss check; the attempt itself begins in [`grow`]).
+    fn allowed(&self, now: impl FnOnce() -> Instant) -> bool {
+        match *self {
+            Self::Ready(_) => true,
+            Self::Cooling(_, until) => now() >= until,
+            Self::Retrying(_) | Self::Refused => false,
+        }
+    }
+
+    fn ready(&self) -> bool {
+        matches!(self, Self::Ready(_))
+    }
+
     fn succeeded(&mut self, attempt: u64) -> bool {
         if matches!(*self, Self::Retrying(epoch) if epoch == attempt) {
             *self = Self::Ready(attempt);
@@ -224,6 +238,64 @@ fn pools() -> std::sync::MutexGuard<'static, [Pool; 5]> {
     POOLS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// One heap creation per kind at a time with `CLANCY_HEAP_GROW_ONE`
+/// (ported from the vodka launcher): misses of a kind serialize on its
+/// gate and recheck for room before making a heap; upload misses share a
+/// bounded gate with a worker that makes the next upload heap ahead when
+/// room runs low. Off: two takes short of room can make a heap each, as
+/// before. [`HeapCreation`]'s epoch rules are the fork's and stay.
+static GROWTH: [Mutex<()>; 5] = [const { Mutex::new(()) }; 5];
+static UPLOAD_GROWTH: crate::refill::Refill = crate::refill::Refill::new();
+const UPLOAD_WAIT: Duration = Duration::from_secs(2);
+/// Non-local memory past three quarters of budget ([`second`] feeds it):
+/// no speculative upload heap while the card is under pressure.
+static PRESSURE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn needs_room(pool: &Pool) -> bool {
+    pool.creation.ready()
+        && !PRESSURE.load(Ordering::Relaxed)
+        && pool.heaps.iter().flatten().flat_map(|h| h.free.values()).map(|n| n / MOST).sum::<u64>() < 2
+}
+
+fn request_growth(device: &ID3D12Device) {
+    use std::sync::{OnceLock, mpsc};
+    static WORKER: OnceLock<Option<mpsc::SyncSender<()>>> = OnceLock::new();
+    let worker = WORKER.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let device = device.clone();
+        let work = move || {
+            while rx.recv().is_ok() {
+                let Some(_growth) = UPLOAD_GROWTH.begin(UPLOAD_WAIT) else { continue };
+                if needs_room(&pools()[Kind::Upload as usize]) {
+                    let _ = grow(&device, Kind::Upload, 0);
+                }
+            }
+        };
+        std::thread::Builder::new().name("bigbig-upload-heaps".into()).spawn(work).ok().map(|_| tx)
+    });
+    if let Some(tx) = worker {
+        let _ = tx.try_send(());
+    }
+}
+
+fn take_or_grow<T>(
+    kind: Kind,
+    one: bool,
+    available: impl Fn() -> Option<Option<T>>,
+    make: impl FnOnce() -> Option<T>,
+) -> Option<T> {
+    if !one {
+        available().unwrap_or_else(make)
+    } else if kind == Kind::Upload {
+        UPLOAD_GROWTH.get_or_grow(UPLOAD_WAIT, available, make)
+    } else {
+        available().unwrap_or_else(|| {
+            let _growth = GROWTH[kind as usize].lock().unwrap_or_else(|e| e.into_inner());
+            available().unwrap_or_else(make)
+        })
+    }
+}
+
 /// A piece of `len` bytes of a heap of `kind`: the heap, its number and the
 /// offset. Taken from the fullest heap with a free piece that long (module
 /// comment, "Heaps go back"), first fit within it; a heap is made when none
@@ -241,7 +313,9 @@ fn pools() -> std::sync::MutexGuard<'static, [Pool; 5]> {
 /// ([`HeapCreation`]).
 #[track_caller]
 fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
-    let attempt = {
+    let one = crate::perf_flags::heap_grow_one();
+    // Some(None) is a refusal, not a request for more space.
+    let available = || {
         let mut pools = pools();
         let pool = &mut pools[kind as usize];
         let fullest = pool
@@ -263,10 +337,30 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             }
             h.free_bytes -= len;
             h.empty_since = None;
-            return Some((h.heap.clone(), i, at));
+            let result = (h.heap.clone(), i, at);
+            let ahead = one && kind == Kind::Upload && len >= MOST / 2 && needs_room(pool);
+            return Some(Some((result, ahead)));
         }
-        pool.creation.begin(Instant::now)?
+        (!pool.creation.allowed(Instant::now)).then_some(None)
     };
+    let make = || {
+        let made = grow(device, kind, len)?;
+        let ahead = one && kind == Kind::Upload && len >= MOST / 2 && heap_size() - len < 2 * MOST;
+        Some((made, ahead))
+    };
+    let (piece, ahead) = take_or_grow(kind, one, available, make)?;
+    if ahead {
+        request_growth(device);
+    }
+    Some(piece)
+}
+
+/// A new heap of `kind` installed in its pool, its first piece of `len`
+/// cut from it (a zero `len` installs a whole spare: the speculative
+/// upload heap of [`request_growth`], whose failure must not move
+/// [`HeapCreation`]'s epoch or blacklist normal allocations).
+fn grow(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
+    let attempt = pools()[kind as usize].creation.begin(Instant::now)?;
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: heap_size(),
         Properties: match kind {
@@ -287,6 +381,9 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     // SAFETY: plain creation.
     let made = unsafe { device.CreateHeap(&desc, &mut heap) };
     let Some(heap) = made.as_ref().ok().and(heap) else {
+        if len == 0 {
+            return None;
+        }
         let error = made.err().map(|err| err.code());
         let notice = pools()[kind as usize].creation.failed(attempt, error, Instant::now);
         match notice {
@@ -316,7 +413,12 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     if heap_size() > len {
         free.insert(len, heap_size() - len);
     }
-    let made = Heap { heap: heap.clone(), free, free_bytes: heap_size() - len, empty_since: None };
+    let made = Heap {
+        heap: heap.clone(),
+        free,
+        free_bytes: heap_size() - len,
+        empty_since: (len == 0 && kind == Kind::Upload).then(crate::host::now_ms),
+    };
     let mut pools = pools();
     let pool = &mut pools[kind as usize];
     let number = match pool.heaps.iter().position(Option::is_none) {
@@ -421,12 +523,16 @@ fn trim_upload(empty: usize, since: Option<u64>, now: u64, pressure: bool) -> bo
 /// spare per tick past the second. Releasing is done off the sweep's
 /// thread ([`retire_uploads`]).
 pub(crate) fn second() {
-    if !crate::perf_flags::upload_heap_retain() {
+    if !crate::perf_flags::upload_heap_retain() && !crate::perf_flags::heap_grow_one() {
         return;
     }
     let pressure = crate::host::host()
         .and_then(|h| h.video_memory())
         .is_some_and(|[_, _, budget, used]| budget > 0 && used > budget / 4 * 3);
+    PRESSURE.store(pressure, Ordering::Relaxed);
+    if !crate::perf_flags::upload_heap_retain() {
+        return;
+    }
     let now = crate::host::now_ms();
     let mut retired = Vec::new();
     {
@@ -746,6 +852,20 @@ mod spare_tests {
         // The cap is bytes: eight 128 MiB heaps, two at CLANCY_HEAP_MB=512.
         assert_eq!(UPLOAD_RETAIN_BYTES, 8 * (128 << 20));
         assert_eq!(UPLOAD_RETAIN_BYTES / (512 << 20), 2);
+    }
+
+    #[test]
+    fn upload_growth_does_not_gate_other_heap_kinds_or_uncoordinated_requests() {
+        use super::{Kind, take_or_grow};
+        let result = take_or_grow(Kind::Upload, true, || None, || {
+            assert_eq!(take_or_grow(Kind::Upload, true, || None, || Some(0)), None);
+            assert_eq!(take_or_grow(Kind::Upload, false, || None, || Some(1)), Some(1));
+            for kind in [Kind::ReadBack, Kind::Card, Kind::Shared, Kind::CardTiles] {
+                assert_eq!(take_or_grow(kind, true, || None, || Some(2)), Some(2));
+            }
+            Some(3)
+        });
+        assert_eq!(result, Some(3));
     }
 
     #[test]

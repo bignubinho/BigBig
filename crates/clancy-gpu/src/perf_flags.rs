@@ -238,6 +238,22 @@ pub(crate) fn upload_heap_retain() -> bool {
     })
 }
 
+/// One heap creation per kind at a time (`crate::heaps`), opt-in
+/// (`CLANCY_HEAP_GROW_ONE=1` or `on`; ported from the vodka launcher,
+/// where it is on by default — here off until measured): misses of a
+/// kind serialize and recheck for room, and upload heaps are made ahead
+/// in the background when room runs low. Off: two takes short of room
+/// can make a heap each, as before.
+#[inline]
+pub(crate) fn heap_grow_one() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = opt_in_asked(std::env::var_os("CLANCY_HEAP_GROW_ONE").as_deref());
+        tracing::info!(on, "perf: one heap creation per kind at a time, upload heaps ahead (CLANCY_HEAP_GROW_ONE)");
+        on
+    })
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
