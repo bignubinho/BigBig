@@ -1319,103 +1319,83 @@ fn paint_text(ui: &egui::Ui, pos: egui::Pos2, anchor: Align2, s: &str, font: Fon
     ui.painter().text(pos, anchor, s, font, color)
 }
 
-/// A section heading: a cartridge-label band across the page (upper case).
+/// A section heading: plain text, hierarchy by size, weight and space.
 fn head(ui: &mut egui::Ui, s: &str, first: bool) {
     if !first {
         ui.add_space(14.0);
     }
-    ui.add_space(4.0);
-    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::hover());
-    {
-        let p = ui.painter();
-        p.rect_filled(r.translate(vec2(4.0, 4.0)), CornerRadius::same(2), c::FOCUS);
-        p.rect_filled(r, CornerRadius::same(2), c::CARD);
-        p.rect_stroke(r, CornerRadius::same(2), Stroke::new(1.5, c::BORDER), StrokeKind::Inside);
-        p.rect_filled(Rect::from_min_size(r.min, vec2(6.0, r.height())), 0.0, c::ACCENT);
-        pixel_checker(p, pos2(r.left() + 14.0, r.center().y - 6.0), 6.0);
-        checker_strip(p, Rect::from_min_size(pos2(r.right() - 58.0, r.center().y - 6.0), vec2(42.0, 12.0)), 6.0);
-    }
-    paint_text(ui, pos2(r.left() + 38.0, r.center().y), Align2::LEFT_CENTER, &s.to_uppercase(), cond(13.0), c::PINK_SOFT);
-    ui.add_space(8.0);
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
+    paint_text(ui, pos2(r.left(), r.center().y), Align2::LEFT_CENTER, s, semi(17.0), c::TEXT);
+    ui.add_space(12.0);
 }
 
-/// A card as a 16-bit window: a checker title bar with the title, then the note
-/// on the left and the control on the right.
+/// A card: a quiet frame, the title and note stacked on the left and the
+/// control on the right, centred.
 fn card(ui: &mut egui::Ui, title: &str, note: &str, enabled: bool, control: impl FnOnce(&mut egui::Ui)) {
-    let shown = egui::Frame::new()
+    egui::Frame::new()
         .fill(c::CARD)
-        .stroke(Stroke::new(2.0, c::BORDER))
-        .corner_radius(CornerRadius::same(2))
-        .inner_margin(egui::Margin { left: 0, right: 0, top: 0, bottom: 0 })
+        .stroke(Stroke::new(1.0, c::BORDER))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(egui::Margin::symmetric(18, 14))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
-            {
-                let p = ui.painter();
-                p.rect_filled(bar, 0.0, c::ELEVATED);
-                p.rect_filled(Rect::from_min_size(pos2(bar.left(), bar.bottom() - 3.0), vec2(bar.width(), 3.0)), 0.0, c::FOCUS);
-                pixel_checker(p, pos2(bar.left() + 10.0, bar.center().y - 8.0), 7.0);
-                checker_strip(p, Rect::from_min_size(pos2(bar.right() - 48.0, bar.center().y - 6.0), vec2(36.0, 12.0)), 6.0);
-            }
-            let size = if title.chars().count() > 52 { 9.5 } else { 11.0 };
-            paint_text(ui, pos2(bar.left() + 34.0, bar.center().y - 1.0), Align2::LEFT_CENTER, title, cond(size), if enabled { c::WHITE } else { c::DIM });
-            egui::Frame::new().inner_margin(egui::Margin::symmetric(16, 10)).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                egui::Sides::new().shrink_left().spacing(24.0).show(
-                    ui,
-                    |ui| {
-                        if !note.is_empty() {
-                            ui.add(egui::Label::new(RichText::new(note).font(desc()).color(c::SUB)).wrap());
-                        }
-                    },
-                    |ui| {
-                        ui.add_enabled_ui(enabled, control);
-                    },
-                );
-            });
+            egui::Sides::new().shrink_left().spacing(24.0).show(
+                ui,
+                |ui| {
+                    let size = if title.chars().count() > 52 { 12.5 } else { 13.5 };
+                    ui.add(egui::Label::new(RichText::new(title).font(semi(size)).color(if enabled { c::TEXT } else { c::DIM })).wrap());
+                    if !note.is_empty() {
+                        ui.add_space(4.0);
+                        ui.add(egui::Label::new(RichText::new(note).font(desc()).color(if enabled { c::SUB } else { c::DIM })).wrap());
+                    }
+                },
+                |ui| {
+                    ui.add_enabled_ui(enabled, control);
+                },
+            );
         });
-    // Hard 16-bit edge: orange bottom lip and a pink right lip.
-    let r = shown.response.rect;
-    let p = ui.painter();
-    p.rect_filled(Rect::from_min_size(pos2(r.left(), r.bottom() - 4.0), vec2(r.width(), 4.0)), 0.0, c::FOCUS);
-    p.rect_filled(Rect::from_min_size(pos2(r.right() - 3.0, r.top()), vec2(3.0, r.height())), 0.0, Color32::from_rgba_unmultiplied(255, 0, 110, 160));
-    ui.add_space(8.0);
+    ui.add_space(10.0);
 }
 
-/// An on/off switch (42 x 22) with "On"/"Off" beside it; true when it changed.
-fn toggle(ui: &mut egui::Ui, value: &mut bool, on: &str, off: &str) -> bool {
-    let enabled = ui.is_enabled();
-    let word = if *value { on } else { off };
-    let word_w = ui.fonts_mut(|f| f.layout_no_wrap(on.to_owned(), body(), c::TEXT).size().x.max(f.layout_no_wrap(off.to_owned(), body(), c::TEXT).size().x));
-    let (rect, resp) = ui.allocate_exact_size(vec2(44.0 + 12.0 + word_w + 4.0, 30.0), Sense::click());
-    let mut changed = false;
-    if resp.clicked() {
-        *value = !*value;
-        changed = true;
-    }
-    let sw = Rect::from_min_size(pos2(rect.right() - 3.0 - 42.0, rect.center().y - 11.0), vec2(42.0, 22.0));
-    let hover = resp.hovered();
-    let p = ui.painter();
+/// The switch pill itself (44 x 24, round knob), shared by `toggle` and the
+/// footer's close-on-play switch.
+fn switch_pill(p: &egui::Painter, sw: Rect, on: bool, hover: bool, down: bool, enabled: bool) {
+    let radius = CornerRadius::same(12);
     if !enabled {
-        p.rect_filled(sw, CornerRadius::same(2), c::FIELD_OFF);
-        p.rect_stroke(sw, CornerRadius::same(2), Stroke::new(1.5, c::BORDER), StrokeKind::Inside);
-    } else if *value {
-        p.rect_filled(sw, CornerRadius::same(2), if hover { c::ACCENT_HOVER } else { c::ACCENT });
+        p.rect_filled(sw, radius, c::FIELD_OFF);
+        p.rect_stroke(sw, radius, Stroke::new(1.0, c::BORDER), StrokeKind::Inside);
+    } else if on {
+        p.rect_filled(sw, radius, if down { c::ACCENT_DOWN } else if hover { c::ACCENT_HOVER } else { c::ACCENT });
     } else {
-        p.rect_stroke(sw, CornerRadius::same(2), Stroke::new(1.5, if hover { c::TEXT } else { c::SUB }), StrokeKind::Inside);
+        p.rect_filled(sw, radius, if down { c::FIELD_DOWN } else if hover { c::FIELD_HOVER } else { c::FIELD });
+        p.rect_stroke(sw, radius, Stroke::new(1.0, c::BORDER_STRONG), StrokeKind::Inside);
     }
-    let d = 12.0;
-    let x = if *value { sw.right() - 5.0 - d } else { sw.left() + 5.0 };
     let knob = if !enabled {
         c::DIM
-    } else if *value {
+    } else if on {
         c::WHITE
     } else if hover {
         c::TEXT
     } else {
         c::SUB
     };
-    p.rect_filled(Rect::from_min_size(pos2(x, sw.center().y - d / 2.0), vec2(d, d)), CornerRadius::same(1), knob);
+    let cx = if on { sw.right() - 12.0 } else { sw.left() + 12.0 };
+    p.circle_filled(pos2(cx, sw.center().y), 9.0, knob);
+}
+
+/// An on/off switch (44 x 24) with "On"/"Off" beside it; true when it changed.
+fn toggle(ui: &mut egui::Ui, value: &mut bool, on: &str, off: &str) -> bool {
+    let enabled = ui.is_enabled();
+    let word = if *value { on } else { off };
+    let word_w = ui.fonts_mut(|f| f.layout_no_wrap(on.to_owned(), body(), c::TEXT).size().x.max(f.layout_no_wrap(off.to_owned(), body(), c::TEXT).size().x));
+    let (rect, resp) = ui.allocate_exact_size(vec2(44.0 + 12.0 + word_w + 4.0, 36.0), Sense::click());
+    let mut changed = false;
+    if resp.clicked() {
+        *value = !*value;
+        changed = true;
+    }
+    let sw = Rect::from_min_size(pos2(rect.right() - 44.0, rect.center().y - 12.0), vec2(44.0, 24.0));
+    switch_pill(ui.painter(), sw, *value, resp.hovered(), resp.is_pointer_button_down_on(), enabled);
     let color = if !enabled {
         c::DIM
     } else if *value {
@@ -1425,7 +1405,7 @@ fn toggle(ui: &mut egui::Ui, value: &mut bool, on: &str, off: &str) -> bool {
     };
     paint_text(ui, pos2(sw.left() - 12.0, rect.center().y), Align2::RIGHT_CENTER, word, body(), color);
     if resp.has_focus() {
-        ui.painter().rect_stroke(rect.shrink(1.0), CornerRadius::same(2), Stroke::new(1.0, c::FOCUS), StrokeKind::Inside);
+        ui.painter().rect_stroke(rect.shrink(1.0), CornerRadius::same(8), Stroke::new(1.5, c::FOCUS), StrokeKind::Inside);
     }
     changed
 }
@@ -1447,43 +1427,84 @@ fn picker(ui: &mut egui::Ui, id: &str, values: &[String], labels: &[String], cur
     false
 }
 
-/// A button: the accent's (`primary`) or the fields' colours.
+/// A button: the accent's (`primary`) or the fields' colours, with hover,
+/// pressed and keyboard-focus states and no decoration.
 fn button(ui: &mut egui::Ui, s: &str, primary: bool, min_width: f32, height: f32) -> egui::Response {
     let enabled = ui.is_enabled();
     let (fill, stroke, color) = if primary {
         (if enabled { c::ACCENT } else { c::OFF }, Stroke::NONE, if enabled { c::WHITE } else { c::DIM })
     } else {
-        (if enabled { c::FIELD } else { c::FIELD_OFF }, Stroke::new(1.0, c::BORDER_STRONG), if enabled { c::TEXT } else { c::DIM })
+        (
+            if enabled { c::FIELD } else { c::FIELD_OFF },
+            Stroke::new(1.0, if enabled { c::BORDER_STRONG } else { c::BORDER }),
+            if enabled { c::TEXT } else { c::DIM },
+        )
     };
-    let b = egui::Button::new(RichText::new(s).color(color).font(if primary { cond(17.0) } else { body() }))
+    let b = egui::Button::new(RichText::new(s).color(color).font(semi(if primary { 14.0 } else { 13.0 })))
         .fill(fill)
         .stroke(stroke)
-        .corner_radius(CornerRadius::same(2))
+        .corner_radius(CornerRadius::same(8))
         .min_size(vec2(min_width, height));
     let r = ui.add(b);
-    if enabled {
-        let lip = if primary { c::FOCUS } else { c::ACCENT };
-        ui.painter().rect_filled(Rect::from_min_size(pos2(r.rect.left(), r.rect.bottom() - 4.0), vec2(r.rect.width(), 4.0)), 0.0, lip);
-        ui.painter().rect_filled(Rect::from_min_size(r.rect.min, vec2(r.rect.width(), 2.0)), 0.0, Color32::from_white_alpha(36));
+    if enabled && r.is_pointer_button_down_on() {
+        ui.painter().rect_filled(r.rect, CornerRadius::same(8), Color32::from_black_alpha(36));
+    } else if enabled && r.hovered() {
+        ui.painter().rect_filled(r.rect, CornerRadius::same(8), Color32::from_white_alpha(if primary { 20 } else { 10 }));
     }
-    if primary && enabled && r.hovered() {
-        ui.painter().rect_filled(r.rect, CornerRadius::same(2), Color32::from_white_alpha(14));
+    if r.has_focus() {
+        let ring = if primary { c::WHITE } else { c::FOCUS };
+        ui.painter().rect_stroke(r.rect.shrink(2.0), CornerRadius::same(6), Stroke::new(1.5, ring), StrokeKind::Inside);
+    }
+    r
+}
+
+/// A selectable chip (presets, rate, the options tabs): the selected one is a
+/// pink tint with an accent border, the rest are plain secondary buttons.
+fn chip_button(ui: &mut egui::Ui, s: &str, selected: bool, min_width: f32, height: f32) -> egui::Response {
+    let enabled = ui.is_enabled();
+    let (fill, stroke, color) = if !enabled {
+        (c::FIELD_OFF, Stroke::new(1.0, c::BORDER), c::DIM)
+    } else if selected {
+        (c::NAV_SEL, Stroke::new(1.0, c::ACCENT), c::TEXT)
+    } else {
+        (c::FIELD, Stroke::new(1.0, c::BORDER_STRONG), c::SUB)
+    };
+    let b = egui::Button::new(RichText::new(s).color(color).font(semi(13.0)))
+        .fill(fill)
+        .stroke(stroke)
+        .corner_radius(CornerRadius::same(8))
+        .min_size(vec2(min_width, height));
+    let r = ui.add(b);
+    if enabled && !selected && r.hovered() {
+        ui.painter().rect_filled(r.rect, CornerRadius::same(8), Color32::from_white_alpha(10));
+    }
+    if r.has_focus() {
+        ui.painter().rect_stroke(r.rect.shrink(2.0), CornerRadius::same(6), Stroke::new(1.5, c::FOCUS), StrokeKind::Inside);
     }
     r
 }
 
 /// An information bar (`warn`: the warning's colour and glyph).
 fn banner(ui: &mut egui::Ui, s: &str, warn: bool) {
-    egui::Frame::new().fill(c::CARD).stroke(Stroke::new(1.5, c::FOCUS)).corner_radius(CornerRadius::same(2)).inner_margin(egui::Margin { left: 44, right: 16, top: 11, bottom: 11 }).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.add(egui::Label::new(RichText::new(s).font(desc()).color(c::SUB)).wrap());
-        let r = ui.min_rect();
-        let outer = r.expand2(vec2(0.0, 11.0));
-        let left = outer.left() - 44.0;
-        ui.painter().rect_filled(Rect::from_min_size(pos2(left, outer.top() + 6.0), vec2(4.0, outer.height() - 12.0)), 0.0, if warn { c::WARN } else { c::FOCUS });
-        paint_text(ui, pos2(left + 24.0, outer.center().y), Align2::CENTER_CENTER, if warn { "\u{E7BA}" } else { "\u{E946}" }, icon(11.0), if warn { c::WARN } else { c::SUB });
-    });
-    ui.add_space(4.0);
+    egui::Frame::new()
+        .fill(c::CARD)
+        .stroke(Stroke::new(1.0, c::BORDER))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(egui::Margin { left: 38, right: 14, top: 12, bottom: 12 })
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.add(egui::Label::new(RichText::new(s).font(FontId::new(12.5, FontFamily::Proportional)).color(c::SUB)).wrap());
+            let r = ui.min_rect();
+            paint_text(
+                ui,
+                pos2(r.left() - 19.0, r.center().y),
+                Align2::CENTER_CENTER,
+                if warn { "\u{E7BA}" } else { "\u{E946}" },
+                icon(10.5),
+                if warn { c::WARN } else { c::SUB },
+            );
+        });
+    ui.add_space(10.0);
 }
 
 impl App {
@@ -1784,21 +1805,19 @@ impl App {
         // The game folder: a field and Browse.
         let mut dir = self.s.get("game_dir").to_owned();
         let mut browse = false;
-        egui::Frame::new().fill(c::CARD).stroke(Stroke::new(1.0, c::BORDER)).corner_radius(CornerRadius::same(2)).inner_margin(egui::Margin::symmetric(16, 10)).show(ui, |ui| {
+        egui::Frame::new().fill(c::CARD).stroke(Stroke::new(1.0, c::BORDER)).corner_radius(CornerRadius::same(10)).inner_margin(egui::Margin::symmetric(18, 14)).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(self.t("game_folder")).font(title_font()));
-                ui.add_space(14.0);
-                ui.label(RichText::new(self.t("browse_desc")).font(desc()).color(c::SUB));
-            });
-            ui.add_space(6.0);
+            ui.label(RichText::new(self.t("game_folder")).font(title_font()));
+            ui.add_space(4.0);
+            ui.label(RichText::new(self.t("browse_desc")).font(desc()).color(c::SUB));
+            ui.add_space(10.0);
             ui.horizontal(|ui| {
                 let bw = ui.fonts_mut(|f| f.layout_no_wrap(self.t("browse").to_owned(), body(), c::TEXT).size().x) + 36.0;
-                ui.add_sized(vec2(ui.available_width() - bw - 10.0, 32.0), egui::TextEdit::singleline(&mut dir).font(body()).align(Align2::LEFT_CENTER).margin(vec2(10.0, 6.0)));
-                browse = button(ui, self.t("browse"), false, bw, 32.0).clicked();
+                ui.add_sized(vec2(ui.available_width() - bw - 10.0, 36.0), egui::TextEdit::singleline(&mut dir).font(body()).align(Align2::LEFT_CENTER).margin(vec2(10.0, 6.0)));
+                browse = button(ui, self.t("browse"), false, bw, 36.0).clicked();
             });
         });
-        ui.add_space(4.0);
+        ui.add_space(10.0);
         if browse && self.folder_rx.is_none() {
             let (tx, rx) = channel();
             let (title, start) = (self.t("browse_desc"), dir.clone());
@@ -1926,20 +1945,24 @@ impl App {
         }
         let busy = self.task.is_some();
         let mut get: Option<deps::Set> = None;
-        egui::Frame::new().fill(c::CARD).stroke(Stroke::new(1.0, c::BORDER)).corner_radius(CornerRadius::same(2)).inner_margin(egui::Margin::symmetric(16, 6)).show(ui, |ui| {
+        egui::Frame::new().fill(c::CARD).stroke(Stroke::new(1.0, c::BORDER)).corner_radius(CornerRadius::same(10)).inner_margin(egui::Margin::symmetric(18, 10)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             let name_w = rows.iter().map(|r| ui.fonts_mut(|f| f.layout_no_wrap(self.t(r.0).to_owned(), body(), c::TEXT).size().x)).fold(0.0, f32::max) + 24.0;
-            for (key, dot, value, tip, set) in &rows {
+            for (n, (key, dot, value, tip, set)) in rows.iter().enumerate() {
+                if n > 0 {
+                    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
+                    ui.painter().hline(r.x_range(), r.center().y, Stroke::new(1.0, c::BORDER));
+                }
                 ui.horizontal(|ui| {
-                    ui.set_min_height(28.0);
-                    let (r, _) = ui.allocate_exact_size(vec2(14.0, 28.0), Sense::hover());
-                    ui.painter().circle_filled(r.center(), 5.0, match dot {
+                    ui.set_min_height(32.0);
+                    let (r, _) = ui.allocate_exact_size(vec2(14.0, 32.0), Sense::hover());
+                    ui.painter().circle_filled(r.center(), 4.0, match dot {
                         Dot::Good => c::GOOD,
                         Dot::Warn => c::WARN,
                         Dot::Bad => c::BAD,
                     });
                     let w = name_w.min(ui.available_width() * 0.45);
-                    ui.allocate_ui_with_layout(vec2(w, 28.0), Layout::left_to_right(Align::Center), |ui| {
+                    ui.allocate_ui_with_layout(vec2(w, 32.0), Layout::left_to_right(Align::Center), |ui| {
                         ui.set_min_width(w);
                         ui.add(egui::Label::new(RichText::new(self.t(key)).font(body())).truncate());
                     });
@@ -1953,7 +1976,7 @@ impl App {
                                 deps::Set::Sdl => paths::SDL_PAGE,
                                 deps::Set::Streamline => paths::STREAMLINE_PAGE,
                             };
-                            let r = ui.add_enabled_ui(!busy && self.root.layer.is_some(), |ui| button(ui, self.t("get_it"), false, 60.0, 26.0)).inner;
+                            let r = ui.add_enabled_ui(!busy && self.root.layer.is_some(), |ui| button(ui, self.t("get_it"), false, 60.0, 28.0)).inner;
                             if r.on_hover_text(format!("{}\n{url}", self.t("get_it_tip"))).clicked() {
                                 get = Some(*set);
                             }
@@ -1966,7 +1989,7 @@ impl App {
                 });
             }
         });
-        ui.add_space(4.0);
+        ui.add_space(10.0);
         if let Some(task) = &self.task
             && let Work::Deps(_) = task.work
         {
@@ -1998,7 +2021,7 @@ impl App {
                 rate -= 1;
             }
             for (v, label) in [(60, "60"), (30, "30")] {
-                if button(ui, label, rate == v, 44.0, 32.0).clicked() {
+                if chip_button(ui, label, rate == v, 44.0, 32.0).clicked() {
                     rate = v;
                 }
             }
@@ -2031,18 +2054,11 @@ impl App {
         let fsr = play::has_fsr(self.root.layer.as_ref());
         ui.horizontal(|ui| {
             ui.add_space(0.0);
-            ui.label(RichText::new(self.t("grp_aa").to_uppercase()).font(cond(11.5)).color(c::SUB));
+            ui.label(RichText::new(self.t("grp_aa")).font(semi(17.0)).color(c::TEXT));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 for (key, value, label) in [("pre_fps", "fsr performance", "v_fsr_performance"), ("pre_balanced", "fsr quality", "v_fsr_quality"), ("pre_best", "fsr native", "v_fsr_native")] {
                     let sel = self.s.get("upscaler") == value && self.s.get("fsr_version") == "newest" && self.s.get("sharpening") == "default";
-                    let r = ui.add_enabled_ui(fsr, |ui| {
-                        egui::Button::new(RichText::new(self.t(key)).font(head_font(10.0)).color(if sel { c::TEXT } else { c::SUB }))
-                            .fill(c::FIELD)
-                            .stroke(Stroke::new(if sel { 1.5 } else { 1.0 }, if sel { c::ACCENT } else { c::BORDER_STRONG }))
-                            .corner_radius(CornerRadius::same(2))
-                            .min_size(vec2(60.0, 30.0))
-                            .ui(ui)
-                    });
+                    let r = ui.add_enabled_ui(fsr, |ui| chip_button(ui, self.t(key), sel, 60.0, 32.0));
                     if r.inner.on_hover_text(fmt(self.t("pre_tip"), &[self.t(label)])).clicked() {
                         self.s.set("upscaler", value);
                         self.s.set("fsr_version", "newest");
@@ -2179,11 +2195,7 @@ impl App {
         ui.horizontal_wrapped(|ui| {
             for (n, tab) in cat.tabs.iter().enumerate() {
                 let sel = self.opts.tab == n;
-                let b = egui::Button::new(RichText::new(&tab.name).font(body()).color(if sel { c::WHITE } else { c::TEXT }))
-                    .fill(if sel { c::ACCENT } else { c::FIELD })
-                    .stroke(if sel { Stroke::NONE } else { Stroke::new(1.0, c::BORDER_STRONG) })
-                    .corner_radius(CornerRadius::same(2));
-                if ui.add(b).clicked() {
+                if chip_button(ui, &tab.name, sel, 0.0, 32.0).clicked() {
                     self.opts.tab = n;
                 }
             }
@@ -2257,12 +2269,12 @@ impl App {
         self.toggle_card(ui, "mmcss", "mmcss", "mmcss_note", true);
         head(ui, self.t("grp_extra"), false);
         let mut extra = self.s.get("extra").to_owned();
-        egui::Frame::new().fill(c::CARD).stroke(Stroke::new(1.0, c::BORDER)).corner_radius(CornerRadius::same(2)).inner_margin(egui::Margin::symmetric(16, 10)).show(ui, |ui| {
+        egui::Frame::new().fill(c::CARD).stroke(Stroke::new(1.0, c::BORDER)).corner_radius(CornerRadius::same(10)).inner_margin(egui::Margin::symmetric(18, 14)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(RichText::new(self.t("extra_title")).font(title_font()));
             ui.add(egui::Label::new(RichText::new(self.t("extra")).font(desc()).color(c::SUB)).wrap());
             ui.add_space(6.0);
-            ui.add_sized(vec2(ui.available_width(), 32.0), egui::TextEdit::singleline(&mut extra).font(body()).align(Align2::LEFT_CENTER).margin(vec2(10.0, 6.0)));
+            ui.add_sized(vec2(ui.available_width(), 36.0), egui::TextEdit::singleline(&mut extra).font(body()).align(Align2::LEFT_CENTER).margin(vec2(10.0, 6.0)));
         });
         self.s.set("extra", extra.trim());
     }
@@ -2273,16 +2285,16 @@ impl App {
         let Some(layer) = self.root.layer.clone() else { return };
         let mut dir = paths::cache_dir(&layer.home, self.s.get("cache_dir")).display().to_string();
         let (mut browse, mut default, mut typed) = (false, false, None);
-        egui::Frame::new().fill(c::CARD).stroke(Stroke::new(1.0, c::BORDER)).corner_radius(CornerRadius::same(2)).inner_margin(egui::Margin::symmetric(16, 10)).show(ui, |ui| {
+        egui::Frame::new().fill(c::CARD).stroke(Stroke::new(1.0, c::BORDER)).corner_radius(CornerRadius::same(10)).inner_margin(egui::Margin::symmetric(18, 14)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(RichText::new(self.t("cache_folder")).font(title_font()));
             ui.add(egui::Label::new(RichText::new(self.t("cache_folder_note")).font(desc()).color(c::SUB)).wrap());
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 let field = ui.available_width() - 2.0 * bw - 20.0;
-                let edit = ui.add_sized(vec2(field, 32.0), egui::TextEdit::singleline(&mut dir).font(body()).align(Align2::LEFT_CENTER).margin(vec2(10.0, 6.0)));
-                browse = button(ui, self.t("browse"), false, bw, 32.0).clicked();
-                default = button(ui, self.t("b_default"), false, bw, 32.0).clicked();
+                let edit = ui.add_sized(vec2(field, 36.0), egui::TextEdit::singleline(&mut dir).font(body()).align(Align2::LEFT_CENTER).margin(vec2(10.0, 6.0)));
+                browse = button(ui, self.t("browse"), false, bw, 36.0).clicked();
+                default = button(ui, self.t("b_default"), false, bw, 36.0).clicked();
                 // A typed folder counts when the field is left: no moving, as a typed path may be
                 // half written.
                 if edit.lost_focus() && !dir.trim().is_empty() {
