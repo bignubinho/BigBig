@@ -1071,8 +1071,8 @@ mod copy {
         }
         let (x, y) = match place {
             Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
-            Place::Corner => super::panels::place((f.Width, f.Height), (width, height), inset),
-            Place::Top => ((width - f.Width) / 2, inset),
+            Place::Corner => super::panels::place_corner((f.Width, f.Height), (width, height), inset),
+            Place::Top => ((width - f.Width) / 2, inset + super::panels::below_small(height)),
         };
         let from = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
@@ -1111,7 +1111,7 @@ mod copy {
             return None;
         }
         let at = match place {
-            Place::Corner => super::panels::place((f.Width, f.Height), (width, height), (14 * height).div_ceil(941)),
+            Place::Corner => super::panels::place_corner((f.Width, f.Height), (width, height), (14 * height).div_ceil(941)),
             _ => ((width - f.Width) / 2, (height - f.Height) / 2),
         };
         super::blend::draw(host, list, back, format, (width, height), buffer, f.RowPitch, at, (f.Width, f.Height))

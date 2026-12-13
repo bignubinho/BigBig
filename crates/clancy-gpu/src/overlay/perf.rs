@@ -235,6 +235,12 @@ pub(crate) fn second(busy_percent: Option<f64>, copied_mb: f64) {
     COPIED.store((copied_mb as f32).to_bits(), Ordering::Relaxed);
 }
 
+/// How busy the card is, in percent, when known.
+pub(super) fn busy() -> Option<f32> {
+    let busy = f32::from_bits(BUSY.load(Ordering::Relaxed));
+    (!busy.is_nan()).then_some(busy)
+}
+
 pub(crate) use sampler::frame;
 
 /// Frame times (ms) for the 1% low, 0.1% low, and longest frame. Both F9

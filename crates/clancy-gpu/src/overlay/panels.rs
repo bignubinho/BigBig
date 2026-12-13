@@ -146,6 +146,25 @@ pub fn set(key: &str, value: &str) -> bool {
     true
 }
 
+/// How far below the top's margin a panel at the middle of the top goes (a notice, the pipelines'
+/// progress): under the small performance panel's line while that shows there, else nothing.
+pub(crate) fn below_small(height: u32) -> u32 {
+    if super::perf::size() != super::perf::Size::Small {
+        return 0;
+    }
+    // The line's height (22 reference units of a screen 941 high) and a gap of 8.
+    (30.0 * (height as f32 / 941.0).max(0.5) * scale()).ceil() as u32
+}
+
+/// Where the corner's picture goes: the small performance panel at the middle of the top,
+/// anything else in the corner ([`place`]).
+pub(crate) fn place_corner(size: (u32, u32), output: (u32, u32), margin: u32) -> (u32, u32) {
+    if super::perf::size() == super::perf::Size::Small {
+        return (output.0.saturating_sub(size.0) / 2, margin.min(output.1.saturating_sub(size.1)));
+    }
+    place(size, output, margin)
+}
+
 /// Where a box `(w, h)` goes in an output `(width, height)`: in the corner,
 /// `margin` from its edges (at the edge where it does not fit).
 pub(crate) fn place((w, h): (u32, u32), (width, height): (u32, u32), margin: u32) -> (u32, u32) {

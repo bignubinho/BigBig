@@ -120,7 +120,11 @@ impl Recorder {
                 title
             },
             counted: lows.is_some(),
-
+            busy: super::perf::busy(),
+            vram: crate::host::host()
+                .and_then(|h| h.video_memory_groups())
+                .map(|g| (g[0][1] as f64 / (1u64 << 30) as f64, g[0][0] as f64 / (1u64 << 30) as f64)),
+            ram: crate::host::private_resident() as f64 / (1u64 << 30) as f64,
             height,
         }
     }
@@ -171,7 +175,8 @@ fn paint_loop(from: Receiver<Snapshot>) {
 fn shade(px: &mut [u8], w: u32, strength: impl Fn(usize) -> f32) {
     // The colour chosen in the menu, at the picture's corners (top left, top right, bottom left,
     // bottom right).
-    let colour = super::panels::background();
+    // The small line's ground is plain black (BIGBIG), not the menu's chosen colour.
+    let colour = [[0.0f32; 3]; 4];
     let rows = px.len() / (w as usize * 4).max(1);
     for (y, row) in px.chunks_exact_mut((w * 4) as usize).enumerate() {
         let s = strength(y).clamp(0.0, 1.0);
@@ -270,6 +275,9 @@ mod tests {
                 generation: (2, false),
                 screen_fps: 120.0,
                 counted: true,
+                busy: Some(93.0),
+                vram: Some((10.5, 15.0)),
+                ram: 14.2,
                 height: h,
             };
             let mut canvas = small::paint(&s, h);

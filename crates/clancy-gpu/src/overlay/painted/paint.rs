@@ -14,6 +14,10 @@ pub(super) struct Snapshot {
     pub(super) screen_fps: f64,
     /// Whether any frame counts yet (until then the figures show "--").
     pub(super) counted: bool,
+    /// How busy the card is (percent), its memory used and budget (GB), and the game's RAM (GB).
+    pub(super) busy: Option<f32>,
+    pub(super) vram: Option<(f64, f64)>,
+    pub(super) ram: f64,
     pub(super) height: u32,
 }
 
@@ -21,3 +25,8 @@ pub(super) struct Snapshot {
 pub(super) const O_WHITE: [u8; 3] = [255, 255, 255];
 pub(super) const O_LABEL: [u8; 3] = [226, 170, 176];
 pub(super) const O_CYAN: [u8; 3] = [255, 96, 112];
+// The small line's palette: BIGBIG pink and orange on black.
+pub(super) const S_PINK: [u8; 3] = [255, 0, 110];
+pub(super) const S_ORANGE: [u8; 3] = [255, 110, 0];
+pub(super) const S_TEXT: [u8; 3] = [233, 231, 226];
+pub(super) const S_LABEL: [u8; 3] = [196, 168, 174];

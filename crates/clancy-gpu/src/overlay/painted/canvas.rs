@@ -27,6 +27,8 @@ pub(crate) enum Face {
     #[default]
     Plain,
     Names,
+    /// Segoe UI: the small performance panel's, as the launcher's window.
+    Ui,
 }
 
 impl Face {
@@ -35,6 +37,7 @@ impl Face {
         match self {
             Face::Plain => "Verdana",
             Face::Names => "Bahnschrift SemiBold Condensed",
+            Face::Ui => "Segoe UI",
         }
     }
 }
