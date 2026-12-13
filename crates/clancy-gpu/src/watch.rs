@@ -272,6 +272,7 @@ pub(crate) fn ask_ahead_done() {
 /// writes into title memory while preparing are told to the journal
 /// ([`wrote`]) or end the asking ([`ask_once_end`]).
 pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
+    crate::record_stats::watch();
     let _zone = clancy_tracy::zone!("write watch: one asking");
     ask_once_end();
     ask_ahead(ranges);
