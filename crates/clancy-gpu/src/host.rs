@@ -8442,12 +8442,18 @@ impl Host {
     /// left the registry.
     fn texture_send(&self, number: u64) {
         let _zone = clancy_tracy::zone!("texture_send");
+        // (`CLANCY_PREP_TIMES`: the parts timed, no clock read when off.)
+        let part = crate::texevents::prep_clock();
         // The mip handles' first: a handle's slots are made again after its
         // texture's copies, under the same holds.
         self.mips_send(number);
+        crate::texevents::prep_us(crate::texevents::PREP_MIPS_US, part);
+        let part = crate::texevents::prep_clock();
         if let Some(drained) = crate::texevents::take() {
             self.texture_drain(number, drained);
         }
+        crate::texevents::prep_us(crate::texevents::PREP_TAKE_DRAIN_US, part);
+        let part = crate::texevents::prep_clock();
         let due = crate::texevents::due();
         if !due.is_empty() {
             let began = std::time::Instant::now();
@@ -8457,6 +8463,8 @@ impl Host {
             }
             crate::texevents::flips_took(began.elapsed().as_micros() as u64);
         }
+        crate::texevents::prep_us(crate::texevents::PREP_DUE_US, part);
+        let part = crate::texevents::prep_clock();
         // Last, so that a slot held on a released texture is flipped
         // first: the slots whose released texture no list reads any more.
         for (handle, hosted) in crate::texevents::lingered(finished()) {
@@ -8473,6 +8481,8 @@ impl Host {
                 crate::texevents::nulled();
             }
         }
+        crate::texevents::prep_us(crate::texevents::PREP_LINGERED_US, part);
+        crate::texevents::prep_submission();
     }
 
     /// [`Host::texture_send`]'s drain of what the events queued.
@@ -10943,10 +10953,15 @@ impl Host {
         // Uploads into title texture objects at the title's events
         // (`crate::texevents`, the video planes): on the queue ahead of
         // every list of this submission.
+        // (Outside the preparing clock: timed under `CLANCY_PREP_TIMES`.)
+        let part = crate::texevents::prep_clock();
         self.object_send(this_submission);
+        crate::texevents::prep_us(crate::texevents::PREP_OBJECT_US, part);
+        let part = crate::texevents::prep_clock();
         // The alias pool's textures placed since the last submission are
         // initialised ahead of it (`crate::poolheap::init_on`).
         self.pool_init_send(this_submission);
+        crate::texevents::prep_us(crate::texevents::PREP_POOL_INIT_US, part);
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
         let started = std::time::Instant::now();

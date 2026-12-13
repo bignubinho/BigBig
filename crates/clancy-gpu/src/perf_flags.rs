@@ -34,6 +34,7 @@ pub(crate) const FLAGS: &[&str] = &[
     "CLANCY_FILLED_LEVELS",
     "CLANCY_EARLY_TEXTURES",
     "CLANCY_MIPS_READ_POOL",
+    "CLANCY_PREP_TIMES",
 ];
 
 #[inline]
@@ -317,6 +318,19 @@ pub(crate) fn early_textures() -> bool {
 pub(crate) fn mips_read_pool() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_flag(&ON, "CLANCY_MIPS_READ_POOL", "perf: pooled mip read buffers (CLANCY_MIPS_READ_POOL)", false)
+}
+
+/// Release instrumentation of the preparing/drain (`CLANCY_PREP_TIMES=1`,
+/// opt-in): counters in `crate::texevents` (uploads/bytes read by the
+/// texture thread against the drain, take time, queue depth, the
+/// texture_send parts) said in the log every 1,000 submissions, and the
+/// submit stages timed as with `CLANCY_SUBMIT_TIMES`. Off: one OnceLock
+/// load per event/submission, no clock read. It is in the manifest's
+/// runtime-only list, so toggling it does not cool the warm manifest.
+#[inline]
+pub(crate) fn prep_times() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_flag(&ON, "CLANCY_PREP_TIMES", "perf: preparing/drain instrumentation (CLANCY_PREP_TIMES)", false)
 }
 
 #[cfg(test)]

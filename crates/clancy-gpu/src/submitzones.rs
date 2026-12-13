@@ -18,13 +18,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 use clancy_tracy::Zone;
 
-/// Time a submission's stages in any build (`CLANCY_SUBMIT_TIMES=1`): each
-/// stage's wall time on the submitting thread, summed, said in the log every
-/// [`TIMES_EVERY`] submissions as an average a submission. Off, one load of a
-/// flag a stage change.
+/// Time a submission's stages in any build (`CLANCY_SUBMIT_TIMES=1`, or
+/// `CLANCY_PREP_TIMES=1` which implies it: one flag for the whole
+/// preparing picture): each stage's wall time on the submitting thread,
+/// summed, said in the log every [`TIMES_EVERY`] submissions as an average
+/// a submission. Off, one load of a flag a stage change.
 fn timing() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("CLANCY_SUBMIT_TIMES").is_ok_and(|v| v.trim() == "1"))
+    *ON.get_or_init(|| {
+        std::env::var("CLANCY_SUBMIT_TIMES").is_ok_and(|v| v.trim() == "1")
+            || crate::perf_flags::prep_times()
+    })
 }
 
 const PLACES: usize = Place::FrameWait as usize + 1;

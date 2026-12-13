@@ -105,6 +105,93 @@ const BUFFER: u32 = 1;
 /// The most upload bytes that wait for a submission; past it an event's
 /// bytes are read and detiled at the drain instead.
 const BOUND: u64 = 256 << 20;
+
+/// Release counters for the drain (`CLANCY_PREP_TIMES`, default off; the
+/// diagnostics counters below are no-ops in a release build, which is the
+/// build whose preparing is measured). Counted only with the flag on, per
+/// upload/drain/submission -- never per draw -- and said/reset by
+/// [`prep_submission`] every 1,000 submissions. Slots: bytes read by the
+/// texture thread, bytes read by a drain, uploads deferred to a drain,
+/// read microseconds (thread, drain), drains, uploads/mirrors/remakes/
+/// unbind taken, take microseconds, queue uploads/bytes at take entry
+/// (summed, and the window's maxima in [`PREP_MAX`]), copies recorded,
+/// then the `texture_send` parts in microseconds (mips, take+drain, due
+/// mirrors, lingered) and `object_send`/`pool_init_send` microseconds.
+static PREP: [AtomicU64; 22] = [const { AtomicU64::new(0) }; 22];
+static PREP_MAX: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static PREP_SUBMISSIONS: AtomicU64 = AtomicU64::new(0);
+pub(crate) const PREP_MIPS_US: usize = 16;
+pub(crate) const PREP_TAKE_DRAIN_US: usize = 17;
+pub(crate) const PREP_DUE_US: usize = 18;
+pub(crate) const PREP_LINGERED_US: usize = 19;
+pub(crate) const PREP_OBJECT_US: usize = 20;
+pub(crate) const PREP_POOL_INIT_US: usize = 21;
+
+#[inline]
+fn prep(i: usize, n: u64) {
+    if crate::perf_flags::prep_times() {
+        PREP[i].fetch_add(n, Relaxed);
+    }
+}
+
+/// One `texture_send` part timed by the caller (`CLANCY_PREP_TIMES`).
+#[inline]
+pub(crate) fn prep_us(i: usize, began: Option<std::time::Instant>) {
+    if let Some(began) = began {
+        PREP[i].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+    }
+}
+
+/// The clock for a timed part, read only with the flag on.
+#[inline]
+pub(crate) fn prep_clock() -> Option<std::time::Instant> {
+    crate::perf_flags::prep_times().then(std::time::Instant::now)
+}
+
+/// One submission's `texture_send` done: every 1,000, the window's
+/// averages a submission are said and the counters begun again. The
+/// makers are read beside them (`MADE_BY` counts in every build).
+pub(crate) fn prep_submission() {
+    if !crate::perf_flags::prep_times() {
+        return;
+    }
+    let n = PREP_SUBMISSIONS.fetch_add(1, Relaxed) + 1;
+    if !n.is_multiple_of(1000) {
+        return;
+    }
+    let c: Vec<u64> = PREP.iter().map(|s| s.swap(0, Relaxed)).collect();
+    let max = PREP_MAX.each_ref().map(|s| s.swap(0, Relaxed));
+    let made = MADE_BY.each_ref().map(|s| s.load(Relaxed));
+    let per = |i: usize| c[i] as f64 / 1000.0;
+    tracing::info!(
+        "preparing/drain (CLANCY_PREP_TIMES), average of 1000 submissions:          texture_send mips {:.0} us, take+drain {:.0} us, due {:.0} us, lingered {:.0} us;          object_send {:.0} us, pool_init_send {:.0} us;          drains {:.2}, take {:.0} us, uploads taken {:.1}, mirrors {:.1}, remakes {:.1}, unbind {:.1}, copies {:.1};          queue at take {:.1} uploads / {:.2} MiB (max {} / {:.2} MiB);          bytes read thread {:.2} MiB ({:.0} us) against drain {:.2} MiB ({:.0} us), deferred {:.1} uploads;          host textures made by thread/drain/slot so far {}/{}/{}",
+        per(PREP_MIPS_US),
+        per(PREP_TAKE_DRAIN_US),
+        per(PREP_DUE_US),
+        per(PREP_LINGERED_US),
+        per(PREP_OBJECT_US),
+        per(PREP_POOL_INIT_US),
+        per(5),
+        per(10),
+        per(6),
+        per(7),
+        per(8),
+        per(9),
+        per(15),
+        per(11),
+        per(12) / 1048576.0,
+        max[0],
+        max[1] as f64 / 1048576.0,
+        per(0) / 1048576.0,
+        per(3),
+        per(1) / 1048576.0,
+        per(4),
+        per(2),
+        made[0],
+        made[1],
+        made[2],
+    );
+}
 /// Upload memory is cut from buffers of this size; a request over
 /// [`OWN_UPLOAD`] gets a buffer of its own.
 const ARENA: u64 = 32 << 20;
@@ -1051,6 +1138,8 @@ fn read_late(late: &Late, by_drain: bool) {
     let _zone = clancy_tracy::zone!("texture events: detile");
     #[cfg(feature = "diagnostics")]
     let began = std::time::Instant::now();
+    #[cfg(not(feature = "diagnostics"))]
+    let began = prep_clock();
     // No lock is held over the read: a release marks the upload and goes on.
     let settle = |to: Bytes| {
         let mut state = late.state();
@@ -1125,13 +1214,19 @@ fn read_late(late: &Late, by_drain: bool) {
     }
     #[cfg(feature = "diagnostics")]
     add(if by_drain { DRAIN_READ_US } else { LATE_US }, began.elapsed().as_micros() as u64);
+    #[cfg(feature = "diagnostics")]
+    prep_us(if by_drain { 4 } else { 3 }, Some(began));
+    #[cfg(not(feature = "diagnostics"))]
+    prep_us(if by_drain { 4 } else { 3 }, began);
     if !detiled {
         add(NOT_DETILED, 1);
         return;
     }
     add(if by_drain { BYTES_AT_DRAIN } else { BYTES_AT_EVENT }, f.total);
+    prep(if by_drain { 1 } else { 0 }, f.total);
     if by_drain {
         add(DEFERRED, 1);
+        prep(2, 1);
     }
     let (before, now) = late.hosted.read_for_copy(late.address, &late.shape, missing);
     if crate::perf_flags::filled_levels() {
@@ -4240,6 +4335,16 @@ pub(crate) fn take() -> Option<Drained> {
     }
     #[cfg(feature = "diagnostics")]
     let began = std::time::Instant::now();
+    #[cfg(not(feature = "diagnostics"))]
+    let began = prep_clock();
+    if crate::perf_flags::prep_times() {
+        with_queue(|q| {
+            prep(11, q.uploads.len() as u64);
+            prep(12, q.bytes);
+            PREP_MAX[0].fetch_max(q.uploads.len() as u64, Relaxed);
+            PREP_MAX[1].fetch_max(q.bytes, Relaxed);
+        });
+    }
     // Every upload that waits has its bytes before it leaves the queue,
     // where a release of its memory still finds it: the drain reads those
     // the texture thread has not reached, and waits for the one it is in.
@@ -4275,6 +4380,11 @@ pub(crate) fn take() -> Option<Drained> {
         }
     };
     add(DRAINS, 1);
+    prep(5, 1);
+    prep(6, pending.len() as u64);
+    prep(7, mirrors.len() as u64);
+    prep(8, remakes.len() as u64);
+    prep(9, unbind.len() as u64);
     // Mirrors and remakes both remake the current record after the uploads;
     // keep each slot's first request.
     {
@@ -4298,11 +4408,16 @@ pub(crate) fn take() -> Option<Drained> {
             && let Some(Some(f)) = shape.footprints.get()
         {
             add(COPIES, f.parts.len() as u64);
+            prep(15, f.parts.len() as u64);
         }
         uploads.push(Upload { hosted: late.hosted.clone(), from });
     }
     #[cfg(feature = "diagnostics")]
     add(DRAIN_US, began.elapsed().as_micros() as u64);
+    #[cfg(feature = "diagnostics")]
+    prep_us(10, Some(began));
+    #[cfg(not(feature = "diagnostics"))]
+    prep_us(10, began);
     Some(Drained { unbind, uploads, mirrors, remakes })
 }
 
