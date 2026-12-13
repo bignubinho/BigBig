@@ -38,13 +38,13 @@ fn main() -> eframe::Result<()> {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_inner_size([940.0, 720.0])
             .with_min_inner_size([760.0, 540.0])
-            .with_title("Clancy")
+            .with_title("BIGBIG")
             .with_icon(std::sync::Arc::new(ui::window_icon())),
         centered: true,
         ..Default::default()
     };
     eframe::run_native(
-        "Clancy",
+        "BIGBIG",
         options,
         Box::new(move |cc| {
             let app = ui::App::new(root, lang, page);
@@ -63,7 +63,7 @@ fn dry_run(root: &paths::Root) -> i32 {
     unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
     let s = settings::Settings::load(&root.ini());
     let Some(layer) = &root.layer else {
-        println!("clancy.exe not found (bin\\clancy.exe, or clancy.exe beside the launcher)");
+        println!("BigBig.exe not found (bin\\BigBig.exe, or BigBig.exe beside the launcher)");
         return 1;
     };
     if paths::game_exe(s.get("game_dir")) != paths::GameExe::Ok {
@@ -95,7 +95,7 @@ fn update_now(root: &paths::Root) -> i32 {
     // SAFETY: the parent's console, if it has one.
     unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
     if !root.packaged {
-        println!("not a release folder (no bin\\clancy.exe beside the launcher)");
+        println!("not a release folder (no bin\\BigBig.exe beside the launcher)");
         return 1;
     }
     let release = match update::latest() {
@@ -135,7 +135,7 @@ fn get_deps(root: &paths::Root) -> i32 {
     // SAFETY: the parent's console, if it has one.
     unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
     let Some(layer) = &root.layer else {
-        println!("clancy.exe not found");
+        println!("BigBig.exe not found");
         return 1;
     };
     let mut sets = vec![deps::Set::Agility, deps::Set::Fsr];

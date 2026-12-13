@@ -23,7 +23,7 @@ pub const XESS_PAGE: &str = "https://github.com/intel/xess/releases/tag/v3.0.2";
 pub const GAME_EXE: &str = "game_scarlett_master.exe";
 /// The launcher's own file name in a packaged folder (not `clancy.exe`: a process of that name
 /// is the game to [`game_running`]).
-pub const LAUNCHER_EXE: &str = "Clancy Launcher.exe";
+pub const LAUNCHER_EXE: &str = "BIGBIG.exe";
 
 pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -61,16 +61,16 @@ impl Root {
     }
 
     pub fn at(dir: &Path) -> Root {
-        let packaged_exe = dir.join("bin").join("clancy.exe");
+        let packaged_exe = dir.join("bin").join("BigBig.exe");
         let (layer, packaged) = if packaged_exe.is_file() {
             (Some(Layer { exe: packaged_exe, bin: dir.join("bin"), replace: None, home: dir.to_path_buf() }), true)
-        } else if dir.join("clancy.exe").is_file() {
+        } else if dir.join("BigBig.exe").is_file() {
             // A build tree: the launcher beside clancy.exe in target\release.
             let target = dir.parent().unwrap_or(dir);
             let replace = target.join("shader-replace");
             (
                 Some(Layer {
-                    exe: dir.join("clancy.exe"),
+                    exe: dir.join("BigBig.exe"),
                     bin: dir.to_path_buf(),
                     replace: replace.is_dir().then_some(replace),
                     home: target.join("play"),
@@ -189,7 +189,7 @@ pub fn game_running() -> bool {
         let mut more = Process32FirstW(snap, &mut entry) != 0;
         while more {
             let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
-            if String::from_utf16_lossy(&entry.szExeFile[..len]).eq_ignore_ascii_case("clancy.exe") {
+            if String::from_utf16_lossy(&entry.szExeFile[..len]).eq_ignore_ascii_case("BigBig.exe") {
                 found = true;
                 break;
             }
@@ -222,7 +222,7 @@ pub fn game_processes_of(exe: &Path) -> Vec<u32> {
         let mut more = Process32FirstW(snap, &mut entry) != 0;
         while more {
             let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
-            if String::from_utf16_lossy(&entry.szExeFile[..len]).eq_ignore_ascii_case("clancy.exe") {
+            if String::from_utf16_lossy(&entry.szExeFile[..len]).eq_ignore_ascii_case("BigBig.exe") {
                 let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, entry.th32ProcessID);
                 if !h.is_null() {
                     let mut buf = [0u16; 1024];
