@@ -1444,7 +1444,7 @@ impl App {
 
     fn header(&mut self, ui: &mut egui::Ui) {
         let rect = ui.max_rect();
-        let brand = paint_text(ui, pos2(rect.left() + 20.0, rect.top() + 10.0), Align2::LEFT_TOP, "CLANCY", cond(25.0), c::TEXT);
+        let brand = paint_text(ui, pos2(rect.left() + 20.0, rect.top() + 10.0), Align2::LEFT_TOP, "BIGBIG", cond(25.0), c::ACCENT);
         let (sub, color) = match &self.check {
             Check::New(r) => (format!("v{}  ·  {}", self.root.version, fmt(self.t("upd_banner"), &[&r.version_text()])), c::ACCENT),
             _ => (format!("v{}  ·  {}", self.root.version, self.t("subtitle")), c::SUB),
@@ -1508,22 +1508,6 @@ impl App {
             paint_text(ui, pos2(r.left() + 32.0, r.center().y), Align2::CENTER_CENTER, &glyph.to_string(), icon(13.0), if sel { c::TEXT } else { c::SUB });
             paint_text(ui, pos2(r.left() + 56.0, r.center().y), Align2::LEFT_CENTER, self.t(key), head_font(11.5), if sel || resp.hovered() { c::TEXT } else { c::NAV_TEXT });
             paint_text(ui, pos2(r.right() - 14.0, r.center().y), Align2::RIGHT_CENTER, &format!("Ctrl+{}", n + 1), small(), c::NAV_HINT);
-        }
-        // The donation link at the bottom of the side bar, on every page: opens the page, nothing
-        // more. Left out where the window is too short for it below the pages.
-        let below = rect.top() + 14.0 + 48.0 * PAGES.len() as f32 + 12.0;
-        let r = Rect::from_min_size(pos2(rect.left() + 16.0, rect.bottom() - 16.0 - 36.0), vec2(rect.width() - 33.0, 36.0));
-        if r.top() >= below {
-            let resp = ui.interact(r, ui.scope_id().with("donate"), Sense::click());
-            let p = ui.painter();
-            p.rect_filled(r, CornerRadius::same(6), if resp.is_pointer_button_down_on() { c::FIELD_DOWN } else if resp.hovered() { c::FIELD_HOVER } else { c::CARD });
-            p.rect_stroke(r, CornerRadius::same(6), Stroke::new(1.0, if resp.hovered() { c::FIELD_LINE } else { c::CARD_LINE }), StrokeKind::Inside);
-            let label = self.t("donate");
-            let fits = ui.fonts_mut(|f| f.layout_no_wrap(label.to_owned(), body(), c::TEXT).size().x) <= r.width() - 16.0;
-            paint_text(ui, r.center(), Align2::CENTER_CENTER, label, if fits { body() } else { small() }, if resp.hovered() { c::TEXT } else { c::NAV_TEXT });
-            if resp.on_hover_text(self.t("donate_tip")).clicked() {
-                paths::open(paths::DONATE_URL);
-            }
         }
     }
 
