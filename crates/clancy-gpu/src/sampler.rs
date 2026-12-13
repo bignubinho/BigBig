@@ -98,12 +98,24 @@ pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
 /// writes for the upscaler. Without the secondary term an upscaled
 /// frame samples a coarser mip than the title asked for.
 fn title_bias(words: &[u32; 27], secondary: bool) -> f32 {
-    let primary = f32::from_bits(words[11]);
-    if secondary {
-        primary + f32::from_bits(words[12])
-    } else {
-        primary
-    }
+    level_bias(
+        f32::from_bits(words[11]),
+        secondary.then(|| f32::from_bits(words[12])),
+    )
+}
+
+/// The host bias: the primary sanitized, the secondary held to its
+/// hardware field (LOD_BIAS_SEC, [-2, 31/16]), the sum in the D3D12
+/// `MipLODBias` clamp ([-16, 15.99]); a non-finite term reads as 0
+/// (the 4.7's `level_bias`). A garbage word 12 used to reach the host
+/// descriptor raw: an absurd bias, or an invalid sampler, with no log.
+/// The normal case is untouched (-1.585 is inside the field).
+fn level_bias(primary: f32, secondary: Option<f32>) -> f32 {
+    let p = if primary.is_finite() { primary } else { 0.0 };
+    let s = secondary.map_or(0.0, |v| {
+        if v.is_finite() { v.clamp(-2.0, 31.0 / 16.0) } else { 0.0 }
+    });
+    (p + s).clamp(-16.0, 15.99)
 }
 
 #[cfg(test)]
@@ -122,6 +134,30 @@ mod tests {
         let w = words(0.0, -1.585);
         assert_eq!(title_bias(&w, true), -1.585);
         assert_eq!(title_bias(&w, false), 0.0);
+    }
+
+    #[test]
+    fn the_secondary_is_held_to_its_hardware_field() {
+        assert_eq!(title_bias(&words(0.0, 10.0), true), 31.0 / 16.0);
+        assert_eq!(title_bias(&words(0.0, -10.0), true), -2.0);
+    }
+
+    #[test]
+    fn non_finite_terms_read_as_zero() {
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(title_bias(&words(bad, -1.0), true), -1.0, "primary {bad}");
+            assert_eq!(title_bias(&words(-0.5, bad), true), -0.5, "secondary {bad}");
+            assert_eq!(title_bias(&words(bad, bad), true), 0.0, "both {bad}");
+        }
+    }
+
+    #[test]
+    fn the_sum_is_held_to_the_d3d12_clamp() {
+        assert_eq!(title_bias(&words(100.0, 0.0), true), 15.99);
+        assert_eq!(title_bias(&words(-100.0, 0.0), true), -16.0);
+        // The primary is sanitized/clamped with the secondary off too.
+        assert_eq!(title_bias(&words(100.0, -1.585), false), 15.99);
+        assert_eq!(title_bias(&words(f32::NAN, -1.585), false), 0.0);
     }
 
     #[test]
