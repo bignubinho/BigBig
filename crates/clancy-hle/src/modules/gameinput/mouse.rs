@@ -3416,6 +3416,57 @@ fn apply_driving_overrides(
     *left_y = on(0x10) - on(0x11);
 }
 
+/// Whether `vk` is a Ctrl key (either side, or the generic one).
+fn is_ctrl_vk(vk: u8) -> bool {
+    matches!(vk, 0x11 | 0xA2 | 0xA3)
+}
+
+/// The pad buttons the held Ctrl keys are bound to (B in Classic PC): at
+/// the wheel `eval_buttons` keeps them back, Ctrl leaning there instead.
+fn ctrl_bound_bits(cfg: &Bindings, keys: &[KeyState], mb: u32) -> u32 {
+    cfg.buttons
+        .iter()
+        .filter(|&&(vk, _)| is_ctrl_vk(vk) && bound_vk_held(keys, mb, vk))
+        .fold(0, |all, &(_, bit)| all | bit)
+}
+
+/// A Ctrl press at most this long is a tap.
+const CTRL_TAP_US: u64 = 250_000;
+/// How long a tap holds its buttons: a few of the title's frames at 30 fps.
+const CTRL_TAP_PULSE_US: u64 = 100_000;
+
+/// At the wheel Ctrl leans; a tap of it also presses, once released, the
+/// buttons it is bound to, so B (back) still closes the phone and the
+/// menus a player opens without leaving the seat (#697, #700).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct CtrlTap {
+    since: Option<u64>,
+    bits: u32,
+    pulse_until: u64,
+    pulse_bits: u32,
+}
+
+impl CtrlTap {
+    /// One poll: `held` are the buttons the held Ctrl keys are bound to;
+    /// the result, the buttons the tap presses now.
+    fn step(&mut self, held: u32, now: u64) -> u32 {
+        if held != 0 {
+            self.since.get_or_insert(now);
+            self.bits |= held;
+        } else if let Some(since) = self.since.take() {
+            if now.saturating_sub(since) <= CTRL_TAP_US {
+                self.pulse_bits = self.bits;
+                self.pulse_until = now + CTRL_TAP_PULSE_US;
+            }
+            self.bits = 0;
+        }
+        if now < self.pulse_until { self.pulse_bits } else { 0 }
+    }
+}
+
+static CTRL_TAP: Mutex<CtrlTap> =
+    Mutex::new(CtrlTap { since: None, bits: 0, pulse_until: 0, pulse_bits: 0 });
+
 /// The game's stick dead zone, cleared radially for the puzzle drag (as the
 /// mouse-look curve does) so a small drag already registers its direction.
 const DRAG_DEAD_ZONE: f32 = 0.24;
@@ -3678,6 +3729,14 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     } else {
         eval_buttons(&cfg, keys, mb, driving, cinematic, direct_active)
     };
+    {
+        let mut tap = CTRL_TAP.lock().unwrap_or_else(|e| e.into_inner());
+        if driving {
+            buttons |= tap.step(ctrl_bound_bits(&cfg, keys, mb), super::now());
+        } else {
+            *tap = CtrlTap::default();
+        }
+    }
 
     let wheel = WHEEL_ACCUM.swap(0, Ordering::Relaxed);
     buttons |= wheel_scroll_buttons(wheel, wheel_open, WHEEL_RADIAL_PANELS.load(Ordering::Relaxed));
@@ -4753,6 +4812,32 @@ mod tests {
         apply_driving_overrides(&cfg, &keys, 0, false, false, &mut buttons, &mut lt, &mut rt, &mut ly);
         assert_eq!((lt, rt, ly), (0.0, 1.0, 1.0));
         assert_eq!(buttons & A, 0, "Shift lean should suppress on-foot A binding");
+    }
+
+    #[test]
+    fn at_the_wheel_a_ctrl_tap_presses_back_and_a_hold_only_leans() {
+        let cfg = build_bindings(&preset_entries(Profile::Classic));
+        let ctrl = [ks(0xA2)];
+        // Ctrl is B on foot, held back at the wheel where it leans.
+        assert_eq!(eval_buttons(&cfg, &ctrl, 0, false, false, false) & B, B);
+        assert_eq!(eval_buttons(&cfg, &ctrl, 0, true, false, false) & B, 0);
+        assert_eq!(ctrl_bound_bits(&cfg, &ctrl, 0), B);
+        assert_eq!(ctrl_bound_bits(&cfg, &[ks(0xA0)], 0), 0, "Shift is no Ctrl");
+
+        // A tap: nothing while held, B once released, for the pulse only.
+        let mut tap = CtrlTap::default();
+        assert_eq!(tap.step(B, 1_000_000), 0);
+        assert_eq!(tap.step(B, 1_100_000), 0);
+        assert_eq!(tap.step(0, 1_200_000), B);
+        assert_eq!(tap.step(0, 1_250_000), B);
+        assert_eq!(tap.step(0, 1_200_000 + CTRL_TAP_PULSE_US), 0);
+
+        // A hold longer than a tap leans only.
+        let mut hold = CtrlTap::default();
+        assert_eq!(hold.step(B, 1_000_000), 0);
+        assert_eq!(hold.step(B, 1_000_000 + CTRL_TAP_US + 1), 0);
+        assert_eq!(hold.step(0, 1_000_000 + CTRL_TAP_US + 2), 0);
+        assert_eq!(hold, CtrlTap { since: None, bits: 0, pulse_until: 0, pulse_bits: 0 });
     }
 
     #[test]
