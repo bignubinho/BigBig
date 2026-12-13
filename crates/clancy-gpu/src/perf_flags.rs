@@ -86,10 +86,43 @@ pub(crate) fn opt_release_held() -> bool {
 pub(crate) fn fed_mapped() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = flag_on(std::env::var_os("CLANCY_FED_MAPPED").as_deref());
-        tracing::info!(on, "perf: the fed graphics heap in card memory the CPU maps (CLANCY_FED_MAPPED)");
+        // CLANCY_FED_GPU_UPLOAD is the larp 4.7 name for the same mechanism.
+        let asked = std::env::var_os("CLANCY_FED_MAPPED")
+            .or_else(|| std::env::var_os("CLANCY_FED_GPU_UPLOAD"));
+        let on = flag_on(asked.as_deref());
+        tracing::info!(on, "perf: the fed graphics heap in card memory the CPU maps (CLANCY_FED_MAPPED / CLANCY_FED_GPU_UPLOAD)");
         on
     })
+}
+
+/// Opt-in (`CLANCY_GEOMETRY_WHOLE=1`, from larp 4.7): streamed geometry's
+/// buffers committed whole rather than mapped tile by tile, where the card
+/// has room. A mapping is an operation on the graphics queue that the copy
+/// queue then waits for, so a piece taken or given back stalls both queues
+/// while the title streams a new part of the map in.
+#[inline]
+pub(crate) fn geometry_whole() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("CLANCY_GEOMETRY_WHOLE")
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true"));
+        tracing::info!(on, "perf: streamed geometry committed whole (CLANCY_GEOMETRY_WHOLE)");
+        on
+    })
+}
+
+/// The card memory budget, in bytes, from which [`geometry_whole`] is worth
+/// it. larp 4.7 uses 16 GiB of adapter memory; the RX 9070's DXGI budget is
+/// ~15.4 GB on a 16 GB card, so the budget gate is 15 GiB.
+pub(crate) const GEOMETRY_WHOLE_BUDGET: u64 = 15 << 30;
+
+/// Fed-heap staging copy coalescing (`CLANCY_HEAP_COALESCE`, from larp 4.7):
+/// on as the fork already coalesced contiguous arena copies; `=0` turns it
+/// off for A/B.
+#[inline]
+pub(crate) fn heap_coalesce() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "CLANCY_HEAP_COALESCE", "fed graphics heap staging copy coalescing")
 }
 
 /// Whether to install the title's native fence wait detour on supported builds.

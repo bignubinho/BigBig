@@ -316,6 +316,23 @@ impl Sparse {
     /// whole.
     pub(crate) fn new(size: u64, chunk: u64, state: D3D12_RESOURCE_STATES, class: Class) -> Option<Arc<Sparse>> {
         let host = crate::host::host()?;
+        // Streamed geometry whole on a card with room (CLANCY_GEOMETRY_WHOLE,
+        // opt-in): the caller makes the buffer whole when this answers None.
+        if class == Class::Geometry
+            && crate::perf_flags::geometry_whole()
+            && host
+                .video_memory_groups()
+                .is_some_and(|g| g[0][0] >= crate::perf_flags::GEOMETRY_WHOLE_BUDGET)
+        {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::info!(
+                    "streamed geometry: its buffers are whole in the card's memory, not mapped tile by tile \
+                     (CLANCY_GEOMETRY_WHOLE)"
+                );
+            });
+            return None;
+        }
         if tier(&host.device) < class.tier() || chunk == 0 || !chunk.is_multiple_of(TILE) {
             return None;
         }
