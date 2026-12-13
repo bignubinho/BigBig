@@ -36,6 +36,19 @@ pub(crate) fn record_priority() -> bool {
     env_bool(&ON, "CLANCY_RECORD_PRIORITY", "the title's recording threads run as high as its job threads")
 }
 
+/// The sampler's secondary LOD bias (the upscaler's, word 12 of the
+/// console description) summed into the host bias
+/// (`CLANCY_SECONDARY_BIAS`, on by default, `0` turns it off for A/B).
+/// The title writes it so an upscaled frame samples the mip it asked
+/// for; dropping it samples ~1.58 mip coarser at FSR Quality, which
+/// is the blurry ground. Ported from the larp 4.7 / vodka-rdna
+/// launchers, where it is default ON.
+#[inline]
+pub(crate) fn secondary_bias() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "CLANCY_SECONDARY_BIAS", "sampler secondary (upscaler) LOD bias summed")
+}
+
 #[inline]
 pub(crate) fn fast_heap_tables() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();

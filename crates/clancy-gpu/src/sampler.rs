@@ -85,10 +85,49 @@ pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
         address: [words[6], words[7], words[8]],
         min_lod: f(9),
         max_lod: f(10),
-        bias: f(11),
+        bias: title_bias(words, crate::perf_flags::secondary_bias()),
         anisotropy: words[13],
         compare: words[16],
         border: [f(17), f(18), f(19), f(20)],
     }
     .host()
+}
+
+/// The host LOD bias the title asks for: its own bias (word 11) plus,
+/// when `secondary` is on, the secondary bias (word 12) the title
+/// writes for the upscaler. Without the secondary term an upscaled
+/// frame samples a coarser mip than the title asked for.
+fn title_bias(words: &[u32; 27], secondary: bool) -> f32 {
+    let primary = f32::from_bits(words[11]);
+    if secondary {
+        primary + f32::from_bits(words[12])
+    } else {
+        primary
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::title_bias;
+
+    fn words(primary: f32, secondary: f32) -> [u32; 27] {
+        let mut w = [0u32; 27];
+        w[11] = primary.to_bits();
+        w[12] = secondary.to_bits();
+        w
+    }
+
+    #[test]
+    fn secondary_bias_sums_into_the_host_bias() {
+        let w = words(0.0, -1.585);
+        assert_eq!(title_bias(&w, true), -1.585);
+        assert_eq!(title_bias(&w, false), 0.0);
+    }
+
+    #[test]
+    fn primary_and_secondary_add_up() {
+        let w = words(-0.5, -1.585);
+        assert!((title_bias(&w, true) - -2.085).abs() < 1e-6);
+        assert_eq!(title_bias(&w, false), -0.5);
+    }
 }
