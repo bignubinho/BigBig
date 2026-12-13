@@ -1,6 +1,6 @@
 //! The window: the header (name, version, status, language), the pages on the left (Game,
-//! Display, Quality, Controls, Advanced, Mods, Tools), the footer (close on play, PLAY), as
-//! `launcher.ps1` drew them, and the work behind them (the downloads, the installs) on
+//! Display, Quality, Controls, Options, Advanced, Mods, Tools), the footer (close on play,
+//! PLAY), and the work behind them (the downloads, the installs) on
 //! threads of their own so that the window is never held. No upstream update check: BIGBIG
 //! is a private fork and updates by its own deploy, never over this folder.
 
@@ -73,12 +73,6 @@ fn small() -> FontId {
 }
 fn strong() -> FontId {
     semi(12.5)
-}
-fn cond(points: f32) -> FontId {
-    semi(pt(points))
-}
-fn head_font(points: f32) -> FontId {
-    semi(pt(points))
 }
 fn icon(points: f32) -> FontId {
     FontId::new(pt(points), FontFamily::Name("icons".into()))
@@ -1223,96 +1217,15 @@ impl App {
 /// Diego's footer signature, kept exact and discreet in the bottom-left corner.
 const FOOTER_PHRASE: &str = "O BigNubinho \u{e9} pika";
 
-/// A hard, offset 16-bit shadow (no blur) behind `rect`.
-fn hard_shadow(p: &egui::Painter, rect: Rect, color: Color32) {
-    p.rect_filled(rect.translate(vec2(4.0, 4.0)), CornerRadius::same(2), color);
-}
-
-/// Pixel corner brackets around `rect` (CRT / cartridge-label feel).
-fn pixel_corners(p: &egui::Painter, rect: Rect, color: Color32) {
-    let (l, t) = (24.0, 4.0);
-    for (x, y, dx, dy) in [
-        (rect.left(), rect.top(), 1.0, 1.0),
-        (rect.right(), rect.top(), -1.0, 1.0),
-        (rect.left(), rect.bottom(), 1.0, -1.0),
-        (rect.right(), rect.bottom(), -1.0, -1.0),
-    ] {
-        p.rect_filled(Rect::from_min_size(pos2(x.min(x + dx * l), y.min(y + dy * t)), vec2(l, t)), 0.0, color);
-        p.rect_filled(Rect::from_min_size(pos2(x.min(x + dx * t), y.min(y + dy * l)), vec2(t, l)), 0.0, color);
-    }
-}
-
-/// A tiny pink/orange checker square, the launcher's pixel motif.
-fn pixel_checker(p: &egui::Painter, min: egui::Pos2, cell: f32) {
-    for (i, color) in [c::ACCENT, c::FOCUS, c::FOCUS, c::ACCENT].into_iter().enumerate() {
-        let o = vec2((i % 2) as f32 * cell, (i / 2) as f32 * cell);
-        p.rect_filled(Rect::from_min_size(min + o, vec2(cell, cell)), 0.0, color);
-    }
-}
-
-/// A two-row pink/orange checkerboard strip (cartridge label / title-screen band).
-fn checker_strip(p: &egui::Painter, rect: Rect, cell: f32) {
-    let mut x = rect.left();
-    let mut i = 0;
-    while x < rect.right() {
-        let w = cell.min(rect.right() - x);
-        let mut y = rect.top();
-        let mut j = 0;
-        while y < rect.bottom() {
-            let h = cell.min(rect.bottom() - y);
-            let color = if (i + j) % 2 == 0 { c::ACCENT } else { c::FOCUS };
-            p.rect_filled(Rect::from_min_size(pos2(x, y), vec2(w, h)), 0.0, color);
-            y += cell;
-            j += 1;
-        }
-        x += cell;
-        i += 1;
-    }
-}
-
-/// The game-menu cursor: a chunky right-pointing triangle.
-fn menu_cursor(p: &egui::Painter, center: egui::Pos2, color: Color32) {
-    p.add(egui::Shape::convex_polygon(
-        vec![pos2(center.x - 6.0, center.y - 9.0), pos2(center.x + 8.0, center.y), pos2(center.x - 6.0, center.y + 9.0)],
-        color,
-        Stroke::NONE,
-    ));
-}
-
-/// Header, checker stripe and footer heights: a title screen at the usual window
-/// size, compact at the minimum so every nav row stays on screen.
-fn chrome_sizes(window_height: f32) -> (f32, f32, f32) {
-    if window_height >= 640.0 { (104.0, 12.0, 88.0) } else { (72.0, 8.0, 72.0) }
+/// Header and footer heights: 72 at the usual window size, 64 at the minimum
+/// so every nav row stays on screen.
+fn chrome_sizes(window_height: f32) -> (f32, f32) {
+    if window_height >= 640.0 { (72.0, 72.0) } else { (64.0, 64.0) }
 }
 
 /// One nav row's pitch inside a nav panel `height` tall (eight rows plus padding).
 fn nav_pitch(height: f32) -> f32 {
-    ((height - 36.0) / 8.0).clamp(42.0, 60.0)
-}
-
-/// CRT overlay: scanlines, top glare, side vignette and a thick TV bezel.
-/// Painted only (never interactive) and kept very light so text stays crisp.
-fn crt_overlay(ctx: &egui::Context) {
-    let rect = ctx.content_rect();
-    let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("bigbig-crt")));
-    let line = Color32::from_black_alpha(18);
-    let mut y = rect.top() + 2.0;
-    while y < rect.bottom() {
-        p.hline(rect.x_range(), y, Stroke::new(1.0, line));
-        y += 4.0;
-    }
-    p.rect_filled(Rect::from_min_size(rect.min, vec2(rect.width(), rect.height() * 0.16)), 0.0, Color32::from_white_alpha(5));
-    // Curved-glass vignette down both sides, darkest at the very edge.
-    for (off, w, alpha) in [(0.0, 6.0, 26u8), (6.0, 6.0, 16), (12.0, 8.0, 8)] {
-        let shade = Color32::from_black_alpha(alpha);
-        p.rect_filled(Rect::from_min_size(pos2(rect.left() + off, rect.top()), vec2(w, rect.height())), 0.0, shade);
-        p.rect_filled(Rect::from_min_size(pos2(rect.right() - off - w, rect.top()), vec2(w, rect.height())), 0.0, shade);
-    }
-    // The TV bezel: a thick pink frame, an orange inner frame and a faint glass line.
-    p.rect_stroke(rect.shrink(3.0), CornerRadius::same(2), Stroke::new(6.0, c::ACCENT), StrokeKind::Inside);
-    p.rect_stroke(rect.shrink(8.0), CornerRadius::same(2), Stroke::new(3.0, c::FOCUS), StrokeKind::Inside);
-    p.rect_stroke(rect.shrink(12.0), CornerRadius::same(2), Stroke::new(1.0, Color32::from_white_alpha(60)), StrokeKind::Inside);
-    pixel_corners(&p, rect.shrink(15.0), c::FOCUS);
+    ((height - 24.0) / 8.0).clamp(44.0, 48.0)
 }
 
 fn paint_text(ui: &egui::Ui, pos: egui::Pos2, anchor: Align2, s: &str, font: FontId, color: Color32) -> Rect {
@@ -1535,44 +1448,22 @@ impl App {
     }
 
     fn header(&mut self, ui: &mut egui::Ui) {
-        // A title screen: a bezel plate with checker columns, the BIGBIG logo
-        // large in pink over an orange shadow, and the version/subtitle on a
-        // cartridge-label plate under it.
+        // A quiet header: the mark, the name and version on the left, the
+        // status pill and the language on the right, a hairline below.
         let rect = ui.max_rect();
-        let tall = rect.height() > 90.0;
-        let plate = Rect::from_min_size(pos2(rect.left() + 16.0, rect.top() + 10.0), vec2(rect.width() - 32.0, rect.height() - 20.0));
-        {
-            let p = ui.painter();
-            p.rect_filled(plate, CornerRadius::same(2), c::CARD);
-            p.rect_stroke(plate, CornerRadius::same(2), Stroke::new(1.5, c::BORDER), StrokeKind::Inside);
-            checker_strip(p, Rect::from_min_size(plate.min, vec2(12.0, plate.height())), 6.0);
-            checker_strip(p, Rect::from_min_size(pos2(plate.right() - 12.0, plate.top()), vec2(12.0, plate.height())), 6.0);
-            pixel_corners(p, plate.shrink(4.0), c::FOCUS);
-        }
-        let logo = if tall { 34.0 } else { 25.0 };
-        let lx = rect.left() + 44.0;
-        let ly = rect.top() + if tall { 14.0 } else { 8.0 };
-        paint_text(ui, pos2(lx + 4.0, ly + 4.0), Align2::LEFT_TOP, "BIGBIG", cond(logo), c::FOCUS);
-        let brand = paint_text(ui, pos2(lx, ly), Align2::LEFT_TOP, "BIGBIG", cond(logo), c::ACCENT);
-        pixel_checker(ui.painter(), pos2(brand.right() + 12.0, ly + 8.0), 6.0);
-        let (sub, color) = (format!("{}  ·  {}", self.root.display_version, self.t("subtitle")), c::SUB);
-        let sub_w = ui.fonts_mut(|f| f.layout_no_wrap(sub.clone(), desc(), c::TEXT).size().x);
-        let label = Rect::from_min_size(
-            pos2(lx, brand.bottom() + if tall { 8.0 } else { 4.0 }),
-            vec2((sub_w + 24.0).min((rect.width() - 380.0).max(220.0)), if tall { 24.0 } else { 20.0 }),
-        );
-        {
-            let p = ui.painter();
-            p.rect_filled(label, CornerRadius::same(2), c::CARD);
-            p.rect_stroke(label, CornerRadius::same(2), Stroke::new(1.0, c::FOCUS), StrokeKind::Inside);
-            p.rect_filled(Rect::from_min_size(label.min, vec2(5.0, label.height())), 0.0, c::ACCENT);
-        }
-        paint_text(ui, pos2(label.left() + 13.0, label.center().y), Align2::LEFT_CENTER, &sub, desc(), color);
+        ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, c::BORDER));
+        let mark = Rect::from_min_size(pos2(rect.left() + 24.0, rect.center().y - 15.0), vec2(30.0, 30.0));
+        ui.painter().rect_filled(mark, CornerRadius::same(8), c::ACCENT);
+        paint_text(ui, mark.center(), Align2::CENTER_CENTER, "B", semi(17.0), c::WHITE);
+        let lx = mark.right() + 12.0;
+        let brand = paint_text(ui, pos2(lx, rect.center().y - 21.0), Align2::LEFT_TOP, "BIGBIG", semi(21.0), c::TEXT);
+        let sub = format!("{}  \u{b7}  {}", self.root.display_version, self.t("subtitle"));
+        paint_text(ui, pos2(lx, brand.bottom() + 2.0), Align2::LEFT_TOP, &sub, small(), c::DIM);
         // The language, then the status pill to its left.
         let mut lang_value = self.lang.code().to_owned();
         let langs: Vec<String> = Lang::ALL.iter().map(|l| l.code().to_owned()).collect();
         let names: Vec<String> = Lang::ALL.iter().map(|l| l.name().to_owned()).collect();
-        let lang_rect = Rect::from_min_size(pos2(rect.right() - 40.0 - 150.0, rect.center().y - 18.0), vec2(150.0, 36.0));
+        let lang_rect = Rect::from_min_size(pos2(rect.right() - 24.0 - 150.0, rect.center().y - 18.0), vec2(150.0, 36.0));
         let mut changed = false;
         ui.scope_builder(egui::UiBuilder::new().max_rect(lang_rect), |ui| {
             changed = picker(ui, "ui_language", &langs, &names, &mut lang_value, 140.0);
@@ -1589,39 +1480,31 @@ impl App {
         }
         let ok = self.ok();
         let label = if ok { self.t("ready") } else { self.t("missing") };
-        let w = ui.fonts_mut(|f| f.layout_no_wrap(label.to_owned(), strong(), c::TEXT).size().x) + 48.0;
-        let pill = Rect::from_min_size(pos2(lang_rect.left() - 12.0 - w, rect.center().y - 16.0), vec2(w, 32.0));
+        let w = ui.fonts_mut(|f| f.layout_no_wrap(label.to_owned(), strong(), c::TEXT).size().x) + 44.0;
+        let pill = Rect::from_min_size(pos2(lang_rect.left() - 12.0 - w, rect.center().y - 18.0), vec2(w, 36.0));
         let resp = ui.interact(pill, ui.scope_id().with("pill"), if ok { Sense::hover() } else { Sense::click() });
         let p = ui.painter();
-        hard_shadow(p, pill, c::FOCUS);
-        if ok {
-            p.rect_filled(pill, CornerRadius::same(2), c::CARD);
-            p.rect_stroke(pill, CornerRadius::same(2), Stroke::new(1.5, c::GOOD), StrokeKind::Inside);
-            p.rect_filled(Rect::from_center_size(pos2(pill.left() + 18.0, pill.center().y), vec2(10.0, 10.0)), 0.0, c::GOOD);
-            paint_text(ui, pos2(pill.left() + 30.0, pill.center().y), Align2::LEFT_CENTER, label, strong(), c::TEXT);
-        } else {
-            p.rect_filled(pill, CornerRadius::same(2), if resp.hovered() { c::ACCENT_HOVER } else { c::ACCENT });
-            p.rect_filled(Rect::from_center_size(pos2(pill.left() + 18.0, pill.center().y), vec2(10.0, 10.0)), 0.0, c::WHITE);
-            paint_text(ui, pos2(pill.left() + 30.0, pill.center().y), Align2::LEFT_CENTER, label, strong(), c::WHITE);
-            if resp.on_hover_text(self.t("missing_tip")).clicked() {
-                self.page = 0;
-            }
+        p.rect_filled(pill, CornerRadius::same(18), if !ok && resp.hovered() { c::ELEVATED } else { c::CARD });
+        p.rect_stroke(pill, CornerRadius::same(18), Stroke::new(1.0, if !ok && resp.hovered() { c::BORDER_STRONG } else { c::BORDER }), StrokeKind::Inside);
+        p.circle_filled(pos2(pill.left() + 18.0, pill.center().y), 4.0, if ok { c::GOOD } else { c::BAD });
+        paint_text(ui, pos2(pill.left() + 28.0, pill.center().y), Align2::LEFT_CENTER, label, strong(), c::TEXT);
+        if resp.has_focus() {
+            p.rect_stroke(pill.shrink(2.0), CornerRadius::same(16), Stroke::new(1.5, c::FOCUS), StrokeKind::Inside);
+        }
+        if !ok && resp.on_hover_text(self.t("missing_tip")).clicked() {
+            self.page = 0;
         }
     }
 
     fn nav(&mut self, ui: &mut egui::Ui) {
-        // A game menu: tall outlined rows, a triangle cursor on the chosen one,
-        // its keycap on the right and a checker column down the panel's edge.
+        // Plain rows: icon, label and the Ctrl shortcut as text; the chosen
+        // page is a pink tint, hover a neutral step, focus an orange ring.
         let rect = ui.max_rect();
         let pitch = nav_pitch(rect.height());
-        let top = rect.top() + 18.0;
-        {
-            let p = ui.painter();
-            checker_strip(p, Rect::from_min_size(pos2(rect.right() - 12.0, rect.top()), vec2(12.0, rect.height())), 6.0);
-            p.vline(rect.right() - 13.5, rect.y_range(), Stroke::new(1.5, c::BORDER));
-        }
+        let top = rect.top() + 12.0;
+        ui.painter().vline(rect.right() - 0.5, rect.y_range(), Stroke::new(1.0, c::BORDER));
         for (n, (_, key, glyph)) in PAGES.iter().enumerate() {
-            let item = Rect::from_min_size(pos2(rect.left() + 10.0, top + pitch * n as f32), vec2(rect.width() - 30.0, pitch - 8.0));
+            let item = Rect::from_min_size(pos2(rect.left() + 12.0, top + pitch * n as f32), vec2(rect.width() - 24.0, 40.0));
             let resp = ui.interact(item, ui.scope_id().with(("nav", n)), Sense::click()).on_hover_text(fmt(self.t("nav_tip"), &[&format!("Ctrl+{}", n + 1)]));
             if resp.clicked() {
                 self.page = n;
@@ -1629,140 +1512,119 @@ impl App {
             let sel = self.page == n;
             let p = ui.painter();
             if sel {
-                hard_shadow(p, item, c::FOCUS);
-            }
-            p.rect_filled(item, CornerRadius::same(2), if sel { c::NAV_SEL } else if resp.hovered() { c::NAV_HOVER } else { c::SIDE });
-            p.rect_stroke(item, CornerRadius::same(2), Stroke::new(if sel { 2.0 } else { 1.0 }, if sel { c::ACCENT } else if resp.hovered() { c::FOCUS } else { c::BORDER }), StrokeKind::Inside);
-            if sel {
-                p.rect_filled(Rect::from_min_size(item.min, vec2(6.0, item.height())), 0.0, c::FOCUS);
-                menu_cursor(p, pos2(item.left() + 18.0, item.center().y), c::WHITE);
+                p.rect_filled(item, CornerRadius::same(8), c::NAV_SEL);
             } else if resp.hovered() {
-                menu_cursor(p, pos2(item.left() + 18.0, item.center().y), c::PINK_SOFT);
+                p.rect_filled(item, CornerRadius::same(8), c::NAV_HOVER);
             }
-            let icon_box = Rect::from_center_size(pos2(item.left() + 42.0, item.center().y), vec2(30.0, 30.0));
-            p.rect_filled(icon_box, CornerRadius::same(2), c::CARD);
-            p.rect_stroke(icon_box, CornerRadius::same(2), Stroke::new(1.5, if sel { c::FOCUS } else { c::BORDER }), StrokeKind::Inside);
-            paint_text(ui, icon_box.center(), Align2::CENTER_CENTER, &glyph.to_string(), icon(14.0), if sel { c::PINK_SOFT } else { c::SUB });
-            paint_text(ui, pos2(item.left() + 66.0, item.center().y), Align2::LEFT_CENTER, self.t(key), head_font(12.0), if sel { c::WHITE } else if resp.hovered() { c::TEXT } else { c::SUB });
-            let cap = Rect::from_min_size(pos2(item.right() - 50.0, item.center().y - 10.0), vec2(42.0, 20.0));
-            p.rect_filled(cap, CornerRadius::same(2), c::CARD);
-            p.rect_stroke(cap, CornerRadius::same(2), Stroke::new(1.0, c::BORDER_STRONG), StrokeKind::Inside);
-            paint_text(ui, cap.center(), Align2::CENTER_CENTER, &format!("Ctrl+{}", n + 1), small(), if sel { c::PINK_SOFT } else { c::DIM });
-        }
-        let strip_y = top + pitch * 8.0 + 2.0;
-        if strip_y + 10.0 < rect.bottom() - 4.0 {
-            checker_strip(ui.painter(), Rect::from_min_size(pos2(rect.left() + 10.0, strip_y), vec2(rect.width() - 30.0, 10.0)), 5.0);
+            if resp.has_focus() {
+                p.rect_stroke(item.shrink(1.0), CornerRadius::same(8), Stroke::new(1.5, c::FOCUS), StrokeKind::Inside);
+            }
+            paint_text(
+                ui,
+                pos2(item.left() + 18.0, item.center().y),
+                Align2::CENTER_CENTER,
+                &glyph.to_string(),
+                icon(12.0),
+                if sel { c::PINK_SOFT } else if resp.hovered() { c::TEXT } else { c::SUB },
+            );
+            let label_font = if sel { semi(13.5) } else { FontId::new(13.5, FontFamily::Proportional) };
+            paint_text(
+                ui,
+                pos2(item.left() + 38.0, item.center().y),
+                Align2::LEFT_CENTER,
+                self.t(key),
+                label_font,
+                if sel || resp.hovered() { c::TEXT } else { c::SUB },
+            );
+            paint_text(
+                ui,
+                pos2(item.right() - 12.0, item.center().y),
+                Align2::RIGHT_CENTER,
+                &format!("Ctrl+{}", n + 1),
+                FontId::new(10.5, FontFamily::Proportional),
+                c::DIM,
+            );
         }
     }
 
     fn footer(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, _nav_w: f32) {
         let rect = ui.max_rect();
-        checker_strip(ui.painter(), Rect::from_min_size(rect.min, vec2(rect.width(), 6.0)), 6.0);
+        ui.painter().hline(rect.x_range(), rect.top() + 0.5, Stroke::new(1.0, c::BORDER));
         // While this folder's game runs, PLAY ends it instead (after a question).
         let ending = !self.running.1.is_empty();
         let play_label = if ending { self.t("end_game") } else { self.t("play") };
-        // JOGAR as a title screen's START: tall, wide, big retro type.
-        let play_pt = if rect.height() > 80.0 { 21.0 } else { 17.0 };
-        let play_h = (rect.height() - 28.0).clamp(48.0, 60.0);
-        let play_w = (ui.fonts_mut(|f| f.layout_no_wrap(play_label.to_owned(), cond(play_pt), c::TEXT).size().x) + 110.0).max(if play_pt > 17.0 { 260.0 } else { 210.0 });
-        let play_rect = Rect::from_min_size(pos2(rect.right() - 28.0 - play_w, rect.center().y - play_h / 2.0), vec2(play_w, play_h));
+        let tw = ui.fonts_mut(|f| f.layout_no_wrap(play_label.to_owned(), semi(16.0), c::TEXT).size().x);
+        let play_w = (tw + 72.0).max(208.0);
+        let play_rect = Rect::from_min_size(pos2(rect.right() - 24.0 - play_w, rect.center().y - 24.0), vec2(play_w, 48.0));
         let enabled = self.root.layer.is_some() && self.task.is_none();
         let mut clicked = false;
         ui.scope_builder(egui::UiBuilder::new().max_rect(play_rect), |ui| {
             ui.add_enabled_ui(enabled, |ui| {
-                let (r, resp) = ui.allocate_exact_size(vec2(play_w, play_h), Sense::click());
+                let (r, resp) = ui.allocate_exact_size(vec2(play_w, 48.0), Sense::click());
                 let on = ui.is_enabled();
+                let down = resp.is_pointer_button_down_on();
                 let fill = if !on {
                     c::OFF
                 } else if ending {
-                    if resp.is_pointer_button_down_on() {
-                        c::FIELD_DOWN
-                    } else if resp.hovered() {
-                        c::FIELD_HOVER
-                    } else {
-                        c::FIELD
-                    }
-                } else if resp.is_pointer_button_down_on() {
+                    if down { c::FIELD_DOWN } else if resp.hovered() { c::FIELD_HOVER } else { c::FIELD }
+                } else if down {
                     c::ACCENT_DOWN
                 } else if resp.hovered() {
                     c::ACCENT_HOVER
                 } else {
                     c::ACCENT
                 };
-                hard_shadow(ui.painter(), r, if ending { c::BAD } else { c::FOCUS });
-                ui.painter().rect_filled(r, CornerRadius::same(2), fill);
-                if on && !ending {
-                    ui.painter().rect_filled(Rect::from_min_size(pos2(r.left(), r.bottom() - 8.0), vec2(r.width(), 8.0)), 0.0, c::FOCUS);
-                    ui.painter().rect_stroke(r.shrink(4.0), CornerRadius::same(2), Stroke::new(1.0, Color32::from_white_alpha(70)), StrokeKind::Inside);
-                }
-                if ending {
-                    ui.painter().rect_stroke(r, CornerRadius::same(2), Stroke::new(1.0, c::BAD), StrokeKind::Inside);
+                ui.painter().rect_filled(r, CornerRadius::same(10), fill);
+                if ending && on {
+                    ui.painter().rect_stroke(r, CornerRadius::same(10), Stroke::new(1.0, c::BAD), StrokeKind::Inside);
                 }
                 if resp.has_focus() {
-                    ui.painter().rect_stroke(r.shrink(3.0), CornerRadius::same(2), Stroke::new(1.5, c::WHITE), StrokeKind::Inside);
+                    ui.painter().rect_stroke(r.expand(2.0), CornerRadius::same(12), Stroke::new(1.5, c::FOCUS), StrokeKind::Inside);
                 }
-                let tw = ui.fonts_mut(|f| f.layout_no_wrap(play_label.to_owned(), cond(play_pt), c::TEXT).size().x);
-                let left = r.center().x - (16.0 + 14.0 + tw) / 2.0;
-                let cy = r.center().y - 2.0;
-                let h = 16.0 * 0.58;
-                let color = if on { c::WHITE } else { c::DIM };
+                let left = r.center().x - (14.0 + 10.0 + tw) / 2.0;
+                let cy = r.center().y;
+                let color = if !on { c::DIM } else if ending { c::BAD } else { c::WHITE };
                 if ending {
                     // A stop square in place of the play triangle.
-                    ui.painter().rect_filled(Rect::from_center_size(pos2(left + 6.5, cy), vec2(12.0, 12.0)), CornerRadius::same(1), c::BAD);
+                    ui.painter().rect_filled(Rect::from_center_size(pos2(left + 7.0, cy), vec2(12.0, 12.0)), CornerRadius::same(2), color);
                 } else {
-                    ui.painter().add(egui::Shape::convex_polygon(vec![pos2(left, cy - h), pos2(left + 16.0, cy), pos2(left, cy + h)], color, Stroke::NONE));
+                    ui.painter().add(egui::Shape::convex_polygon(vec![pos2(left, cy - 7.0), pos2(left + 14.0, cy), pos2(left, cy + 7.0)], color, Stroke::NONE));
                 }
-                paint_text(ui, pos2(left + 30.0, cy), Align2::LEFT_CENTER, play_label, cond(play_pt), color);
-                let r = resp;
-                clicked = r.on_hover_text(self.t(if ending { "end_game_tip" } else { "play_tip" })).clicked();
+                paint_text(ui, pos2(left + 24.0, cy), Align2::LEFT_CENTER, play_label, semi(16.0), color);
+                clicked = resp.on_hover_text(self.t(if ending { "end_game_tip" } else { "play_tip" })).clicked();
             });
         });
-        // The Enter keycap left of PLAY.
-        let kw = ui.fonts_mut(|f| f.layout_no_wrap("Enter".to_owned(), small(), c::SUB).size().x) + 16.0;
-        let key = Rect::from_min_size(pos2(play_rect.left() - 12.0 - kw, rect.center().y - 11.0), vec2(kw, 22.0));
+        // The Enter hint left of PLAY, as plain text.
+        let kw = ui.fonts_mut(|f| f.layout_no_wrap("Enter".to_owned(), small(), c::SUB).size().x);
+        let key = Rect::from_min_size(pos2(play_rect.left() - 16.0 - kw, rect.center().y - 11.0), vec2(kw, 22.0));
         let mut close = self.s.on("close_on_play");
         let cap = self.t("close_on_play");
-        // The toggle sits right after the phrase plate, so the usual window
-        // keeps phrase, toggle, Enter keycap and JOGAR on one row.
-        let phrase_w = ui.fonts_mut(|f| f.layout_no_wrap(FOOTER_PHRASE.to_owned(), cond(10.0), c::TEXT).size().x);
-        let toggle_x = rect.left() + 24.0 + phrase_w + 52.0 + 18.0;
+        // The toggle sits right after the phrase, so the usual window keeps
+        // phrase, toggle, Enter hint and JOGAR on one row.
+        let phrase_w = ui.fonts_mut(|f| f.layout_no_wrap(FOOTER_PHRASE.to_owned(), small(), c::TEXT).size().x);
+        let toggle_x = rect.left() + 24.0 + phrase_w + 40.0;
         let cap_w = ui.fonts_mut(|f| f.layout_no_wrap(cap.to_owned(), body(), c::TEXT).size().x);
-        let collides = toggle_x + 44.0 + 12.0 + cap_w + 12.0 > key.left();
+        let collides = toggle_x + 44.0 + 12.0 + cap_w + 16.0 > key.left();
         if !collides {
-            let p = ui.painter();
-            p.rect_stroke(key, CornerRadius::same(2), Stroke::new(1.0, c::BORDER_STRONG), StrokeKind::Inside);
-            paint_text(ui, key.center(), Align2::CENTER_CENTER, "Enter", small(), c::SUB);
+            paint_text(ui, key.center(), Align2::CENTER_CENTER, "Enter", small(), c::DIM);
         }
         let tx = if collides { rect.left() + 24.0 } else { toggle_x };
-        // Diego's signature on its own plate, bottom-left; when the window is
+        // Diego's signature, discreet at the bottom-left; when the window is
         // narrow it takes the row above the close-on-play toggle instead.
-        let row_off = if rect.height() > 80.0 { 20.0 } else { 16.0 };
-        let phrase_y = if collides { rect.center().y - row_off } else { rect.center().y };
-        let plate = Rect::from_min_size(pos2(rect.left() + 24.0, phrase_y - 14.0), vec2(phrase_w + 52.0, 28.0));
-        {
-            let p = ui.painter();
-            hard_shadow(p, plate, c::ACCENT);
-            p.rect_filled(plate, CornerRadius::same(2), c::CARD);
-            p.rect_stroke(plate, CornerRadius::same(2), Stroke::new(1.0, c::FOCUS), StrokeKind::Inside);
-            pixel_checker(p, pos2(plate.left() + 9.0, plate.center().y - 5.0), 5.0);
-        }
-        paint_text(ui, pos2(plate.left() + 28.0, plate.center().y), Align2::LEFT_CENTER, FOOTER_PHRASE, cond(10.0), c::PINK_SOFT);
-        let toggle_y = if collides { rect.center().y + row_off } else { rect.center().y };
-        let tr = Rect::from_min_size(pos2(tx, toggle_y - 15.0), vec2(44.0 + 12.0 + cap_w + 4.0, 30.0));
+        let phrase_y = if collides { rect.center().y - 16.0 } else { rect.center().y };
+        paint_text(ui, pos2(rect.left() + 24.0, phrase_y), Align2::LEFT_CENTER, FOOTER_PHRASE, small(), c::DIM);
+        let toggle_y = if collides { rect.center().y + 16.0 } else { rect.center().y };
+        let tr = Rect::from_min_size(pos2(tx, toggle_y - 15.0), vec2(44.0 + 12.0 + cap_w, 30.0));
         let resp = ui.interact(tr, ui.scope_id().with("close_on_play"), Sense::click());
         if resp.clicked() {
             close = !close;
         }
-        let sw = Rect::from_min_size(pos2(tr.left() + 3.0, tr.center().y - 11.0), vec2(42.0, 22.0));
-        let p = ui.painter();
-        if close {
-            p.rect_filled(sw, CornerRadius::same(2), if resp.hovered() { c::ACCENT_HOVER } else { c::ACCENT });
-            p.rect_filled(Rect::from_center_size(pos2(sw.right() - 11.0, sw.center().y), vec2(12.0, 12.0)), CornerRadius::same(1), c::WHITE);
-        } else {
-            p.rect_stroke(sw, CornerRadius::same(2), Stroke::new(1.5, if resp.hovered() { c::TEXT } else { c::SUB }), StrokeKind::Inside);
-            p.rect_filled(Rect::from_center_size(pos2(sw.left() + 11.0, sw.center().y), vec2(12.0, 12.0)), CornerRadius::same(1), if resp.hovered() { c::TEXT } else { c::SUB });
-        }
+        let sw = Rect::from_min_size(pos2(tr.left(), tr.center().y - 12.0), vec2(44.0, 24.0));
+        switch_pill(ui.painter(), sw, close, resp.hovered(), resp.is_pointer_button_down_on(), true);
         paint_text(ui, pos2(sw.right() + 12.0, tr.center().y), Align2::LEFT_CENTER, cap, body(), c::TEXT);
+        if resp.has_focus() {
+            ui.painter().rect_stroke(tr.shrink(1.0), CornerRadius::same(8), Stroke::new(1.5, c::FOCUS), StrokeKind::Inside);
+        }
         self.s.set("close_on_play", if close { "on" } else { "off" });
         if clicked && ending {
             self.ask(self.t("m_end_game"), Kind::Question, Then::EndOnly(self.running.1.clone()));
@@ -2635,8 +2497,6 @@ impl App {
     }
 }
 
-use egui::Widget as _;
-
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
@@ -2644,20 +2504,17 @@ impl eframe::App for App {
         self.poll(&ctx);
         let enter = self.keys(&ctx);
         let nav_w = {
-            let widest = PAGES.iter().map(|p| ctx.fonts_mut(|f| f.layout_no_wrap(self.t(p.1).to_owned(), head_font(12.0), c::TEXT).size().x)).fold(0.0, f32::max);
-            // Cursor and icon, the label, then its Ctrl keycap and the checker edge.
-            (76.0 + widest + 10.0 + 42.0 + 8.0 + 20.0).max(232.0)
+            let widest = PAGES.iter().map(|p| ctx.fonts_mut(|f| f.layout_no_wrap(self.t(p.1).to_owned(), semi(13.5), c::TEXT).size().x)).fold(0.0, f32::max);
+            // Margins, icon, the label, then its Ctrl shortcut as text.
+            (120.0 + widest).clamp(216.0, 248.0)
         };
-        let (header_h, stripe_h, footer_h) = chrome_sizes(ctx.content_rect().height());
+        let (header_h, footer_h) = chrome_sizes(ctx.content_rect().height());
         egui::Panel::top("header").exact_size(header_h).frame(egui::Frame::new().fill(c::BASE)).show(ui, |ui| self.header(ui));
-        egui::Panel::top("stripe").exact_size(stripe_h).frame(egui::Frame::new().fill(c::BASE)).show(ui, |ui| {
-            checker_strip(ui.painter(), ui.max_rect(), 6.0);
-        });
         egui::Panel::bottom("footer").exact_size(footer_h).frame(egui::Frame::new().fill(c::BASE)).show(ui, |ui| self.footer(ui, &ctx, nav_w));
         egui::Panel::left("nav").exact_size(nav_w).resizable(false).frame(egui::Frame::new().fill(c::SIDE)).show(ui, |ui| self.nav(ui));
         egui::CentralPanel::default().frame(egui::Frame::new().fill(c::PAGE)).show(ui, |ui| {
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                egui::Frame::new().inner_margin(egui::Margin { left: 28, right: 28, top: 16, bottom: 16 }).show(ui, |ui| {
+                egui::Frame::new().inner_margin(egui::Margin { left: 32, right: 32, top: 24, bottom: 24 }).show(ui, |ui| {
                     ui.set_width((ui.available_width()).max(360.0));
                     match self.page {
                         0 => self.page_game(ui),
@@ -2672,7 +2529,6 @@ impl eframe::App for App {
                 });
             });
         });
-        crt_overlay(&ctx);
         self.s.set("last_tab", PAGES[self.page].0);
         // The mods folders read again when the Mods page is next shown.
         if PAGES[self.page].0 != "mods" {
@@ -2691,9 +2547,9 @@ impl eframe::App for App {
     }
 }
 
-/// The window's icon: the accent's rounded square with a white C (32 x 32).
+/// The window's icon: a dark rounded square with a pink B and a small
+/// orange lightning bolt.
 pub fn window_icon() -> egui::IconData {
-    // BIGBIG: a hot-pink B with an orange lightning bolt on black.
     let n = 64usize;
     let mut rgba = vec![0u8; n * n * 4];
     let bolt: [(f32, f32); 7] = [
@@ -2733,15 +2589,17 @@ pub fn window_icon() -> egui::IconData {
             if !(4.0..60.0).contains(&fx) || !(4.0..60.0).contains(&fy) {
                 continue;
             }
-            let border = fx < 8.0 || fx >= 56.0 || fy < 8.0 || fy >= 56.0;
-            let (cr, cg, cb) = if border {
-                if (x / 8 + y / 8) % 2 == 0 { (255, 0, 110) } else { (255, 110, 0) }
-            } else if in_b(fx, fy) {
-                (255, 0, 110)
+            // Rounded corners (radius 12).
+            let (cx, cy) = (fx.clamp(16.0, 48.0), fy.clamp(16.0, 48.0));
+            if (fx - cx) * (fx - cx) + (fy - cy) * (fy - cy) > 144.0 {
+                continue;
+            }
+            let (cr, cg, cb) = if in_b(fx, fy) {
+                (194, 37, 92)
             } else if in_bolt(fx, fy) {
-                (255, 110, 0)
+                (255, 138, 61)
             } else {
-                (5, 5, 5)
+                (17, 17, 20)
             };
             let i = (y * n + x) * 4;
             rgba[i..i + 4].copy_from_slice(&[cr, cg, cb, 255]);
@@ -2751,7 +2609,7 @@ pub fn window_icon() -> egui::IconData {
 }
 
 #[cfg(test)]
-mod retro_tests {
+mod ui_tests {
     use super::*;
 
     #[test]
@@ -2761,26 +2619,37 @@ mod retro_tests {
 
     #[test]
     fn chrome_fits_all_nav_rows_at_default_and_minimum() {
-        // 940x720 default and 760x540 minimum (main.rs): the eight menu rows
+        // 940x720 default and 760x540 minimum (main.rs): the eight nav rows
         // plus their padding stay inside the panel between header and footer.
-        for (window, panel) in [(720.0, 516.0), (540.0, 388.0)] {
-            let (header, stripe, footer) = chrome_sizes(window);
-            assert_eq!(window - header - stripe - footer, panel);
-            assert!(18.0 + nav_pitch(panel) * 8.0 <= panel - 10.0);
+        for (window, panel) in [(720.0, 576.0), (540.0, 412.0)] {
+            let (header, footer) = chrome_sizes(window);
+            assert_eq!(window - header - footer, panel);
+            assert!(12.0 + nav_pitch(panel) * 8.0 <= panel);
         }
-        assert_eq!(chrome_sizes(720.0), (104.0, 12.0, 88.0));
+        assert_eq!(chrome_sizes(720.0), (72.0, 72.0));
+        assert_eq!(chrome_sizes(540.0), (64.0, 64.0));
     }
 
     #[test]
     fn nav_rows_are_tall_at_the_default_size() {
-        assert_eq!(nav_pitch(516.0), 60.0);
-        assert!(nav_pitch(388.0) >= 42.0);
+        assert_eq!(nav_pitch(576.0), 48.0);
+        assert!(nav_pitch(380.0) >= 44.0);
     }
 
     #[test]
-    fn retro_palette_keeps_pink_and_orange_distinct() {
+    fn palette_keeps_pink_and_orange_distinct_and_legible() {
         assert_ne!(c::ACCENT, c::FOCUS);
         assert_eq!(c::FOCUS, Color32::from_rgb(255, 138, 61));
+        // White text on the primary pink clears WCAG 4.5:1.
+        fn luminance(color: Color32) -> f32 {
+            let lin = |v: u8| {
+                let v = f32::from(v) / 255.0;
+                if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+            };
+            0.2126 * lin(color.r()) + 0.7152 * lin(color.g()) + 0.0722 * lin(color.b())
+        }
+        let contrast = (luminance(c::WHITE) + 0.05) / (luminance(c::ACCENT) + 0.05);
+        assert!(contrast >= 4.5, "white on ACCENT is {contrast:.2}:1");
     }
 }
 
