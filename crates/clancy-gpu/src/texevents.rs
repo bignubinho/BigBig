@@ -564,6 +564,11 @@ impl Undrained {
 
 static UNDRAINED: Undrained = Undrained::new();
 
+/// Made early and dropped before any drain gave the slot back
+/// ([`Hosted`]'s `Drop`): counted, warned at powers of two. Without
+/// giving it back, 512 such leaks held early making off for good.
+static EARLY_LEAKED: AtomicU64 = AtomicU64::new(0);
+
 pub(crate) fn early_undrained() -> (u64, u64) {
     UNDRAINED.get()
 }
@@ -596,10 +601,15 @@ impl EarlyTrack {
         let _ = self.0.compare_exchange(EARLY_GIVEN, EARLY_DONE, Relaxed, Relaxed);
     }
 
-    pub(crate) fn drained(&self, undrained: &Undrained) {
-        if self.0.compare_exchange(EARLY_UNDRAINED, EARLY_DONE, Relaxed, Relaxed).is_ok() {
+    /// The drain (or the drop) came: whether this call is the one that
+    /// gave the undrained slot back. The compare-exchange already
+    /// guarantees it happens at most once.
+    pub(crate) fn drained(&self, undrained: &Undrained) -> bool {
+        let done = self.0.compare_exchange(EARLY_UNDRAINED, EARLY_DONE, Relaxed, Relaxed).is_ok();
+        if done {
             undrained.now.fetch_sub(1, Relaxed);
         }
+        done
     }
 }
 
@@ -825,6 +835,20 @@ impl Hosted {
 
 impl Drop for Hosted {
     fn drop(&mut self) {
+        // Made early and never drained (it never reached a drain's
+        // `seen`, or was let go first): give the undrained slot back,
+        // or 512 such leaks switch early making off for the session
+        // (`crate::mips`'s cap). Before the early return below on
+        // purpose: the slot is owed even if nothing was made.
+        if self.early_state.drained(&UNDRAINED) {
+            let n = EARLY_LEAKED.fetch_add(1, Relaxed) + 1;
+            if n.is_power_of_two() {
+                tracing::warn!(
+                    leaked = n,
+                    "textures: made early and dropped before a drain (CLANCY_EARLY_TEXTURES)"
+                );
+            }
+        }
         // (One that left before any needed it was never made.)
         let made = self.made.take().flatten().or_else(|| self.early.close());
         let Some((texture, bytes)) = made else { return };
@@ -5447,6 +5471,63 @@ pub mod mips {
                  levels; last events (+n load to n levels, -n drop, =n no change, ?n asked, @frame) {history}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod early_tests {
+    use super::{EarlyTrack, Undrained};
+
+    #[test]
+    fn a_drain_gives_the_undrained_slot_back_once() {
+        let undrained = Undrained::new();
+        let track = EarlyTrack::default();
+        assert!(track.give());
+        track.made(&undrained);
+        assert_eq!(undrained.get(), (1, 1));
+        assert!(track.drained(&undrained));
+        assert_eq!(undrained.get().0, 0);
+        assert!(!track.drained(&undrained), "no second give-back");
+        assert_eq!(undrained.get().0, 0);
+    }
+
+    #[test]
+    fn a_drop_before_a_drain_gives_the_slot_back() {
+        // What `Hosted`'s `Drop` does with a leaked early making.
+        let undrained = Undrained::new();
+        let track = EarlyTrack::default();
+        assert!(track.give());
+        track.made(&undrained);
+        assert_eq!(undrained.get().0, 1);
+        assert!(track.drained(&undrained), "the drop's give-back");
+        assert_eq!(undrained.get().0, 0, "the cap is not eaten for good");
+    }
+
+    #[test]
+    fn not_given_and_dealt_with_never_count() {
+        let undrained = Undrained::new();
+        let track = EarlyTrack::default();
+        assert!(track.give());
+        track.not_given();
+        track.made(&undrained);
+        assert_eq!(undrained.get().0, 0);
+        assert!(!track.drained(&undrained));
+
+        let track = EarlyTrack::default();
+        assert!(track.give());
+        track.dealt_with();
+        track.made(&undrained);
+        assert_eq!(undrained.get().0, 0);
+        assert!(!track.drained(&undrained));
+    }
+
+    #[test]
+    fn made_without_a_give_does_not_count() {
+        let undrained = Undrained::new();
+        let track = EarlyTrack::default();
+        track.made(&undrained);
+        assert_eq!(undrained.get().0, 0);
+        assert!(!track.drained(&undrained));
     }
 }
 

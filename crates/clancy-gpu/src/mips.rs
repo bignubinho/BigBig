@@ -726,6 +726,17 @@ fn make_early(hosted: Arc<Hosted>) {
         return;
     }
     if crate::texevents::early_undrained().0 >= EARLY_MOST {
+        // Held back at the cap: said at powers of two, so a cap that
+        // never comes back down is visible instead of silent.
+        static HELD_BACK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = HELD_BACK.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if n.is_power_of_two() {
+            tracing::warn!(
+                held_back = n,
+                undrained = EARLY_MOST,
+                "mips: early textures held back at the undrained cap (CLANCY_EARLY_TEXTURES)"
+            );
+        }
         hosted.not_given_early();
         return;
     }
