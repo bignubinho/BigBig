@@ -1240,7 +1240,19 @@ impl Shader {
             self.m.unify_pixel_discards();
         }
         self.m.single_latches();
-        self.m.set_fast_fp(super::lower::fast_fp());
+        // Fast float math (`CLANCY_FAST_FP`, default off) never touches the
+        // cone of a position, clip/cull or depth output (DXIL semantic
+        // kinds 3, 6, 7, 14, 15, 17, 18, 19, 20 and the cull primitive
+        // 30): jitter, z-fighting and trembling shadows are what an A/B
+        // would otherwise have to rule out by eye alone.
+        let strict = |els: &[SigElement]| {
+            els.iter()
+                .enumerate()
+                .filter(|(_, e)| matches!(e.kind, 3 | 6 | 7 | 14 | 15 | 17 | 18 | 19 | 20 | 30))
+                .map(|(i, _)| i as u32)
+                .collect()
+        };
+        self.m.set_fast_fp(super::lower::fast_fp(), (strict(&self.outputs), strict(&self.prims)));
         let bitcode = self.m.write();
         let mut dxil = Vec::with_capacity(24 + bitcode.len());
         dxil.extend((kind << 16 | 0x66).to_le_bytes());

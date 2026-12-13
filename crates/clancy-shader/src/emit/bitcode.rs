@@ -298,11 +298,76 @@ pub(crate) struct Module {
     named: Vec<(String, Vec<Md>)>,
     /// LLVM `fast` flags on f32 arithmetic (`CLANCY_FAST_FP`, default off).
     fast_fp: bool,
+    /// Output rows (per-vertex, then per-primitive) whose value cone keeps
+    /// strict float math under `fast_fp`: position, clip/cull, depth.
+    strict_rows: (Vec<u32>, Vec<u32>),
 }
 
 impl Module {
-    pub fn set_fast_fp(&mut self, on: bool) {
+    pub fn set_fast_fp(&mut self, on: bool, strict_rows: (Vec<u32>, Vec<u32>)) {
         self.fast_fp = on;
+        self.strict_rows = strict_rows;
+    }
+
+    /// Instructions whose f32 result feeds a strict output row
+    /// ([`Module::strict_rows`]), an `isSpecialFloat` input (none is emitted
+    /// today; the arm is defence for a future lowering, whose NaN/Inf test
+    /// must not be folded away under fast math), or is a negation written
+    /// `fsub -0.0, x` (reassociation would lose the sign of zero): no LLVM
+    /// `fast` flags on them, nor on anything they are computed from. A
+    /// value shared between colour and position stays strict in both uses.
+    fn strict_fp_insts(&self) -> Vec<bool> {
+        let mut strict = vec![false; self.insts.len()];
+        let mut work: Vec<V> = Vec::new();
+        for (i, inst) in self.insts.iter().enumerate() {
+            match &inst.op {
+                // `storeOutput` (5) / `storeVertexOutput` (171) /
+                // `storePrimitiveOutput` (172): the opcode is prepended by
+                // `Shader::op`, so the args are (opcode, row, 0, col, value
+                // [, vertex]); the primitive store reads the primitive rows.
+                Op::Call(f, args) => {
+                    let name = &self.funcs[*f as usize].name;
+                    let rows = if name.starts_with("dx.op.storePrimitiveOutput") {
+                        Some(&self.strict_rows.1)
+                    } else if name.starts_with("dx.op.storeOutput")
+                        || name.starts_with("dx.op.storeVertexOutput")
+                    {
+                        Some(&self.strict_rows.0)
+                    } else if name.starts_with("dx.op.isSpecialFloat") {
+                        work.extend(args.iter().skip(1).copied());
+                        None
+                    } else {
+                        None
+                    };
+                    if let Some(rows) = rows
+                        && args.len() >= 5
+                        && self
+                            .int_value(args[1])
+                            .is_some_and(|r| r >= 0 && rows.contains(&(r as u32)))
+                    {
+                        work.push(args[4]);
+                    }
+                }
+                Op::Bin(Bin::Sub, a, _)
+                    if matches!(*a, V::Const(c)
+                        if matches!(self.consts[c as usize].1, Const::Float(0x8000_0000))) =>
+                {
+                    strict[i] = true;
+                }
+                _ => {}
+            }
+        }
+        // Backward slice: everything a strict value is computed from,
+        // through phis, selects and calls alike.
+        while let Some(v) = work.pop() {
+            if let V::Inst(i) = v
+                && !strict[i as usize]
+            {
+                strict[i as usize] = true;
+                for_each_operand(&self.insts[i as usize].op, |o| work.push(o));
+            }
+        }
+        strict
     }
 
     fn ty(&mut self, def: TypeDef) -> Ty {
@@ -1468,6 +1533,9 @@ impl Module {
         }
         w.exit();
 
+        // With fast float math, the strict cone gets no `fast` flags; off,
+        // this is empty and the bytes are exactly as before.
+        let strict = if self.fast_fp { self.strict_fp_insts() } else { Vec::new() };
         w.enter(FUNCTION_BLOCK, 4);
         w.record(1, &[layout.len() as u64]);
         let mut inst_id = base;
@@ -1482,6 +1550,7 @@ impl Module {
                 match &inst.op {
                     Op::Bin(op, a, b) => {
                         if self.fast_fp
+                            && !strict[i as usize]
                             && matches!(self.types[inst.ty.0 as usize], TypeDef::Float)
                             && matches!(op, Bin::Add | Bin::Sub | Bin::Mul | Bin::SDiv)
                         {
@@ -2081,5 +2150,77 @@ mod pixel_discard_tests {
         assert!(matches!(module.blocks[normal].term, Some(Term::Br(_))));
         assert_eq!(reachable_returns(&module).len(), 3);
         assert!(!module.write().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod fast_fp_tests {
+    use super::*;
+
+    /// A module with a colour row (0) and a strict row (1): `colour` is an
+    /// fmul feeding only row 0, `shared` an fmul feeding both rows through
+    /// a select, `neg` an `fsub -0.0, x` feeding row 0.
+    fn module() -> (Module, V, V, V) {
+        let mut m = Module::default();
+        let void = m.void();
+        let main_ty = m.func_ty(void, vec![]);
+        let _ = m.ptr(main_ty);
+        m.function("main", main_ty, None, true);
+        let i32t = m.int(32);
+        let i8t = m.int(8);
+        let f32t = m.float();
+        let store_ty = m.func_ty(void, vec![i32t, i32t, i32t, i8t, f32t]);
+        let _ = m.ptr(store_ty);
+        let store = m.function("dx.op.storeOutput.f32", store_ty, Some(Attr::NoUnwind), false);
+        let b = m.new_block();
+        let x = m.f32(0x3f80_0000);
+        let y = m.f32(0x4000_0000);
+        let colour = m.bin(b, Bin::Mul, x, y);
+        let shared = m.bin(b, Bin::Mul, colour, y);
+        let cond = m.cmp(b, pred::OEQ, x, y);
+        let picked = m.select(b, cond, shared, colour);
+        let neg_zero = m.f32(0x8000_0000);
+        let neg = m.bin(b, Bin::Sub, neg_zero, shared);
+        let (op, zero, col) = (m.i32(5), m.i32(0), m.i8(0));
+        let one = m.i32(1);
+        m.call(b, store, vec![op, zero, zero, col, colour]);
+        m.call(b, store, vec![op, zero, zero, col, neg]);
+        m.call(b, store, vec![op, one, zero, col, picked]);
+        m.terminate(b, Term::Ret);
+        (m, colour, shared, neg)
+    }
+
+    fn strict_of(m: &Module, v: V) -> bool {
+        let V::Inst(i) = v else { panic!("instruction") };
+        m.strict_fp_insts()[i as usize]
+    }
+
+    #[test]
+    fn fast_fp_strict_cone_covers_position_shared_and_negation() {
+        let (mut m, colour, shared, neg) = module();
+        m.set_fast_fp(true, (vec![1], Vec::new()));
+        // `colour` feeds the strict row too, through `shared` and the
+        // select, so the whole cone is strict.
+        assert!(strict_of(&m, shared));
+        assert!(strict_of(&m, colour));
+        assert!(strict_of(&m, neg));
+        assert!(!m.write().is_empty());
+    }
+
+    #[test]
+    fn fast_fp_colour_only_arithmetic_is_not_strict() {
+        let (mut m, colour, shared, _neg) = module();
+        // No strict rows: only the negation stays strict.
+        m.set_fast_fp(true, (Vec::new(), Vec::new()));
+        assert!(!strict_of(&m, colour));
+        assert!(!strict_of(&m, shared));
+    }
+
+    #[test]
+    fn fast_fp_off_writes_the_same_bytes() {
+        let (mut a, ..) = module();
+        let (mut b, ..) = module();
+        a.set_fast_fp(false, (vec![1], Vec::new()));
+        assert_eq!(a.write(), b.write());
     }
 }

@@ -2860,6 +2860,12 @@ fn create() -> windows::core::Result<Host> {
             .and_then(|a| a.GetDesc1().ok())
             .is_some_and(|d| d.VendorId == 0x10de);
         clancy_shader::emit::set_host_nvidia(nvidia);
+        // Said on every vendor, once, so an A/B log proves whether the flag
+        // was on (the shader crate has no tracing of its own).
+        tracing::info!(
+            on = clancy_shader::emit::fast_fp(),
+            "shader translation: fast float math (CLANCY_FAST_FP, default off; strict position/clip/depth cone)"
+        );
         if nvidia && clancy_shader::emit::host_float_bits() != 0 {
             tracing::info!(
                 bits = clancy_shader::emit::host_float_bits(),
