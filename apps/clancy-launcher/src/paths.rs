@@ -4,11 +4,9 @@
 
 use std::path::{Path, PathBuf};
 
+/// The upstream Clancy repo this fork is based on (credit only: BIGBIG
+/// donations and issues do not go there).
 pub const REPO_URL: &str = "https://github.com/ka1qux/clancy-larp";
-/// Where a player can support the project (a PIX donation page, LivePix).
-pub const DONATE_URL: &str = "https://livepix.gg/ka1qux";
-/// The same donation as a PIX "copy and paste" code (a random key; any amount), for a bank app.
-pub const PIX_CODE: &str = "00020101021126580014br.gov.bcb.pix0136a608181f-dd05-4d02-aa97-12161256f2175204000053039865802BR5920KAIQUE C DE OLIVEIRA6009SAO PAULO62070503***6304FE77";
 pub const AGILITY_PAGE: &str = "https://www.nuget.org/packages/Microsoft.Direct3D.D3D12/1.620.2";
 pub const FSR_PAGE: &str = "https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/tree/main/Kits/FidelityFX/signedbin";
 pub const DLSS_PAGE: &str = "https://github.com/NVIDIA/DLSS";

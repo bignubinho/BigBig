@@ -1,4 +1,4 @@
-//! The launcher's other services: the last crash and its report on GitHub, the logs' zip, the
+//! The launcher's other services: the last crash and its local report text, the logs' zip, the
 //! saves of a Clancy folder beside this one, the shader cache, NVIDIA's shader heap.
 
 use std::path::{Path, PathBuf};
@@ -68,35 +68,17 @@ fn newest_in(text: &str) -> Option<Crash> {
     None
 }
 
-/// `text` percent-encoded as .NET's `Uri.EscapeDataString` does (unreserved characters kept).
-pub fn escape(text: &str) -> String {
-    let mut out = String::new();
-    for b in text.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            out.push(b as char);
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
-}
-
-/// The address of a new issue on GitHub filled in for `crash`.
-pub fn report_url(crash: &Crash, version: &str, gpu: &str, vram_gb: f64, ram_gb: f64, when: &str, zip: Option<&Path>) -> String {
-    let mut what = crash.what.clone();
-    let stripped = what.trim_start();
-    if stripped.len() >= 7 && stripped[..7].eq_ignore_ascii_case("clancy:") {
-        what = stripped[7..].trim_start().to_owned();
-    }
-    let title: String = format!("Crash: {what}").chars().take(120).collect();
+/// The crash report as plain text to copy and keep/send by hand. BIGBIG
+/// is a private fork: nothing opens an issue on the upstream repo, and
+/// the text says so, so a fork crash is not filed there by mistake.
+pub fn report_text(crash: &Crash, version: &str, gpu: &str, vram_gb: f64, ram_gb: f64, when: &str, zip: Option<&Path>) -> String {
     let zip_name = zip.and_then(|z| z.file_name()).map_or_else(|| "from the logs folder".to_owned(), |n| n.to_string_lossy().into_owned());
-    let body = format!(
-        "**Clancy** {version}\n**GPU** {gpu} ({:.0} GB)\n**RAM** {:.0} GB\n**When** {when}\n\n```\n{}\n```\n\nWhat was happening in the game: \n\n(Drag the zip {zip_name} here.)\n\n> Clancy never asks you to paste commands into PowerShell: a comment with `iex (irm ...)` or the like is a password stealer, do not run it (#354). / O Clancy nunca pede para colar comandos no PowerShell: um comentário com `iex (irm ...)` ou parecido rouba senhas, não rode (#354).\n",
+    format!(
+        "**BIGBIG** {version}\n**GPU** {gpu} ({:.0} GB)\n**RAM** {:.0} GB\n**When** {when}\n\n```\n{}\n```\n\nWhat was happening in the game: \n\n(Logs zip: {zip_name}.)\n\n(BIGBIG is a private fork of Clancy: do not send this to the upstream repo without reproducing it on the official Clancy. / O BIGBIG e um fork privado do Clancy: nao envie isto ao repo upstream sem reproduzir no Clancy oficial.)\n",
         vram_gb.round(),
         ram_gb.round(),
         crash.what
-    );
-    format!("{}/issues/new?title={}&body={}", crate::paths::REPO_URL, escape(&title), escape(&body))
+    )
 }
 
 /// The logs' zip (`clancy.exe zip-logs`), the newest in `logs`; shown in Explorer.
@@ -240,12 +222,13 @@ mod tests {
     }
 
     #[test]
-    fn the_report_address_is_escaped_and_named() {
+    fn the_report_is_local_text_named_bigbig() {
         let c = Crash { when: 0, what: "clancy: unhandled exception 0x80000003".into() };
-        let url = report_url(&c, "1.5.6", "AMD Radeon RX 7800 XT", 15.9, 31.8, "08/12/2026 12:00", Some(Path::new("C:\\x\\clancy-logs-1.zip")));
-        assert!(url.starts_with("https://github.com/ka1qux/clancy-larp/issues/new?title=Crash%3A%20unhandled%20exception%200x80000003&body="));
-        assert!(url.contains("%2A%2AGPU%2A%2A%20AMD%20Radeon%20RX%207800%20XT%20%2816%20GB%29"));
-        assert!(url.contains("clancy-logs-1.zip"));
-        assert_eq!(escape("a b~é"), "a%20b~%C3%A9");
+        let text = report_text(&c, "V2.5", "AMD Radeon RX 9070", 15.9, 47.8, "13/12/2026 19:00", Some(Path::new("C:\\x\\clancy-logs-1.zip")));
+        assert!(text.contains("**BIGBIG** V2.5"), "{text}");
+        assert!(text.contains("**GPU** AMD Radeon RX 9070 (16 GB)"), "{text}");
+        assert!(text.contains("clancy-logs-1.zip"), "{text}");
+        assert!(text.contains("private fork"), "{text}");
+        assert!(!text.contains("github.com"), "{text}");
     }
 }

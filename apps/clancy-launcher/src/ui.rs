@@ -478,7 +478,7 @@ impl App {
             Then::Saves(None) => self.s.set("saves_import", "declined"),
             Then::Saves(Some(folder)) => self.import_saves(&folder),
             Then::ImportSaves(from) => self.replace_saves(&from),
-            Then::Report(crash, when) => self.report(&crash, &when),
+            Then::Report(crash, when) => self.report(ctx, &crash, &when),
             Then::Reco(changes) => {
                 for (k, v) in changes {
                     self.s.set(k, v);
@@ -686,15 +686,19 @@ impl App {
         self.ask(ask, Kind::Warning, Then::Report(crash, when));
     }
 
-    fn report(&mut self, crash: &services::Crash, when: &str) {
+    fn report(&mut self, ctx: &egui::Context, crash: &services::Crash, when: &str) {
         let Some(layer) = self.root.layer.clone() else { return };
         let zip = services::log_zip(&layer);
+        let hw = self.hw.clone().unwrap_or_else(|| system::hardware(Some(&layer)));
+        // Local only: the zip is shown in Explorer and the report text is
+        // copied; no browser opens and no upstream issue is filed.
+        let text = services::report_text(crash, &self.root.version, &hw.gpu, hw.vram_gb, hw.ram_gb, when, zip.as_deref());
+        ctx.copy_text(text);
         if zip.is_none() {
             self.say(self.t("m_no_zip"), Kind::Warning);
+        } else {
+            self.say(self.t("m_crash_copied"), Kind::Info);
         }
-        let hw = self.hw.clone().unwrap_or_else(|| system::hardware(Some(&layer)));
-        let url = services::report_url(crash, &self.root.version, &hw.gpu, hw.vram_gb, hw.ram_gb, when, zip.as_deref());
-        paths::open(&url);
     }
 
     /// The suggestion against the choices now; applied if the player says so. `first`: the
@@ -2509,7 +2513,7 @@ impl App {
     }
 
     fn page_tools(&mut self, ui: &mut egui::Ui) {
-        let keys = ["b_open", "b_zip", "b_clear", "b_reset", "b_check", "b_import", "b_tdr_raise", "b_tdr_reset", "b_donate", "b_pix_copy"];
+        let keys = ["b_open", "b_zip", "b_clear", "b_reset", "b_check", "b_import", "b_tdr_raise", "b_tdr_reset"];
         let bw = keys.iter().map(|k| ui.fonts_mut(|f| f.layout_no_wrap(self.t(k).to_owned(), body(), c::TEXT).size().x) + 36.0).fold(120.0, f32::max);
         let layer = self.root.layer.clone();
         head(ui, self.t("grp_files"), true);
@@ -2547,17 +2551,9 @@ impl App {
                 act = "reset";
             }
         });
-        card(ui, self.t("t_page"), self.t("t_page_note"), true, |ui| {
+        card(ui, self.t("t_upstream"), self.t("t_upstream_note"), true, |ui| {
             if button(ui, self.t("b_open"), false, bw, 32.0).clicked() {
                 act = "page";
-            }
-        });
-        card(ui, self.t("t_donate"), self.t("t_donate_note"), true, |ui| {
-            if button(ui, self.t("b_donate"), false, bw, 32.0).clicked() {
-                act = "donate";
-            }
-            if button(ui, self.t("b_pix_copy"), false, bw, 32.0).clicked() {
-                act = "pix";
             }
         });
         card(ui, self.t("t_update"), self.t("upd_manual_note"), true, |_| {});
@@ -2610,11 +2606,6 @@ impl App {
             }
             "reset" => self.ask(self.t("m_reset"), Kind::Question, Then::Reset),
             "page" => paths::open(paths::REPO_URL),
-            "donate" => paths::open(paths::DONATE_URL),
-            "pix" => {
-                ui.ctx().copy_text(paths::PIX_CODE.to_owned());
-                self.say(self.t("m_pix_copied"), Kind::Info);
-            }
             _ => {}
         }
     }
