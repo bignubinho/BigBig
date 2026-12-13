@@ -20,40 +20,34 @@ use crate::{deps, mods, optiscaler, options, play, services};
 
 mod ui_colors {
     use eframe::egui::Color32;
-    pub const BASE: Color32 = Color32::from_rgb(6, 3, 8);
-    pub const SIDE: Color32 = Color32::from_rgb(12, 5, 14);
-    pub const PAGE: Color32 = Color32::from_rgb(14, 7, 16);
-    pub const CARD: Color32 = Color32::from_rgb(24, 11, 22);
-    pub const CARD_LINE: Color32 = Color32::from_rgb(128, 54, 66);
-    pub const FIELD: Color32 = Color32::from_rgb(34, 16, 30);
-    pub const FIELD_HOVER: Color32 = Color32::from_rgb(58, 24, 40);
-    pub const FIELD_DOWN: Color32 = Color32::from_rgb(20, 10, 18);
-    pub const FIELD_LINE: Color32 = Color32::from_rgb(196, 84, 36);
-    pub const FIELD_OFF: Color32 = Color32::from_rgb(24, 16, 22);
-    pub const TEXT: Color32 = Color32::from_rgb(237, 237, 237);
-    pub const SUB: Color32 = Color32::from_rgb(154, 154, 154);
-    pub const DIM: Color32 = Color32::from_rgb(122, 122, 122);
+    // Neutros escuros fazem a tela; rosa so em acao/selecao, laranja so no foco.
+    pub const BASE: Color32 = Color32::from_rgb(17, 17, 20);
+    pub const SIDE: Color32 = Color32::from_rgb(22, 22, 26);
+    pub const PAGE: Color32 = Color32::from_rgb(17, 17, 20);
+    pub const CARD: Color32 = Color32::from_rgb(27, 27, 32);
+    pub const ELEVATED: Color32 = Color32::from_rgb(32, 32, 39);
+    pub const BORDER: Color32 = Color32::from_rgb(42, 42, 49);
+    pub const BORDER_STRONG: Color32 = Color32::from_rgb(58, 58, 66);
+    pub const FIELD: Color32 = Color32::from_rgb(34, 34, 40);
+    pub const FIELD_HOVER: Color32 = Color32::from_rgb(40, 40, 47);
+    pub const FIELD_DOWN: Color32 = Color32::from_rgb(26, 26, 31);
+    pub const FIELD_OFF: Color32 = Color32::from_rgb(23, 23, 27);
+    pub const TEXT: Color32 = Color32::from_rgb(242, 242, 244);
+    pub const SUB: Color32 = Color32::from_rgb(185, 185, 194);
+    pub const DIM: Color32 = Color32::from_rgb(156, 156, 166);
     pub const WHITE: Color32 = Color32::from_rgb(255, 255, 255);
-    pub const LINE: Color32 = Color32::from_rgb(96, 42, 54);
-    pub const ACCENT: Color32 = Color32::from_rgb(255, 0, 110);
-    pub const ACCENT_HOVER: Color32 = Color32::from_rgb(255, 110, 0);
-    pub const ACCENT_DOWN: Color32 = Color32::from_rgb(204, 0, 88);
-    pub const OFF: Color32 = Color32::from_rgb(58, 58, 58);
-    pub const FOCUS: Color32 = Color32::from_rgb(255, 110, 0);
-    pub const GOOD: Color32 = Color32::from_rgb(102, 187, 106);
-    pub const WARN: Color32 = Color32::from_rgb(230, 184, 0);
-    pub const BAD: Color32 = Color32::from_rgb(236, 76, 82);
-    pub const NAV_HOVER: Color32 = Color32::from_rgb(42, 18, 34);
-    pub const NAV_SEL: Color32 = Color32::from_rgb(112, 10, 62);
-    pub const NAV_TEXT: Color32 = Color32::from_rgb(186, 186, 186);
-    pub const NAV_HINT: Color32 = Color32::from_rgb(96, 96, 96);
-    pub const BANNER_TEXT: Color32 = Color32::from_rgb(206, 206, 206);
-    pub const KEYCAP: Color32 = Color32::from_rgb(150, 84, 52);
-    pub const ORANGE: Color32 = Color32::from_rgb(255, 110, 0);
-    pub const ORANGE_SOFT: Color32 = Color32::from_rgb(255, 166, 77);
-    pub const PINK_SOFT: Color32 = Color32::from_rgb(255, 92, 168);
-    pub const TITLE_BAR: Color32 = Color32::from_rgb(64, 12, 40);
-    pub const BEZEL: Color32 = Color32::from_rgb(30, 10, 26);
+    pub const ACCENT: Color32 = Color32::from_rgb(194, 37, 92);
+    pub const ACCENT_HOVER: Color32 = Color32::from_rgb(214, 51, 108);
+    pub const ACCENT_DOWN: Color32 = Color32::from_rgb(166, 30, 77);
+    pub const PINK_SOFT: Color32 = Color32::from_rgb(255, 92, 147);
+    pub const NAV_SEL: Color32 = Color32::from_rgb(43, 26, 36);
+    pub const NAV_HOVER: Color32 = Color32::from_rgb(32, 32, 39);
+    pub const FOCUS: Color32 = Color32::from_rgb(255, 138, 61);
+    pub const GOOD: Color32 = Color32::from_rgb(123, 216, 143);
+    pub const WARN: Color32 = Color32::from_rgb(232, 193, 90);
+    pub const BAD: Color32 = Color32::from_rgb(240, 138, 138);
+    pub const OFF: Color32 = Color32::from_rgb(46, 46, 53);
+    pub const SELECTION: Color32 = Color32::from_rgb(92, 36, 64);
 }
 use ui_colors as c;
 
@@ -61,26 +55,30 @@ use ui_colors as c;
 fn pt(points: f32) -> f32 {
     points * 96.0 / 72.0
 }
+/// Segoe UI Semibold at `px` pixels: headings, nav, buttons.
+fn semi(px: f32) -> FontId {
+    FontId::new(px, FontFamily::Name("semibold".into()))
+}
 fn body() -> FontId {
-    FontId::new(pt(9.75), FontFamily::Proportional)
+    FontId::new(13.0, FontFamily::Proportional)
 }
 fn title_font() -> FontId {
-    FontId::new(pt(10.0), FontFamily::Proportional)
+    semi(13.5)
 }
 fn desc() -> FontId {
-    FontId::new(pt(9.0), FontFamily::Proportional)
+    FontId::new(12.0, FontFamily::Proportional)
 }
 fn small() -> FontId {
-    FontId::new(pt(8.25), FontFamily::Proportional)
+    FontId::new(11.5, FontFamily::Proportional)
 }
 fn strong() -> FontId {
-    FontId::new(pt(9.0), FontFamily::Name("semibold".into()))
+    semi(12.5)
 }
 fn cond(points: f32) -> FontId {
-    FontId::new(pt(points), FontFamily::Name("cond".into()))
+    semi(pt(points))
 }
 fn head_font(points: f32) -> FontId {
-    FontId::new(pt(points), FontFamily::Name("head".into()))
+    semi(pt(points))
 }
 fn icon(points: f32) -> FontId {
     FontId::new(pt(points), FontFamily::Name("icons".into()))
@@ -98,7 +96,7 @@ const PAGES: [(&str, &str, char); 8] = [
     ("tools", "tab_tools", '\u{E90F}'),
 ];
 
-/// The system fonts the launcher draws with (Segoe UI, Bahnschrift, Segoe's icons), egui's own
+/// The system fonts the launcher draws with (Segoe UI and Segoe's icons), egui's own
 /// where one is missing; with `cjk`, Windows' Chinese fonts (Microsoft YaHei, JhengHei) behind
 /// them, for the Chinese texts (Segoe UI has no Han characters). Loaded only then: 20 MB and more.
 pub fn fonts(ctx: &egui::Context, cjk: bool) {
@@ -115,10 +113,7 @@ pub fn fonts(ctx: &egui::Context, cjk: bool) {
     };
     let ui = load("segoe", &["segoeui.ttf"]);
     let semi = load("segoe-semibold", &["seguisb.ttf"]);
-    let bahn = load("bahnschrift", &["bahnschrift.ttf"]);
     let icons = load("icons", &["SegoeIcons.ttf", "segmdl2.ttf"]);
-    // BIGBIG retro: a chunky monospace for titles/buttons (16-bit feel), body stays Segoe.
-    let retro = load("retro", &["consolab.ttf", "lucon.ttf", "courbd.ttf", "consola.ttf"]);
     let mut fallback: Vec<String> = defs.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
     if cjk {
         for (name, files) in [("jhenghei", ["msjh.ttc", "msjh.ttf"]), ("yahei", ["msyh.ttc", "msyh.ttf"])] {
@@ -132,11 +127,7 @@ pub fn fonts(ctx: &egui::Context, cjk: bool) {
         defs.families.insert(FontFamily::Proportional, with(&["segoe"]));
     }
     let semibold = if semi { with(&["segoe-semibold", "segoe"]) } else { with(&["segoe"]) };
-    defs.families.insert(FontFamily::Name("semibold".into()), semibold.clone());
-    let retro_fam = if retro { with(&["retro"]) } else if bahn { with(&["bahnschrift"]) } else { semibold.clone() };
-    defs.families.insert(FontFamily::Monospace, retro_fam.clone());
-    defs.families.insert(FontFamily::Name("cond".into()), retro_fam.clone());
-    defs.families.insert(FontFamily::Name("head".into()), retro_fam);
+    defs.families.insert(FontFamily::Name("semibold".into()), semibold);
     defs.families.insert(FontFamily::Name("icons".into()), if icons { with(&["icons"]) } else { fallback.clone() });
     ctx.set_fonts(defs);
 }
@@ -147,31 +138,46 @@ pub fn style(ctx: &egui::Context) {
         let v = &mut s.visuals;
         *v = egui::Visuals::dark();
         v.panel_fill = c::PAGE;
-        v.window_fill = c::CARD;
+        v.window_fill = c::ELEVATED;
+        v.faint_bg_color = c::CARD;
         v.extreme_bg_color = c::FIELD;
         v.override_text_color = Some(c::TEXT);
-        v.selection.bg_fill = c::ORANGE;
-        v.selection.stroke = Stroke::new(1.0, c::WHITE);
+        v.hyperlink_color = c::PINK_SOFT;
+        v.warn_fg_color = c::WARN;
+        v.error_fg_color = c::BAD;
+        v.selection.bg_fill = c::SELECTION;
+        v.selection.stroke = Stroke::new(1.0, c::PINK_SOFT);
+        v.widgets.noninteractive.bg_fill = c::CARD;
+        v.widgets.noninteractive.weak_bg_fill = c::CARD;
+        v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, c::BORDER);
+        v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, c::TEXT);
+        v.widgets.noninteractive.corner_radius = CornerRadius::same(8);
         v.widgets.inactive.weak_bg_fill = c::FIELD;
         v.widgets.inactive.bg_fill = c::FIELD;
-        v.widgets.inactive.bg_stroke = Stroke::new(1.5, c::FIELD_LINE);
-        v.widgets.inactive.corner_radius = CornerRadius::same(2);
+        v.widgets.inactive.bg_stroke = Stroke::new(1.0, c::BORDER);
+        v.widgets.inactive.fg_stroke = Stroke::new(1.0, c::TEXT);
+        v.widgets.inactive.corner_radius = CornerRadius::same(8);
         v.widgets.hovered.weak_bg_fill = c::FIELD_HOVER;
         v.widgets.hovered.bg_fill = c::FIELD_HOVER;
-        v.widgets.hovered.bg_stroke = Stroke::new(2.0, c::ORANGE);
-        v.widgets.hovered.corner_radius = CornerRadius::same(2);
+        v.widgets.hovered.bg_stroke = Stroke::new(1.0, c::BORDER_STRONG);
+        v.widgets.hovered.fg_stroke = Stroke::new(1.0, c::TEXT);
+        v.widgets.hovered.corner_radius = CornerRadius::same(8);
         v.widgets.active.weak_bg_fill = c::FIELD_DOWN;
         v.widgets.active.bg_fill = c::FIELD_DOWN;
-        v.widgets.active.bg_stroke = Stroke::new(2.0, c::ACCENT);
-        v.widgets.active.corner_radius = CornerRadius::same(2);
+        v.widgets.active.bg_stroke = Stroke::new(1.5, c::FOCUS);
+        v.widgets.active.fg_stroke = Stroke::new(1.0, c::TEXT);
+        v.widgets.active.corner_radius = CornerRadius::same(8);
         v.widgets.open.weak_bg_fill = c::FIELD;
-        v.widgets.open.bg_stroke = Stroke::new(2.0, c::ORANGE);
-        v.widgets.noninteractive.bg_stroke = Stroke::new(1.5, c::CARD_LINE);
-        s.spacing.item_spacing = vec2(8.0, 4.0);
-        s.spacing.button_padding = vec2(12.0, 6.0);
-        s.spacing.interact_size = vec2(40.0, 32.0);
+        v.widgets.open.bg_fill = c::FIELD;
+        v.widgets.open.bg_stroke = Stroke::new(1.5, c::FOCUS);
+        v.widgets.open.fg_stroke = Stroke::new(1.0, c::TEXT);
+        v.widgets.open.corner_radius = CornerRadius::same(8);
+        s.spacing.item_spacing = vec2(8.0, 6.0);
+        s.spacing.button_padding = vec2(14.0, 7.0);
+        s.spacing.interact_size = vec2(40.0, 36.0);
+        s.text_styles.insert(egui::TextStyle::Heading, semi(17.0));
         s.text_styles.insert(egui::TextStyle::Body, body());
-        s.text_styles.insert(egui::TextStyle::Button, body());
+        s.text_styles.insert(egui::TextStyle::Button, semi(13.0));
         s.text_styles.insert(egui::TextStyle::Small, small());
     });
 }
@@ -190,7 +196,7 @@ fn dark_title_bar() {
                 if DwmSetWindowAttribute(hwnd, 20, (&raw const on).cast(), 4) != 0 {
                     DwmSetWindowAttribute(hwnd, 19, (&raw const on).cast(), 4);
                 }
-                let caption: u32 = 0x000E_0E0E;
+                let caption: u32 = 0x0014_1111;
                 DwmSetWindowAttribute(hwnd, 35, (&raw const caption).cast(), 4);
             }
         }
@@ -429,29 +435,29 @@ impl App {
         let (mark, color) = match d.kind {
             Kind::Info => ("i", c::SUB),
             Kind::Question => ("?", c::SUB),
-            Kind::Warning => ("!", Color32::from_rgb(232, 170, 60)),
-            Kind::Error => ("!", c::ACCENT),
+            Kind::Warning => ("!", c::WARN),
+            Kind::Error => ("!", c::BAD),
         };
         let mut answer = None;
-        let frame = egui::Frame::new().fill(c::CARD).stroke(Stroke::new(1.0, c::CARD_LINE)).corner_radius(CornerRadius::same(2)).inner_margin(egui::Margin::same(20));
-        let shown = egui::Modal::new(egui::Id::unique("dialog")).frame(frame).backdrop_color(Color32::from_black_alpha(150)).show(ctx, |ui| {
+        let frame = egui::Frame::new().fill(c::CARD).stroke(Stroke::new(1.0, c::BORDER)).corner_radius(CornerRadius::same(12)).inner_margin(egui::Margin::same(20));
+        let shown = egui::Modal::new(egui::Id::unique("dialog")).frame(frame).backdrop_color(Color32::from_black_alpha(160)).show(ctx, |ui| {
             let w = (ctx.content_rect().width() - 120.0).clamp(280.0, 560.0);
             ui.set_width(w);
             ui.horizontal_top(|ui| {
-                ui.label(RichText::new(mark).font(head_font(22.0)).color(color));
+                ui.label(RichText::new(mark).font(semi(20.0)).color(color));
                 ui.add_space(10.0);
                 ui.add(egui::Label::new(RichText::new(&d.text).font(body()).color(c::TEXT)).wrap());
             });
             ui.add_space(16.0);
             // As tall as the buttons (a layout of its own would take the height left).
-            ui.allocate_ui_with_layout(vec2(ui.available_width(), 34.0), Layout::right_to_left(Align::Center), |ui| {
+            ui.allocate_ui_with_layout(vec2(ui.available_width(), 36.0), Layout::right_to_left(Align::Center), |ui| {
                 if let Some(no) = no_label
-                    && button(ui, no, false, 96.0, 32.0).clicked()
+                    && button(ui, no, false, 96.0, 36.0).clicked()
                 {
                     answer = Some(false);
                 }
                 ui.add_space(8.0);
-                if button(ui, yes_label, true, 96.0, 32.0).clicked() {
+                if button(ui, yes_label, true, 96.0, 36.0).clicked() {
                     answer = Some(true);
                 }
             });
@@ -1238,7 +1244,7 @@ fn pixel_corners(p: &egui::Painter, rect: Rect, color: Color32) {
 
 /// A tiny pink/orange checker square, the launcher's pixel motif.
 fn pixel_checker(p: &egui::Painter, min: egui::Pos2, cell: f32) {
-    for (i, color) in [c::ACCENT, c::ORANGE, c::ORANGE, c::ACCENT].into_iter().enumerate() {
+    for (i, color) in [c::ACCENT, c::FOCUS, c::FOCUS, c::ACCENT].into_iter().enumerate() {
         let o = vec2((i % 2) as f32 * cell, (i / 2) as f32 * cell);
         p.rect_filled(Rect::from_min_size(min + o, vec2(cell, cell)), 0.0, color);
     }
@@ -1254,7 +1260,7 @@ fn checker_strip(p: &egui::Painter, rect: Rect, cell: f32) {
         let mut j = 0;
         while y < rect.bottom() {
             let h = cell.min(rect.bottom() - y);
-            let color = if (i + j) % 2 == 0 { c::ACCENT } else { c::ORANGE };
+            let color = if (i + j) % 2 == 0 { c::ACCENT } else { c::FOCUS };
             p.rect_filled(Rect::from_min_size(pos2(x, y), vec2(w, h)), 0.0, color);
             y += cell;
             j += 1;
@@ -1304,9 +1310,9 @@ fn crt_overlay(ctx: &egui::Context) {
     }
     // The TV bezel: a thick pink frame, an orange inner frame and a faint glass line.
     p.rect_stroke(rect.shrink(3.0), CornerRadius::same(2), Stroke::new(6.0, c::ACCENT), StrokeKind::Inside);
-    p.rect_stroke(rect.shrink(8.0), CornerRadius::same(2), Stroke::new(3.0, c::ORANGE), StrokeKind::Inside);
+    p.rect_stroke(rect.shrink(8.0), CornerRadius::same(2), Stroke::new(3.0, c::FOCUS), StrokeKind::Inside);
     p.rect_stroke(rect.shrink(12.0), CornerRadius::same(2), Stroke::new(1.0, Color32::from_white_alpha(60)), StrokeKind::Inside);
-    pixel_corners(&p, rect.shrink(15.0), c::ORANGE);
+    pixel_corners(&p, rect.shrink(15.0), c::FOCUS);
 }
 
 fn paint_text(ui: &egui::Ui, pos: egui::Pos2, anchor: Align2, s: &str, font: FontId, color: Color32) -> Rect {
@@ -1322,14 +1328,14 @@ fn head(ui: &mut egui::Ui, s: &str, first: bool) {
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::hover());
     {
         let p = ui.painter();
-        p.rect_filled(r.translate(vec2(4.0, 4.0)), CornerRadius::same(2), c::ORANGE);
-        p.rect_filled(r, CornerRadius::same(2), c::BEZEL);
-        p.rect_stroke(r, CornerRadius::same(2), Stroke::new(1.5, c::CARD_LINE), StrokeKind::Inside);
+        p.rect_filled(r.translate(vec2(4.0, 4.0)), CornerRadius::same(2), c::FOCUS);
+        p.rect_filled(r, CornerRadius::same(2), c::CARD);
+        p.rect_stroke(r, CornerRadius::same(2), Stroke::new(1.5, c::BORDER), StrokeKind::Inside);
         p.rect_filled(Rect::from_min_size(r.min, vec2(6.0, r.height())), 0.0, c::ACCENT);
         pixel_checker(p, pos2(r.left() + 14.0, r.center().y - 6.0), 6.0);
         checker_strip(p, Rect::from_min_size(pos2(r.right() - 58.0, r.center().y - 6.0), vec2(42.0, 12.0)), 6.0);
     }
-    paint_text(ui, pos2(r.left() + 38.0, r.center().y), Align2::LEFT_CENTER, &s.to_uppercase(), cond(13.0), c::ORANGE_SOFT);
+    paint_text(ui, pos2(r.left() + 38.0, r.center().y), Align2::LEFT_CENTER, &s.to_uppercase(), cond(13.0), c::PINK_SOFT);
     ui.add_space(8.0);
 }
 
@@ -1338,7 +1344,7 @@ fn head(ui: &mut egui::Ui, s: &str, first: bool) {
 fn card(ui: &mut egui::Ui, title: &str, note: &str, enabled: bool, control: impl FnOnce(&mut egui::Ui)) {
     let shown = egui::Frame::new()
         .fill(c::CARD)
-        .stroke(Stroke::new(2.0, c::CARD_LINE))
+        .stroke(Stroke::new(2.0, c::BORDER))
         .corner_radius(CornerRadius::same(2))
         .inner_margin(egui::Margin { left: 0, right: 0, top: 0, bottom: 0 })
         .show(ui, |ui| {
@@ -1346,8 +1352,8 @@ fn card(ui: &mut egui::Ui, title: &str, note: &str, enabled: bool, control: impl
             let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
             {
                 let p = ui.painter();
-                p.rect_filled(bar, 0.0, c::TITLE_BAR);
-                p.rect_filled(Rect::from_min_size(pos2(bar.left(), bar.bottom() - 3.0), vec2(bar.width(), 3.0)), 0.0, c::ORANGE);
+                p.rect_filled(bar, 0.0, c::ELEVATED);
+                p.rect_filled(Rect::from_min_size(pos2(bar.left(), bar.bottom() - 3.0), vec2(bar.width(), 3.0)), 0.0, c::FOCUS);
                 pixel_checker(p, pos2(bar.left() + 10.0, bar.center().y - 8.0), 7.0);
                 checker_strip(p, Rect::from_min_size(pos2(bar.right() - 48.0, bar.center().y - 6.0), vec2(36.0, 12.0)), 6.0);
             }
@@ -1371,7 +1377,7 @@ fn card(ui: &mut egui::Ui, title: &str, note: &str, enabled: bool, control: impl
     // Hard 16-bit edge: orange bottom lip and a pink right lip.
     let r = shown.response.rect;
     let p = ui.painter();
-    p.rect_filled(Rect::from_min_size(pos2(r.left(), r.bottom() - 4.0), vec2(r.width(), 4.0)), 0.0, c::ORANGE);
+    p.rect_filled(Rect::from_min_size(pos2(r.left(), r.bottom() - 4.0), vec2(r.width(), 4.0)), 0.0, c::FOCUS);
     p.rect_filled(Rect::from_min_size(pos2(r.right() - 3.0, r.top()), vec2(3.0, r.height())), 0.0, Color32::from_rgba_unmultiplied(255, 0, 110, 160));
     ui.add_space(8.0);
 }
@@ -1392,7 +1398,7 @@ fn toggle(ui: &mut egui::Ui, value: &mut bool, on: &str, off: &str) -> bool {
     let p = ui.painter();
     if !enabled {
         p.rect_filled(sw, CornerRadius::same(2), c::FIELD_OFF);
-        p.rect_stroke(sw, CornerRadius::same(2), Stroke::new(1.5, c::CARD_LINE), StrokeKind::Inside);
+        p.rect_stroke(sw, CornerRadius::same(2), Stroke::new(1.5, c::BORDER), StrokeKind::Inside);
     } else if *value {
         p.rect_filled(sw, CornerRadius::same(2), if hover { c::ACCENT_HOVER } else { c::ACCENT });
     } else {
@@ -1447,7 +1453,7 @@ fn button(ui: &mut egui::Ui, s: &str, primary: bool, min_width: f32, height: f32
     let (fill, stroke, color) = if primary {
         (if enabled { c::ACCENT } else { c::OFF }, Stroke::NONE, if enabled { c::WHITE } else { c::DIM })
     } else {
-        (if enabled { c::FIELD } else { c::FIELD_OFF }, Stroke::new(1.0, c::FIELD_LINE), if enabled { c::TEXT } else { c::DIM })
+        (if enabled { c::FIELD } else { c::FIELD_OFF }, Stroke::new(1.0, c::BORDER_STRONG), if enabled { c::TEXT } else { c::DIM })
     };
     let b = egui::Button::new(RichText::new(s).color(color).font(if primary { cond(17.0) } else { body() }))
         .fill(fill)
@@ -1456,7 +1462,7 @@ fn button(ui: &mut egui::Ui, s: &str, primary: bool, min_width: f32, height: f32
         .min_size(vec2(min_width, height));
     let r = ui.add(b);
     if enabled {
-        let lip = if primary { c::ORANGE } else { c::ACCENT };
+        let lip = if primary { c::FOCUS } else { c::ACCENT };
         ui.painter().rect_filled(Rect::from_min_size(pos2(r.rect.left(), r.rect.bottom() - 4.0), vec2(r.rect.width(), 4.0)), 0.0, lip);
         ui.painter().rect_filled(Rect::from_min_size(r.rect.min, vec2(r.rect.width(), 2.0)), 0.0, Color32::from_white_alpha(36));
     }
@@ -1468,13 +1474,13 @@ fn button(ui: &mut egui::Ui, s: &str, primary: bool, min_width: f32, height: f32
 
 /// An information bar (`warn`: the warning's colour and glyph).
 fn banner(ui: &mut egui::Ui, s: &str, warn: bool) {
-    egui::Frame::new().fill(c::CARD).stroke(Stroke::new(1.5, c::ORANGE)).corner_radius(CornerRadius::same(2)).inner_margin(egui::Margin { left: 44, right: 16, top: 11, bottom: 11 }).show(ui, |ui| {
+    egui::Frame::new().fill(c::CARD).stroke(Stroke::new(1.5, c::FOCUS)).corner_radius(CornerRadius::same(2)).inner_margin(egui::Margin { left: 44, right: 16, top: 11, bottom: 11 }).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.add(egui::Label::new(RichText::new(s).font(desc()).color(c::BANNER_TEXT)).wrap());
+        ui.add(egui::Label::new(RichText::new(s).font(desc()).color(c::SUB)).wrap());
         let r = ui.min_rect();
         let outer = r.expand2(vec2(0.0, 11.0));
         let left = outer.left() - 44.0;
-        ui.painter().rect_filled(Rect::from_min_size(pos2(left, outer.top() + 6.0), vec2(4.0, outer.height() - 12.0)), 0.0, if warn { c::WARN } else { c::ORANGE });
+        ui.painter().rect_filled(Rect::from_min_size(pos2(left, outer.top() + 6.0), vec2(4.0, outer.height() - 12.0)), 0.0, if warn { c::WARN } else { c::FOCUS });
         paint_text(ui, pos2(left + 24.0, outer.center().y), Align2::CENTER_CENTER, if warn { "\u{E7BA}" } else { "\u{E946}" }, icon(11.0), if warn { c::WARN } else { c::SUB });
     });
     ui.add_space(4.0);
@@ -1516,16 +1522,16 @@ impl App {
         let plate = Rect::from_min_size(pos2(rect.left() + 16.0, rect.top() + 10.0), vec2(rect.width() - 32.0, rect.height() - 20.0));
         {
             let p = ui.painter();
-            p.rect_filled(plate, CornerRadius::same(2), c::BEZEL);
-            p.rect_stroke(plate, CornerRadius::same(2), Stroke::new(1.5, c::CARD_LINE), StrokeKind::Inside);
+            p.rect_filled(plate, CornerRadius::same(2), c::CARD);
+            p.rect_stroke(plate, CornerRadius::same(2), Stroke::new(1.5, c::BORDER), StrokeKind::Inside);
             checker_strip(p, Rect::from_min_size(plate.min, vec2(12.0, plate.height())), 6.0);
             checker_strip(p, Rect::from_min_size(pos2(plate.right() - 12.0, plate.top()), vec2(12.0, plate.height())), 6.0);
-            pixel_corners(p, plate.shrink(4.0), c::ORANGE);
+            pixel_corners(p, plate.shrink(4.0), c::FOCUS);
         }
         let logo = if tall { 34.0 } else { 25.0 };
         let lx = rect.left() + 44.0;
         let ly = rect.top() + if tall { 14.0 } else { 8.0 };
-        paint_text(ui, pos2(lx + 4.0, ly + 4.0), Align2::LEFT_TOP, "BIGBIG", cond(logo), c::ORANGE);
+        paint_text(ui, pos2(lx + 4.0, ly + 4.0), Align2::LEFT_TOP, "BIGBIG", cond(logo), c::FOCUS);
         let brand = paint_text(ui, pos2(lx, ly), Align2::LEFT_TOP, "BIGBIG", cond(logo), c::ACCENT);
         pixel_checker(ui.painter(), pos2(brand.right() + 12.0, ly + 8.0), 6.0);
         let (sub, color) = (format!("{}  ·  {}", self.root.display_version, self.t("subtitle")), c::SUB);
@@ -1537,7 +1543,7 @@ impl App {
         {
             let p = ui.painter();
             p.rect_filled(label, CornerRadius::same(2), c::CARD);
-            p.rect_stroke(label, CornerRadius::same(2), Stroke::new(1.0, c::ORANGE), StrokeKind::Inside);
+            p.rect_stroke(label, CornerRadius::same(2), Stroke::new(1.0, c::FOCUS), StrokeKind::Inside);
             p.rect_filled(Rect::from_min_size(label.min, vec2(5.0, label.height())), 0.0, c::ACCENT);
         }
         paint_text(ui, pos2(label.left() + 13.0, label.center().y), Align2::LEFT_CENTER, &sub, desc(), color);
@@ -1566,7 +1572,7 @@ impl App {
         let pill = Rect::from_min_size(pos2(lang_rect.left() - 12.0 - w, rect.center().y - 16.0), vec2(w, 32.0));
         let resp = ui.interact(pill, ui.scope_id().with("pill"), if ok { Sense::hover() } else { Sense::click() });
         let p = ui.painter();
-        hard_shadow(p, pill, c::ORANGE);
+        hard_shadow(p, pill, c::FOCUS);
         if ok {
             p.rect_filled(pill, CornerRadius::same(2), c::CARD);
             p.rect_stroke(pill, CornerRadius::same(2), Stroke::new(1.5, c::GOOD), StrokeKind::Inside);
@@ -1591,7 +1597,7 @@ impl App {
         {
             let p = ui.painter();
             checker_strip(p, Rect::from_min_size(pos2(rect.right() - 12.0, rect.top()), vec2(12.0, rect.height())), 6.0);
-            p.vline(rect.right() - 13.5, rect.y_range(), Stroke::new(1.5, c::LINE));
+            p.vline(rect.right() - 13.5, rect.y_range(), Stroke::new(1.5, c::BORDER));
         }
         for (n, (_, key, glyph)) in PAGES.iter().enumerate() {
             let item = Rect::from_min_size(pos2(rect.left() + 10.0, top + pitch * n as f32), vec2(rect.width() - 30.0, pitch - 8.0));
@@ -1602,25 +1608,25 @@ impl App {
             let sel = self.page == n;
             let p = ui.painter();
             if sel {
-                hard_shadow(p, item, c::ORANGE);
+                hard_shadow(p, item, c::FOCUS);
             }
             p.rect_filled(item, CornerRadius::same(2), if sel { c::NAV_SEL } else if resp.hovered() { c::NAV_HOVER } else { c::SIDE });
-            p.rect_stroke(item, CornerRadius::same(2), Stroke::new(if sel { 2.0 } else { 1.0 }, if sel { c::ACCENT } else if resp.hovered() { c::ORANGE } else { c::LINE }), StrokeKind::Inside);
+            p.rect_stroke(item, CornerRadius::same(2), Stroke::new(if sel { 2.0 } else { 1.0 }, if sel { c::ACCENT } else if resp.hovered() { c::FOCUS } else { c::BORDER }), StrokeKind::Inside);
             if sel {
-                p.rect_filled(Rect::from_min_size(item.min, vec2(6.0, item.height())), 0.0, c::ORANGE);
+                p.rect_filled(Rect::from_min_size(item.min, vec2(6.0, item.height())), 0.0, c::FOCUS);
                 menu_cursor(p, pos2(item.left() + 18.0, item.center().y), c::WHITE);
             } else if resp.hovered() {
-                menu_cursor(p, pos2(item.left() + 18.0, item.center().y), c::ORANGE_SOFT);
+                menu_cursor(p, pos2(item.left() + 18.0, item.center().y), c::PINK_SOFT);
             }
             let icon_box = Rect::from_center_size(pos2(item.left() + 42.0, item.center().y), vec2(30.0, 30.0));
-            p.rect_filled(icon_box, CornerRadius::same(2), c::BEZEL);
-            p.rect_stroke(icon_box, CornerRadius::same(2), Stroke::new(1.5, if sel { c::ORANGE } else { c::CARD_LINE }), StrokeKind::Inside);
-            paint_text(ui, icon_box.center(), Align2::CENTER_CENTER, &glyph.to_string(), icon(14.0), if sel { c::ORANGE_SOFT } else { c::SUB });
-            paint_text(ui, pos2(item.left() + 66.0, item.center().y), Align2::LEFT_CENTER, self.t(key), head_font(12.0), if sel { c::WHITE } else if resp.hovered() { c::TEXT } else { c::NAV_TEXT });
+            p.rect_filled(icon_box, CornerRadius::same(2), c::CARD);
+            p.rect_stroke(icon_box, CornerRadius::same(2), Stroke::new(1.5, if sel { c::FOCUS } else { c::BORDER }), StrokeKind::Inside);
+            paint_text(ui, icon_box.center(), Align2::CENTER_CENTER, &glyph.to_string(), icon(14.0), if sel { c::PINK_SOFT } else { c::SUB });
+            paint_text(ui, pos2(item.left() + 66.0, item.center().y), Align2::LEFT_CENTER, self.t(key), head_font(12.0), if sel { c::WHITE } else if resp.hovered() { c::TEXT } else { c::SUB });
             let cap = Rect::from_min_size(pos2(item.right() - 50.0, item.center().y - 10.0), vec2(42.0, 20.0));
-            p.rect_filled(cap, CornerRadius::same(2), c::BEZEL);
-            p.rect_stroke(cap, CornerRadius::same(2), Stroke::new(1.0, c::KEYCAP), StrokeKind::Inside);
-            paint_text(ui, cap.center(), Align2::CENTER_CENTER, &format!("Ctrl+{}", n + 1), small(), if sel { c::ORANGE_SOFT } else { c::NAV_HINT });
+            p.rect_filled(cap, CornerRadius::same(2), c::CARD);
+            p.rect_stroke(cap, CornerRadius::same(2), Stroke::new(1.0, c::BORDER_STRONG), StrokeKind::Inside);
+            paint_text(ui, cap.center(), Align2::CENTER_CENTER, &format!("Ctrl+{}", n + 1), small(), if sel { c::PINK_SOFT } else { c::DIM });
         }
         let strip_y = top + pitch * 8.0 + 2.0;
         if strip_y + 10.0 < rect.bottom() - 4.0 {
@@ -1662,10 +1668,10 @@ impl App {
                 } else {
                     c::ACCENT
                 };
-                hard_shadow(ui.painter(), r, if ending { c::BAD } else { c::ORANGE });
+                hard_shadow(ui.painter(), r, if ending { c::BAD } else { c::FOCUS });
                 ui.painter().rect_filled(r, CornerRadius::same(2), fill);
                 if on && !ending {
-                    ui.painter().rect_filled(Rect::from_min_size(pos2(r.left(), r.bottom() - 8.0), vec2(r.width(), 8.0)), 0.0, c::ORANGE);
+                    ui.painter().rect_filled(Rect::from_min_size(pos2(r.left(), r.bottom() - 8.0), vec2(r.width(), 8.0)), 0.0, c::FOCUS);
                     ui.painter().rect_stroke(r.shrink(4.0), CornerRadius::same(2), Stroke::new(1.0, Color32::from_white_alpha(70)), StrokeKind::Inside);
                 }
                 if ending {
@@ -1703,7 +1709,7 @@ impl App {
         let collides = toggle_x + 44.0 + 12.0 + cap_w + 12.0 > key.left();
         if !collides {
             let p = ui.painter();
-            p.rect_stroke(key, CornerRadius::same(2), Stroke::new(1.0, c::KEYCAP), StrokeKind::Inside);
+            p.rect_stroke(key, CornerRadius::same(2), Stroke::new(1.0, c::BORDER_STRONG), StrokeKind::Inside);
             paint_text(ui, key.center(), Align2::CENTER_CENTER, "Enter", small(), c::SUB);
         }
         let tx = if collides { rect.left() + 24.0 } else { toggle_x };
@@ -1715,11 +1721,11 @@ impl App {
         {
             let p = ui.painter();
             hard_shadow(p, plate, c::ACCENT);
-            p.rect_filled(plate, CornerRadius::same(2), c::BEZEL);
-            p.rect_stroke(plate, CornerRadius::same(2), Stroke::new(1.0, c::ORANGE), StrokeKind::Inside);
+            p.rect_filled(plate, CornerRadius::same(2), c::CARD);
+            p.rect_stroke(plate, CornerRadius::same(2), Stroke::new(1.0, c::FOCUS), StrokeKind::Inside);
             pixel_checker(p, pos2(plate.left() + 9.0, plate.center().y - 5.0), 5.0);
         }
-        paint_text(ui, pos2(plate.left() + 28.0, plate.center().y), Align2::LEFT_CENTER, FOOTER_PHRASE, cond(10.0), c::ORANGE_SOFT);
+        paint_text(ui, pos2(plate.left() + 28.0, plate.center().y), Align2::LEFT_CENTER, FOOTER_PHRASE, cond(10.0), c::PINK_SOFT);
         let toggle_y = if collides { rect.center().y + row_off } else { rect.center().y };
         let tr = Rect::from_min_size(pos2(tx, toggle_y - 15.0), vec2(44.0 + 12.0 + cap_w + 4.0, 30.0));
         let resp = ui.interact(tr, ui.scope_id().with("close_on_play"), Sense::click());
@@ -1778,7 +1784,7 @@ impl App {
         // The game folder: a field and Browse.
         let mut dir = self.s.get("game_dir").to_owned();
         let mut browse = false;
-        egui::Frame::new().fill(c::CARD).stroke(Stroke::new(1.0, c::CARD_LINE)).corner_radius(CornerRadius::same(2)).inner_margin(egui::Margin::symmetric(16, 10)).show(ui, |ui| {
+        egui::Frame::new().fill(c::CARD).stroke(Stroke::new(1.0, c::BORDER)).corner_radius(CornerRadius::same(2)).inner_margin(egui::Margin::symmetric(16, 10)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.label(RichText::new(self.t("game_folder")).font(title_font()));
@@ -1920,7 +1926,7 @@ impl App {
         }
         let busy = self.task.is_some();
         let mut get: Option<deps::Set> = None;
-        egui::Frame::new().fill(c::CARD).stroke(Stroke::new(1.0, c::CARD_LINE)).corner_radius(CornerRadius::same(2)).inner_margin(egui::Margin::symmetric(16, 6)).show(ui, |ui| {
+        egui::Frame::new().fill(c::CARD).stroke(Stroke::new(1.0, c::BORDER)).corner_radius(CornerRadius::same(2)).inner_margin(egui::Margin::symmetric(16, 6)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             let name_w = rows.iter().map(|r| ui.fonts_mut(|f| f.layout_no_wrap(self.t(r.0).to_owned(), body(), c::TEXT).size().x)).fold(0.0, f32::max) + 24.0;
             for (key, dot, value, tip, set) in &rows {
@@ -2032,7 +2038,7 @@ impl App {
                     let r = ui.add_enabled_ui(fsr, |ui| {
                         egui::Button::new(RichText::new(self.t(key)).font(head_font(10.0)).color(if sel { c::TEXT } else { c::SUB }))
                             .fill(c::FIELD)
-                            .stroke(Stroke::new(if sel { 1.5 } else { 1.0 }, if sel { c::ACCENT } else { c::FIELD_LINE }))
+                            .stroke(Stroke::new(if sel { 1.5 } else { 1.0 }, if sel { c::ACCENT } else { c::BORDER_STRONG }))
                             .corner_radius(CornerRadius::same(2))
                             .min_size(vec2(60.0, 30.0))
                             .ui(ui)
@@ -2175,7 +2181,7 @@ impl App {
                 let sel = self.opts.tab == n;
                 let b = egui::Button::new(RichText::new(&tab.name).font(body()).color(if sel { c::WHITE } else { c::TEXT }))
                     .fill(if sel { c::ACCENT } else { c::FIELD })
-                    .stroke(if sel { Stroke::NONE } else { Stroke::new(1.0, c::FIELD_LINE) })
+                    .stroke(if sel { Stroke::NONE } else { Stroke::new(1.0, c::BORDER_STRONG) })
                     .corner_radius(CornerRadius::same(2));
                 if ui.add(b).clicked() {
                     self.opts.tab = n;
@@ -2251,7 +2257,7 @@ impl App {
         self.toggle_card(ui, "mmcss", "mmcss", "mmcss_note", true);
         head(ui, self.t("grp_extra"), false);
         let mut extra = self.s.get("extra").to_owned();
-        egui::Frame::new().fill(c::CARD).stroke(Stroke::new(1.0, c::CARD_LINE)).corner_radius(CornerRadius::same(2)).inner_margin(egui::Margin::symmetric(16, 10)).show(ui, |ui| {
+        egui::Frame::new().fill(c::CARD).stroke(Stroke::new(1.0, c::BORDER)).corner_radius(CornerRadius::same(2)).inner_margin(egui::Margin::symmetric(16, 10)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(RichText::new(self.t("extra_title")).font(title_font()));
             ui.add(egui::Label::new(RichText::new(self.t("extra")).font(desc()).color(c::SUB)).wrap());
@@ -2267,7 +2273,7 @@ impl App {
         let Some(layer) = self.root.layer.clone() else { return };
         let mut dir = paths::cache_dir(&layer.home, self.s.get("cache_dir")).display().to_string();
         let (mut browse, mut default, mut typed) = (false, false, None);
-        egui::Frame::new().fill(c::CARD).stroke(Stroke::new(1.0, c::CARD_LINE)).corner_radius(CornerRadius::same(2)).inner_margin(egui::Margin::symmetric(16, 10)).show(ui, |ui| {
+        egui::Frame::new().fill(c::CARD).stroke(Stroke::new(1.0, c::BORDER)).corner_radius(CornerRadius::same(2)).inner_margin(egui::Margin::symmetric(16, 10)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(RichText::new(self.t("cache_folder")).font(title_font()));
             ui.add(egui::Label::new(RichText::new(self.t("cache_folder_note")).font(desc()).color(c::SUB)).wrap());
@@ -2761,8 +2767,8 @@ mod retro_tests {
 
     #[test]
     fn retro_palette_keeps_pink_and_orange_distinct() {
-        assert_ne!(c::ACCENT, c::ORANGE);
-        assert_eq!(c::ORANGE, Color32::from_rgb(255, 110, 0));
+        assert_ne!(c::ACCENT, c::FOCUS);
+        assert_eq!(c::FOCUS, Color32::from_rgb(255, 138, 61));
     }
 }
 
