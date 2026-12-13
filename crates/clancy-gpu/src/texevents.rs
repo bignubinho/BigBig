@@ -4288,20 +4288,19 @@ impl Upload {
     }
 
     /// The upload buffer, and per subresource of the host texture the
-    /// footprint of its bytes in it.
-    pub(crate) fn copies(&self) -> Option<(&ID3D12Resource, Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>)> {
+    /// footprint of its bytes in it, as an iterator: no `Vec` a upload
+    /// in the drain.
+    pub(crate) fn copies(
+        &self,
+    ) -> Option<(&ID3D12Resource, impl Iterator<Item = (u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)> + '_)> {
         let (buffer, offset, shape) = self.from.as_ref()?;
         let f = shape.footprints.get()?.as_ref()?;
-        let copies = f
-            .parts
-            .iter()
-            .zip(&f.subresources)
-            .map(|(p, &sub)| {
-                let mut footprint = p.footprint;
-                footprint.Offset += offset;
-                (sub, footprint)
-            })
-            .collect();
+        let offset = *offset;
+        let copies = f.parts.iter().zip(&f.subresources).map(move |(p, &sub)| {
+            let mut footprint = p.footprint;
+            footprint.Offset += offset;
+            (sub, footprint)
+        });
         Some((buffer, copies))
     }
 }
@@ -4479,8 +4478,25 @@ pub(crate) fn take() -> Option<Drained> {
     prep(8, remakes.len() as u64);
     prep(9, unbind.len() as u64);
     // Mirrors and remakes both remake the current record after the uploads;
-    // keep each slot's first request.
-    {
+    // keep each slot's first request. Usually a handful: a linear scan
+    // beats a tree's allocations there; the tree only past 32.
+    if mirrors.len() + remakes.len() <= 32 {
+        let mut seen: Vec<u64> = Vec::new();
+        mirrors.retain(|h| {
+            let first = !seen.contains(h);
+            if first {
+                seen.push(*h);
+            }
+            first
+        });
+        remakes.retain(|h| {
+            let first = !seen.contains(h);
+            if first {
+                seen.push(*h);
+            }
+            first
+        });
+    } else {
         let mut seen = BTreeSet::new();
         mirrors.retain(|h| seen.insert(*h));
         remakes.retain(|h| seen.insert(*h));

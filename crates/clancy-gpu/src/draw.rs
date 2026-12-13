@@ -1598,8 +1598,21 @@ fn program_of(pipeline: usize, t: &crate::pipeline::Translated) -> String {
         .map_or_else(|| "?".to_owned(), |s| s.shader.hash.to_string())
 }
 
+/// A counter on its own cache line: the translating threads bump
+/// [`DRAWN`] and [`DISPATCHED`] from several cores, and two counters
+/// sharing a line pass it between them at every draw.
+#[repr(align(64))]
+struct PaddedCounter(AtomicU64);
+
+impl std::ops::Deref for PaddedCounter {
+    type Target = AtomicU64;
+    fn deref(&self) -> &AtomicU64 {
+        &self.0
+    }
+}
+
 /// Draws recorded on the host GPU since the last frame line.
-static DRAWN: AtomicU64 = AtomicU64::new(0);
+static DRAWN: PaddedCounter = PaddedCounter(AtomicU64::new(0));
 
 /// Draws run on the host so far.
 pub(crate) fn drawn() -> u64 {
@@ -2011,7 +2024,7 @@ fn dropped(pipeline: usize) {
 }
 
 /// Dispatches run on the host so far.
-static DISPATCHED: AtomicU64 = AtomicU64::new(0);
+static DISPATCHED: PaddedCounter = PaddedCounter(AtomicU64::new(0));
 
 pub(crate) fn dispatched() -> u64 {
     DISPATCHED.load(Ordering::Relaxed)

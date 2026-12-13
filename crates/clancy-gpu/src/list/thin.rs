@@ -1101,8 +1101,9 @@ fn promote_pending(
 /// and lets the submitting thread steal & translate any queued recording in
 /// the batch before ever sleeping on a condvar.
 pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
-    let thin_t0 = std::time::Instant::now();
     let threshold = trace_us();
+    // No clock read a submission when the trace is off.
+    let thin_t0 = (threshold != 0).then(std::time::Instant::now);
     let mut priority = None;
     let mut inline_us = 0u64;
     let mut sleep_us = 0u64;
@@ -1133,7 +1134,7 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
             slots.push(Some(recording));
         }
     }
-    let closed_us = if threshold != 0 { thin_t0.elapsed().as_micros() as u64 } else { 0 };
+    let closed_us = thin_t0.map_or(0, |t0| t0.elapsed().as_micros() as u64);
     let incomplete = pending.len();
     if !pending.is_empty() {
         let mut run_inline = |rec: Arc<Recording>| {
@@ -1185,14 +1186,15 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
         }
     }
     drop(priority);
-    let last_done = if threshold != 0 && thin_t0.elapsed().as_micros() >= u128::from(threshold) {
-        slots.iter().flatten().filter_map(|r| {
-            let t = *held(&r.inner).trace.as_deref()?;
-            let finished = t.finished?;
-            (finished >= thin_t0).then_some((finished, t, r.translated.load(Acquire)))
-        }).max_by_key(|(finished, _, _)| *finished)
-    } else {
-        None
+    let last_done = match thin_t0 {
+        Some(thin_t0) if thin_t0.elapsed().as_micros() >= u128::from(threshold) => {
+            slots.iter().flatten().filter_map(|r| {
+                let t = *held(&r.inner).trace.as_deref()?;
+                let finished = t.finished?;
+                (finished >= thin_t0).then_some((finished, t, r.translated.load(Acquire)))
+            }).max_by_key(|(finished, _, _)| *finished)
+        }
+        _ => None,
     };
     let mut final_out = Vec::with_capacity(out.len());
     for (i, slot) in slots.into_iter().enumerate() {
@@ -1206,9 +1208,9 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
             }
         }
     }
-    let total_us = thin_t0.elapsed().as_micros() as u64;
+    let total_us = thin_t0.map_or(0, |t0| t0.elapsed().as_micros() as u64);
     let _ = total_us; // (vodka hitch diagnostics not ported)
-    if threshold != 0 && total_us >= threshold {
+    if let Some(thin_t0) = thin_t0 && total_us >= threshold {
         tracing::info!(
             total_us, closed_us, inline_us, sleep_us, inline_lists, waits, incomplete,
             lists = lists.len(),
