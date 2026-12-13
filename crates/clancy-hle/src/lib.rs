@@ -64,6 +64,7 @@ pub use clancy_gpu::console;
 pub use clancy_gpu::copyback;
 pub use clancy_gpu::descriptor::translate_as_host;
 pub use clancy_gpu::on_wine;
+pub use clancy_gpu::list::thin_drain;
 pub use clancy_gpu::reflex;
 pub use clancy_gpu::antilag;
 pub use clancy_gpu::{fence::wait_on_address, opt_fence_wait};
