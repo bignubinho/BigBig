@@ -2615,8 +2615,27 @@ fn worker_count() -> (usize, usize) {
             "host pipeline workers: AMD default capped at 8 (amdxc64 compiler crashes, clancy #208; CLANCY_PRELOAD_THREADS wins)"
         );
     }
+    // In-world cap (from NUBIN V1): once the hold ends, few workers keep
+    // compiling beside the title, so they do not steal its CPU. On Diego's
+    // Ryzen 5 5600 (12 threads) the quiet cap is 3; the hold keeps its
+    // wider set. `CLANCY_IN_WORLD_PIPELINE_WORKERS=<n>` overrides, `0`
+    // turns the cap off.
+    let in_world = in_world_cap(logical);
+    if in_world > 0 && workers > in_world {
+        tracing::info!(workers, in_world, logical, "host pipeline workers: in-world concurrency cap (CLANCY_IN_WORLD_PIPELINE_WORKERS)");
+        workers = in_world;
+    }
     tracing::info!(workers, while_held, logical, ram_gib = ?ram_gib, "host pipeline workers: started");
     (workers, while_held)
+}
+
+/// The in-world worker cap: `CLANCY_IN_WORLD_PIPELINE_WORKERS` if set
+/// (`0`: no cap), else a third of the logical processors, 2 to 3.
+fn in_world_cap(logical: usize) -> usize {
+    match std::env::var("CLANCY_IN_WORLD_PIPELINE_WORKERS") {
+        Ok(v) => v.trim().parse::<usize>().map_or(0, |n| n.min(32)),
+        Err(_) => (logical / 3).clamp(2, 3),
+    }
 }
 
 /// Installed physical RAM in GiB (rounded down), or `None` if unavailable.
