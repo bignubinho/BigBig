@@ -775,8 +775,16 @@ pub fn configure_graphics_pipeline_residency(keep: bool) {
 }
 
 fn keep_graphics_pipelines() -> bool {
-    // `CLANCY_PIPELINES_ALL=1` ([`all_kept`]) asks for the same.
-    KEEP_GRAPHICS_PIPELINES.get().copied().unwrap_or(false) || all_kept()
+    // BIGBIG fix (V2.1): `CLANCY_PIPELINES_ALL=1` no longer asks for
+    // residency. It used to keep every listed graphics pipeline resident,
+    // which doubled the process's private commit on Diego's PC (17.4 GB
+    // against the official's 8.6 GB) and starved streaming while driving.
+    // Compiling and storing every blob on disk is what `listed` already
+    // does for blob-only pipelines; residency stays an explicit opt-in
+    // (`keep_graphics_pipelines = on` / `CLANCY_KEEP_GRAPHICS_PIPELINES=1`),
+    // and previously drawn pipelines keep their own guarded retention.
+    let _ = all_kept();
+    KEEP_GRAPHICS_PIPELINES.get().copied().unwrap_or(false)
 }
 
 struct SystemCommit {
@@ -1815,17 +1823,18 @@ static QUAD_AT_CREATION: AtomicU64 = AtomicU64::new(0);
 /// Whether [`listed`] has queued all it had.
 static LISTED_QUEUED: AtomicBool = AtomicBool::new(false);
 
-/// Whether every graphics pipeline earlier runs listed is made and kept
-/// while the title is held at its menu (`CLANCY_PIPELINES_ALL=1`), not only
-/// the compute ones: by default a graphics pipeline whose blob is on disk is
-/// not made then and is made from its blob at its first draw, a hitch where
-/// a scene brings many at once; kept, each holds the driver's memory for its
-/// code from the start.
+/// Whether `CLANCY_PIPELINES_ALL=1` was asked: every listed graphics
+/// pipeline is compiled and its blob stored on disk while the title is
+/// held at its menu, but (BIGBIG V2.1) NOT kept resident afterwards.
+/// Residency of the whole list doubled private commit and hurt driving;
+/// a pipeline nothing asked for is released once its blob exists and is
+/// made from that blob at its first draw. Previously drawn pipelines
+/// keep their own guarded retention (`CLANCY_KEEP_DRAWN_PIPELINES`).
 fn all_kept() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         let on = std::env::var("CLANCY_PIPELINES_ALL").is_ok_and(|v| v.trim() == "1");
-        tracing::info!(on, "pipelines: every listed graphics pipeline made and kept at the menu (CLANCY_PIPELINES_ALL)");
+        tracing::info!(on, "pipelines: every listed graphics pipeline compiled and stored on disk, not kept resident (CLANCY_PIPELINES_ALL)");
         on
     })
 }

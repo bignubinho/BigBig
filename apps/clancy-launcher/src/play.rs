@@ -704,7 +704,11 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
     if !s.on("mods") {
         set(&mut e, "CLANCY_NO_MODS", "1".into());
     }
-    for piece in s.get("extra").split(';') {
+    // BIGBIG fix (V2.1): accept space-separated variables too. The V2.0
+    // deploy wrote `extra` space-separated, so the whole string parsed as
+    // one variable with a garbage value and no flag ever turned on.
+    let extra = s.get("extra").replace(" CLANCY_", ";CLANCY_");
+    for piece in extra.split(';') {
         let Some((name, value)) = piece.split_once('=') else { continue };
         let name = name.trim();
         let ok = name.len() > 7
@@ -1189,6 +1193,12 @@ mod tests {
         assert_eq!(get("CLANCY_X"), Some("y"));
         assert_eq!(e.iter().filter(|(n, _)| n.eq_ignore_ascii_case("CLANCY_AUDIO_LOCK")).count(), 1);
         assert!(get("BAD").is_none() && get("CLANCY_").is_none());
+        // Space-separated extras parse as separate variables (V2.1 fix).
+        s.set("extra", "CLANCY_A=1 CLANCY_B=report");
+        let e = environment(&s, &layer_in(&d, false, false), true, "20260101-000000");
+        let get = |k: &str| e.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("CLANCY_A"), Some("1"));
+        assert_eq!(get("CLANCY_B"), Some("report"));
         let a = arguments(&s);
         assert_eq!(a[0], "run");
         assert_eq!(a[3..5], ["--console".to_owned(), "series-x".to_owned()]);
