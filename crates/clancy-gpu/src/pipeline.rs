@@ -58,6 +58,8 @@ pub(crate) struct ComputeHead {
 /// same bytes.
 pub(crate) struct Shader {
     pub(crate) stage: &'static str,
+    /// Builds or consumes data in the title's culling chain ([`crate::cullfirst`]).
+    pub(crate) cull: bool,
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
     container: Arc<[u8]>,
@@ -108,6 +110,7 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
             KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
             Arc::new(Shader {
                 stage,
+                cull: crate::cullfirst::on() && crate::cullfirst::of_container(stage, bytes),
                 hash: full.to_hex()[..16].to_owned(),
                 container: Arc::from(bytes),
                 translated: OnceLock::new(),
@@ -387,6 +390,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         kills: false,
     }));
     Some(Arc::new(Shader {
+        cull: false,
         stage: "pixel",
         // (not a program's hash: nothing is found by it)
         hash: format!("{}-quad-mask", first.hash),
@@ -659,7 +663,7 @@ fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
         let value = std::env::var("CLANCY_SKIP_PIPELINES").unwrap_or_default();
         parse_skip_hashes(&value)
     });
-    if hashes.is_empty() {
+    if hashes.is_empty() || shaders.iter().any(|shader| shader.cull) {
         return None;
     }
     shaders

@@ -870,6 +870,12 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         // A worker making it below normal (the lowest for the rest after a
         // `drawn` hold) is raised before the wait is weighed ([`boost_maker`]).
         boost_maker(p);
+        if p.shaders.iter().any(|shader| shader.cull) {
+            // The culling chain is waited for in full, whatever the budget
+            // ([`crate::cullfirst`]): a dropped link leaves the indirect
+            // draws with another frame's counts.
+            wait_for(p, frame);
+        }
         match budgeted_wait(
             p.lasting(),
             p.base.is_some(),
@@ -3892,6 +3898,7 @@ mod tests {
     fn pending(stage: &'static str, name: &str) -> Arc<Pending> {
         let shader = Arc::new(Shader {
             stage,
+            cull: false,
             hash: name.to_owned(),
             container: Default::default(),
             translated: OnceLock::new(),
@@ -3903,6 +3910,7 @@ mod tests {
     fn shader(stage: &'static str, name: &str) -> Arc<Shader> {
         Arc::new(Shader {
             stage,
+            cull: false,
             hash: name.to_owned(),
             container: Default::default(),
             translated: OnceLock::new(),
