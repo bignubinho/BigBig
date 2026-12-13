@@ -189,6 +189,18 @@ static LOWERED: AtomicU64 = AtomicU64::new(0);
 /// the native pool it is the only trace of the asked target, the pool
 /// budget itself standing at the title's own.
 static CATEGORY_TARGET: AtomicU64 = AtomicU64::new(0);
+/// [`lower_budget`] already scaled the category budgets in this session.
+/// With `CLANCY_POOL_NATIVE` the pool stays native, so a second call
+/// (a title re-init) would re-read the native pool and scale the
+/// already-scaled categories again, silently; without it the lowered
+/// pool itself refused the second plan. The claim is taken only with a
+/// valid plan, so an asked==0 or not-below call does not spend it.
+static LOWERED_ONCE: AtomicBool = AtomicBool::new(false);
+
+/// Take the one lowering of the session: true for the first caller.
+fn claim_lowering(done: &AtomicBool) -> bool {
+    done.compare_exchange(false, true, Relaxed, Relaxed).is_ok()
+}
 /// The most the pool may hold in the title's streaming pause held now
 /// ([`Locked::pause_ceiling`]), set at the pause's first hand-out or
 /// release with figures of the card; 0 while none is set in one.
@@ -395,6 +407,13 @@ fn lower_budget() {
         );
         return;
     };
+    if !claim_lowering(&LOWERED_ONCE) {
+        tracing::warn!(
+            asked_mb = asked >> 20,
+            "streamed memory: category budgets already scaled once, second lower_budget ignored"
+        );
+        return;
+    }
     let mut categories = [[0u64; 2]; CATEGORIES];
     for (i, c) in categories.iter_mut().enumerate() {
         let at = (t.categories + i * 8) as *mut u64;
@@ -1954,7 +1973,9 @@ pub(crate) fn line(frames: f64) {
                 used,
                 budget,
                 title_peak(),
-                crate::perf_flags::pool_native(),
+                // The plan applied, not just the flag: pool_native with
+                // no lowering (asked not below the title's) is off here.
+                crate::perf_flags::pool_native() && CATEGORY_TARGET.load(Relaxed) != 0,
                 CATEGORY_TARGET.load(Relaxed),
                 REFUSED_TOTAL_BUDGET.load(Relaxed),
                 REFUSED_TOTAL_ROOM.load(Relaxed),
@@ -2121,6 +2142,14 @@ mod tests {
         assert!(plan.category(1000 * MIB) < 1000 * MIB);
         // Nothing lowered, so no settle and no loan are armed.
         assert!(!settle_armed(0));
+    }
+
+    #[test]
+    fn the_categories_are_scaled_only_once() {
+        let done = AtomicBool::new(false);
+        assert!(claim_lowering(&done), "the first lowering claims");
+        assert!(!claim_lowering(&done), "a second lower_budget is ignored");
+        assert!(!claim_lowering(&done));
     }
 
     #[test]
