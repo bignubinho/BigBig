@@ -18,6 +18,7 @@
 mod ab;
 mod metrics;
 mod hitch;
+mod submitahead;
 mod submitzones;
 pub mod framewaits;
 #[cfg(feature = "aftermath")]
