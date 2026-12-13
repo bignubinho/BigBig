@@ -48,7 +48,6 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("rt_omm", "on"),
     ("quality_ultra", "off"),
     ("metrics", "off"),
-    ("pipelines_all", "off"),
     ("pipeline_wait", "off"),
     ("priority", "off"),
     ("mmcss", "off"),

@@ -686,9 +686,6 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
     if s.on("metrics") {
         set(&mut e, "CLANCY_METRICS", layer.home.join("logs").join(format!("metrics-{stamp}.csv")).display().to_string());
     }
-    if s.on("pipelines_all") {
-        set(&mut e, "CLANCY_PIPELINES_ALL", "1".into());
-    }
     // The process above the desktop's other programs, and its presenting thread in Windows'
     // Games task (Advanced; off until measured).
     if s.on("priority") {
@@ -1176,6 +1173,18 @@ mod tests {
         s.set("mods", "off");
         let e = environment(&s, &layer_in(&d, false, false), true, "20260101-000000");
         assert!(e.iter().any(|(n, v)| n == "CLANCY_NO_MODS" && v == "1"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_removed_pipelines_all_key_in_an_old_ini_asks_for_nothing() {
+        // The toggle was dead (the flag changed nothing) and was removed:
+        // an old ini still naming it is dropped at parse, and no variable
+        // reaches the game.
+        let d = scratch("pipelines-all");
+        let s = Settings::parse("pipelines_all = on\r\n");
+        let e = environment(&s, &layer_in(&d, false, false), true, "20260101-000000");
+        assert!(!e.iter().any(|(n, _)| n == "CLANCY_PIPELINES_ALL"));
         let _ = std::fs::remove_dir_all(&d);
     }
 

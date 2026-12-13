@@ -2337,7 +2337,6 @@ impl App {
         head(ui, self.t("grp_rt"), false);
         self.toggle_card(ui, "rt_omm", "rt_omm", "rt_omm_note", true);
         head(ui, self.t("grp_pipelines"), false);
-        self.toggle_card(ui, "pipelines_all", "all_pipes", "all_pipes_note", true);
         self.picker_card(ui, "pipeline_wait", "wait", "wait_note", true);
         head(ui, self.t("grp_cpu"), false);
         self.toggle_card(ui, "priority", "prio", "prio_note", true);

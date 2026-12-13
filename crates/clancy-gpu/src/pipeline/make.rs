@@ -775,15 +775,15 @@ pub fn configure_graphics_pipeline_residency(keep: bool) {
 }
 
 fn keep_graphics_pipelines() -> bool {
-    // BIGBIG fix (V2.1): `CLANCY_PIPELINES_ALL=1` no longer asks for
-    // residency. It used to keep every listed graphics pipeline resident,
+    // BIGBIG fix (V2.1, flag removed in V2.5): asking for every listed
+    // pipeline no longer asks for residency. It used to keep every listed
+    // graphics pipeline resident,
     // which doubled the process's private commit on Diego's PC (17.4 GB
     // against the official's 8.6 GB) and starved streaming while driving.
     // Compiling and storing every blob on disk is what `listed` already
     // does for blob-only pipelines; residency stays an explicit opt-in
     // (`keep_graphics_pipelines = on` / `CLANCY_KEEP_GRAPHICS_PIPELINES=1`),
     // and previously drawn pipelines keep their own guarded retention.
-    let _ = all_kept();
     KEEP_GRAPHICS_PIPELINES.get().copied().unwrap_or(false)
 }
 
@@ -1822,22 +1822,6 @@ static QUAD_AT_CREATION: AtomicU64 = AtomicU64::new(0);
 
 /// Whether [`listed`] has queued all it had.
 static LISTED_QUEUED: AtomicBool = AtomicBool::new(false);
-
-/// Whether `CLANCY_PIPELINES_ALL=1` was asked: every listed graphics
-/// pipeline is compiled and its blob stored on disk while the title is
-/// held at its menu, but (BIGBIG V2.1) NOT kept resident afterwards.
-/// Residency of the whole list doubled private commit and hurt driving;
-/// a pipeline nothing asked for is released once its blob exists and is
-/// made from that blob at its first draw. Previously drawn pipelines
-/// keep their own guarded retention (`CLANCY_KEEP_DRAWN_PIPELINES`).
-fn all_kept() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var("CLANCY_PIPELINES_ALL").is_ok_and(|v| v.trim() == "1");
-        tracing::info!(on, "pipelines: every listed graphics pipeline compiled and stored on disk, not kept resident (CLANCY_PIPELINES_ALL)");
-        on
-    })
-}
 
 /// Whether the title is kept at its menu ([`holding_input`]).
 static HOLD: AtomicBool = AtomicBool::new(false);

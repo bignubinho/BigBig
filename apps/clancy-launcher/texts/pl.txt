@@ -2,8 +2,6 @@
 # In a text, \n is a new line and \\ a backslash; {0}, {1}... are filled in by the launcher.
 # A key missing here shows in English.
 agility_missing = brak (wymagane)
-all_pipes = Twórz wszystkie znane potoki przy starcie
-all_pipes_note = Mniej przycięć; wolniejszy start i więcej pamięci
 audio_lock = Trzymaj dźwięk gry w pamięci
 audio_lock_note = Na trzeszczący lub przerywany dźwięk w długich sesjach; rezerwuje na to do 1 GB RAM. Automatycznie: włączone przy 24 GB RAM lub więcej
 b_check = Sprawdź teraz

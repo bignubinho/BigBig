@@ -2,8 +2,6 @@
 # In a text, \n is a new line and \\ a backslash; {0}, {1}... are filled in by the launcher.
 # A key missing here shows in English.
 agility_missing = eksik (gerekli)
-all_pipes = Bilinen tüm ardışık düzenleri başlangıçta oluştur
-all_pipes_note = Daha az takılma; daha yavaş açılış ve daha fazla bellek
 audio_lock = Oyunun sesini bellekte tut
 audio_lock_note = Uzun oturumlarda cızırdayan veya takılan ses için; bunun için en fazla 1 GB RAM ayırır. Otomatik: 24 GB veya daha fazla RAM varsa açık
 b_check = Şimdi denetle

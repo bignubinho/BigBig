@@ -2,8 +2,6 @@
 # In a text, \n is a new line and \\ a backslash; {0}, {1}... are filled in by the launcher.
 # A key missing here shows in English.
 agility_missing = 缺少（必要）
-all_pipes = 啟動時建立所有已知管線
-all_pipes_note = 頓挫更少；啟動較慢，占用更多記憶體
 audio_lock = 將遊戲音訊保留在記憶體中
 audio_lock_note = 適用於長時間遊玩後聲音爆音或斷續的情況；最多為此占用 1 GB 記憶體。自動：記憶體 24 GB 以上時開啟
 b_check = 立即檢查
