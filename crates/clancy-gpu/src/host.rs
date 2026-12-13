@@ -8560,6 +8560,10 @@ impl Host {
         for handle in drained.mirrors {
             crate::descriptor::mirror_now(handle);
         }
+        // (CLANCY_FILLED_LEVELS) Slots whose texture's first level with bytes changed.
+        for handle in drained.remakes {
+            crate::descriptor::mirror_now(handle);
+        }
     }
 
     /// [`Host::texture_send`]'s part for the mip handles (`crate::mips`):

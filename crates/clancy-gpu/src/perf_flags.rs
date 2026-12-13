@@ -254,6 +254,22 @@ pub(crate) fn heap_grow_one() -> bool {
     })
 }
 
+/// Views start at the first level with bytes (`crate::texevents`),
+/// opt-in (`CLANCY_FILLED_LEVELS=1` or `on`; ported from the vodka
+/// launcher, where it is on by default — here off until Diego's visual
+/// A/B): a placed texture whose finer levels were not there shows from
+/// the first level whose bytes were, its slots remade when that level
+/// changes, and its memory re-read as levels arrive. Anti-pop-in/black.
+#[inline]
+pub(crate) fn filled_levels() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = opt_in_asked(std::env::var_os("CLANCY_FILLED_LEVELS").as_deref());
+        tracing::info!(on, "perf: views start at the first level whose bytes are there (CLANCY_FILLED_LEVELS)");
+        on
+    })
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
