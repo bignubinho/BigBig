@@ -4875,8 +4875,14 @@ bool BlockMetadata_TLSF::CreateAllocationRequest(
     else
         sizeForNextList += smallSizeStep;
 
-    UINT32 nextListIndex = 0;
-    UINT32 prevListIndex = 0;
+    // Clancy: both start past the last list, not at list 0. FindFreeBlock leaves an
+    // index alone when no list from its size up has a free block; the full search
+    // below then starts from the end and walks nothing, where from 0 it walked every
+    // free block of the heap, all of them too small (a full heap refused each
+    // placement only after that walk). Every list that may hold a block of
+    // allocSize is checked before it, so the result is the same.
+    UINT32 nextListIndex = m_ListsCount;
+    UINT32 prevListIndex = m_ListsCount;
     Block* nextListBlock = NULL;
     Block* prevListBlock = NULL;
 
@@ -4985,16 +4991,6 @@ bool BlockMetadata_TLSF::CreateAllocationRequest(
     }
 
     // Worst case, full search has to be done.
-    // Clancy: from the list a block of allocSize falls in, not from list 0. A list
-    // below it holds only blocks smaller than allocSize, which CheckBlock refuses;
-    // where no larger list had a free block, nextListIndex was left at 0, and a full
-    // heap (a card at its budget) walked every small free block of it on every
-    // allocation. The blocks that could fit are the same, so the result is too.
-    {
-        const UINT32 fitFrom = GetListIndex(allocSize);
-        if (fitFrom > 0 && nextListIndex < fitFrom - 1)
-            nextListIndex = fitFrom - 1;
-    }
     while (++nextListIndex < m_ListsCount)
     {
         nextListBlock = m_FreeList[nextListIndex];
