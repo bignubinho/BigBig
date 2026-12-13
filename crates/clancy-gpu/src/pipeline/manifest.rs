@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging and this switch itself.
-const RUNTIME_ONLY: [&str; 22] = [
+const RUNTIME_ONLY: [&str; 31] = [
     "CLANCY_PRELOAD",
     "CLANCY_KEEP_GRAPHICS_PIPELINES",
     "CLANCY_KEEP_DRAWN_PIPELINES",
@@ -86,6 +86,17 @@ const RUNTIME_ONLY: [&str; 22] = [
     "CLANCY_MOUSE_CAMERA",
     "CLANCY_KEYBOARD_DRIVING",
     "CLANCY_VEHICLE_AUTO_CENTER",
+    // BIGBIG's submission/CPU switches: they change where and when lists run,
+    // not a pipeline's host description, so an A/B keeps the manifest.
+    "CLANCY_ASYNC_COMPUTE",
+    "CLANCY_DEFER_LISTS",
+    "CLANCY_JOINWAKE",
+    "CLANCY_JOINWAKE_MS",
+    "CLANCY_GEOMETRY_WHOLE",
+    "CLANCY_HEAP_COALESCE",
+    "CLANCY_SUBMIT_AHEAD",
+    "CLANCY_HITCH",
+    "CLANCY_CULL_FIRST",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["CLANCY_PRELOAD_", "CLANCY_LOG_"];
@@ -413,8 +424,10 @@ fn to_hex(bytes: &[u8; 16]) -> String {
 struct Parts {
     /// The blobs' folder (adapter, driver and PIX mode, or vkd3d-proton's host).
     dir: Vec<u8>,
-    /// The executable's hash: the translator, the host's description of a
-    /// pipeline and every other compiled part.
+    /// The translator's sources and the host pipeline description's epoch
+    /// ([`translator_identity`]): what a blob's name follows from. Not the
+    /// whole executable: a BIGBIG build that changes only submission, UI or
+    /// CPU paths keeps the manifest, so the next start stays warm.
     exe: [u8; 32],
     /// The translation's settings ([`translation_settings`]); its sources
     /// are in [`Parts::exe`].
@@ -467,14 +480,27 @@ impl Parts {
 }
 
 /// This run's identity, `None` (no manifest) if the executable cannot be read.
+/// Bump when the host pipeline description's making changes (root
+/// signatures, state description, sampler places' meaning): manifests of
+/// an older epoch are then refused and written anew.
+const DESCRIPTION_EPOCH: u32 = 1;
+
+/// What identifies the translator and the description's making: the BLAKE3
+/// of the translator's core sources (`clancy_shader::sources`, as the
+/// shader cache's `build` hashes them) and [`DESCRIPTION_EPOCH`].
+fn translator_identity() -> [u8; 32] {
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"bigbig translator identity\0");
+    hash.update(&DESCRIPTION_EPOCH.to_le_bytes());
+    for source in clancy_shader::sources() {
+        hash.update(&(source.len() as u64).to_le_bytes());
+        hash.update(source.as_bytes());
+    }
+    *hash.finalize().as_bytes()
+}
+
 fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
-    let exe = match exe_hash() {
-        Ok(exe) => exe,
-        Err(e) => {
-            tracing::warn!(error = %e, "pipeline warm manifest: off, the executable cannot be read");
-            return None;
-        }
-    };
+    let exe = translator_identity();
     let host = crate::host::host();
     let parts = Parts {
         dir: dir.as_os_str().as_encoded_bytes().to_vec(),
