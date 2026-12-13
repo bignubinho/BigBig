@@ -1170,13 +1170,19 @@ impl App {
                 None => {}
             }
         }
-        // This folder's game, looked for once a second (a process list each frame would cost).
+        // This folder's game, looked for once a second (a process list each
+        // frame would cost). While it runs, look rarely: the repaint and
+        // the process snapshot are a once-a-second spike on the same cores
+        // the game is using, and all they drive is the Play button's
+        // running state (back to "play" within 5 s of the game closing,
+        // against 1 s before -- the only visible change).
+        let poll = game_poll_secs(!self.running.1.is_empty());
         if let Some(layer) = &self.root.layer
-            && self.running.0.is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(1))
+            && self.running.0.is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(poll))
         {
             self.running = (Some(std::time::Instant::now()), paths::game_processes_of(&layer.exe));
         }
-        ctx.request_repaint_after(std::time::Duration::from_secs(1));
+        ctx.request_repaint_after(std::time::Duration::from_secs(poll));
         if self.task.is_some() || self.hw_rx.is_some() || self.folder_rx.is_some() || self.tdr.1.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
         }
@@ -2757,5 +2763,20 @@ mod retro_tests {
     fn retro_palette_keeps_pink_and_orange_distinct() {
         assert_ne!(c::ACCENT, c::ORANGE);
         assert_eq!(c::ORANGE, Color32::from_rgb(255, 110, 0));
+    }
+}
+
+/// How often the launcher looks for this folder's game and repaints for
+/// it: every second while it is not running, every five while it is.
+fn game_poll_secs(running: bool) -> u64 {
+    if running { 5 } else { 1 }
+}
+
+#[cfg(test)]
+mod game_poll_tests {
+    #[test]
+    fn game_poll_is_rare_while_the_game_runs() {
+        assert_eq!(super::game_poll_secs(false), 1);
+        assert_eq!(super::game_poll_secs(true), 5);
     }
 }
