@@ -3,8 +3,9 @@
 //!
 //! Arguments: `--lang en|pt` (the launcher's language, over `launcher.ini`); `--page 0..6` (the
 //! page it opens on); `--dry-run` (no window: prints what PLAY would write and start, to the
-//! console it was started from); `--update` (no window: what the update button does, told
-//! there); `--get-deps` (no window: the DLLs a new folder is offered, fetched and checked).
+//! console it was started from); `--update` (no window: says the upstream update is off -
+//! BIGBIG updates by the fork's deploy, never over this folder); `--get-deps` (no window:
+//! the DLLs a new folder is offered, fetched and checked).
 #![windows_subsystem = "windows"]
 
 mod deps;
@@ -18,7 +19,6 @@ mod settings;
 mod system;
 mod texts;
 mod ui;
-mod update;
 
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -29,7 +29,11 @@ fn main() -> eframe::Result<()> {
         std::process::exit(dry_run(&root));
     }
     if args.iter().any(|a| a == "--update") {
-        std::process::exit(update_now(&root));
+        use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
+        // SAFETY: the parent's console, if it has one.
+        unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
+        println!("BIGBIG: update upstream desligado; atualize pelo deploy do fork");
+        std::process::exit(2);
     }
     if args.iter().any(|a| a == "--get-deps") {
         std::process::exit(get_deps(&root));
@@ -88,46 +92,6 @@ fn dry_run(root: &paths::Root) -> i32 {
     0
 }
 
-/// `--update`: the latest release checked and, if newer, installed over this folder, as the
-/// window's update does; 0 when up to date or updated.
-fn update_now(root: &paths::Root) -> i32 {
-    use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
-    // SAFETY: the parent's console, if it has one.
-    unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
-    if !root.packaged {
-        println!("not a release folder (no bin\\BigBig.exe beside the launcher)");
-        return 1;
-    }
-    let release = match update::latest() {
-        Ok(Some(r)) => r,
-        Ok(None) => {
-            println!("no release found");
-            return 1;
-        }
-        Err(e) => {
-            println!("check failed: {e:#}");
-            return 1;
-        }
-    };
-    let mine = update::order_of(&root.version);
-    println!("installed {}, latest {}", root.version, release.version_text());
-    if !mine.is_some_and(|m| release.order > m) {
-        println!("up to date");
-        return 0;
-    }
-    let progress: update::Progress = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
-    match update::install(root, &release, &progress) {
-        Ok(()) => {
-            println!("updated to {}", release.version_text());
-            0
-        }
-        Err(e) => {
-            println!("update failed: {e:#}");
-            1
-        }
-    }
-}
-
 /// `--get-deps`: the Agility SDK, FSR and (with an NVIDIA card) DLSS into the layer's `bin`, as
 /// a new folder is offered them; 0 when every one is in place.
 fn get_deps(root: &paths::Root) -> i32 {
@@ -142,7 +106,7 @@ fn get_deps(root: &paths::Root) -> i32 {
     if system::has_nvidia() {
         sets.push(deps::Set::Dlss);
     }
-    let progress: update::Progress = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let progress: services::Progress = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
     let mut failed = 0;
     for set in sets {
         match deps::install(&layer.bin, set, &progress) {

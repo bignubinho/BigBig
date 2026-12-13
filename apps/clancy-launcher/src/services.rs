@@ -3,9 +3,34 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::paths::{Layer, Root};
+use crate::paths::{LAUNCHER_EXE, Layer, Root};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// A background task's progress line, written by its thread and read by
+/// the window (downloads, installs, the cache move).
+pub type Progress = std::sync::Arc<std::sync::Mutex<String>>;
+
+fn old_path(exe: &Path) -> PathBuf {
+    let mut s = exe.as_os_str().to_owned();
+    s.push(".old");
+    PathBuf::from(s)
+}
+
+/// At the start: what an old update left (the previous launcher renamed)
+/// and what the PowerShell launcher's folders kept after updates (they
+/// only add files), which antivirus programs flag. Kept after the
+/// upstream update itself was removed (BIGBIG updates by fork deploy):
+/// folders updated by the old mechanism still carry the leftovers.
+pub fn tidy(root: &Root) {
+    let me = root.dir.join(LAUNCHER_EXE);
+    let _ = std::fs::remove_file(old_path(&me));
+    if root.packaged && me.is_file() {
+        for leftover in ["launcher.ps1", "install-deps.ps1", "install-deps.cmd"] {
+            let _ = std::fs::remove_file(root.dir.join(leftover));
+        }
+    }
+}
 
 /// The newest crash `crashes.log` holds (`unix time <n>, process <pid>` and the next line), if
 /// it is under three days old.

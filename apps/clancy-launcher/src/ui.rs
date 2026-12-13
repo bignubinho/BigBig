@@ -1,7 +1,8 @@
 //! The window: the header (name, version, status, language), the pages on the left (Game,
 //! Display, Quality, Controls, Advanced, Mods, Tools), the footer (close on play, PLAY), as
-//! `launcher.ps1` drew them, and the work behind them (the update check, the downloads, the
-//! update) on threads of their own so that the window is never held.
+//! `launcher.ps1` drew them, and the work behind them (the downloads, the installs) on
+//! threads of their own so that the window is never held. No upstream update check: BIGBIG
+//! is a private fork and updates by its own deploy, never over this folder.
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -14,7 +15,7 @@ use crate::paths::{self, Ask, GameExe, Kind, Root};
 use crate::settings::Settings;
 use crate::system::{self, Hardware, RES_SIZES};
 use crate::texts::{Lang, fmt, text};
-use crate::update::{self, Progress, Release};
+use crate::services::Progress;
 use crate::{deps, mods, optiscaler, options, play, services};
 
 mod ui_colors {
@@ -199,18 +200,8 @@ fn dark_title_bar() {
     unsafe { EnumThreadWindows(GetCurrentThreadId(), Some(each), 0) };
 }
 
-enum Check {
-    Idle,
-    Checking(Receiver<Result<Option<Release>, String>>),
-    Latest,
-    New(Release),
-    Failed(String),
-    Dev,
-}
-
 enum Work {
     Deps(Vec<deps::Set>),
-    Update(Release),
     /// The shader cache's contents moved from the first folder into the second.
     MoveCache(PathBuf, PathBuf),
     /// OptiScaler (or MFG Unlocker) installed in `bin`; NVIDIA Streamline fetched first (`true`).
@@ -245,14 +236,11 @@ enum Then {
     EndOnly(Vec<u32>),
     /// NVIDIA's shader heap: its file shown (true) or declined; then PLAY goes on.
     NvHeap(bool),
-    Update(Release),
     /// The shader cache's folder emptied.
     ClearCache(PathBuf),
     /// The shader cache's contents moved to the folder just chosen.
     MoveCache(PathBuf, PathBuf),
     Reset,
-    /// The new launcher opened, this one closed (after an update).
-    Relaunch,
     /// Windows' Performance Options opened (its Advanced tab has the page file).
     VirtualMemory,
     /// OptiScaler (or MFG Unlocker) downloaded and installed (the Mods page).
@@ -281,7 +269,6 @@ pub struct App {
     hw_rx: Option<Receiver<Hardware>>,
     page: usize,
     frames: u32,
-    check: Check,
     task: Option<Task>,
     cache_mb: Option<u64>,
     reco_pending_first: bool,
@@ -341,7 +328,6 @@ impl App {
         std::thread::spawn(move || {
             let _ = tx.send(system::hardware(layer.as_ref()));
         });
-        let check = if !root.packaged { Check::Dev } else { Check::Idle };
         let mut app = App {
             saved: s.clone(),
             s,
@@ -352,7 +338,6 @@ impl App {
             hw_rx: Some(rx),
             page,
             frames: 0,
-            check,
             task: None,
             cache_mb: None,
             reco_pending_first: first_open,
@@ -527,13 +512,6 @@ impl App {
                 }
                 self.play(ctx, 5);
             }
-            Then::Update(rel) => {
-                if paths::game_running() {
-                    self.say(fmt(self.t("m_update_bad"), &[self.t("m_close_game")]), Kind::Warning);
-                } else {
-                    self.start_task(Work::Update(rel));
-                }
-            }
             Then::ClearCache(dir) => {
                 services::clear_cache(&dir);
                 self.cache_mb = None;
@@ -561,12 +539,6 @@ impl App {
                     self.start_task(Work::OptiScaler(part, streamline));
                 }
             }
-            Then::Relaunch => {
-                let _ = self.s.save(&self.root.ini());
-                self.saved = self.s.clone();
-                let _ = std::process::Command::new(self.root.dir.join(paths::LAUNCHER_EXE)).current_dir(&self.root.dir).spawn();
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            }
         }
     }
 
@@ -583,27 +555,13 @@ impl App {
         layer.is_some() && play::has_agility(layer) && self.game_state() == GameExe::Ok
     }
 
-    fn start_check(&mut self) {
-        if !self.root.packaged {
-            self.check = Check::Dev;
-            return;
-        }
-        let (tx, rx) = channel();
-        let tests = self.s.on("update_tests");
-        std::thread::spawn(move || {
-            let r = if tests { update::latest_with_tests() } else { update::latest() };
-            let _ = tx.send(r.map_err(|e| e.to_string()));
-        });
-        self.check = Check::Checking(rx);
-    }
-
-    /// The work of the first frames: the window's title bar, the saves of a folder beside, the
-    /// last crash, the update check.
+    /// The work of the first frames: the window's title bar, the saves of a folder beside,
+    /// the last crash.
     fn first_frames(&mut self, ctx: &egui::Context) {
         self.frames += 1;
         if self.frames == 2 {
             dark_title_bar();
-            update::tidy(&self.root);
+            services::tidy(&self.root);
         }
         if self.frames != 3 {
             return;
@@ -611,9 +569,6 @@ impl App {
         self.offer_deps();
         self.offer_saves();
         self.offer_crash();
-        if self.s.get("update_check") == "on" {
-            self.start_check();
-        }
         ctx.request_repaint();
     }
 
@@ -1091,7 +1046,6 @@ impl App {
         let progress: Progress = Arc::new(Mutex::new(String::new()));
         let (tx, rx) = channel();
         let p = progress.clone();
-        let root = self.root.clone();
         // Said after a download that never reached its server (a network or provider blocking it).
         let blocked = self.t("m_net_blocked").to_owned();
         let told = move |e: anyhow::Error| if clancy_net::unreachable(&e) { format!("{e:#}\n\n{blocked}") } else { format!("{e:#}") };
@@ -1111,12 +1065,6 @@ impl App {
                         }
                     }
                     let _ = tx.send(Ok(lines));
-                });
-            }
-            Work::Update(release) => {
-                let release = release.clone();
-                std::thread::spawn(move || {
-                    let _ = tx.send(update::install(&root, &release, &p).map(|()| Vec::new()).map_err(told));
                 });
             }
             Work::MoveCache(from, to) => {
@@ -1165,26 +1113,10 @@ impl App {
                 self.recommend(false, true);
             }
         }
-        if let Check::Checking(rx) = &self.check
-            && let Ok(r) = rx.try_recv()
-        {
-            let mine = update::order_of(&self.root.version);
-            self.check = match r {
-                Ok(Some(rel)) if mine.is_some_and(|m| rel.order > m) => Check::New(rel),
-                Ok(_) => Check::Latest,
-                Err(e) => Check::Failed(e),
-            };
-        }
         let finished = self.task.as_ref().and_then(|t| t.done.try_recv().ok());
         if let Some(result) = finished {
             let task = self.task.take();
             match (task.map(|t| t.work), result) {
-                (Some(Work::Update(rel)), Ok(_)) => {
-                    self.say_then(fmt(self.t("m_update_done"), &[&rel.version_text()]), Kind::Info, Then::Relaunch);
-                }
-                (Some(Work::Update(_)), Err(e)) => {
-                    self.say(fmt(self.t("m_update_bad"), &[&e]), Kind::Warning);
-                }
                 (Some(Work::Deps(_)), Err(e)) => {
                     self.say(e, Kind::Warning);
                 }
@@ -1241,21 +1173,9 @@ impl App {
             self.running = (Some(std::time::Instant::now()), paths::game_processes_of(&layer.exe));
         }
         ctx.request_repaint_after(std::time::Duration::from_secs(1));
-        if self.task.is_some() || matches!(self.check, Check::Checking(_)) || self.hw_rx.is_some() || self.folder_rx.is_some() || self.tdr.1.is_some() {
+        if self.task.is_some() || self.hw_rx.is_some() || self.folder_rx.is_some() || self.tdr.1.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
         }
-    }
-
-    fn on_update(&mut self) {
-        let Check::New(rel) = &self.check else {
-            self.start_check();
-            return;
-        };
-        let rel = rel.clone();
-        let bytes = clancy_net::size(&rel.zip_url()).unwrap_or(18 << 20);
-        let mb = ((bytes as f64) / f64::from(1u32 << 20)).round().max(1.0);
-        let ask = fmt(self.t("m_update"), &[&self.root.version, &rel.version_text(), &format!("{mb:.0}")]);
-        self.ask(ask, Kind::Question, Then::Update(rel));
     }
 
     fn keys(&mut self, ctx: &egui::Context) -> bool {
@@ -1598,10 +1518,7 @@ impl App {
         paint_text(ui, pos2(lx + 4.0, ly + 4.0), Align2::LEFT_TOP, "BIGBIG", cond(logo), c::ORANGE);
         let brand = paint_text(ui, pos2(lx, ly), Align2::LEFT_TOP, "BIGBIG", cond(logo), c::ACCENT);
         pixel_checker(ui.painter(), pos2(brand.right() + 12.0, ly + 8.0), 6.0);
-        let (sub, color) = match &self.check {
-            Check::New(r) => (format!("{}  ·  {}", self.root.display_version, fmt(self.t("upd_banner"), &[&r.version_text()])), c::ACCENT),
-            _ => (format!("{}  ·  {}", self.root.display_version, self.t("subtitle")), c::SUB),
-        };
+        let (sub, color) = (format!("{}  ·  {}", self.root.display_version, self.t("subtitle")), c::SUB);
         let sub_w = ui.fonts_mut(|f| f.layout_no_wrap(sub.clone(), desc(), c::TEXT).size().x);
         let label = Rect::from_min_size(
             pos2(lx, brand.bottom() + if tall { 8.0 } else { 4.0 }),
@@ -1820,25 +1737,6 @@ impl App {
     // ---- pages ----
 
     fn page_game(&mut self, ui: &mut egui::Ui) {
-        if let Check::New(r) = &self.check {
-            let mut title = fmt(self.t("home_upd"), &[&r.version_text()]);
-            if r.is_test() {
-                title = format!("{title} ({})", self.t("upd_tests"));
-            }
-            let b = fmt(self.t("b_update"), &[&r.version_text()]);
-            let url = r.notes_url();
-            let (mut go, mut notes) = (false, false);
-            card(ui, &title, self.t("home_upd_note"), self.task.is_none(), |ui| {
-                go = button(ui, &b, false, 120.0, 32.0).clicked();
-                notes = button(ui, self.t("b_notes"), false, 120.0, 32.0).clicked();
-            });
-            if notes {
-                paths::open(&url);
-            }
-            if go {
-                self.on_update();
-            }
-        }
         // A driver of the card older than half a year: said, with the maker's page, until the
         // player dismisses it for that driver (a laptop maker's driver may be all there is).
         if let Some(d) = self.hw.as_ref().and_then(|h| h.driver.clone())
@@ -2662,48 +2560,7 @@ impl App {
                 act = "pix";
             }
         });
-        let note = format!(
-            "{}{}",
-            fmt(self.t("upd_current"), &[&self.root.version]),
-            match &self.check {
-                Check::Idle => String::new(),
-                Check::Checking(_) => self.t("upd_checking").to_owned(),
-                Check::Latest => self.t("upd_latest").to_owned(),
-                Check::New(r) => fmt(self.t("upd_new"), &[&r.version_text()]),
-                Check::Failed(e) => fmt(self.t("upd_failed"), &[e]),
-                Check::Dev => self.t("upd_dev").to_owned(),
-            }
-        );
-        let upd_label = match &self.check {
-            Check::New(r) => fmt(self.t("b_update"), &[&r.version_text()]),
-            _ => self.t("b_check").to_owned(),
-        };
-        let can = !matches!(self.check, Check::Dev | Check::Checking(_)) && self.task.is_none();
-        card(ui, self.t("t_update"), &note, true, |ui| {
-            ui.add_enabled_ui(can, |ui| {
-                if button(ui, &upd_label, false, bw, 32.0).clicked() {
-                    act = "update";
-                }
-            });
-            if let Check::New(r) = &self.check
-                && button(ui, self.t("b_notes"), false, bw, 32.0).clicked()
-            {
-                paths::open(&r.notes_url());
-            }
-        });
-        // The test channel: test builds (pre-releases) offered as updates too; a check again
-        // when it changes.
-        let tests_were = self.s.on("update_tests");
-        self.toggle_card(ui, "update_tests", "upd_tests", "upd_tests_note", true);
-        if tests_were != self.s.on("update_tests") && self.task.is_none() && !matches!(self.check, Check::Dev) {
-            self.start_check();
-        }
-        if let Some(task) = &self.task
-            && let Work::Update(_) = task.work
-        {
-            let p = task.progress.lock().map(|p| p.clone()).unwrap_or_default();
-            banner(ui, &format!("… {p}"), false);
-        }
+        card(ui, self.t("t_update"), self.t("upd_manual_note"), true, |_| {});
         if matches!(act, "logs" | "saves" | "import" | "zip" | "cache") && layer.is_none() {
             self.say(self.t("m_no_layer"), Kind::Warning);
             return;
@@ -2758,7 +2615,6 @@ impl App {
                 ui.ctx().copy_text(paths::PIX_CODE.to_owned());
                 self.say(self.t("m_pix_copied"), Kind::Info);
             }
-            "update" => self.on_update(),
             _ => {}
         }
     }

@@ -63,8 +63,6 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("last_tab", "game"),
     ("nv_heap", "ask"),
     ("nv_heap_crash", "0"),
-    ("update_check", "on"),
-    ("update_tests", "off"),
     ("saves_import", "ask"),
     ("crash_seen", "0"),
 ];
@@ -72,7 +70,7 @@ pub const DEFAULTS: &[(&str, &str)] = &[
 /// The keys a Reset puts back to their defaults: every choice of the pages (the game folder is
 /// kept by the caller); the language of the launcher and the hidden keys are not touched.
 pub const RESET_KEEPS: &[&str] =
-    &["ui_language", "game_dir", "last_tab", "nv_heap", "nv_heap_crash", "update_check", "saves_import", "crash_seen", "prompts_version"];
+    &["ui_language", "game_dir", "last_tab", "nv_heap", "nv_heap_crash", "saves_import", "crash_seen", "prompts_version"];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {

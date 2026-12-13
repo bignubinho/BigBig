@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
-use crate::update::Progress;
+use crate::services::Progress;
 
 pub const VERSION: &str = "0.9.5";
 pub const PAGE: &str = "https://github.com/optiscaler/OptiScaler/releases/tag/v0.9.5";

@@ -9,11 +9,6 @@ pub const REPO_URL: &str = "https://github.com/ka1qux/clancy-larp";
 pub const DONATE_URL: &str = "https://livepix.gg/ka1qux";
 /// The same donation as a PIX "copy and paste" code (a random key; any amount), for a bank app.
 pub const PIX_CODE: &str = "00020101021126580014br.gov.bcb.pix0136a608181f-dd05-4d02-aa97-12161256f2175204000053039865802BR5920KAIQUE C DE OLIVEIRA6009SAO PAULO62070503***6304FE77";
-pub const RELEASE_LATEST: &str = "https://github.com/ka1qux/clancy-larp/releases/latest";
-pub const RELEASE_API: &str = "https://api.github.com/repos/ka1qux/clancy-larp/releases/latest";
-/// The last 30 releases and pre-releases (the test channel).
-pub const RELEASES_API: &str = "https://api.github.com/repos/ka1qux/clancy-larp/releases?per_page=30";
-pub const RELEASE_DOWNLOAD: &str = "https://github.com/ka1qux/clancy-larp/releases/download";
 pub const AGILITY_PAGE: &str = "https://www.nuget.org/packages/Microsoft.Direct3D.D3D12/1.620.2";
 pub const FSR_PAGE: &str = "https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/tree/main/Kits/FidelityFX/signedbin";
 pub const DLSS_PAGE: &str = "https://github.com/NVIDIA/DLSS";
@@ -372,8 +367,8 @@ pub fn cache_dir(home: &Path, chosen: &str) -> PathBuf {
 
 /// Moves the cache's contents from `from` into `to` (made if missing): each entry renamed, or
 /// copied and then deleted when it is on another drive. `progress` gets the megabytes done.
-pub fn move_cache(from: &Path, to: &Path, progress: &crate::update::Progress) -> std::io::Result<()> {
-    fn copy_tree(from: &Path, to: &Path, done: &mut u64, progress: &crate::update::Progress) -> std::io::Result<()> {
+pub fn move_cache(from: &Path, to: &Path, progress: &crate::services::Progress) -> std::io::Result<()> {
+    fn copy_tree(from: &Path, to: &Path, done: &mut u64, progress: &crate::services::Progress) -> std::io::Result<()> {
         std::fs::create_dir_all(to)?;
         for e in std::fs::read_dir(from)? {
             let e = e?;
@@ -563,7 +558,7 @@ mod cache_folder_tests {
         std::fs::create_dir_all(from.join("sub")).unwrap();
         std::fs::write(from.join("x.bin"), b"12345").unwrap();
         std::fs::write(from.join("sub").join("y.bin"), b"67").unwrap();
-        let progress: crate::update::Progress = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let progress: crate::services::Progress = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
         move_cache(&from, &to, &progress).unwrap();
         assert_eq!(std::fs::read(to.join("x.bin")).unwrap(), b"12345");
         assert_eq!(std::fs::read(to.join("sub").join("y.bin")).unwrap(), b"67");
