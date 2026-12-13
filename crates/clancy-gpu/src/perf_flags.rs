@@ -317,10 +317,45 @@ pub(crate) fn early_textures() -> bool {
     })
 }
 
+/// Mip read buffers from a pool of reused blocks (`crate::mips`
+/// `Memory::for_read`), opt-in (`CLANCY_MIPS_READ_POOL=1` or `on`;
+/// ported from larp 4.7 `LARP_MIPS_READ_POOL`, where it is on by
+/// default -- here off until measured): a read's transient buffer
+/// takes a power-of-two block an earlier buffer gave back instead of
+/// allocating and zeroing megabytes on the read's thread (14 ms in
+/// one frame of a 4.7 trace, under the handles' lock). Reused blocks
+/// are not cleared: the storage queue writes every byte of a
+/// request's destination, those its decode does not reach as zeros
+/// (`clancy_hle` dstorage `into_destination`), and a buffer is read
+/// only once every byte of it has landed from requests that did not
+/// fail. Off: zeroed bytes of their own, freed at the end, as before.
+#[inline]
+pub(crate) fn mips_read_pool() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = opt_in_asked(std::env::var_os("CLANCY_MIPS_READ_POOL").as_deref());
+        tracing::info!(on, "perf: pooled mip read buffers (CLANCY_MIPS_READ_POOL)");
+        on
+    })
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
     fn skipping_untouched_lists_is_off_unless_asked() {
+        use super::opt_in_asked;
+        use std::ffi::OsStr;
+        assert!(!opt_in_asked(None));
+        for v in ["", "0", "off", "yes", "2", "true"] {
+            assert!(!opt_in_asked(Some(OsStr::new(v))), "{v:?}");
+        }
+        for v in ["1", " on ", "ON"] {
+            assert!(opt_in_asked(Some(OsStr::new(v))), "{v:?}");
+        }
+    }
+
+    #[test]
+    fn the_mip_read_pool_is_off_unless_asked() {
         use super::opt_in_asked;
         use std::ffi::OsStr;
         assert!(!opt_in_asked(None));

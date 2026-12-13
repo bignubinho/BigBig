@@ -430,9 +430,27 @@ struct Buffer {
 /// A transient buffer's bytes, freed with the last reference to them: the
 /// map's, and one per storage request that names memory in them, from the
 /// request's enqueue to its end ([`Hold`]).
+///
+/// With the pool (`CLANCY_MIPS_READ_POOL=1`,
+/// `crate::perf_flags::mips_read_pool`, ported from larp 4.7 where it
+/// defaults on) the bytes are a block of a power-of-two size class,
+/// taken from the blocks earlier buffers gave back where there is one,
+/// and given back to them at the end (up to [`POOL_BYTES`]); reused
+/// blocks need no clearing: the storage queue writes every byte of a
+/// request's destination, those its decode does not reach as zeros
+/// (`clancy_hle` dstorage `into_destination`), and a buffer is read
+/// only once every byte of it has landed from requests that did not
+/// fail. The read's thread then neither zeroes nor faults pages in
+/// (14 ms in one frame of a 4.7 trace, under the handles' lock). Off
+/// (the default here): zeroed bytes of their own, freed at the end, as
+/// before.
 struct Memory {
     at: *mut u8,
     len: usize,
+    /// The block's size: a class's ([`class_of`]) for a pooled one, else
+    /// `len`.
+    cap: usize,
+    pooled: bool,
 }
 
 // SAFETY: plain heap memory, written by the storage workers through their
@@ -441,11 +459,115 @@ struct Memory {
 unsafe impl Send for Memory {}
 unsafe impl Sync for Memory {}
 
+/// The alignment of a pooled block's bytes.
+const MEMORY_ALIGN: usize = 64;
+/// The smallest size class of the pool: 4 KiB.
+const POOL_MIN_SHIFT: u32 = 12;
+/// The classes, 4 KiB to 2 GiB; a larger buffer is not pooled.
+const POOL_CLASSES: usize = 20;
+/// The most bytes the pool keeps for later buffers.
+const POOL_BYTES: usize = 128 << 20;
+
+/// The class of a buffer of `len` bytes and its block's size; None past
+/// the largest.
+fn class_of(len: usize) -> Option<(usize, usize)> {
+    let cap = len.max(1).checked_next_power_of_two()?.max(1 << POOL_MIN_SHIFT);
+    let class = (cap.trailing_zeros() - POOL_MIN_SHIFT) as usize;
+    (class < POOL_CLASSES).then_some((class, cap))
+}
+
+/// The class a read of `len` bytes takes from the pool, where the pool
+/// is on (`pooled`) and a class holds it; None takes zeroed bytes of
+/// its own, as before the pool.
+fn pool_class(len: usize, pooled: bool) -> Option<(usize, usize)> {
+    if pooled { class_of(len) } else { None }
+}
+
+/// Blocks given back, by class (their addresses), and their bytes.
+struct Pool {
+    free: [Vec<usize>; POOL_CLASSES],
+    bytes: usize,
+}
+
+impl Pool {
+    const fn new() -> Pool {
+        Pool { free: [const { Vec::new() }; POOL_CLASSES], bytes: 0 }
+    }
+
+    /// A block of `class` given back before.
+    fn take(&mut self, class: usize, cap: usize) -> Option<usize> {
+        let at = self.free.get_mut(class)?.pop()?;
+        self.bytes -= cap;
+        Some(at)
+    }
+
+    /// Keeps the block at `at` of `class` for a later buffer; false (the
+    /// caller frees it) when the pool holds [`POOL_BYTES`] already.
+    fn give(&mut self, class: usize, cap: usize, at: usize) -> bool {
+        if self.bytes + cap > POOL_BYTES {
+            return false;
+        }
+        let Some(free) = self.free.get_mut(class) else { return false };
+        free.push(at);
+        self.bytes += cap;
+        true
+    }
+}
+
+static POOL: Mutex<Pool> = Mutex::new(Pool::new());
+/// Buffers given a block from the pool, and given a block made for them
+/// (diagnostics).
+static POOL_HITS: AtomicU64 = AtomicU64::new(0);
+static POOL_MISSES: AtomicU64 = AtomicU64::new(0);
+
 impl Memory {
+    /// `len` bytes (not 0) for a read: a pooled block where
+    /// `CLANCY_MIPS_READ_POOL=1` asks for the pool, else zeroed bytes
+    /// of their own, as before. Call with no lock of this module's
+    /// held.
+    fn for_read(len: usize) -> Arc<Memory> {
+        Memory::for_read_pool(len, crate::perf_flags::mips_read_pool())
+    }
+
+    /// [`Memory::for_read`] with the pool asked for or not (`pooled`),
+    /// apart from the flag so tests take either path without the
+    /// environment.
+    fn for_read_pool(len: usize, pooled: bool) -> Arc<Memory> {
+        if let Some((class, cap)) = pool_class(len, pooled) {
+            let reused = POOL.lock().unwrap_or_else(|e| e.into_inner()).take(class, cap);
+            let at = match reused {
+                Some(at) => {
+                    POOL_HITS.fetch_add(1, Relaxed);
+                    at as *mut u8
+                }
+                None => {
+                    POOL_MISSES.fetch_add(1, Relaxed);
+                    let layout = std::alloc::Layout::from_size_align(cap, MEMORY_ALIGN).expect("a class's layout");
+                    // SAFETY: a layout of non-zero size.
+                    let at = unsafe { std::alloc::alloc_zeroed(layout) };
+                    if at.is_null() {
+                        std::alloc::handle_alloc_error(layout);
+                    }
+                    at
+                }
+            };
+            let n = POOL_HITS.load(Relaxed) + POOL_MISSES.load(Relaxed);
+            if n.is_power_of_two() && n >= 1024 {
+                tracing::debug!(
+                    hits = POOL_HITS.load(Relaxed),
+                    misses = POOL_MISSES.load(Relaxed),
+                    "mips: read buffers from the pool"
+                );
+            }
+            return Arc::new(Memory { at, len, cap, pooled: true });
+        }
+        Memory::zeroed(len)
+    }
+
     /// `len` zeroed bytes.
     fn zeroed(len: usize) -> Arc<Memory> {
         let at = Box::into_raw(vec![0u8; len].into_boxed_slice()).cast::<u8>();
-        Arc::new(Memory { at, len })
+        Arc::new(Memory { at, len, cap: len, pooled: false })
     }
 
     /// The bytes, to read.
@@ -454,13 +576,29 @@ impl Memory {
     /// Every byte has landed: no request writes them but one that brings
     /// bytes already landed again (said, [`OUTSIDE`]).
     unsafe fn bytes(&self) -> &[u8] {
-        // SAFETY: `zeroed`'s allocation, live while `self` is; the caller's.
+        // SAFETY: the allocation `for_read` or `zeroed` made, live while
+        // `self` is; the caller's.
         unsafe { std::slice::from_raw_parts(self.at, self.len) }
     }
 }
 
 impl Drop for Memory {
     fn drop(&mut self) {
+        if self.pooled {
+            // No request holds the bytes any more (this was the last
+            // reference): a pooled block goes back for a later buffer,
+            // where the pool has room for it.
+            if let Some((class, cap)) = class_of(self.len)
+                && POOL.lock().unwrap_or_else(|e| e.into_inner()).give(class, cap, self.at as usize)
+            {
+                return;
+            }
+            let layout = std::alloc::Layout::from_size_align(self.cap, MEMORY_ALIGN).expect("a class's layout");
+            // SAFETY: the block `for_read_pool` allocated with this
+            // layout, freed only here.
+            unsafe { std::alloc::dealloc(self.at, layout) };
+            return;
+        }
         // SAFETY: the box `zeroed` made, freed only here.
         drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(self.at, self.len)) });
     }
@@ -786,9 +924,10 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
     }
     add(READS, 1);
     add(READ_BYTES, len);
-    // Allocated and zeroed before the mips' lock is taken: megabytes of it
-    // held every other thread's mip call (a hitch of its own).
-    let memory = Memory::zeroed(len as usize);
+    // Allocated before the mips' lock is taken: megabytes of it held
+    // every other thread's mip call (a hitch of its own). Zeroed, or a
+    // pooled block where `CLANCY_MIPS_READ_POOL=1` (`Memory::for_read`).
+    let memory = Memory::for_read(len as usize);
     with_mips(move |m| {
         let mut check = None;
         let change = match mip_record(m, handle) {
@@ -2918,5 +3057,79 @@ pub(crate) fn line(frames: f64) {
         let all: Vec<String> =
             wrong.iter().zip(PREMISE_NAMES).filter(|(n, _)| **n > 0).map(|(n, name)| format!("{name} {n}")).collect();
         tracing::warn!("mip handles: premises found wrong since the start (each said once): {}", all.join("; "));
+    }
+}
+
+#[cfg(test)]
+mod read_pool_tests {
+    use super::{POOL_BYTES, POOL_CLASSES, Pool, class_of, pool_class};
+
+    #[test]
+    fn a_read_takes_the_power_of_two_class_that_holds_it() {
+        assert_eq!(class_of(1), Some((0, 4096)));
+        assert_eq!(class_of(4096), Some((0, 4096)));
+        assert_eq!(class_of(4097), Some((1, 8192)));
+        assert_eq!(class_of(3 << 20), Some((10, 4 << 20)));
+        assert_eq!(class_of(1 << (12 + POOL_CLASSES - 1)), Some((POOL_CLASSES - 1, 1 << (12 + POOL_CLASSES - 1))));
+        assert_eq!(class_of((1 << (12 + POOL_CLASSES - 1)) + 1), None);
+    }
+
+    #[test]
+    fn no_class_is_taken_with_the_pool_off_or_past_the_largest() {
+        assert_eq!(pool_class(10_000, false), None);
+        assert_eq!(pool_class(10_000, true), Some((2, 16 << 10)));
+        assert_eq!(pool_class((1 << (12 + POOL_CLASSES - 1)) + 1, true), None);
+    }
+
+    #[test]
+    fn blocks_given_back_are_taken_again_by_their_class_up_to_the_cap() {
+        let mut pool = Pool::new();
+        assert_eq!(pool.take(3, 32 << 10), None);
+        assert!(pool.give(3, 32 << 10, 0x1000));
+        assert!(pool.give(3, 32 << 10, 0x2000));
+        assert_eq!(pool.bytes, 64 << 10);
+        // Another class has none.
+        assert_eq!(pool.take(4, 64 << 10), None);
+        assert_eq!(pool.take(3, 32 << 10), Some(0x2000));
+        assert_eq!(pool.take(3, 32 << 10), Some(0x1000));
+        assert_eq!(pool.take(3, 32 << 10), None);
+        assert_eq!(pool.bytes, 0);
+        // Past the cap, the caller frees the block.
+        let big = POOL_BYTES / 2;
+        assert!(pool.give(15, big, 0x10_0000));
+        assert!(pool.give(15, big, 0x20_0000));
+        assert!(!pool.give(0, 4096, 0x3000));
+        assert_eq!(pool.bytes, POOL_BYTES);
+    }
+
+    /// With the pool off a read's buffer is the zeroed bytes of its own
+    /// it was before the pool: no class, no spare room, every byte 0.
+    #[test]
+    fn a_buffer_with_the_pool_off_is_zeroed_bytes_of_its_own() {
+        let memory = super::Memory::for_read_pool(10_000, false);
+        assert!(!memory.pooled);
+        assert_eq!(memory.cap, memory.len);
+        // SAFETY: ours alone, and nothing writes it.
+        assert!(unsafe { memory.bytes() }.iter().all(|&b| b == 0));
+    }
+
+    /// A buffer's bytes outlive the map's reference while a request holds
+    /// them, and go back to the pool only with the last.
+    #[test]
+    fn a_pooled_block_goes_back_with_its_last_reference() {
+        let memory = super::Memory::for_read_pool(10_000, true);
+        assert!(memory.pooled);
+        assert_eq!(memory.len, 10_000);
+        assert_eq!(memory.cap, 16 << 10);
+        let held = memory.clone();
+        drop(memory);
+        // SAFETY: the held reference keeps the block; it is ours to write.
+        unsafe { std::ptr::write_bytes(held.at, 0x5A, held.len) };
+        drop(held);
+        // A second buffer of the class works whether it reuses the block or not.
+        let next = super::Memory::for_read_pool(9_000, true);
+        // SAFETY: as above.
+        unsafe { std::ptr::write_bytes(next.at, 0, next.len) };
+        assert!(next.cap >= next.len);
     }
 }

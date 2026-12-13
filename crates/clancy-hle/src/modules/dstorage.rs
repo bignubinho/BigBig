@@ -1624,8 +1624,18 @@ fn into_destination(
             // SAFETY: the buffer holds the request's `destination_size`
             // bytes, at least `len`, and the request's hold keeps them until
             // it has run.
-            let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
-            return fill(out).map(drop);
+            let whole = request.destination_size as usize;
+            let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), whole) };
+            let written = fill(&mut out[..len])?;
+            // Every byte of the destination is written: those the request
+            // does not bring are zeros. With `CLANCY_MIPS_READ_POOL=1` the
+            // buffer's bytes are not zeroed when it is made
+            // (`clancy_gpu::mips`, a pooled buffer holds an earlier
+            // read's), and its detiling reads every byte; without the
+            // pool they were zeroed already and this writes zeros over
+            // zeros, in a short write's tail only.
+            zero_rest(out, written);
+            return Ok(());
         }
         // (None: a page destination, which `execute` fails before.)
         Some(Destination::Refused) | None => return Err(E_INVALIDARG),
@@ -1644,6 +1654,34 @@ fn into_destination(
     // nothing to tell it again. (After a failure too: part may be written.)
     clancy_gpu::kernel_wrote(request.destination as usize, len);
     done.map(drop)
+}
+
+/// Zeroes `out` from `written` on (nothing when the bytes written fill
+/// it, or run past it).
+fn zero_rest(out: &mut [u8], written: usize) {
+    if let Some(rest) = out.get_mut(written..) {
+        rest.fill(0);
+    }
+}
+
+#[cfg(test)]
+mod zero_rest_tests {
+    use super::zero_rest;
+
+    #[test]
+    fn a_short_write_leaves_zeros_behind_it() {
+        let mut out = [0x5A; 8];
+        zero_rest(&mut out, 3);
+        assert_eq!(out, [0x5A, 0x5A, 0x5A, 0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn a_full_write_is_left_alone() {
+        let mut out = [0x5A; 4];
+        zero_rest(&mut out, 4);
+        zero_rest(&mut out, 5);
+        assert_eq!(out, [0x5A; 4]);
+    }
 }
 
 /// Slots by the 2020 order, which the argument shapes at
