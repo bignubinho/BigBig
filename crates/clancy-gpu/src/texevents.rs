@@ -1674,6 +1674,48 @@ const WATCH_MOST: usize = 256;
 
 /// The starts of the entries whose last read lacked levels ([`filled_watch`]).
 static LACKING: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
+/// Watched starts at most: a long session must not pile dead entries up
+/// without bound. Past it, new ones are not watched (counted, warned at
+/// powers of two) until the watched ones finish.
+const LACKING_MOST: usize = 4096;
+/// Where the next [`filled_watch`] pass starts in [`LACKING`]: a pass
+/// takes a batch from here and wraps, so entries that never complete
+/// cannot starve the ones behind them.
+static WATCH_CURSOR: AtomicU64 = AtomicU64::new(0);
+/// Starts not watched because [`LACKING`] was full.
+static LACKING_DROPPED: AtomicU64 = AtomicU64::new(0);
+
+/// A batch of at most `most` watched starts from `cursor`, wrapping
+/// round the set, and the cursor for the next pass.
+fn watch_batch(set: &BTreeSet<u64>, cursor: u64, most: usize) -> (Vec<u64>, u64) {
+    let batch: Vec<u64> = set.range(cursor..).chain(set.range(..cursor)).copied().take(most).collect();
+    let next = batch.last().map_or(cursor, |last| last.wrapping_add(1));
+    (batch, next)
+}
+
+/// What a [`filled_watch`] pass does with one watched entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Watch {
+    /// Stop watching it: all levels are there, it was never read (the
+    /// entry at the address is another texture now), or a copy is
+    /// already queued whose read watches it again if it still lacks.
+    Done,
+    /// Keep watching: no more of its memory has come yet. The rotating
+    /// batch keeps it from starving the entries behind it.
+    Keep,
+    /// More levels are there now: read it again.
+    Reread,
+}
+
+fn watch_action(present: u32, held: u32, queued: u32, complete: Option<u32>) -> Watch {
+    if present == held || present == NEVER_READ || queued > 0 {
+        Watch::Done
+    } else if complete.is_some_and(|c| c >= present) {
+        Watch::Keep
+    } else {
+        Watch::Reread
+    }
+}
 /// Since the start: reads that lacked levels, slots made again for a change
 /// of the first level with bytes, reads again for levels come since.
 static FILLED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
@@ -1690,7 +1732,19 @@ fn filled_read(late: &Late, before: u32) {
     let (held, end) = (late.shape.held, late.shape.base + late.shape.levels);
     let now = late.hosted.present.load(Relaxed);
     if now != held {
-        lacking().insert(late.address);
+        let mut l = lacking();
+        if l.len() < LACKING_MOST || l.contains(&late.address) {
+            l.insert(late.address);
+        } else {
+            let n = LACKING_DROPPED.fetch_add(1, Relaxed) + 1;
+            if n.is_power_of_two() {
+                tracing::warn!(
+                    dropped = n,
+                    "textures: filled watch full, entries not watched (CLANCY_FILLED_LEVELS)"
+                );
+            }
+        }
+        drop(l);
         let n = FILLED[0].fetch_add(1, Relaxed) + 1;
         if n.is_power_of_two() {
             tracing::info!(
@@ -1723,7 +1777,8 @@ fn filled_watch() {
     if frame < last + WATCH_FRAMES || LAST.compare_exchange(last, frame, Relaxed, Relaxed).is_err() {
         return;
     }
-    let addresses: Vec<u64> = lacking().iter().copied().take(WATCH_MOST).collect();
+    let (addresses, next) = watch_batch(&lacking(), WATCH_CURSOR.load(Relaxed), WATCH_MOST);
+    WATCH_CURSOR.store(next, Relaxed);
     let mut done = Vec::new();
     for address in addresses {
         let Some((shape, hosted)) = with_registry(|r| r.entries.get(&address).map(|e| (e.shape.clone(), e.hosted.clone())))
@@ -1732,15 +1787,15 @@ fn filled_watch() {
             continue;
         };
         let present = hosted.present.load(Relaxed);
-        if present == shape.held {
-            done.push(address);
-            continue;
-        }
-        if present == NEVER_READ || hosted.queued.load(Relaxed) > 0 {
-            continue;
-        }
-        if complete_from(address, &shape) >= present {
-            continue;
+        let queued = hosted.queued.load(Relaxed);
+        let complete = (present != NEVER_READ && queued == 0).then(|| complete_from(address, &shape));
+        match watch_action(present, shape.held, queued, complete) {
+            Watch::Done => {
+                done.push(address);
+                continue;
+            }
+            Watch::Keep => continue,
+            Watch::Reread => {}
         }
         let _one = EVENT.lock().unwrap_or_else(|e| e.into_inner());
         with_registry(|r| {
@@ -5532,9 +5587,9 @@ mod early_tests {
 }
 
 #[cfg(test)]
-#[cfg(test)]
 mod filled_tests {
-    use super::shown_from_levels;
+    use super::{NEVER_READ, Watch, shown_from_levels, watch_action, watch_batch};
+    use std::collections::BTreeSet;
 
     #[test]
     fn views_start_at_the_first_level_with_bytes() {
@@ -5544,6 +5599,49 @@ mod filled_tests {
         assert_eq!(shown_from_levels(0, 3, 12), 3);
         assert_eq!(shown_from_levels(2, 11, 12), 11);
         assert_eq!(shown_from_levels(2, 12, 12), 2);
+    }
+
+    #[test]
+    fn the_watch_batch_rotates_over_the_whole_set() {
+        let set: BTreeSet<u64> = (0..600).collect();
+        let (first, cursor) = watch_batch(&set, 0, 256);
+        assert_eq!(first.len(), 256);
+        assert_eq!((first[0], first[255], cursor), (0, 255, 256));
+        let (second, cursor) = watch_batch(&set, cursor, 256);
+        assert_eq!((second[0], second[255], cursor), (256, 511, 512));
+        assert!(first.iter().all(|a| !second.contains(a)), "no repeat before the cycle closes");
+        // The third pass reaches the end and wraps to the start: every
+        // address has been looked at within three passes.
+        let (third, cursor) = watch_batch(&set, cursor, 256);
+        assert_eq!((third[0], third[87], third[88], cursor), (512, 599, 0, 168));
+        let seen: BTreeSet<u64> = first.iter().chain(&second).chain(&third).copied().collect();
+        assert_eq!(seen.len(), 600);
+    }
+
+    #[test]
+    fn the_watch_batch_wraps_and_an_empty_set_stays() {
+        let set: BTreeSet<u64> = [10, 20, 30].into_iter().collect();
+        let (batch, cursor) = watch_batch(&set, 20, 2);
+        assert_eq!((batch, cursor), (vec![20, 30], 31));
+        let (batch, cursor) = watch_batch(&set, cursor, 2);
+        assert_eq!((batch, cursor), (vec![10, 20], 21));
+        let (batch, cursor) = watch_batch(&BTreeSet::new(), 42, 256);
+        assert!(batch.is_empty());
+        assert_eq!(cursor, 42);
+    }
+
+    #[test]
+    fn the_watch_stops_keeps_or_reads_again() {
+        // All there, never read, or a copy already queued: done.
+        assert_eq!(watch_action(2, 2, 0, None), Watch::Done);
+        assert_eq!(watch_action(NEVER_READ, 2, 0, None), Watch::Done);
+        assert_eq!(watch_action(5, 2, 1, None), Watch::Done);
+        // No more memory has come yet: keep watching (in rotation).
+        assert_eq!(watch_action(5, 2, 0, Some(5)), Watch::Keep);
+        assert_eq!(watch_action(5, 2, 0, Some(7)), Watch::Keep);
+        // More levels are there now: read again.
+        assert_eq!(watch_action(5, 2, 0, Some(2)), Watch::Reread);
+        assert_eq!(watch_action(5, 2, 0, Some(4)), Watch::Reread);
     }
 }
 
