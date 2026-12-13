@@ -548,7 +548,7 @@ mod sampler {
             }
             let mut rows = vec![Row { band: Band::Head, spans: head }];
             // The build, so a screenshot of the panel says which version a player runs.
-            rows.push(Row { band: Band::Plain, spans: vec![span(0, concat!("Clancy ", env!("CARGO_PKG_VERSION")), Tone::Dim)] });
+            rows.push(Row { band: Band::Plain, spans: vec![span(0, concat!("BIGBIG ", env!("CARGO_PKG_VERSION")), Tone::Dim)] });
             // The processor and the card, short, so a screenshot says what it was taken on.
             let (cpu, gpu) = crate::overlay::sensors::hardware();
             if !cpu.is_empty() || !gpu.is_empty() {

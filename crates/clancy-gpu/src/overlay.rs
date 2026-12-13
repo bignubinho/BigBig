@@ -291,23 +291,23 @@ impl Look {
     }
 }
 
-// The panels and the settings menu in Clancy's red (the launcher's accent, 200 16 46).
-const BACKGROUND: [u8; 3] = [22, 16, 18];
-const BORDER: [u8; 3] = [112, 30, 44];
-const TITLE_BAND: [u8; 3] = [46, 18, 24];
-const SELECTED_BAND: [u8; 3] = [104, 22, 40];
-const RULE: [u8; 3] = [72, 40, 46];
+// The panels and the settings menu in BIGBIG pink and orange on black.
+const BACKGROUND: [u8; 3] = [8, 6, 8];
+const BORDER: [u8; 3] = [255, 0, 110];
+const TITLE_BAND: [u8; 3] = [34, 8, 22];
+const SELECTED_BAND: [u8; 3] = [122, 0, 54];
+const RULE: [u8; 3] = [255, 110, 0];
 const MARK: [u8; 3] = [238, 241, 246];
 
 fn tone(tone: Tone) -> [u8; 3] {
     match tone {
         Tone::Heading => [238, 241, 246],
         Tone::Text => [214, 220, 230],
-        Tone::Dim => [146, 134, 138],
-        Tone::Value => [255, 150, 160],
-        Tone::Fixed => [228, 182, 100],
+        Tone::Dim => [172, 150, 158],
+        Tone::Value => [255, 92, 158],
+        Tone::Fixed => [255, 150, 60],
         Tone::Now => [132, 204, 148],
-        Tone::Later => [212, 170, 112],
+        Tone::Later => [255, 170, 92],
         Tone::Rgb(colour) => colour,
     }
 }

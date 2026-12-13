@@ -19,31 +19,31 @@ use crate::{deps, mods, optiscaler, options, play, services};
 
 mod ui_colors {
     use eframe::egui::Color32;
-    pub const BASE: Color32 = Color32::from_rgb(14, 14, 14);
-    pub const SIDE: Color32 = Color32::from_rgb(18, 18, 18);
-    pub const PAGE: Color32 = Color32::from_rgb(22, 22, 22);
-    pub const CARD: Color32 = Color32::from_rgb(30, 30, 30);
-    pub const CARD_LINE: Color32 = Color32::from_rgb(44, 44, 44);
-    pub const FIELD: Color32 = Color32::from_rgb(40, 40, 40);
-    pub const FIELD_HOVER: Color32 = Color32::from_rgb(52, 52, 52);
-    pub const FIELD_DOWN: Color32 = Color32::from_rgb(34, 34, 34);
-    pub const FIELD_LINE: Color32 = Color32::from_rgb(70, 70, 70);
-    pub const FIELD_OFF: Color32 = Color32::from_rgb(33, 33, 33);
+    pub const BASE: Color32 = Color32::from_rgb(5, 5, 5);
+    pub const SIDE: Color32 = Color32::from_rgb(8, 8, 8);
+    pub const PAGE: Color32 = Color32::from_rgb(10, 10, 10);
+    pub const CARD: Color32 = Color32::from_rgb(16, 14, 16);
+    pub const CARD_LINE: Color32 = Color32::from_rgb(58, 32, 44);
+    pub const FIELD: Color32 = Color32::from_rgb(24, 20, 24);
+    pub const FIELD_HOVER: Color32 = Color32::from_rgb(38, 26, 34);
+    pub const FIELD_DOWN: Color32 = Color32::from_rgb(18, 14, 18);
+    pub const FIELD_LINE: Color32 = Color32::from_rgb(92, 52, 68);
+    pub const FIELD_OFF: Color32 = Color32::from_rgb(20, 18, 20);
     pub const TEXT: Color32 = Color32::from_rgb(237, 237, 237);
     pub const SUB: Color32 = Color32::from_rgb(154, 154, 154);
     pub const DIM: Color32 = Color32::from_rgb(122, 122, 122);
     pub const WHITE: Color32 = Color32::from_rgb(255, 255, 255);
     pub const LINE: Color32 = Color32::from_rgb(40, 40, 40);
-    pub const ACCENT: Color32 = Color32::from_rgb(200, 16, 46);
-    pub const ACCENT_HOVER: Color32 = Color32::from_rgb(222, 36, 66);
-    pub const ACCENT_DOWN: Color32 = Color32::from_rgb(160, 12, 36);
+    pub const ACCENT: Color32 = Color32::from_rgb(255, 0, 110);
+    pub const ACCENT_HOVER: Color32 = Color32::from_rgb(255, 110, 0);
+    pub const ACCENT_DOWN: Color32 = Color32::from_rgb(204, 0, 88);
     pub const OFF: Color32 = Color32::from_rgb(58, 58, 58);
-    pub const FOCUS: Color32 = Color32::from_rgb(240, 72, 96);
+    pub const FOCUS: Color32 = Color32::from_rgb(255, 110, 0);
     pub const GOOD: Color32 = Color32::from_rgb(102, 187, 106);
     pub const WARN: Color32 = Color32::from_rgb(230, 184, 0);
     pub const BAD: Color32 = Color32::from_rgb(236, 76, 82);
-    pub const NAV_HOVER: Color32 = Color32::from_rgb(25, 25, 25);
-    pub const NAV_SEL: Color32 = Color32::from_rgb(32, 32, 32);
+    pub const NAV_HOVER: Color32 = Color32::from_rgb(24, 14, 20);
+    pub const NAV_SEL: Color32 = Color32::from_rgb(46, 16, 32);
     pub const NAV_TEXT: Color32 = Color32::from_rgb(186, 186, 186);
     pub const NAV_HINT: Color32 = Color32::from_rgb(96, 96, 96);
     pub const BANNER_TEXT: Color32 = Color32::from_rgb(206, 206, 206);
@@ -2620,23 +2620,55 @@ impl eframe::App for App {
 
 /// The window's icon: the accent's rounded square with a white C (32 x 32).
 pub fn window_icon() -> egui::IconData {
-    let n = 32usize;
+    // BIGBIG: a hot-pink B with an orange lightning bolt on black.
+    let n = 64usize;
     let mut rgba = vec![0u8; n * n * 4];
+    let bolt: [(f32, f32); 7] = [
+        (44.0, 6.0), (58.0, 6.0), (47.0, 27.0), (57.0, 27.0),
+        (35.0, 58.0), (41.0, 35.0), (33.0, 35.0),
+    ];
+    let in_bolt = |x: f32, y: f32| {
+        let mut inside = false;
+        let mut j = bolt.len() - 1;
+        for i in 0..bolt.len() {
+            let (xi, yi) = bolt[i];
+            let (xj, yj) = bolt[j];
+            if (yi > y) != (yj > y) && x < (xj - xi) * (y - yi) / (yj - yi) + xi {
+                inside = !inside;
+            }
+            j = i;
+        }
+        inside
+    };
+    let in_b = |x: f32, y: f32| {
+        let bar = (13.0..23.0).contains(&x) && (15.0..50.0).contains(&y);
+        let bowl = |cy: f32, r: f32| {
+            let dx = (x - 32.0).max(0.0);
+            (13.0..=32.0 + r).contains(&x)
+                && (dx * dx + (y - cy) * (y - cy)).sqrt() <= r
+                && (y - cy).abs() <= r
+        };
+        let hole = |cy: f32, r: f32| {
+            let dx = (x - 31.0).max(0.0);
+            x >= 23.0 && (dx * dx + (y - cy) * (y - cy)).sqrt() <= r && (y - cy).abs() <= r
+        };
+        (bar || bowl(23.0, 8.5) || bowl(41.5, 9.5)) && !hole(23.0, 3.6) && !hole(41.5, 4.4)
+    };
     for y in 0..n {
         for x in 0..n {
             let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
-            // A rounded square (radius 7).
-            let (cx, cy) = (fx.clamp(7.0, 25.0), fy.clamp(7.0, 25.0));
-            let inside = (fx - cx).powi(2) + (fy - cy).powi(2) <= 49.0;
-            if !inside {
+            let (cx, cy) = (fx.clamp(14.0, 50.0), fy.clamp(14.0, 50.0));
+            if (fx - cx).powi(2) + (fy - cy).powi(2) > 196.0 {
                 continue;
             }
-            let (dx, dy) = (fx - 16.0, fy - 16.0);
-            let r = (dx * dx + dy * dy).sqrt();
-            let angle = dy.atan2(dx).to_degrees();
-            let ring = (6.5..=10.5).contains(&r) && !(-40.0..=40.0).contains(&angle);
+            let (cr, cg, cb) = if in_b(fx, fy) {
+                (255, 0, 110)
+            } else if in_bolt(fx, fy) {
+                (255, 110, 0)
+            } else {
+                (5, 5, 5)
+            };
             let i = (y * n + x) * 4;
-            let (cr, cg, cb) = if ring { (255, 255, 255) } else { (200, 16, 46) };
             rgba[i..i + 4].copy_from_slice(&[cr, cg, cb, 255]);
         }
     }

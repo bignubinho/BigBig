@@ -6,7 +6,7 @@ use super::canvas::{Align, Canvas};
 use super::paint::{O_CYAN, O_LABEL, O_WHITE, Snapshot};
 
 /// The build, last on the line.
-const VERSION: &str = concat!("Clancy ", env!("CARGO_PKG_VERSION"));
+const VERSION: &str = concat!("BIGBIG ", env!("CARGO_PKG_VERSION"));
 
 /// The reference's height: layouts are drawn for a screen of this many pixels and scaled to the
 /// screen's own.
