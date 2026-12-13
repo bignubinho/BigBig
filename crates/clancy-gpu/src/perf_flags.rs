@@ -162,29 +162,61 @@ pub(crate) fn bufobj_mapped() -> bool {
 pub(crate) fn opt_skip_untouched_lists() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = skip_untouched_asked(std::env::var_os("CLANCY_OPT_SKIP_UNTOUCHED_LISTS").as_deref());
+        let on = opt_in_asked(std::env::var_os("CLANCY_OPT_SKIP_UNTOUCHED_LISTS").as_deref());
         tracing::info!(on, "perf: skip submitting untouched title command lists (CLANCY_OPT_SKIP_UNTOUCHED_LISTS)");
         on
     })
 }
 
-/// `CLANCY_OPT_SKIP_UNTOUCHED_LISTS`: on only with `1` or `on`.
-fn skip_untouched_asked(value: Option<&std::ffi::OsStr>) -> bool {
+/// An opt-in flag's value: on only with `1` or `on` (trimmed, any case);
+/// unset or anything else leaves the optimization off.
+fn opt_in_asked(value: Option<&std::ffi::OsStr>) -> bool {
     value.and_then(|v| v.to_str()).map(str::trim).is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("on"))
+}
+
+/// Texture events' upload arenas (`crate::texevents`), opt-in
+/// (`CLANCY_UPLOAD_ARENA_SHARED=1` or `on`; ported from the vodka
+/// launcher, where it is on by default — here off until measured):
+/// one thread makes the next arena while the others short of room wait
+/// for it (bounded), and arenas made and not needed are kept as spares
+/// for the next cut short of room. Off: every thread short of room
+/// makes an arena of its own and all but one are let go, as before.
+#[inline]
+pub(crate) fn upload_arena_shared() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = opt_in_asked(std::env::var_os("CLANCY_UPLOAD_ARENA_SHARED").as_deref());
+        tracing::info!(on, "perf: shared texture upload arenas (CLANCY_UPLOAD_ARENA_SHARED)");
+        on
+    })
+}
+
+/// Refill spare upload arenas in the background once a quarter of the
+/// arena is used (`crate::texevents` `make_ahead`), opt-in
+/// (`CLANCY_UPLOAD_ARENA_AHEAD=1` or `on`). Inert without
+/// [`upload_arena_shared`]: spares are only kept and taken there.
+#[inline]
+pub(crate) fn upload_arena_ahead() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = opt_in_asked(std::env::var_os("CLANCY_UPLOAD_ARENA_AHEAD").as_deref());
+        tracing::info!(on, "perf: background texture upload arena refill (CLANCY_UPLOAD_ARENA_AHEAD)");
+        on
+    })
 }
 
 #[cfg(test)]
 mod tests {
     #[test]
     fn skipping_untouched_lists_is_off_unless_asked() {
-        use super::skip_untouched_asked;
+        use super::opt_in_asked;
         use std::ffi::OsStr;
-        assert!(!skip_untouched_asked(None));
-        for v in ["", "0", "off", "yes", "2"] {
-            assert!(!skip_untouched_asked(Some(OsStr::new(v))), "{v:?}");
+        assert!(!opt_in_asked(None));
+        for v in ["", "0", "off", "yes", "2", "true"] {
+            assert!(!opt_in_asked(Some(OsStr::new(v))), "{v:?}");
         }
         for v in ["1", " on ", "ON"] {
-            assert!(skip_untouched_asked(Some(OsStr::new(v))), "{v:?}");
+            assert!(opt_in_asked(Some(OsStr::new(v))), "{v:?}");
         }
     }
 
