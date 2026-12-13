@@ -12183,6 +12183,16 @@ impl HostList {
     /// back before the list closes, so every list finds it resting.
     fn own_use(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) {
         let Some(rest) = copy.rest() else { return };
+        // On a compute list the legacy states recorded carry no
+        // graphics-only bits (`crate::barriers::compute_legacy_state`).
+        let (rest, wanted) = if self.compute {
+            (
+                crate::barriers::compute_legacy_state(rest),
+                crate::barriers::compute_legacy_state(wanted),
+            )
+        } else {
+            (rest, wanted)
+        };
         let wanted = legal_for(copy.flags(), wanted);
         let to = if wanted & !rest == 0 { rest } else { wanted };
         let from = {
@@ -12216,7 +12226,15 @@ impl HostList {
             .iter()
             .filter_map(|(copy, state)| {
                 let rest = copy.rest()?;
-                Some(transition(&copy.texture, D3D12_RESOURCE_STATES(*state as i32), D3D12_RESOURCE_STATES(rest as i32)))
+                let (state, rest) = if self.compute {
+                    (
+                        crate::barriers::compute_legacy_state(*state),
+                        crate::barriers::compute_legacy_state(rest),
+                    )
+                } else {
+                    (*state, rest)
+                };
+                Some(transition(&copy.texture, D3D12_RESOURCE_STATES(state as i32), D3D12_RESOURCE_STATES(rest as i32)))
             })
             .collect();
         if !barriers.is_empty() {
@@ -12367,9 +12385,18 @@ impl HostList {
                         chunks.push(chunk);
                     }
                 }
+                // GENERIC_READ includes INDEX_BUFFER and
+                // PIXEL_SHADER_RESOURCE, illegal on a compute list.
+                let read_state = if self.compute {
+                    D3D12_RESOURCE_STATES(crate::barriers::compute_legacy_state(
+                        D3D12_RESOURCE_STATE_GENERIC_READ.0 as u32,
+                    ) as i32)
+                } else {
+                    D3D12_RESOURCE_STATE_GENERIC_READ
+                };
                 let read: Vec<D3D12_RESOURCE_BARRIER> = chunks
                     .iter()
-                    .map(|c| transition(c, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_GENERIC_READ))
+                    .map(|c| transition(c, D3D12_RESOURCE_STATE_COPY_DEST, read_state))
                     .collect();
                 list.ResourceBarrier(&read);
                 crate::cardzones::layer_close(list);
@@ -12679,9 +12706,15 @@ impl HostList {
         *used += room;
         // Read as a constant buffer (a root view) and through a raw view (a
         // table's constants): every read state a shader's buffer takes.
-        let constants = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
+        let mut constants = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
             | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
             | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        if self.compute {
+            // PIXEL_SHADER_RESOURCE is illegal on a compute list.
+            constants = D3D12_RESOURCE_STATES(crate::barriers::compute_legacy_state(
+                constants.0 as u32,
+            ) as i32);
+        }
         // SAFETY: an open list; both buffers are live and the ranges inside
         // them (checked above).
         unsafe {

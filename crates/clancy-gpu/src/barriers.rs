@@ -1054,6 +1054,23 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     record(&list.list7, &[wait.global()], &[]);
 }
 
+/// A legacy `D3D12_RESOURCE_STATES` mask with the graphics-only bits
+/// (index buffer, render target, depth, pixel shader, stream out,
+/// resolve) removed, for a barrier recorded on a compute list
+/// (`CLANCY_ASYNC_COMPUTE=1`): those bits are illegal there
+/// (`DXGI_ERROR_INVALID_CALL`, the vodka launcher's issue #206).
+/// `GENERIC_READ` becomes the read state a compute list may use.
+pub(crate) fn compute_legacy_state(state: u32) -> u32 {
+    const GENERIC_READ: u32 = 0x1 | 0x2 | 0x40 | 0x80 | 0x200 | 0x800;
+    const GRAPHICS_ONLY: u32 = 0x2 | 0x4 | 0x10 | 0x20 | 0x80 | 0x100 | 0x1000 | 0x2000;
+    if state == GENERIC_READ {
+        // VERTEX_AND_CONSTANT_BUFFER | NON_PIXEL_SHADER_RESOURCE |
+        // INDIRECT_ARGUMENT | COPY_SOURCE.
+        return 0x1 | 0x40 | 0x200 | 0x800;
+    }
+    state & !GRAPHICS_ONLY
+}
+
 /// Sanitizes an enhanced-barrier `D3D12_BARRIER_SYNC` mask for a
 /// `D3D12_COMMAND_LIST_TYPE_COMPUTE` command list (`CLANCY_ASYNC_COMPUTE=1`).
 fn compute_sync(sync: u32) -> u32 {
@@ -1953,5 +1970,17 @@ mod tests {
         assert_eq!(d.access, [ACCESS_SHADER_RESOURCE, ACCESS_COPY_DEST]);
         assert_eq!(d.layout, [27, LAYOUT_COPY_DEST]);
     }
+    #[test]
+    fn compute_legacy_state_strips_graphics_only_bits() {
+        // GENERIC_READ -> the compute-legal read state.
+        assert_eq!(compute_legacy_state(0x1 | 0x2 | 0x40 | 0x80 | 0x200 | 0x800), 0x1 | 0x40 | 0x200 | 0x800);
+        // Constants read: PIXEL_SHADER_RESOURCE goes, the rest stays.
+        assert_eq!(compute_legacy_state(0x1 | 0x40 | 0x80), 0x1 | 0x40);
+        // Purely graphics states become COMMON; compute states pass.
+        assert_eq!(compute_legacy_state(0x4), 0);
+        assert_eq!(compute_legacy_state(0x8 | 0x400), 0x8 | 0x400);
+        assert_eq!(compute_legacy_state(0), 0);
+    }
 }
+
 
