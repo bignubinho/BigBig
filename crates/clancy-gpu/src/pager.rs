@@ -184,6 +184,11 @@ static ASKED: AtomicU64 = AtomicU64::new(0);
 /// in bytes; both 0 while the title's stands (nothing is lent).
 static OWN: AtomicU64 = AtomicU64::new(0);
 static LOWERED: AtomicU64 = AtomicU64::new(0);
+/// The target [`lower_budget`] scaled the category budgets to, in bytes;
+/// 0 while it scaled nothing. Kept for the admission line ([`line`]): with
+/// the native pool it is the only trace of the asked target, the pool
+/// budget itself standing at the title's own.
+static CATEGORY_TARGET: AtomicU64 = AtomicU64::new(0);
 /// The most the pool may hold in the title's streaming pause held now
 /// ([`Locked::pause_ceiling`]), set at the pause's first hand-out or
 /// release with figures of the card; 0 while none is set in one.
@@ -408,6 +413,7 @@ fn lower_budget() {
         OWN.store(own, Relaxed);
         LOWERED.store(pool, Relaxed);
     }
+    CATEGORY_TARGET.store(asked, Relaxed);
     BUDGET_FROM.store(from, Relaxed);
     let mb = |i: usize| categories.iter().map(|c| format!("{:.1}", c[i] as f64 / 1048576.0)).collect::<Vec<_>>().join(", ");
     if plan.pool.is_some() {
@@ -1520,11 +1526,24 @@ fn add(i: usize, n: u64) {
     FRAME[i].fetch_add(n, Relaxed);
 }
 
+/// Hand-outs refused since the start, for the budget and for room: the
+/// frame counters above are swapped out at every report and the refusal
+/// line sums only its period, so neither proves a whole drive refused
+/// nothing. These do, at one relaxed add on the refusal path only.
+static REFUSED_TOTAL_BUDGET: AtomicU64 = AtomicU64::new(0);
+static REFUSED_TOTAL_ROOM: AtomicU64 = AtomicU64::new(0);
+
 /// A hand-out of `bytes` refused for the reason `i` ([`REFUSED_BUDGET`] or
 /// [`REFUSED_ROOM`]): counted, and its bytes summed.
 fn refuse(i: usize, bytes: u64) {
     add(i, 1);
-    add(if i == REFUSED_BUDGET { REFUSED_BUDGET_BYTES } else { REFUSED_ROOM_BYTES }, bytes);
+    if i == REFUSED_BUDGET {
+        REFUSED_TOTAL_BUDGET.fetch_add(1, Relaxed);
+        add(REFUSED_BUDGET_BYTES, bytes);
+    } else {
+        REFUSED_TOTAL_ROOM.fetch_add(1, Relaxed);
+        add(REFUSED_ROOM_BYTES, bytes);
+    }
 }
 
 /// The shortest time between two INFO lines of refused hand-outs.
@@ -1806,6 +1825,73 @@ fn given_up_line(bytes: u64, since: Option<std::time::Duration>) -> String {
     )
 }
 
+/// The title's peak of the pool's use, in bytes.
+fn title_peak() -> u64 {
+    let t = title();
+    // SAFETY: the title's peak, eight bytes in its image; read without its
+    // lock, for the log, as [`title_use`].
+    unsafe { (t.peak as *const u64).read_volatile() }
+}
+
+/// The shortest time between two INFO admission lines ([`line`]).
+const ADMISSION_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// When the last admission line was said, so the pool's use against its
+/// cap shows in every build's log while driving even where nothing is
+/// refused (the refusal line is silent then, and the frame line is DEBUG
+/// only) - the figure an A/B of the pool budget is decided by.
+struct AdmissionLine {
+    said: Option<std::time::Instant>,
+}
+
+impl AdmissionLine {
+    const fn new() -> Self {
+        Self { said: None }
+    }
+
+    /// Whether a line is due at `now`: the first at once, then at most one
+    /// a [`ADMISSION_EVERY`].
+    fn due(&mut self, now: std::time::Instant) -> bool {
+        if self.said.is_some_and(|s| now.saturating_duration_since(s) < ADMISSION_EVERY) {
+            return false;
+        }
+        self.said = Some(now);
+        true
+    }
+}
+
+static ADMISSION_LINE: Mutex<AdmissionLine> = Mutex::new(AdmissionLine::new());
+
+/// The admission line: the pool's use and peak against the budget the
+/// title sees, the category target it was scaled to, whether that budget
+/// is the native one, and the refusals and loans since the start.
+#[allow(clippy::too_many_arguments)]
+fn admission_line(
+    used: u64,
+    budget: u64,
+    peak: u64,
+    pool_native: bool,
+    category_target: u64,
+    refused_budget: u64,
+    refused_room: u64,
+    loans: u64,
+) -> String {
+    let mb = |b: u64| b >> 20;
+    format!(
+        "streamed memory admission: pool in use {} MB of a {} MB budget (peak {} MB, pool_native={}, \
+         category target {} MB); refused since the start: {} for the budget, {} for room in the arena; \
+         loans {}",
+        mb(used),
+        mb(budget),
+        mb(peak),
+        if pool_native { "on" } else { "off" },
+        mb(category_target),
+        refused_budget,
+        refused_room,
+        loans,
+    )
+}
+
 /// The allocator's frame line, in every build, beside the line of changes
 /// of title memory's mapping (`crate::host`).
 pub(crate) fn line(frames: f64) {
@@ -1851,6 +1937,30 @@ pub(crate) fn line(frames: f64) {
         } else {
             tracing::debug!("{}", given_up_line(bytes, since));
         }
+    }
+    // The admission line, in every build: pool use against its cap and the
+    // refusals since the start, at most once an ADMISSION_EVERY. The lock
+    // is taken on every report (a few a second, off the meter's frame) and
+    // `due` returns before any work while no line is due.
+    let admission_due = ADMISSION_LINE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .due(std::time::Instant::now());
+    if admission_due {
+        let (used, budget) = title_use();
+        tracing::info!(
+            "{}",
+            admission_line(
+                used,
+                budget,
+                title_peak(),
+                crate::perf_flags::pool_native(),
+                CATEGORY_TARGET.load(Relaxed),
+                REFUSED_TOTAL_BUDGET.load(Relaxed),
+                REFUSED_TOTAL_ROOM.load(Relaxed),
+                LOANS.load(Relaxed),
+            )
+        );
     }
     // The registry walk and allocator lock below are only for the debug
     // line. Do not stop a title present or streaming worker for a hidden line.
@@ -2030,6 +2140,35 @@ mod tests {
             assert_eq!(lower_plan(7000 * MIB, 6236 * MIB, native), None);
             assert_eq!(lower_plan(3500 * MIB, 0, native), None);
         }
+    }
+
+    #[test]
+    fn admission_line_due_at_once_then_at_most_once_a_period() {
+        let mut a = AdmissionLine::new();
+        let t0 = Instant::now();
+        assert!(a.due(t0));
+        assert!(!a.due(t0 + Duration::from_secs(1)));
+        assert!(!a.due(t0 + ADMISSION_EVERY - Duration::from_millis(1)));
+        assert!(a.due(t0 + ADMISSION_EVERY));
+        assert!(!a.due(t0 + ADMISSION_EVERY + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn admission_line_shows_pool_against_its_cap_and_refusals() {
+        const MIB: u64 = 1 << 20;
+        // Native pool standing, categories scaled to the asked target.
+        let line = admission_line(4100 * MIB, 6236 * MIB, 4300 * MIB, true, 3500 * MIB, 0, 2, 0);
+        assert!(line.contains("in use 4100 MB of a 6236 MB budget"), "{line}");
+        assert!(line.contains("peak 4300 MB"), "{line}");
+        assert!(line.contains("pool_native=on"), "{line}");
+        assert!(line.contains("category target 3500 MB"), "{line}");
+        assert!(line.contains("0 for the budget, 2 for room"), "{line}");
+        // Lowered pool: the cap is the asked target itself.
+        let line = admission_line(3400 * MIB, 3500 * MIB, 3490 * MIB, false, 3500 * MIB, 7, 0, 3);
+        assert!(line.contains("in use 3400 MB of a 3500 MB budget"), "{line}");
+        assert!(line.contains("pool_native=off"), "{line}");
+        assert!(line.contains("7 for the budget, 0 for room"), "{line}");
+        assert!(line.contains("loans 3"), "{line}");
     }
 
     fn refused(budget: u64, budget_bytes: u64, room: u64, room_bytes: u64) -> Refused {
