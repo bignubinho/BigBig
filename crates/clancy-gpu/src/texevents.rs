@@ -698,11 +698,13 @@ impl Hosted {
 
     /// A read of `shape`'s levels at `address` for a copy into it found
     /// `missing` bytes of them not there: the first level from which all
-    /// were there is noted ([`complete_from`]); the level noted before is
-    /// given back ([`filled_read`]).
-    fn read_for_copy(&self, address: u64, shape: &Shape, missing: u64) -> u32 {
+    /// were there is noted ([`complete_from`]); the level noted before
+    /// and the one noted now are given back ([`filled_read`]), so the
+    /// caller never rereads the atomic a concurrent read may have
+    /// swapped meanwhile.
+    fn read_for_copy(&self, address: u64, shape: &Shape, missing: u64) -> (u32, u32) {
         let present = if missing == 0 { shape.held } else { complete_from(address, shape) };
-        self.present.swap(present, Relaxed)
+        (self.present.swap(present, Relaxed), present)
     }
 
     /// The texture, made now if none needed it before (`by`: who asks; one
@@ -1099,7 +1101,11 @@ fn read_late(late: &Late, by_drain: bool) {
     };
     let mut hash = None;
     let reader = if by_drain { Reader::Drain } else { Reader::Thread };
-    let (detiled, _missing) = with_runs(late.address, late.shape.size, &late.shape.runs, reader, |tiled| {
+    // The missing count is asked for whenever it is used: the
+    // diagnostics report, or filled levels in a release build (without
+    // asking, `missing` stayed 0 there and filled levels never fired).
+    let want_missing = cfg!(feature = "diagnostics") || crate::perf_flags::filled_levels();
+    let (detiled, missing) = with_runs(late.address, late.shape.size, &late.shape.runs, reader, want_missing, |tiled| {
         if check_on() {
             hash = Some(hash_runs(tiled, &late.shape.runs));
         }
@@ -1127,12 +1133,11 @@ fn read_late(late: &Late, by_drain: bool) {
     if by_drain {
         add(DEFERRED, 1);
     }
-    let before = late.hosted.read_for_copy(late.address, &late.shape, _missing);
+    let (before, now) = late.hosted.read_for_copy(late.address, &late.shape, missing);
     if crate::perf_flags::filled_levels() {
-        filled_read(late, before);
+        filled_read(late, before, now);
     }
-    // (Bytes not there are counted in diagnostics builds only.)
-    if hash.is_some() || _missing > 0 {
+    if hash.is_some() || missing > 0 {
         with_registry(|r| {
             if let Some(e) = r.entries.get_mut(&late.address)
                 && Arc::ptr_eq(&e.hosted, &late.hosted)
@@ -1143,7 +1148,7 @@ fn read_late(late: &Late, by_drain: bool) {
                 #[cfg(feature = "diagnostics")]
                 {
                     let serial = e.serial;
-                    not_there(r, (late.address, serial), &late.shape, _missing, by_drain, crate::frame::current());
+                    not_there(r, (late.address, serial), &late.shape, missing, by_drain, crate::frame::current());
                 }
             }
         });
@@ -1565,17 +1570,17 @@ enum Reader {
 /// `f` with `size` bytes from `address` of which only the pieces `runs`
 /// (offset, length) are read from title memory (pages not there read as
 /// zeros; counted by `reader`); the bytes between them are whatever this
-/// thread's buffer held, and nothing may look at them. Also returns, in
-/// diagnostics builds, the bytes of the runs that were not there (by
-/// 64 KiB block, `crate::texture::mapped_bytes`; 0 in other builds).
-fn with_runs<R>(address: u64, size: usize, runs: &[(u64, u64)], reader: Reader, f: impl FnOnce(&[u8]) -> R) -> (R, u64) {
+/// thread's buffer held, and nothing may look at them. Also returns,
+/// when `want_missing`, the bytes of the runs that were not there (by
+/// 64 KiB block, `crate::texture::mapped_bytes`; 0 when not asked, so
+/// the counting costs nothing on reads nobody judges).
+fn with_runs<R>(address: u64, size: usize, runs: &[(u64, u64)], reader: Reader, want_missing: bool, f: impl FnOnce(&[u8]) -> R) -> (R, u64) {
     READ.with(|read| {
         let mut read = read.borrow_mut();
         if read.len() < size {
             read.resize(size, 0);
         }
         let bytes = &mut read[..size];
-        #[cfg_attr(not(feature = "diagnostics"), allow(unused_mut))]
         let mut missing = 0;
         for &(at, len) in runs {
             let (at, len) = (at as usize, len as usize);
@@ -1583,8 +1588,7 @@ fn with_runs<R>(address: u64, size: usize, runs: &[(u64, u64)], reader: Reader, 
             let from = address + at as u64;
             if !crate::host::read_title(from as *const u8, piece) {
                 add(UNREADABLE + reader as usize, 1);
-                #[cfg(feature = "diagnostics")]
-                {
+                if want_missing {
                     missing += (len as u64).saturating_sub(crate::texture::mapped_bytes(from as *const u8, len));
                 }
                 // The piecewise copy skips what is not there: zeros first,
@@ -1725,12 +1729,12 @@ fn lacking() -> std::sync::MutexGuard<'static, BTreeSet<u64>> {
 }
 
 /// After `late`'s read ([`read_late`]), whose texture noted `before` as its
-/// first level with bytes at the read before: one that lacks levels is
-/// watched, and if the level its views start at changed, the slots showing
-/// it are made again at the drain that sends this copy.
-fn filled_read(late: &Late, before: u32) {
+/// first level with bytes at the read before and `now` at this one (both
+/// from [`Hosted::read_for_copy`]'s swap, never reread): one that lacks
+/// levels is watched, and if the level its views start at changed, the
+/// slots showing it are made again at the drain that sends this copy.
+fn filled_read(late: &Late, before: u32, now: u32) {
     let (held, end) = (late.shape.held, late.shape.base + late.shape.levels);
-    let now = late.hosted.present.load(Relaxed);
     if now != held {
         let mut l = lacking();
         if l.len() < LACKING_MOST || l.contains(&late.address) {
@@ -3900,7 +3904,8 @@ fn feed_made(
     let runs = union(jobs.iter().flat_map(|(.., runs)| runs.iter().copied()).collect());
     let mut hash = None;
     let mut fed = Vec::with_capacity(jobs.len());
-    let ((), _missing) = with_runs(address, size, &runs, Reader::Object, |tiled| {
+    // Only the diagnostics report uses an object's missing count.
+    let ((), _missing) = with_runs(address, size, &runs, Reader::Object, cfg!(feature = "diagnostics"), |tiled| {
         if check_on() {
             hash = Some(hash_runs(tiled, &runs));
         }
@@ -4119,7 +4124,7 @@ fn fed_check(resource: crate::object::This) {
         SPENT.fetch_add(size as u64, Relaxed);
     }
     let began = std::time::Instant::now();
-    let (now, _) = with_runs(address, size, &runs, Reader::Check, |b| hash_runs(b, &runs));
+    let (now, _) = with_runs(address, size, &runs, Reader::Check, true, |b| hash_runs(b, &runs));
     add(CHECK_BYTES, runs.iter().map(|r| r.1).sum());
     add(if video { VIDEO_CHECKED } else { OBJECT_CHECKED }, 1);
     if now != hash {
@@ -4344,7 +4349,7 @@ fn check(frame: u64) {
     });
     let began = std::time::Instant::now();
     for (address, shape, hash, serial) in batch {
-        let (now, _) = with_runs(address, shape.size, &shape.runs, Reader::Check, |b| hash_runs(b, &shape.runs));
+        let (now, _) = with_runs(address, shape.size, &shape.runs, Reader::Check, true, |b| hash_runs(b, &shape.runs));
         add(CHECK_BYTES, shape.runs.iter().map(|r| r.1).sum());
         if now == hash {
             continue;
