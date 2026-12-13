@@ -94,7 +94,7 @@
 //! decided again there ([`upload_then`]).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -1174,9 +1174,6 @@ struct Queue {
     /// Arenas made and not cut from yet, for the next that is short of room
     /// (`CLANCY_UPLOAD_ARENA_SHARED`, [`upload_then`]).
     spares: Vec<Arena>,
-    /// A thread (or the arena thread, [`make_ahead`]) is making an arena:
-    /// a cut short of room waits for it rather than making one of its own.
-    making: bool,
     /// Uploads into title texture objects' host copies (the video planes),
     /// in event order, their bytes taken at the event ([`take_objects`]).
     objects: Vec<ObjectUpload>,
@@ -1264,7 +1261,7 @@ enum Short {
     Spare,
     /// Waits for the arena another thread is making.
     Wait,
-    /// Makes the arena itself (and says so in [`Queue::making`]).
+    /// Makes the arena itself (holding a [`MakingClaim`]).
     Make,
 }
 
@@ -1292,9 +1289,11 @@ fn ahead(used: Option<u64>, spares: usize, making: bool) -> bool {
 impl Queue {
     fn make_ahead(&mut self) -> bool {
         let go = crate::perf_flags::upload_arena_ahead()
-            && ahead(self.arena.as_ref().map(|a| a.used), self.spares.len(), self.making);
+            && ahead(self.arena.as_ref().map(|a| a.used), self.spares.len(), arena_making());
         if go {
-            self.making = true;
+            // The reservation is made under the QUEUE lock; the caller
+            // turns it into a [`MakingClaim`] that gives it back.
+            ARENA_MAKERS.fetch_add(1, Relaxed);
         }
         go
     }
@@ -1311,7 +1310,40 @@ impl Queue {
     }
 }
 
-/// Woken when an arena being made ([`Queue::making`]) is there or failed.
+/// Arena makers in flight: a reservation is taken under the QUEUE lock
+/// ([`Queue::make_ahead`], [`Short::Make`]) and given back by dropping
+/// its [`MakingClaim`], panic included. A plain `making` flag on the
+/// queue stayed set forever if a maker panicked, and every later cut
+/// short of room then waited out [`ARENA_WAIT`] before making its own.
+static ARENA_MAKERS: AtomicU32 = AtomicU32::new(0);
+/// Arena makings that panicked on the arena thread (warned at powers
+/// of two); the thread itself survives them.
+static ARENA_PANICS: AtomicU64 = AtomicU64::new(0);
+
+/// One maker reservation, already counted in its counter: dropping it
+/// decrements and wakes whoever waits, including while unwinding. It
+/// takes no lock, so it is safe to drop with the QUEUE lock held.
+struct MakingClaim(&'static AtomicU32);
+
+impl MakingClaim {
+    /// A claim for a reservation the caller already counted.
+    fn counted(counter: &'static AtomicU32) -> Self {
+        Self(counter)
+    }
+}
+
+impl Drop for MakingClaim {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Relaxed);
+        ARENA_MADE.notify_all();
+    }
+}
+
+fn arena_making() -> bool {
+    ARENA_MAKERS.load(Relaxed) > 0
+}
+
+/// Woken when an arena being made ([`MakingClaim`]) is there or failed.
 static ARENA_MADE: std::sync::Condvar = std::sync::Condvar::new();
 
 /// `len` bytes of upload memory cut under `QUEUE`, and `then` run on the
@@ -1347,12 +1379,15 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
         }
         match q.cut(len, None) {
             Ok((cut, _)) => {
-                let ahead = shared && q.make_ahead();
+                // The claim exists before `then` runs, so a panic in
+                // `then` gives the reservation back too.
+                let claim = (shared && q.make_ahead())
+                    .then(|| MakingClaim::counted(&ARENA_MAKERS));
                 let r = then(q, cut);
                 drop(g);
                 drop(gone);
-                if ahead {
-                    make_ahead();
+                if let Some(claim) = claim {
+                    make_ahead(claim);
                 }
                 return Some(r);
             }
@@ -1360,7 +1395,7 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
             Err(want) if !shared => break want,
             Err(Want::Arena) => match short(
                 q.spares.len(),
-                q.making,
+                arena_making(),
                 waiting.get_or_insert_with(std::time::Instant::now).elapsed() >= ARENA_WAIT,
             ) {
                 Short::Spare => {
@@ -1374,25 +1409,25 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
                         .0;
                 }
                 Short::Make => {
-                    // Waited out another's making: this one is made beside
-                    // it, and `making` stays the other's.
-                    let mine = !q.making;
-                    q.making = true;
+                    // Every maker owns its own reservation, waited-out
+                    // ones included: dropping the claim is the only
+                    // way the count comes back down.
+                    ARENA_MAKERS.fetch_add(1, Relaxed);
                     drop(g);
+                    let claim = MakingClaim::counted(&ARENA_MAKERS);
                     let made = make_upload(Want::Arena);
                     g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
                     let q = g.get_or_insert_with(Queue::default);
-                    if mine {
-                        q.making = false;
-                    }
                     let Some(Made::Arena(arena)) = made else {
-                        ARENA_MADE.notify_all();
                         drop(g);
+                        drop(claim);
                         drop(gone);
                         return None;
                     };
                     gone.extend(q.keep_spare(arena));
-                    ARENA_MADE.notify_all();
+                    // Decrements and wakes the waiters, who recheck
+                    // under the lock.
+                    drop(claim);
                 }
             },
         }
@@ -1415,25 +1450,40 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
 }
 
 /// Makes the next arena on the arena thread (started at the first), kept as
-/// a spare ([`Queue::spares`]); [`Queue::making`] is set by the caller and
-/// cleared here. Without the thread, nothing is made ahead.
-fn make_ahead() {
-    static THREAD: OnceLock<Option<std::sync::mpsc::SyncSender<()>>> = OnceLock::new();
+/// a spare ([`Queue::spares`]); the caller's [`MakingClaim`] travels with
+/// the request and is dropped here, panic included. Without the thread,
+/// nothing is made ahead.
+fn make_ahead(claim: MakingClaim) {
+    static THREAD: OnceLock<Option<std::sync::mpsc::SyncSender<MakingClaim>>> = OnceLock::new();
     let thread = THREAD.get_or_init(|| {
-        let (send, receive) = std::sync::mpsc::sync_channel::<()>(1);
+        let (send, receive) = std::sync::mpsc::sync_channel::<MakingClaim>(1);
         let work = move || {
             crate::host::frame_thread();
-            for () in receive {
-                let made = make_upload(Want::Arena);
+            for claim in receive {
+                let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    make_upload(Want::Arena)
+                }));
+                let made = match made {
+                    Ok(made) => made,
+                    Err(_) => {
+                        let n = ARENA_PANICS.fetch_add(1, Relaxed) + 1;
+                        if n.is_power_of_two() {
+                            tracing::warn!(
+                                panics = n,
+                                "textures: making an upload arena panicked; the arena thread goes on"
+                            );
+                        }
+                        None
+                    }
+                };
                 let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
                 let q = g.get_or_insert_with(Queue::default);
-                q.making = false;
                 let extra = match made {
                     Some(Made::Arena(arena)) => q.keep_spare(arena),
                     _ => None,
                 };
                 drop(g);
-                ARENA_MADE.notify_all();
+                drop(claim);
                 drop(extra);
             }
         };
@@ -1445,10 +1495,18 @@ fn make_ahead() {
             }
         }
     });
-    let sent = thread.as_ref().is_some_and(|send| send.try_send(()).is_ok());
-    if !sent {
-        with_queue(|q| q.making = false);
-        ARENA_MADE.notify_all();
+    // A failed send hands the claim back; dropping it gives the
+    // reservation back and wakes the waiters.
+    match thread.as_ref() {
+        Some(send) => {
+            if let Err(e) = send.try_send(claim) {
+                use std::sync::mpsc::TrySendError::{Disconnected, Full};
+                drop(match e {
+                    Full(claim) | Disconnected(claim) => claim,
+                });
+            }
+        }
+        None => drop(claim),
     }
 }
 
@@ -5408,17 +5466,18 @@ mod filled_tests {
     }
 }
 
+#[cfg(test)]
 mod arena_tests {
-    use super::{ARENA, SPARES, Short, ahead, short};
+    use super::{ARENA, MakingClaim, SPARES, Short, ahead, short};
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
     #[test]
     fn dedicated_uploads_bypass_an_in_progress_arena() {
         use super::{OWN_UPLOAD, Queue, Want};
-        let mut q = Queue { making: true, ..Queue::default() };
+        let mut q = Queue::default();
         assert!(matches!(q.cut(OWN_UPLOAD, None), Err(Want::Arena)));
         let len = OWN_UPLOAD + 1;
         assert!(matches!(q.cut(len, None), Err(Want::Own(n)) if n == len));
-        assert!(q.making);
     }
 
     #[test]
@@ -5445,5 +5504,32 @@ mod arena_tests {
         assert!(!ahead(Some(ARENA), SPARES, false), "spares full");
         assert!(!ahead(Some(ARENA), 0, true), "one is being made");
         assert!(!ahead(Some(0), SPARES - 1, true), "one is being made");
+    }
+
+    #[test]
+    fn a_claim_gives_its_reservation_back_when_dropped() {
+        static MAKERS: AtomicU32 = AtomicU32::new(0);
+        MAKERS.fetch_add(1, Relaxed);
+        let first = MakingClaim::counted(&MAKERS);
+        // A waited-out second maker beside the first: each owns its own.
+        MAKERS.fetch_add(1, Relaxed);
+        let second = MakingClaim::counted(&MAKERS);
+        assert_eq!(MAKERS.load(Relaxed), 2);
+        drop(first);
+        assert_eq!(MAKERS.load(Relaxed), 1, "the other maker is still counted");
+        drop(second);
+        assert_eq!(MAKERS.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn a_claim_gives_its_reservation_back_on_panic() {
+        static MAKERS: AtomicU32 = AtomicU32::new(0);
+        let caught = std::panic::catch_unwind(|| {
+            MAKERS.fetch_add(1, Relaxed);
+            let _claim = MakingClaim::counted(&MAKERS);
+            panic!("a maker panicking");
+        });
+        assert!(caught.is_err());
+        assert_eq!(MAKERS.load(Relaxed), 0, "no reservation is left stuck");
     }
 }
