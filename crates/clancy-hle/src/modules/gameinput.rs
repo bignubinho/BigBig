@@ -1044,6 +1044,10 @@ impl Hub {
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
         stats::poll_begins();
+        // The mouse let go for the map, F10 or a focus loss: taken back once
+        // they are over, with no mouse move needed.
+        #[cfg(windows)]
+        mouse::retake_after_release();
         let (pads, keys) = {
             let asked = Instant::now();
             let mut source = lock(&self.source);

@@ -170,6 +170,12 @@ static MAP_RELEASED: AtomicBool = AtomicBool::new(false);
 /// thread opened the menu, 2 = menu observed open (re-capture once it closes).
 const MENU_CAP_IDLE: u8 = 0;
 const MENU_CAP_F10_PENDING: u8 = 1;
+/// The window lost focus while the mouse was held (or only let go for the
+/// map or the F10 menu): it is taken back once the window is in front again,
+/// as a click would, which a pad player never makes ([`retake_after_release`]).
+static FOCUS_LET_GO: AtomicBool = AtomicBool::new(false);
+/// When [`retake_after_release`] last nudged the window (`super::now`, µs).
+static RETAKE_NUDGED_US: AtomicU64 = AtomicU64::new(0);
 const MENU_CAP_OPEN: u8 = 2;
 static MENU_CAPTURE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(MENU_CAP_IDLE);
 /// True while the player holds `right_stick_mouse` (default Alt) under
@@ -435,7 +441,7 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
         key: "headlights",
         aliases: &[],
         label: "Headlights (in vehicle)",
-        about: "While driving (keyboard_driving): toggles headlights (presses X; also duck if held). Replaces that key's on-foot action in a vehicle. Unbound by default.",
+        about: "While driving (keyboard_driving): toggles headlights (hold to duck). Presses B with Classic PC (the game's Default controller layout) and X with Modern PC (its Classic layout). Replaces that key's on-foot action in a vehicle. Unbound by default.",
         default_text: "none",
     },
     ControlMeta {
@@ -606,8 +612,12 @@ struct Bindings {
     horn_vks: Vec<u8>,
     /// Held while driving: radio / vehicle menu (presses D-pad Left). None by default.
     radio_vks: Vec<u8>,
-    /// Held while driving: headlights (presses X). None by default.
+    /// Held while driving: headlights (presses [`Bindings::headlights_bit`]). None by default.
     headlights_vks: Vec<u8>,
+    /// The headlights' pad button at the wheel: B under the title's Default
+    /// controller layout (the one Classic PC is made for), X under its Classic
+    /// layout (Modern PC's) ([`headlights_bit_for`]).
+    headlights_bit: u32,
     /// Held: the mouse places the left / right stick (puzzle drag). None by default.
     left_drag_vks: Vec<u8>,
     right_drag_vks: Vec<u8>,
@@ -944,6 +954,16 @@ fn configured_keys<'a>(
     None
 }
 
+/// The headlights' pad button for bindings made for one of the title's
+/// controller layouts: its Default layout (Classic PC: Space is A, Ctrl is B)
+/// has them on B at the wheel, its Classic layout (Modern PC: Space is X,
+/// Ctrl is the left stick) on X. Bindings that show neither are taken as made
+/// for the Classic layout, as the built-in ones are.
+fn headlights_bit_for(buttons: &[(u8, u32)]) -> u32 {
+    let default_layout = buttons.iter().any(|&(vk, bit)| (vk == 0x20 && bit == A) || (is_ctrl_vk(vk) && bit == B));
+    if default_layout { B } else { X }
+}
+
 fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
     let configured = |key: &str| match CONTROLS.iter().find(|meta| meta.key == key) {
         Some(meta) => configured_keys(custom, meta.binding_names()),
@@ -1009,6 +1029,7 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
             .collect()
     };
 
+    let headlights_bit = headlights_bit_for(&buttons);
     Bindings {
         buttons,
         focus_vks: key_for("focus", 0x14),
@@ -1028,6 +1049,7 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
         horn_vks: optional_keys("horn"),
         radio_vks: optional_keys("radio_wheel"),
         headlights_vks: optional_keys("headlights"),
+        headlights_bit,
         left_drag_vks: optional_keys("left_stick_drag"),
         right_drag_vks: optional_keys("right_stick_drag"),
         flight: FlightBinds {
@@ -2403,6 +2425,8 @@ struct MockOsState {
     raw_mouse_delta: Option<(i32, i32)>,
     ops: Vec<MockOsOp>,
     thread_cursor_counts: HashMap<std::thread::ThreadId, (usize, usize)>,
+    /// The window in front (0: none of ours).
+    foreground: usize,
 }
 
 #[cfg(all(windows, test))]
@@ -2493,6 +2517,59 @@ fn os_unclip() {
     use windows_sys::Win32::UI::WindowsAndMessaging::ClipCursor;
     unsafe {
         ClipCursor(std::ptr::null());
+    }
+}
+
+/// Whether `hwnd` is the window in front.
+#[cfg(windows)]
+fn os_is_foreground(hwnd: usize) -> bool {
+    #[cfg(test)]
+    if let Some(front) = with_mock_os(|mock| mock.foreground) {
+        return front == hwnd;
+    }
+    // SAFETY: no arguments; the handle is only compared.
+    unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() as usize == hwnd }
+}
+
+/// Called from each input poll. The mouse let go for the map, the F10 menu or
+/// a focus loss was taken back only by a mouse move or click, which a pad
+/// player never makes: the Windows pointer stayed over the game. Once the map
+/// and the menu are shut and the window is in front, this nudges the window
+/// (`WM_NULL`, at most every 100 ms), whose handling takes the mouse back. A
+/// let-go asked for with F6 is left alone.
+#[cfg(windows)]
+pub(super) fn retake_after_release() {
+    let hwnd = raw_input_hwnd();
+    if hwnd == 0 || !mnk_enabled() {
+        return;
+    }
+    if crate::settings::is_open() {
+        // F10 seen before the menu opened, and no window message since: the
+        // menu holds the let-go now, as `handle_window_message` would say.
+        let _ = MENU_CAPTURE.compare_exchange(MENU_CAP_F10_PENDING, MENU_CAP_OPEN, Ordering::Relaxed, Ordering::Relaxed);
+        return;
+    }
+    let pending = MAP_RELEASED.load(Ordering::Relaxed)
+        || MENU_CAPTURE.load(Ordering::Relaxed) == MENU_CAP_OPEN
+        || FOCUS_LET_GO.load(Ordering::Relaxed);
+    if !pending || !os_is_foreground(hwnd) || crate::mapmouse::is_map_active() {
+        return;
+    }
+    let now = super::now();
+    let last = RETAKE_NUDGED_US.load(Ordering::Relaxed);
+    if last != 0 && now.saturating_sub(last) < 100_000 {
+        return;
+    }
+    RETAKE_NUDGED_US.store(now, Ordering::Relaxed);
+    os_post_cursor_sync(hwnd);
+}
+
+/// Before a focus loss lets the mouse go: whether it was held, or let go only
+/// for the map or the menu, so that it is taken back with the window in front.
+#[cfg(windows)]
+fn note_focus_let_go(target: usize) {
+    if owns_capture(target) || MAP_RELEASED.load(Ordering::Relaxed) || MENU_CAPTURE.load(Ordering::Relaxed) != MENU_CAP_IDLE {
+        FOCUS_LET_GO.store(true, Ordering::Relaxed);
     }
 }
 
@@ -2733,6 +2810,8 @@ pub fn set_capture(hwnd: windows_sys::Win32::Foundation::HWND, capture: bool) ->
         let hidden_here = thread_hidden_by_hwnd();
         let prev_hwnd = CAPTURE_HWND.swap(target, Ordering::AcqRel);
         let prev = CAPTURED.swap(true, Ordering::AcqRel);
+        // Held again, however it was taken: nothing waits for the focus now.
+        FOCUS_LET_GO.store(false, Ordering::Relaxed);
         if !prev {
             os_clip_center(hwnd);
             hide_cursor_on_this_thread(target);
@@ -2937,14 +3016,17 @@ pub fn handle_window_message(
             return true;
         }
     } else if (MAP_RELEASED.load(Ordering::Relaxed)
-        || MENU_CAPTURE.load(Ordering::Relaxed) == MENU_CAP_OPEN)
-        && matches!(message, wm::WM_MOUSEMOVE | wm::WM_INPUT)
+        || MENU_CAPTURE.load(Ordering::Relaxed) == MENU_CAP_OPEN
+        || (FOCUS_LET_GO.load(Ordering::Relaxed) && os_is_foreground(target)))
+        // `WM_NULL`: the nudge of `retake_after_release`, with no mouse move.
+        && matches!(message, wm::WM_MOUSEMOVE | wm::WM_INPUT | wm::WM_NULL)
         && !menu_open
         && owns_window_focus(capture_hwnd(), raw_input_hwnd(), target)
         && set_capture(hwnd, true)
     {
         MAP_RELEASED.store(false, Ordering::Relaxed);
         MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
+        FOCUS_LET_GO.store(false, Ordering::Relaxed);
     }
 
     if !menu_open
@@ -2978,6 +3060,7 @@ pub fn handle_window_message(
         }
         wm::WM_KILLFOCUS => {
             if owns_window_focus(capture_hwnd(), raw_input_hwnd(), target) {
+                note_focus_let_go(target);
                 MAP_RELEASED.store(false, Ordering::Relaxed);
                 MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
                 crate::mapmouse::on_focus_lost();
@@ -2988,6 +3071,7 @@ pub fn handle_window_message(
         wm::WM_ACTIVATE => {
             if (wparam & 0xFFFF) == 0 {
                 if owns_window_focus(capture_hwnd(), raw_input_hwnd(), target) {
+                    note_focus_let_go(target);
                     MAP_RELEASED.store(false, Ordering::Relaxed);
                     MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
                     crate::mapmouse::on_focus_lost();
@@ -3140,6 +3224,7 @@ pub fn handle_window_message(
                     if is_captured() {
                         if owns_capture(target) {
                             MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
+                            FOCUS_LET_GO.store(false, Ordering::Relaxed);
                             set_capture(hwnd, false);
                             return true;
                         }
@@ -3321,7 +3406,7 @@ fn eval_buttons(
             buttons |= LEFT;
         }
         if any_bound_vk_held(keys, mb, &cfg.headlights_vks) {
-            buttons |= X;
+            buttons |= cfg.headlights_bit;
         }
     }
     if handbrake_active && bound_vk_held(keys, mb, cfg.handbrake_vk) {
@@ -4305,11 +4390,17 @@ mod tests {
         assert_eq!(eval_buttons(&b, &[], MB_MIDDLE, false, false, false), RIGHT_SHOULDER);
         // Keyboard B still sends melee (X).
         assert_eq!(press(b'B'), X);
-        // In a vehicle: Space handbrake is A (same button), G horn, Q D-pad Left, H headlights (X).
+        // In a vehicle: Space handbrake is A (same button), G horn, Q D-pad Left, H headlights
+        // (B, the game's Default controller layout's).
         assert_eq!(eval_buttons(&b, &[ks(0x20)], 0, true, false, false), A);
         assert_eq!(eval_buttons(&b, &[ks(b'G')], 0, true, false, false), LEFT_STICK);
         assert_eq!(eval_buttons(&b, &[ks(b'Q')], 0, true, false, false), LEFT);
-        assert_eq!(eval_buttons(&b, &[ks(b'H')], 0, true, false, false), X);
+        assert_eq!(eval_buttons(&b, &[ks(b'H')], 0, true, false, false), B);
+        // Modern PC's bindings, made for the Classic layout: headlights on X.
+        let mut modern = build_bindings(&preset_entries(Profile::Modern));
+        modern.headlights_vks = vec![b'H'];
+        assert_eq!(eval_buttons(&modern, &[ks(b'H')], 0, true, false, false), X);
+        assert_eq!(build_bindings(&HashMap::new()).headlights_bit, X);
         // On foot G walks (no pad button) and H is only headlights in a vehicle.
         assert_eq!(press(b'G'), 0);
         assert_eq!(press(b'H'), 0);
@@ -4466,6 +4557,7 @@ mod tests {
             horn_vks: Vec::new(),
             radio_vks: Vec::new(),
             headlights_vks: Vec::new(),
+            headlights_bit: X,
             left_drag_vks: Vec::new(),
             right_drag_vks: Vec::new(),
             flight: FlightBinds::default(),
@@ -5252,6 +5344,7 @@ mod tests {
                 raw_mouse_delta: None,
                 ops: Vec::new(),
                 thread_cursor_counts: HashMap::new(),
+                foreground: 0,
             });
             Self
         }
@@ -5274,6 +5367,13 @@ mod tests {
             let mut guard = MOCK_OS.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(mock) = guard.as_mut() {
                 mock.raw_mouse_delta = delta;
+            }
+        }
+
+        fn set_foreground(hwnd: usize) {
+            let mut guard = MOCK_OS.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(mock) = guard.as_mut() {
+                mock.foreground = hwnd;
             }
         }
 
@@ -5313,6 +5413,7 @@ mod tests {
         mnk_live_enabled: bool,
         rebind_capturing: bool,
         map_released: bool,
+        focus_let_go: bool,
         menu_open: bool,
         menu_capture: u8,
         mouse_buttons: u32,
@@ -5341,6 +5442,7 @@ mod tests {
                 mnk_live_enabled: MNK_LIVE_ENABLED.load(Ordering::Relaxed),
                 rebind_capturing: REBIND_CAPTURING.load(Ordering::Relaxed),
                 map_released: MAP_RELEASED.load(Ordering::Relaxed),
+                focus_let_go: FOCUS_LET_GO.load(Ordering::Relaxed),
                 menu_open: crate::settings::is_open(),
                 menu_capture: MENU_CAPTURE.load(Ordering::Relaxed),
                 mouse_buttons: MOUSE_BUTTONS.load(Ordering::Relaxed),
@@ -5352,6 +5454,8 @@ mod tests {
             MNK_LIVE_ENABLED.store(true, Ordering::Relaxed);
             REBIND_CAPTURING.store(false, Ordering::Relaxed);
             MAP_RELEASED.store(false, Ordering::Relaxed);
+            FOCUS_LET_GO.store(false, Ordering::Relaxed);
+            RETAKE_NUDGED_US.store(0, Ordering::Relaxed);
             crate::settings::set_menu_open_for_test(false);
             MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
             CAPTURED.store(false, Ordering::Relaxed);
@@ -5380,6 +5484,7 @@ mod tests {
             MNK_LIVE_ENABLED.store(self.mnk_live_enabled, Ordering::Relaxed);
             REBIND_CAPTURING.store(self.rebind_capturing, Ordering::Relaxed);
             MAP_RELEASED.store(self.map_released, Ordering::Relaxed);
+            FOCUS_LET_GO.store(self.focus_let_go, Ordering::Relaxed);
             crate::settings::set_menu_open_for_test(self.menu_open);
             MENU_CAPTURE.store(self.menu_capture, Ordering::Relaxed);
             MOUSE_BUTTONS.store(self.mouse_buttons, Ordering::Relaxed);
@@ -5473,6 +5578,53 @@ mod tests {
             std::path::Path::new("settings.ini"),
         );
         assert_eq!(got, vec![PathBuf::from("controls.ini")]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_mouse_is_taken_back_after_the_map_or_a_focus_loss_without_a_mouse_move() {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+        let _guard = MOUSE_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _mock = MockOsGuard::install();
+        let _reset = CaptureStateReset::save_and_reset(false);
+        const RAW: usize = 0x1007;
+        let hwnd = RAW as windows_sys::Win32::Foundation::HWND;
+        let nudged = || {
+            RETAKE_NUDGED_US.store(0, Ordering::Relaxed);
+            let _ = MockOsGuard::take_ops();
+            retake_after_release();
+            MockOsGuard::take_ops().contains(&MockOsOp::PostCursorSync(RAW))
+        };
+        MockOsGuard::set_foreground(RAW);
+
+        // The map let the mouse go and has shut since; only the pad is used.
+        assert!(set_capture(hwnd, true));
+        set_capture(hwnd, false);
+        MAP_RELEASED.store(true, Ordering::Relaxed);
+        assert!(nudged());
+        assert!(!handle_window_message(hwnd, wm::WM_NULL, 0, 0));
+        assert!(mouse_captured());
+        assert!(!MAP_RELEASED.load(Ordering::Relaxed));
+        assert!(!nudged(), "held again: nothing to take back");
+
+        // A focus loss: taken back only once the window is in front again.
+        assert!(!handle_window_message(hwnd, wm::WM_KILLFOCUS, 0, 0));
+        assert!(!mouse_captured());
+        MockOsGuard::set_foreground(0);
+        assert!(!nudged(), "another window is in front");
+        MockOsGuard::set_foreground(RAW);
+        assert!(nudged());
+        assert!(!handle_window_message(hwnd, wm::WM_NULL, 0, 0));
+        assert!(mouse_captured());
+        assert!(!FOCUS_LET_GO.load(Ordering::Relaxed));
+
+        // F6 lets it go on purpose: it stays let go.
+        assert!(handle_window_message(hwnd, wm::WM_KEYDOWN, 0x75, 0));
+        assert!(!mouse_captured());
+        assert!(!nudged());
+        assert!(!handle_window_message(hwnd, wm::WM_NULL, 0, 0));
+        assert!(!mouse_captured());
     }
 
     #[cfg(windows)]
