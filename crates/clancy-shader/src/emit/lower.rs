@@ -2748,6 +2748,20 @@ pub(crate) fn resolve_host_float_bits(raw_bits: u32, is_nvidia: bool) -> u32 {
     if is_nvidia { raw_bits & 0b111 } else { 0 }
 }
 
+/// Fast float math for RDNA4 (`CLANCY_FAST_FP=1`, default off): the host
+/// float fast-paths (FMax/FMin, legacy_mul, med3 clamp) on any vendor plus
+/// LLVM `fast` flags on f32 arithmetic in the bitcode writer, as the
+/// vodka-rdna 1.4.0 line enables by default on Navi 48. Part of the
+/// translation through `host_float_bits`, so shader caches key on it.
+pub fn fast_fp() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("CLANCY_FAST_FP").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on")
+        })
+    })
+}
+
 /// Bitmask of enabled host float fast-paths (bit 0: FMax/FMin, bit 1: legacy_mul,
 /// bit 2: med3 clamp). Opt-in on NVIDIA via `CLANCY_HOST_FLOAT=1` (or bitmask `1..7`);
 /// defaults to `0` (off) so existing shader caches and default lowering stay unchanged.
@@ -2769,6 +2783,9 @@ pub fn host_float_bits() -> u32 {
             }
         }).unwrap_or(0)
     });
+    if fast_fp() {
+        return 0b111;
+    }
     resolve_host_float_bits(bits, HOST_NVIDIA.load(std::sync::atomic::Ordering::Relaxed))
 }
 

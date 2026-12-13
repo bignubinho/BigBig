@@ -1240,6 +1240,7 @@ impl Shader {
             self.m.unify_pixel_discards();
         }
         self.m.single_latches();
+        self.m.set_fast_fp(super::lower::fast_fp());
         let bitcode = self.m.write();
         let mut dxil = Vec::with_capacity(24 + bitcode.len());
         dxil.extend((kind << 16 | 0x66).to_le_bytes());
