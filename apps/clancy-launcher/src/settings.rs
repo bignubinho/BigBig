@@ -69,8 +69,21 @@ pub const DEFAULTS: &[(&str, &str)] = &[
 
 /// The keys a Reset puts back to their defaults: every choice of the pages (the game folder is
 /// kept by the caller); the language of the launcher and the hidden keys are not touched.
-pub const RESET_KEEPS: &[&str] =
-    &["ui_language", "game_dir", "last_tab", "nv_heap", "nv_heap_crash", "saves_import", "crash_seen", "prompts_version"];
+pub const RESET_KEEPS: &[&str] = &[
+    "ui_language",
+    "game_dir",
+    // The cache folder and the Advanced extra variables are the player's
+    // own setup (the BIGBIG flags live in `extra`): a Reset of the pages'
+    // choices must not silently throw them away.
+    "cache_dir",
+    "extra",
+    "last_tab",
+    "nv_heap",
+    "nv_heap_crash",
+    "saves_import",
+    "crash_seen",
+    "prompts_version",
+];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
@@ -191,10 +204,20 @@ mod tests {
         s.set("upscaler", "game taa");
         s.set("crash_seen", "42");
         s.set("ui_language", "pt");
+        // The player's own setup survives: cache folder and extra flags.
+        s.set("cache_dir", "D:\\cache");
+        s.set("extra", "CLANCY_FILLED_LEVELS=1;CLANCY_POOL_NATIVE=1");
+        // Page tuning still resets (and the dialog now says so).
+        s.set("stream_budget", "small");
+        s.set("texture_upgrades", "off");
         s.reset("C:\\g");
         assert_eq!(s.get("upscaler"), "fsr native");
         assert_eq!(s.get("crash_seen"), "42");
         assert_eq!(s.get("ui_language"), "pt");
         assert_eq!(s.get("game_dir"), "C:\\g");
+        assert_eq!(s.get("cache_dir"), "D:\\cache");
+        assert_eq!(s.get("extra"), "CLANCY_FILLED_LEVELS=1;CLANCY_POOL_NATIVE=1");
+        assert_eq!(s.get("stream_budget"), "default");
+        assert_eq!(s.get("texture_upgrades"), "default");
     }
 }

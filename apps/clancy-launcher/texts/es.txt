@@ -143,7 +143,6 @@ m_reco = Para este PC ({0}):\n\n{1}\n\n¿Aplicar estos ajustes? (Un punto de par
 m_reco_first = BIGBIG puede configurar sus opciones para este PC ({0}):\n\n{1}\n\n¿Aplicarlas ahora? (La página Juego conserva la sugerencia: Ajustes recomendados.)
 m_reco_new = Los ajustes sugeridos cambiaron en esta versión (streaming de texturas según la memoria de la tarjeta, la consola, generación de fotogramas en tarjetas de menos de 9 GB). Para este PC ({0}):\n\n{1}\n\n¿Aplicar estos ajustes? (Nada cambia si no aceptas; la página Juego conserva la sugerencia.)
 m_reco_same = Tus ajustes ya coinciden con la sugerencia para este PC ({0}).
-m_reset = ¿Restablecer todas las opciones a sus valores por defecto? Se conservan la carpeta del juego y el idioma.
 m_running = El juego ya se está ejecutando. ¿Iniciar otro?
 m_running_here = El BIGBIG de esta carpeta sigue en ejecución, quizá una sesión que no se cerró (puede que su ventana ya no esté). Un segundo juego encima no llega a iniciarse, con sus archivos en uso. ¿Cerrarlo e iniciar el juego?
 m_running_stuck = No se pudo cerrar el BIGBIG en ejecución. Cierra BigBig.exe en el Administrador de tareas (Ctrl+Shift+Esc), o reinicia el PC, y pulsa JUGAR de nuevo.

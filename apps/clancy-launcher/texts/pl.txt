@@ -143,7 +143,6 @@ m_reco = Dla tego komputera ({0}):\n\n{1}\n\nZastosować? (Punkt wyjścia wedłu
 m_reco_first = BIGBIG może dobrać opcje dla tego komputera ({0}):\n\n{1}\n\nZastosować teraz? (Strona Gra zachowuje sugestię: Zalecane ustawienia.)
 m_reco_new = Sugerowane ustawienia zmieniły się w tej wersji (strumieniowanie tekstur według pamięci karty, konsola, generowanie klatek na kartach poniżej 9 GB). Dla tego komputera ({0}):\n\n{1}\n\nZastosować? (Bez Twojej zgody nic się nie zmieni; strona Gra zachowuje sugestię.)
 m_reco_same = Twoje ustawienia już odpowiadają sugestii dla tego komputera ({0}).
-m_reset = Przywrócić wszystkie opcje do domyślnych? Folder gry i język zostaną zachowane.
 m_running = Gra jest już uruchomiona. Uruchomić kolejną?
 m_running_here = BIGBIG z tego folderu nadal działa, być może to sesja, która się nie zamknęła (jej okno mogło zniknąć). Druga gra uruchomiona równolegle nie wystartuje, bo pliki są w użyciu. Zamknąć ją i uruchomić grę?
 m_running_stuck = Nie udało się zamknąć działającego BIGBIG. Zamknij BigBig.exe w Menedżerze zadań (Ctrl+Shift+Esc) lub uruchom ponownie komputer, a potem znów naciśnij GRAJ.

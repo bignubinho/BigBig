@@ -143,7 +143,6 @@ m_reco = Bu bilgisayar için ({0}):\n\n{1}\n\nBunlar uygulansın mı? (Kart bell
 m_reco_first = BIGBIG seçeneklerini bu bilgisayara göre ayarlayabilir ({0}):\n\n{1}\n\nŞimdi uygulansın mı? (Oyun sayfası öneriyi saklar: Önerilen ayarlar.)
 m_reco_new = Önerilen ayarlar bu sürümde değişti (kart belleğine göre doku akışı, konsol, 9 GB altı kartlarda kare üretimi). Bu bilgisayar için ({0}):\n\n{1}\n\nBunlar uygulansın mı? (Evet demedikçe hiçbir şey değişmez; Oyun sayfası öneriyi saklar.)
 m_reco_same = Ayarlarınız bu bilgisayar için önerilenle zaten aynı ({0}).
-m_reset = Tüm seçenekler varsayılana döndürülsün mü? Oyun klasörü ve dil korunur.
 m_running = Oyun zaten çalışıyor. Bir tane daha başlatılsın mı?
 m_running_here = Bu klasördeki BIGBIG hâlâ çalışıyor; belki kapanmamış bir oturum (penceresi kaybolmuş olabilir). Onun üzerine ikinci bir oyun, dosyaları kullanımda olduğu için başlamaz. Kapatılıp oyun başlatılsın mı?
 m_running_stuck = Çalışan BIGBIG kapatılamadı. Görev Yöneticisi'nde (Ctrl+Shift+Esc) BigBig.exe'yi kapatın ya da bilgisayarı yeniden başlatın, sonra yeniden OYNA'ya basın.
