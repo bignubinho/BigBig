@@ -205,6 +205,23 @@ pub(crate) fn upload_arena_ahead() -> bool {
     })
 }
 
+/// GPU detiling of streamed BC mips (`crate::detile_gpu`), opt-in
+/// (`CLANCY_GPU_DETILE=1` or `on`; ported from the vodka launcher,
+/// where it is on by default — here off until measured): an eligible
+/// mip's raw tiled bytes are detiled by a compute pass into a scratch
+/// arena instead of by the CPU worker, and the drain copies from
+/// there. Every refusal (flag off, ineligible layout, no pass, no
+/// scratch room) falls back to the CPU detile.
+#[inline]
+pub(crate) fn gpu_detile() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = opt_in_asked(std::env::var_os("CLANCY_GPU_DETILE").as_deref());
+        tracing::info!(on, "perf: GPU detile of streamed mips (CLANCY_GPU_DETILE)");
+        on
+    })
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
