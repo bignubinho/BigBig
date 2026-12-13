@@ -539,8 +539,63 @@ unsafe impl Send for Op {}
 static OPS: Mutex<Vec<Op>> = Mutex::new(Vec::new());
 
 fn queue(ops: impl IntoIterator<Item = Op>) {
+    let ops: Vec<Op> = ops.into_iter().collect();
+    if crate::perf_flags::early_textures() {
+        for op in &ops {
+            match op {
+                Op::Upload { into, .. } | Op::GpuUpload { into, .. } | Op::Copy { into, .. } | Op::Shows { hosted: into, .. } => {
+                    made_ahead(into);
+                }
+            }
+        }
+    }
     OPS.lock().unwrap_or_else(|e| e.into_inner()).extend(ops);
 }
+
+/// Has `hosted`'s host texture made ahead of the drain that records its
+/// upload, on one dedicated thread (`CLANCY_EARLY_TEXTURES`, ported from
+/// the vodka launcher): bounded by the undrained count, so a burst cannot
+/// run creation far ahead of the drains that use the textures.
+fn made_ahead(hosted: &Arc<Hosted>) {
+    if hosted.made().is_some() || hosted.unmade() || !hosted.give_early() {
+        return;
+    }
+    static MAKER: std::sync::OnceLock<Option<std::sync::mpsc::SyncSender<Arc<Hosted>>>> = std::sync::OnceLock::new();
+    let maker = MAKER.get_or_init(|| {
+        let (to, from) = std::sync::mpsc::sync_channel::<Arc<Hosted>>(EARLY_MOST as usize);
+        let run = move || {
+            while let Ok(hosted) = from.recv() {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| make_early(hosted)));
+            }
+        };
+        match std::thread::Builder::new().name("bigbig-mips-textures".into()).spawn(run) {
+            Ok(_) => Some(to),
+            Err(e) => {
+                tracing::warn!("mips: no early texture thread, textures made at the drain: {e}");
+                None
+            }
+        }
+    });
+    let queued = maker.as_ref().is_some_and(|to| to.try_send(hosted.clone()).is_ok());
+    if !queued {
+        hosted.not_given_early();
+    }
+}
+
+fn make_early(hosted: Arc<Hosted>) {
+    if Arc::strong_count(&hosted) <= 1 {
+        hosted.early_dealt_with();
+        return;
+    }
+    if crate::texevents::early_undrained().0 >= EARLY_MOST {
+        hosted.not_given_early();
+        return;
+    }
+    let _ = hosted.make_early();
+    hosted.early_dealt_with();
+}
+
+const EARLY_MOST: u64 = 512;
 
 /// What waits for the submission about to start, in order.
 pub(crate) fn take() -> Vec<Op> {

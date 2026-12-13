@@ -270,6 +270,22 @@ pub(crate) fn filled_levels() -> bool {
     })
 }
 
+/// Host textures made ahead of the drain (`crate::mips`,
+/// `crate::texevents` `Early`), opt-in (`CLANCY_EARLY_TEXTURES=1` or
+/// `on`; ported from the vodka launcher, where it is on by default —
+/// here off until measured): a dedicated thread makes queued mip
+/// textures early, bounded by undrained count, so the drain does not
+/// pay creation inline.
+#[inline]
+pub(crate) fn early_textures() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = opt_in_asked(std::env::var_os("CLANCY_EARLY_TEXTURES").as_deref());
+        tracing::info!(on, "perf: host textures made ahead of the drain (CLANCY_EARLY_TEXTURES)");
+        on
+    })
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
