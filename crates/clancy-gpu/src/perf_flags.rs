@@ -35,6 +35,7 @@ pub(crate) const FLAGS: &[&str] = &[
     "CLANCY_EARLY_TEXTURES",
     "CLANCY_MIPS_READ_POOL",
     "CLANCY_PREP_TIMES",
+    "CLANCY_DRAIN_CAP_MB",
 ];
 
 #[inline]
@@ -333,6 +334,32 @@ pub(crate) fn prep_times() -> bool {
     env_flag(&ON, "CLANCY_PREP_TIMES", "perf: preparing/drain instrumentation (CLANCY_PREP_TIMES)", false)
 }
 
+/// The drain's byte budget a submission (`CLANCY_DRAIN_CAP_MB=<n>`,
+/// opt-in, 0/absent/garbage = no cap): how many bytes of waiting uploads
+/// `crate::texevents::take` reads and detiles on the submitting thread
+/// before the rest wait for the next submission. Uploads the texture
+/// thread already read always go; mirrors/remakes/unbind wait with the
+/// deferred uploads (a mirror made before its texture's copy would show
+/// it in the copy state). At least one waiting upload is read a drain,
+/// however large, so a big texture always gets in. In the manifest's
+/// runtime-only list: an A/B does not cool the warm manifest.
+pub(crate) fn drain_cap_bytes() -> u64 {
+    static CAP: OnceLock<u64> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        let cap = parse_drain_cap_mb(std::env::var("CLANCY_DRAIN_CAP_MB").ok().as_deref());
+        tracing::info!(cap_bytes = cap, "perf: drain byte cap (CLANCY_DRAIN_CAP_MB, 0 = no cap)");
+        cap
+    })
+}
+
+/// `CLANCY_DRAIN_CAP_MB`'s value in bytes: a whole number of MiB, else 0.
+fn parse_drain_cap_mb(value: Option<&str>) -> u64 {
+    value
+        .map(str::trim)
+        .and_then(|v| v.parse::<u64>().ok())
+        .map_or(0, |mb| mb.saturating_mul(1 << 20))
+}
+
 #[cfg(test)]
 mod tests {
     use clancy_core::switch::flag_in;
@@ -350,6 +377,16 @@ mod tests {
         for v in ["1", "1 ", " on ", "ON", "true", "yes"] {
             assert!(flag_in("CLANCY_TEST", Some(OsStr::new(v)), false), "{v:?}");
         }
+    }
+
+    #[test]
+    fn drain_cap_mb_parses_to_bytes_or_no_cap() {
+        assert_eq!(super::parse_drain_cap_mb(None), 0);
+        for v in ["", "0", "off", "garbage", "-4", "4.5"] {
+            assert_eq!(super::parse_drain_cap_mb(Some(v)), 0, "{v:?}");
+        }
+        assert_eq!(super::parse_drain_cap_mb(Some("4")), 4 << 20);
+        assert_eq!(super::parse_drain_cap_mb(Some(" 8 ")), 8 << 20);
     }
 
     /// The default-on flags: on unless turned off with an off word.

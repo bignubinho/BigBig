@@ -4318,9 +4318,60 @@ pub(crate) struct Drained {
     pub(crate) remakes: Vec<u64>,
 }
 
+/// Whether a drain under `cap` may read one more waiting upload of
+/// `size` bytes, `read` already read this drain: no cap, or the budget
+/// not yet spent. The first waiting upload always goes (progress: one
+/// larger than the cap must not wait for ever).
+fn drain_cap_allows(cap: u64, read: u64) -> bool {
+    cap == 0 || read < cap
+}
+
+/// Splits the first `snap` of `items` (a drain's snapshot; what arrived
+/// during it, past `snap`, is not this drain's) into those taken and
+/// those that stay, order kept in both: a waiting item of the snapshot
+/// stays (deferred by the cap), everything else of the snapshot is
+/// taken, and arrivals stay behind the deferred. Also the counted bytes
+/// of the taken, to give back from the queue's count: what stays keeps
+/// its count, arrivals included, however far their read has got.
+fn partition_snapshot<T>(
+    items: Vec<T>,
+    snap: usize,
+    waiting: impl Fn(&T) -> bool,
+    counted: impl Fn(&T) -> u64,
+) -> (Vec<T>, Vec<T>, u64) {
+    let mut taken = Vec::new();
+    let mut rest = Vec::new();
+    let mut taken_counted = 0u64;
+    for (i, item) in items.into_iter().enumerate() {
+        if i < snap && !waiting(&item) {
+            taken_counted += counted(&item);
+            taken.push(item);
+        } else {
+            rest.push(item);
+        }
+    }
+    (taken, rest, taken_counted)
+}
+
+/// The first `snap` of `items` taken, the arrivals left in place.
+fn take_snapshot<T>(items: &mut Vec<T>, snap: usize) -> Vec<T> {
+    let arrivals = items.split_off(snap.min(items.len()));
+    std::mem::replace(items, arrivals)
+}
+
 /// What waits for the submission about to start (`Host::texture_send`):
 /// the uploads in event order, those that waited without bytes read and
 /// detiled now. None if nothing waits.
+///
+/// A drain works on a snapshot: what arrives during it waits for the
+/// next submission, instead of extending this one (the same deferral as
+/// if it had arrived an instant later). Under `CLANCY_DRAIN_CAP_MB`
+/// ([`crate::perf_flags::drain_cap_bytes`], default no cap) the waiting
+/// uploads past the budget stay queued with the snapshot's
+/// mirrors/remakes/unbind -- a mirror made before its texture's copy
+/// would show the texture in the copy state -- and go at the drain that
+/// empties the queue; uploads already read by the texture thread always
+/// go, and one the thread is reading is waited for, as before.
 pub(crate) fn take() -> Option<Drained> {
     let _zone = clancy_tracy::zone!("texture events: take for a submission");
     #[cfg(feature = "diagnostics")]
@@ -4351,28 +4402,70 @@ pub(crate) fn take() -> Option<Drained> {
     if crate::perf_flags::filled_levels() {
         filled_watch();
     }
+    let snap = with_queue(|q| (q.uploads.len(), q.mirrors.len(), q.unbind.len(), q.remakes.len()));
+    let cap = crate::perf_flags::drain_cap_bytes();
+    let mut read_bytes = 0u64;
     let (pending, mut mirrors, unbind, mut remakes) = loop {
         let unread: Vec<Arc<Late>> = with_queue(|q| {
             let unread = |p: &&Pending| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading);
-            q.uploads.iter().filter(unread).map(|p| p.late.clone()).collect()
+            q.uploads[..snap.0.min(q.uploads.len())].iter().filter(unread).map(|p| p.late.clone()).collect()
         });
         for late in &unread {
+            // Past the budget a waiting upload stays for the next drain;
+            // one being read is waited for inside `read_late`, as before.
+            if matches!(*late.state(), Bytes::Waiting) {
+                if !drain_cap_allows(cap, read_bytes) {
+                    continue;
+                }
+                read_bytes += late.shape.size as u64;
+            }
             read_late(late, true);
         }
         let taken = with_queue(|q| {
-            if q.uploads.iter().any(|p| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading)) {
+            let snap_uploads = snap.0.min(q.uploads.len());
+            if q.uploads[..snap_uploads].iter().any(|p| matches!(*p.late.state(), Bytes::Reading)) {
                 return None;
             }
-            if q.uploads.is_empty() && q.mirrors.is_empty() && q.unbind.is_empty() && q.remakes.is_empty() {
+            let deferred = q.uploads[..snap_uploads].iter().any(|p| matches!(*p.late.state(), Bytes::Waiting));
+            if deferred && cap == 0 {
+                // No cap: a waiting upload the read left waiting is read
+                // again, as the drain always did.
+                return None;
+            }
+            let uploads = std::mem::take(&mut q.uploads);
+            // Waiting or Reading stays: one the thread starts reading
+            // between the check above and here must not be taken without
+            // its copy. Read and Dropped go, as they always did.
+            let (pending, rest, taken_counted) = partition_snapshot(
+                uploads,
+                snap_uploads,
+                |p| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading),
+                |p| match &*p.late.state() {
+                    Bytes::Read(_, counted) => *counted,
+                    _ => 0,
+                },
+            );
+            q.uploads = rest;
+            q.bytes = q.bytes.saturating_sub(taken_counted);
+            // Recomputed after the partition: a snapshot upload left
+            // behind (deferred, or just started reading) holds the
+            // mirrors/remakes/unbind with it.
+            let deferred = pending.len() < snap_uploads;
+            // Deferred uploads hold the snapshot's mirrors/remakes/unbind
+            // with them; otherwise the snapshot's go and arrivals stay.
+            let (mirrors, unbind, remakes) = if deferred {
+                (Vec::new(), Vec::new(), Vec::new())
+            } else {
+                (
+                    take_snapshot(&mut q.mirrors, snap.1),
+                    take_snapshot(&mut q.unbind, snap.2),
+                    take_snapshot(&mut q.remakes, snap.3),
+                )
+            };
+            if pending.is_empty() && mirrors.is_empty() && unbind.is_empty() && remakes.is_empty() {
                 return Some(None);
             }
-            q.bytes = 0;
-            Some(Some((
-                std::mem::take(&mut q.uploads),
-                std::mem::take(&mut q.mirrors),
-                std::mem::take(&mut q.unbind),
-                std::mem::take(&mut q.remakes),
-            )))
+            Some(Some((pending, mirrors, unbind, remakes)))
         });
         match taken {
             Some(taken) => break taken?,
@@ -5830,5 +5923,63 @@ mod arena_tests {
         });
         assert!(caught.is_err());
         assert_eq!(MAKERS.load(Relaxed), 0, "no reservation is left stuck");
+    }
+}
+
+#[cfg(test)]
+mod drain_cap_tests {
+    use super::{drain_cap_allows, partition_snapshot, take_snapshot};
+
+    #[test]
+    fn drain_cap_allows_first_and_stops_at_the_budget() {
+        assert!(drain_cap_allows(0, u64::MAX));
+        assert!(drain_cap_allows(4 << 20, 0));
+        assert!(drain_cap_allows(4 << 20, (4 << 20) - 1));
+        assert!(!drain_cap_allows(4 << 20, 4 << 20));
+        assert!(!drain_cap_allows(4 << 20, 8 << 20));
+    }
+
+    /// (name, waiting, counted bytes)
+    type Item = (&'static str, bool, u64);
+
+    #[test]
+    fn partition_snapshot_keeps_order_deferred_and_arrivals() {
+        let items: Vec<Item> = vec![
+            ("read-a", false, 10),
+            ("waiting-b", true, 0),
+            ("read-c", false, 20),
+            ("waiting-d", true, 0),
+            // Arrivals during the drain, past the snapshot of 4: even a
+            // read one stays, with its counted bytes.
+            ("arrival-read", false, 30),
+            ("arrival-waiting", true, 0),
+        ];
+        let (taken, rest, taken_counted) =
+            partition_snapshot(items, 4, |i| i.1, |i| i.2);
+        assert_eq!(taken.iter().map(|i| i.0).collect::<Vec<_>>(), ["read-a", "read-c"]);
+        assert_eq!(
+            rest.iter().map(|i| i.0).collect::<Vec<_>>(),
+            ["waiting-b", "waiting-d", "arrival-read", "arrival-waiting"]
+        );
+        // Only the taken counted bytes leave the queue's count.
+        assert_eq!(taken_counted, 30);
+    }
+
+    #[test]
+    fn partition_snapshot_without_deferral_takes_the_whole_snapshot() {
+        let items: Vec<Item> = vec![("a", false, 5), ("b", false, 7), ("arrival", false, 9)];
+        let (taken, rest, taken_counted) = partition_snapshot(items, 2, |i| i.1, |i| i.2);
+        assert_eq!(taken.len(), 2);
+        assert_eq!(rest.iter().map(|i| i.0).collect::<Vec<_>>(), ["arrival"]);
+        assert_eq!(taken_counted, 12);
+    }
+
+    #[test]
+    fn take_snapshot_leaves_arrivals() {
+        let mut items = vec![1, 2, 3, 4];
+        assert_eq!(take_snapshot(&mut items, 2), [1, 2]);
+        assert_eq!(items, [3, 4]);
+        assert_eq!(take_snapshot(&mut items, 99), [3, 4]);
+        assert!(items.is_empty());
     }
 }
