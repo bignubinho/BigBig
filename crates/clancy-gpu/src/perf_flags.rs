@@ -1,6 +1,9 @@
 //! Environment-variable feature flags for GPU CPU-overhead optimizations.
-//! Every optimization defaults to ON; set `<FLAG>=0` or `<FLAG>=off` to
-//! disable it for A/B testing without rebuilding.
+//! Some default on (set `<FLAG>=0` to disable for an A/B), the rest are
+//! opt-in (`<FLAG>=1` turns them on until measured). Every flag is read
+//! by the one parser, `clancy_core::switch::flag`: `1`/`on`/`true`/`yes`
+//! on, `0`/`off`/`false`/`no` off, unset/empty/typo the flag's default
+//! (a typo warns and never flips the flag).
 
 use std::sync::OnceLock;
 
@@ -34,22 +37,12 @@ pub(crate) const FLAGS: &[&str] = &[
 ];
 
 #[inline]
-pub(crate) fn env_bool(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
+pub(crate) fn env_flag(cell: &OnceLock<bool>, var: &str, label: &str, default: bool) -> bool {
     *cell.get_or_init(|| {
-        let on = flag_on(std::env::var_os(var).as_deref());
+        let on = clancy_core::switch::flag(var, default);
         tracing::info!(on, "perf: {label} ({var})");
         on
     })
-}
-
-/// Whether a flag's value leaves its optimization on: unset, or anything but
-/// `0` / `off`. The value is trimmed first: `set CLANCY_OPT_COPY_BATCH=0 ` in a
-/// `.cmd` keeps the space, and the switch must still turn the path off.
-fn flag_on(value: Option<&std::ffi::OsStr>) -> bool {
-    value
-        .and_then(|v| v.to_str())
-        .map(str::trim)
-        .is_none_or(|v| v != "0" && !v.eq_ignore_ascii_case("off"))
 }
 
 /// The title's threads that record command lists run at least at the
@@ -62,7 +55,7 @@ fn flag_on(value: Option<&std::ffi::OsStr>) -> bool {
 #[inline]
 pub(crate) fn record_priority() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_bool(&ON, "CLANCY_RECORD_PRIORITY", "the title's recording threads run as high as its job threads")
+    env_flag(&ON, "CLANCY_RECORD_PRIORITY", "the title's recording threads run as high as its job threads", true)
 }
 
 /// The sampler's secondary LOD bias (the upscaler's, word 12 of the
@@ -75,40 +68,41 @@ pub(crate) fn record_priority() -> bool {
 #[inline]
 pub(crate) fn secondary_bias() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_bool(&ON, "CLANCY_SECONDARY_BIAS", "sampler secondary (upscaler) LOD bias summed")
+    env_flag(&ON, "CLANCY_SECONDARY_BIAS", "sampler secondary (upscaler) LOD bias summed", true)
 }
 
 #[inline]
 pub(crate) fn fast_heap_tables() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_bool(&ON, "CLANCY_FAST_HEAP_TABLES", "fast heap table cache")
+    env_flag(&ON, "CLANCY_FAST_HEAP_TABLES", "fast heap table cache", true)
 }
 
 #[inline]
 pub(crate) fn opt_copy_batch() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_bool(&ON, "CLANCY_OPT_COPY_BATCH", "copy-upload batching & coalescing")
+    env_flag(&ON, "CLANCY_OPT_COPY_BATCH", "copy-upload batching & coalescing", true)
 }
 
 #[inline]
 pub(crate) fn opt_view_mirror() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_bool(&ON, "CLANCY_OPT_VIEW_MIRROR", "descriptor view mirror fast path")
+    env_flag(&ON, "CLANCY_OPT_VIEW_MIRROR", "descriptor view mirror fast path", true)
 }
 
 #[inline]
 pub(crate) fn opt_list_reuse() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_bool(&ON, "CLANCY_OPT_LIST_REUSE", "command-list reset/recycle fast path")
+    env_flag(&ON, "CLANCY_OPT_LIST_REUSE", "command-list reset/recycle fast path", true)
 }
 
 #[inline]
 pub(crate) fn opt_release_held() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_bool(
+    env_flag(
         &ON,
         "CLANCY_OPT_RELEASE_HELD",
         "non-blocking release_held + bounded COM reaper",
+        true,
     )
 }
 
@@ -129,9 +123,20 @@ pub(crate) fn fed_mapped() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         // CLANCY_FED_GPU_UPLOAD is the larp 4.7 name for the same mechanism.
-        let asked = std::env::var_os("CLANCY_FED_MAPPED")
-            .or_else(|| std::env::var_os("CLANCY_FED_GPU_UPLOAD"));
-        let on = flag_on(asked.as_deref());
+        // Both set and disagreeing used to ignore the alias in silence.
+        let asked = std::env::var_os("CLANCY_FED_MAPPED");
+        let alias = std::env::var_os("CLANCY_FED_GPU_UPLOAD");
+        if let (Some(a), Some(b)) = (&asked, &alias)
+            && clancy_core::switch::flag_in("CLANCY_FED_MAPPED", Some(a), true)
+                != clancy_core::switch::flag_in("CLANCY_FED_GPU_UPLOAD", Some(b), true)
+        {
+            tracing::warn!("CLANCY_FED_MAPPED and CLANCY_FED_GPU_UPLOAD disagree; CLANCY_FED_MAPPED wins");
+        }
+        let on = match (&asked, &alias) {
+            (Some(_), _) => clancy_core::switch::flag_in("CLANCY_FED_MAPPED", asked.as_deref(), true),
+            (None, Some(_)) => clancy_core::switch::flag_in("CLANCY_FED_GPU_UPLOAD", alias.as_deref(), true),
+            (None, None) => true,
+        };
         tracing::info!(on, "perf: the fed graphics heap in card memory the CPU maps (CLANCY_FED_MAPPED / CLANCY_FED_GPU_UPLOAD)");
         on
     })
@@ -145,12 +150,7 @@ pub(crate) fn fed_mapped() -> bool {
 #[inline]
 pub(crate) fn geometry_whole() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var_os("CLANCY_GEOMETRY_WHOLE")
-            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true"));
-        tracing::info!(on, "perf: streamed geometry committed whole (CLANCY_GEOMETRY_WHOLE)");
-        on
-    })
+    env_flag(&ON, "CLANCY_GEOMETRY_WHOLE", "streamed geometry committed whole (CLANCY_GEOMETRY_WHOLE)", false)
 }
 
 /// Opt-in (`CLANCY_POOL_NATIVE=1`, the vodka/rdna semantics): the stream
@@ -163,12 +163,7 @@ pub(crate) fn geometry_whole() -> bool {
 #[inline]
 pub(crate) fn pool_native() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var_os("CLANCY_POOL_NATIVE")
-            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true"));
-        tracing::info!(on, "perf: native total pool, categories only scaled (CLANCY_POOL_NATIVE)");
-        on
-    })
+    env_flag(&ON, "CLANCY_POOL_NATIVE", "native total pool, categories only scaled (CLANCY_POOL_NATIVE)", false)
 }
 
 /// The card memory budget, in bytes, from which [`geometry_whole`] is worth
@@ -182,13 +177,13 @@ pub(crate) const GEOMETRY_WHOLE_BUDGET: u64 = 15 << 30;
 #[inline]
 pub(crate) fn heap_coalesce() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_bool(&ON, "CLANCY_HEAP_COALESCE", "fed graphics heap staging copy coalescing")
+    env_flag(&ON, "CLANCY_HEAP_COALESCE", "fed graphics heap staging copy coalescing", true)
 }
 
 /// Whether to install the title's native fence wait detour on supported builds.
 pub fn opt_fence_wait() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_bool(&ON, "CLANCY_OPT_FENCE_WAIT", "title fence wait")
+    env_flag(&ON, "CLANCY_OPT_FENCE_WAIT", "title fence wait", true)
 }
 
 /// Buffer objects' and taken buffers' copies in card memory the CPU maps,
@@ -204,14 +199,12 @@ pub fn opt_fence_wait() -> bool {
 #[inline]
 pub(crate) fn bufobj_mapped() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = flag_on(std::env::var_os("CLANCY_BUFOBJ_MAPPED").as_deref());
-        tracing::info!(
-            on,
-            "perf: buffer objects' and taken buffers' copies in card memory the CPU maps (CLANCY_BUFOBJ_MAPPED)"
-        );
-        on
-    })
+    env_flag(
+        &ON,
+        "CLANCY_BUFOBJ_MAPPED",
+        "buffer objects' and taken buffers' copies in card memory the CPU maps (CLANCY_BUFOBJ_MAPPED)",
+        true,
+    )
 }
 
 /// Off by default (`CLANCY_OPT_SKIP_UNTOUCHED_LISTS=1` turns it on): on the
@@ -221,17 +214,7 @@ pub(crate) fn bufobj_mapped() -> bool {
 #[inline]
 pub(crate) fn opt_skip_untouched_lists() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = opt_in_asked(std::env::var_os("CLANCY_OPT_SKIP_UNTOUCHED_LISTS").as_deref());
-        tracing::info!(on, "perf: skip submitting untouched title command lists (CLANCY_OPT_SKIP_UNTOUCHED_LISTS)");
-        on
-    })
-}
-
-/// An opt-in flag's value: on only with `1` or `on` (trimmed, any case);
-/// unset or anything else leaves the optimization off.
-fn opt_in_asked(value: Option<&std::ffi::OsStr>) -> bool {
-    value.and_then(|v| v.to_str()).map(str::trim).is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("on"))
+    env_flag(&ON, "CLANCY_OPT_SKIP_UNTOUCHED_LISTS", "perf: skip submitting untouched title command lists (CLANCY_OPT_SKIP_UNTOUCHED_LISTS)", false)
 }
 
 /// Texture events' upload arenas (`crate::texevents`), opt-in
@@ -244,11 +227,7 @@ fn opt_in_asked(value: Option<&std::ffi::OsStr>) -> bool {
 #[inline]
 pub(crate) fn upload_arena_shared() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = opt_in_asked(std::env::var_os("CLANCY_UPLOAD_ARENA_SHARED").as_deref());
-        tracing::info!(on, "perf: shared texture upload arenas (CLANCY_UPLOAD_ARENA_SHARED)");
-        on
-    })
+    env_flag(&ON, "CLANCY_UPLOAD_ARENA_SHARED", "perf: shared texture upload arenas (CLANCY_UPLOAD_ARENA_SHARED)", false)
 }
 
 /// Refill spare upload arenas in the background once a quarter of the
@@ -258,11 +237,7 @@ pub(crate) fn upload_arena_shared() -> bool {
 #[inline]
 pub(crate) fn upload_arena_ahead() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = opt_in_asked(std::env::var_os("CLANCY_UPLOAD_ARENA_AHEAD").as_deref());
-        tracing::info!(on, "perf: background texture upload arena refill (CLANCY_UPLOAD_ARENA_AHEAD)");
-        on
-    })
+    env_flag(&ON, "CLANCY_UPLOAD_ARENA_AHEAD", "perf: background texture upload arena refill (CLANCY_UPLOAD_ARENA_AHEAD)", false)
 }
 
 /// GPU detiling of streamed BC mips (`crate::detile_gpu`), opt-in
@@ -275,11 +250,7 @@ pub(crate) fn upload_arena_ahead() -> bool {
 #[inline]
 pub(crate) fn gpu_detile() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = opt_in_asked(std::env::var_os("CLANCY_GPU_DETILE").as_deref());
-        tracing::info!(on, "perf: GPU detile of streamed mips (CLANCY_GPU_DETILE)");
-        on
-    })
+    env_flag(&ON, "CLANCY_GPU_DETILE", "perf: GPU detile of streamed mips (CLANCY_GPU_DETILE)", false)
 }
 
 /// Bounded upload heap reserve (`crate::heaps`), opt-in
@@ -291,11 +262,7 @@ pub(crate) fn gpu_detile() -> bool {
 #[inline]
 pub(crate) fn upload_heap_retain() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = opt_in_asked(std::env::var_os("CLANCY_UPLOAD_HEAP_RETAIN").as_deref());
-        tracing::info!(on, "perf: bounded upload heap reserve (CLANCY_UPLOAD_HEAP_RETAIN)");
-        on
-    })
+    env_flag(&ON, "CLANCY_UPLOAD_HEAP_RETAIN", "perf: bounded upload heap reserve (CLANCY_UPLOAD_HEAP_RETAIN)", false)
 }
 
 /// One heap creation per kind at a time (`crate::heaps`), opt-in
@@ -307,11 +274,7 @@ pub(crate) fn upload_heap_retain() -> bool {
 #[inline]
 pub(crate) fn heap_grow_one() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = opt_in_asked(std::env::var_os("CLANCY_HEAP_GROW_ONE").as_deref());
-        tracing::info!(on, "perf: one heap creation per kind at a time, upload heaps ahead (CLANCY_HEAP_GROW_ONE)");
-        on
-    })
+    env_flag(&ON, "CLANCY_HEAP_GROW_ONE", "perf: one heap creation per kind at a time, upload heaps ahead (CLANCY_HEAP_GROW_ONE)", false)
 }
 
 /// Views start at the first level with bytes (`crate::texevents`),
@@ -323,11 +286,7 @@ pub(crate) fn heap_grow_one() -> bool {
 #[inline]
 pub(crate) fn filled_levels() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = opt_in_asked(std::env::var_os("CLANCY_FILLED_LEVELS").as_deref());
-        tracing::info!(on, "perf: views start at the first level whose bytes are there (CLANCY_FILLED_LEVELS)");
-        on
-    })
+    env_flag(&ON, "CLANCY_FILLED_LEVELS", "perf: views start at the first level whose bytes are there (CLANCY_FILLED_LEVELS)", false)
 }
 
 /// Host textures made ahead of the drain (`crate::mips`,
@@ -339,11 +298,7 @@ pub(crate) fn filled_levels() -> bool {
 #[inline]
 pub(crate) fn early_textures() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = opt_in_asked(std::env::var_os("CLANCY_EARLY_TEXTURES").as_deref());
-        tracing::info!(on, "perf: host textures made ahead of the drain (CLANCY_EARLY_TEXTURES)");
-        on
-    })
+    env_flag(&ON, "CLANCY_EARLY_TEXTURES", "perf: host textures made ahead of the drain (CLANCY_EARLY_TEXTURES)", false)
 }
 
 /// Mip read buffers from a pool of reused blocks (`crate::mips`
@@ -361,59 +316,39 @@ pub(crate) fn early_textures() -> bool {
 #[inline]
 pub(crate) fn mips_read_pool() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = opt_in_asked(std::env::var_os("CLANCY_MIPS_READ_POOL").as_deref());
-        tracing::info!(on, "perf: pooled mip read buffers (CLANCY_MIPS_READ_POOL)");
-        on
-    })
+    env_flag(&ON, "CLANCY_MIPS_READ_POOL", "perf: pooled mip read buffers (CLANCY_MIPS_READ_POOL)", false)
 }
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn skipping_untouched_lists_is_off_unless_asked() {
-        use super::opt_in_asked;
-        use std::ffi::OsStr;
-        assert!(!opt_in_asked(None));
-        for v in ["", "0", "off", "yes", "2", "true"] {
-            assert!(!opt_in_asked(Some(OsStr::new(v))), "{v:?}");
-        }
-        for v in ["1", " on ", "ON"] {
-            assert!(opt_in_asked(Some(OsStr::new(v))), "{v:?}");
-        }
-    }
-
-    #[test]
-    fn the_mip_read_pool_is_off_unless_asked() {
-        use super::opt_in_asked;
-        use std::ffi::OsStr;
-        assert!(!opt_in_asked(None));
-        for v in ["", "0", "off", "yes", "2", "true"] {
-            assert!(!opt_in_asked(Some(OsStr::new(v))), "{v:?}");
-        }
-        for v in ["1", " on ", "ON"] {
-            assert!(opt_in_asked(Some(OsStr::new(v))), "{v:?}");
-        }
-    }
-
-    use super::flag_on;
+    use clancy_core::switch::flag_in;
     use std::ffi::OsStr;
 
+    /// The opt-in flags (filled, early, arenas, detile, ...): off unless
+    /// asked with an on word. `true`/`yes` ask now too (they did not
+    /// before), and a trailing space from a `.cmd` still asks.
     #[test]
-    fn unset_or_other_values_leave_the_optimization_on() {
-        assert!(flag_on(None));
-        assert!(flag_on(Some(OsStr::new("1"))));
-        assert!(flag_on(Some(OsStr::new("on"))));
-        assert!(flag_on(Some(OsStr::new(""))));
+    fn opt_in_flags_are_off_unless_asked() {
+        assert!(!flag_in("CLANCY_TEST", None, false));
+        for v in ["", "0", "off", "false", "no", "2", "garbage"] {
+            assert!(!flag_in("CLANCY_TEST", Some(OsStr::new(v)), false), "{v:?}");
+        }
+        for v in ["1", "1 ", " on ", "ON", "true", "yes"] {
+            assert!(flag_in("CLANCY_TEST", Some(OsStr::new(v)), false), "{v:?}");
+        }
     }
 
+    /// The default-on flags: on unless turned off with an off word.
+    /// `false`/`no` turn them off now (they did not before); a typo
+    /// leaves them on instead of silently flipping either way.
     #[test]
-    fn zero_or_off_turn_it_off_even_with_spaces() {
-        for v in ["0", "off", "OFF", "Off", "0 ", " 0", "off ", "\t0\r\n"] {
-            assert!(
-                !flag_on(Some(OsStr::new(v))),
-                "{v:?} should turn the flag off"
-            );
+    fn default_on_flags_are_on_unless_turned_off() {
+        assert!(flag_in("CLANCY_TEST", None, true));
+        for v in ["", "1", "on", "true", "garbage"] {
+            assert!(flag_in("CLANCY_TEST", Some(OsStr::new(v)), true), "{v:?}");
+        }
+        for v in ["0", "0 ", "off", "OFF", "false", "no", "\t0\r\n"] {
+            assert!(!flag_in("CLANCY_TEST", Some(OsStr::new(v)), true), "{v:?}");
         }
     }
 }

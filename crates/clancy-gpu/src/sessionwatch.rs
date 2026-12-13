@@ -359,21 +359,9 @@ impl Watch {
     }
 }
 
-fn flag_on(value: Option<&std::ffi::OsStr>) -> bool {
-    value
-        .and_then(|v| v.to_str())
-        .map(str::trim)
-        .is_none_or(|v| {
-            v != "0"
-                && !v.eq_ignore_ascii_case("off")
-                && !v.eq_ignore_ascii_case("false")
-                && !v.eq_ignore_ascii_case("no")
-        })
-}
-
 fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| flag_on(std::env::var_os("CLANCY_SESSION_WATCH").as_deref()))
+    *ON.get_or_init(|| clancy_core::switch::flag("CLANCY_SESSION_WATCH", true))
 }
 
 /// The account's figures as they stand: the system's count, the layer's
@@ -457,6 +445,11 @@ pub(crate) fn second(secs: f64, fps: f64, gpu_ms: f64, draws: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The one parser, with the session watch's default (on).
+    fn flag_on(value: Option<&std::ffi::OsStr>) -> bool {
+        clancy_core::switch::flag_in("CLANCY_TEST", value, true)
+    }
 
     fn s(fps: f64, gpu_ms: f64, draws: f64) -> Sample {
         Sample {

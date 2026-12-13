@@ -2594,6 +2594,15 @@ fn worker_count() -> (usize, usize) {
         Some(n) => n.parse::<usize>().ok().map(|v| v.clamp(1, 32)),
         None => None,
     };
+    if asked.is_none()
+        && let Some(value) = env_val.as_deref().map(str::trim)
+        && !value.is_empty()
+    {
+        tracing::warn!(
+            value,
+            "host pipeline workers: CLANCY_PIPELINE_WORKERS is not low/medium/high/max or a number, ignored"
+        );
+    }
     let (mut workers, mut while_held) = match asked {
         Some(n) => (n, n),
         None => (default, hold_workers_for(logical, ram_gib)),
@@ -2615,7 +2624,14 @@ fn worker_count() -> (usize, usize) {
     // turns the cap off.
     let in_world = in_world_cap(logical);
     if in_world > 0 && workers > in_world {
-        tracing::info!(workers, in_world, logical, "host pipeline workers: in-world concurrency cap (CLANCY_IN_WORLD_PIPELINE_WORKERS)");
+        // An explicit ask cut by the cap is said as such, with the way out.
+        tracing::info!(
+            workers,
+            in_world,
+            asked = ?asked,
+            logical,
+            "host pipeline workers: in-world concurrency cap cuts the steady workers (CLANCY_IN_WORLD_PIPELINE_WORKERS=0 turns the cap off)"
+        );
         workers = in_world;
     }
     tracing::info!(workers, while_held, logical, ram_gib = ?ram_gib, "host pipeline workers: started");
@@ -2625,9 +2641,28 @@ fn worker_count() -> (usize, usize) {
 /// The in-world worker cap: `CLANCY_IN_WORLD_PIPELINE_WORKERS` if set
 /// (`0`: no cap), else a third of the logical processors, 2 to 3.
 fn in_world_cap(logical: usize) -> usize {
-    match std::env::var("CLANCY_IN_WORLD_PIPELINE_WORKERS") {
-        Ok(v) => v.trim().parse::<usize>().map_or(0, |n| n.min(32)),
-        Err(_) => (logical / 3).clamp(2, 3),
+    let value = std::env::var("CLANCY_IN_WORLD_PIPELINE_WORKERS").ok();
+    let (cap, valid) = parse_in_world_cap(value.as_deref(), logical);
+    if !valid {
+        tracing::warn!(
+            value = value.as_deref().unwrap_or_default(),
+            cap,
+            "host pipeline workers: CLANCY_IN_WORLD_PIPELINE_WORKERS is not a number, the default cap applies (0 turns the cap off)"
+        );
+    }
+    cap
+}
+
+/// The in-world cap a value asks for, and whether the value was valid:
+/// unset/empty is the default (a third of the logical processors, 2 to
+/// 3), `0` is no cap (an explicit ask), `n` is `min(n, 32)`, and an
+/// invalid value is the default again -- never no cap in silence, which
+/// is what a typo used to buy (the anti-CPU-theft knob failing open).
+fn parse_in_world_cap(value: Option<&str>, logical: usize) -> (usize, bool) {
+    let default = (logical / 3).clamp(2, 3);
+    match value.map(str::trim) {
+        None | Some("") => (default, true),
+        Some(v) => v.parse::<usize>().map_or((default, false), |n| (n.min(32), true)),
     }
 }
 
@@ -4033,6 +4068,14 @@ mod tests {
             assert!(hold_workers_for(logical, ram) >= default_workers_for(logical, ram), "{logical} {ram:?}");
         }
         // Workers 0..9 stay; 9..12 leave once the hold is over, not before.
+        // The in-world cap: unset/empty/invalid is the default, 0 is no cap.
+        assert_eq!(parse_in_world_cap(None, 12), (3, true));
+        assert_eq!(parse_in_world_cap(Some(""), 12), (3, true));
+        assert_eq!(parse_in_world_cap(Some("0"), 12), (0, true));
+        assert_eq!(parse_in_world_cap(Some("2"), 12), (2, true));
+        assert_eq!(parse_in_world_cap(Some("99"), 12), (32, true));
+        assert_eq!(parse_in_world_cap(Some("abc"), 12), (3, false));
+        assert_eq!(parse_in_world_cap(Some("-1"), 12), (3, false));
         assert!(!leaves(8, 9, false));
         assert!(!leaves(9, 9, true));
         assert!(leaves(9, 9, false));

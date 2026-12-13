@@ -23,11 +23,42 @@ pub fn on(name: &str) -> bool {
     value_on(name, std::env::var_os(name).as_deref())
 }
 
+/// Read a flag with a default from the environment: `1`/`on`/`true`/`yes`
+/// turn it on, `0`/`off`/`false`/`no` turn it off (trim, case and one pair
+/// of quotes ignored, as [`on`]); unset or empty reads as `default`, and
+/// an unknown or non-text value also reads as `default`, with a warning.
+/// Unlike [`on`], where an unknown word reads as on: a typo in a flag
+/// that defaults off must not turn an opt-in optimization on, and a typo
+/// in one that defaults on must not turn it off. Each call reads the
+/// variable again and warns again, so a caller that needs a fixed answer
+/// caches it.
+pub fn flag(name: &str, default: bool) -> bool {
+    flag_in(name, std::env::var_os(name).as_deref(), default)
+}
+
+/// Read a flag with a default from a value already read, as [`flag`] does;
+/// `name` is only for the warning.
+pub fn flag_in(name: &str, value: Option<&OsStr>, default: bool) -> bool {
+    match said(value) {
+        Said::Unset | Said::Empty => default,
+        Said::On => true,
+        Said::Off => false,
+        Said::Unknown(value) => {
+            tracing::warn!("{name}: {value:?} is not a switch word, read as {default}; use 1 or 0");
+            default
+        }
+        Said::NonUtf8(value) => {
+            tracing::warn!("{name}: {value:?} is not Unicode text, read as {default}; use 1 or 0");
+            default
+        }
+    }
+}
+
 /// Read a switch from a value already read, as [`on`] does; `name` is only
 /// for the warning.
 fn value_on(name: &str, value: Option<&OsStr>) -> bool {
     match said(value) {
-        Said::Unset | Said::Off => false,
+        Said::Unset | Said::Empty | Said::Off => false,
         Said::On => true,
         Said::Unknown(value) => {
             tracing::warn!("{name}: {value:?} is not a switch word, read as on; use 1 or 0");
@@ -81,6 +112,9 @@ fn exact_on_in(name: &str, value: Option<&OsStr>, word: &str) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Said<'a> {
     Unset,
+    /// Set, but empty once trimmed and unquoted: [`on`] reads it as off,
+    /// [`flag`] as its default.
+    Empty,
     Off,
     On,
     Unknown(&'a OsStr),
@@ -113,14 +147,15 @@ fn said(value: Option<&OsStr>) -> Said<'_> {
     };
     match unquoted_once(text).to_ascii_lowercase().as_str() {
         "1" | "on" | "true" | "yes" => Said::On,
-        "" | "0" | "off" | "false" | "no" => Said::Off,
+        "" => Said::Empty,
+        "0" | "off" | "false" | "no" => Said::Off,
         _ => Said::Unknown(value),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Said, exact_on_in, said, value_on, word_in};
+    use super::{Said, exact_on_in, flag_in, said, value_on, word_in};
     use std::ffi::OsStr;
 
     fn said_str(value: &str) -> Said<'_> {
@@ -135,7 +170,7 @@ mod tests {
     #[test]
     fn off_words() {
         for value in [
-            "0", "", "off", "OFF", "false", "No", " 0", "0 ", "0\r", " off ",
+            "0", "off", "OFF", "false", "No", " 0", "0 ", "0\r", " off ",
         ] {
             assert_eq!(
                 said_str(value),
@@ -166,7 +201,7 @@ mod tests {
     #[test]
     fn one_pair_of_surrounding_double_quotes_is_ignored() {
         // `set CLANCY_X="0"` stores `"0"`; the quotes are not part of the word.
-        for value in ["\"0\"", "\"off\"", " \"0\" ", "\" 0 \"", "\"\"", "\"NO\""] {
+        for value in ["\"0\"", "\"off\"", " \"0\" ", "\" 0 \"", "\"NO\""] {
             assert_eq!(
                 said_str(value),
                 Said::Off,
@@ -235,6 +270,34 @@ mod tests {
         assert!(!on(Some("")), "empty");
         assert!(on(Some("1")), "\"1\"");
         assert!(on(Some("garbage")), "an unknown word reads as on");
+    }
+
+    #[test]
+    fn flag_reads_unset_and_empty_as_its_default() {
+        for default in [true, false] {
+            let flag = |value: Option<&str>| flag_in("CLANCY_TEST", value.map(OsStr::new), default);
+            assert_eq!(flag(None), default, "unset");
+            for value in ["", " ", "\"\"", " \" \" "] {
+                assert_eq!(flag(Some(value)), default, "{value:?} is empty");
+            }
+            // A typo or any other word is the default too, never a flip.
+            for value in ["2", "garbage", "offline", "\"0"] {
+                assert_eq!(flag(Some(value)), default, "{value:?} is unknown");
+            }
+        }
+    }
+
+    #[test]
+    fn flag_reads_on_and_off_words_whatever_the_default() {
+        for default in [true, false] {
+            let flag = |value: &str| flag_in("CLANCY_TEST", Some(OsStr::new(value)), default);
+            for value in ["1", "1 ", " on", "ON", "true", "True", "yes", "\"1\""] {
+                assert!(flag(value), "{value:?} should turn the flag on");
+            }
+            for value in ["0", "0 ", " off", "OFF", "false", "False", "no", "\"0\""] {
+                assert!(!flag(value), "{value:?} should turn the flag off");
+            }
+        }
     }
 
     #[test]

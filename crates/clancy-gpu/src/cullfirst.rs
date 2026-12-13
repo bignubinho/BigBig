@@ -65,10 +65,7 @@ pub(crate) fn of_container(stage: &str, container: &[u8]) -> bool {
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var_os("CLANCY_CULL_FIRST")
-            .as_deref()
-            .map(|v| v.to_string_lossy().trim().to_ascii_lowercase())
-            .is_none_or(|v| v != "0" && v != "off");
+        let on = clancy_core::switch::flag("CLANCY_CULL_FIRST", true);
         tracing::info!(on, "culling: the title's culling chain waits for its pipelines and is never skipped (CLANCY_CULL_FIRST)");
         on
     })

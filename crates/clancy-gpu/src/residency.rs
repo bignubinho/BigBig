@@ -82,24 +82,12 @@ static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// Cleared once if the runtime reports `ID3D12Device1` / `SetResidencyPriority` unsupported.
 static SUPPORTED: AtomicBool = AtomicBool::new(true);
 
-fn flag_on(value: Option<&std::ffi::OsStr>) -> bool {
-    value
-        .and_then(|v| v.to_str())
-        .map(str::trim)
-        .is_none_or(|v| {
-            v != "0"
-                && !v.eq_ignore_ascii_case("off")
-                && !v.eq_ignore_ascii_case("false")
-                && !v.eq_ignore_ascii_case("no")
-        })
-}
-
 /// Whether WDDM residency priority tagging is active (`CLANCY_RESIDENCY_PRIORITY`, default on).
 #[inline]
 pub(crate) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = flag_on(std::env::var_os("CLANCY_RESIDENCY_PRIORITY").as_deref());
+        let on = clancy_core::switch::flag("CLANCY_RESIDENCY_PRIORITY", true);
         tracing::info!(on, "residency: WDDM tiered residency priorities (CLANCY_RESIDENCY_PRIORITY)");
         on
     })
@@ -124,7 +112,7 @@ pub(crate) fn enabled() -> bool {
 pub(crate) fn alias_pool() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = enabled() && flag_on(std::env::var_os("CLANCY_RESIDENCY_ALIAS_POOL").as_deref());
+        let on = enabled() && clancy_core::switch::flag("CLANCY_RESIDENCY_ALIAS_POOL", true);
         tracing::info!(on, "residency: the shared alias pool's heaps at the render targets' priority (CLANCY_RESIDENCY_ALIAS_POOL)");
         on
     })
@@ -231,7 +219,12 @@ mod tests {
     };
     use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 
-    use super::{Priority, counts, flag_on, for_texture_flags, set_heap, set_resource};
+    use super::{Priority, counts, for_texture_flags, set_heap, set_resource};
+
+    /// The one parser, with residency's default (on).
+    fn flag_on(value: Option<&OsStr>) -> bool {
+        clancy_core::switch::flag_in("CLANCY_TEST", value, true)
+    }
 
     #[test]
     fn env_flag_defaults_on_and_respects_disable_values() {
@@ -247,7 +240,7 @@ mod tests {
 
     #[test]
     fn the_alias_pool_switch_is_on_unless_turned_off() {
-        // `alias_pool` reads CLANCY_RESIDENCY_ALIAS_POOL with `flag_on`: unset is on.
+        // `alias_pool` reads CLANCY_RESIDENCY_ALIAS_POOL with the switch parser: unset is on.
         assert!(flag_on(None));
         for on in ["", "1", "on", "ON", "true", "Yes", " 1 ", "on\r\n"] {
             assert!(flag_on(Some(OsStr::new(on))), "{on:?} should keep the alias pool's priority");

@@ -561,6 +561,107 @@ pub fn set_ini_values(path: &Path, values: &Values) -> std::io::Result<()> {
 
 /// The environment `clancy.exe` starts with, in order (a later name replaces an earlier one, the
 /// case of names ignored).
+/// The `extra` setting as (variables, rejected pieces). Separators are
+/// `;` and whitespace (space, tab, newline), so both the `;`-joined and
+/// the space-joined spellings parse; spaces around `=` are allowed. A
+/// piece is `CLANCY_NAME=value` (the name in any case, normalized to
+/// upper case); the value may be double-quoted to hold spaces or `;`.
+/// Anything else is rejected whole and returned, so the caller can say
+/// it instead of dropping it in silence. Duplicates are all returned;
+/// applying them in order makes the last one win.
+fn parse_extra(extra: &str) -> (Vec<(String, String)>, Vec<String>) {
+    let chars: Vec<char> = extra.chars().collect();
+    let mut vars = Vec::new();
+    let mut rejected = Vec::new();
+    let mut i = 0;
+    let sep = |c: char| c == ';' || c.is_whitespace();
+    while i < chars.len() {
+        while i < chars.len() && sep(chars[i]) {
+            i += 1;
+        }
+        if i >= chars.len() {
+            break;
+        }
+        let start = i;
+        while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+            i += 1;
+        }
+        let name: String = chars[start..i].iter().collect();
+        let mut j = i;
+        while j < chars.len() && chars[j].is_whitespace() {
+            j += 1;
+        }
+        if name.is_empty() || j >= chars.len() || chars[j] != '=' {
+            // Not NAME=value: reject up to the next separator.
+            while i < chars.len() && !sep(chars[i]) {
+                i += 1;
+            }
+            rejected.push(chars[start..i].iter().collect());
+            continue;
+        }
+        i = j + 1;
+        while i < chars.len() && chars[i].is_whitespace() {
+            i += 1;
+        }
+        // `CLANCY_A= CLANCY_B=1`: A's value is empty, B is its own piece.
+        let value = if i < chars.len() && chars[i] == '"' {
+            i += 1;
+            let from = i;
+            while i < chars.len() && chars[i] != '"' {
+                i += 1;
+            }
+            if i >= chars.len() {
+                rejected.push(chars[start..i].iter().collect());
+                continue;
+            }
+            let value: String = chars[from..i].iter().collect();
+            i += 1;
+            if i < chars.len() && !sep(chars[i]) {
+                while i < chars.len() && !sep(chars[i]) {
+                    i += 1;
+                }
+                rejected.push(chars[start..i].iter().collect());
+                continue;
+            }
+            value
+        } else if looks_like_variable(&chars, i) {
+            String::new()
+        } else {
+            let from = i;
+            while i < chars.len() && !sep(chars[i]) {
+                i += 1;
+            }
+            chars[from..i].iter().collect()
+        };
+        let ok = name.len() > 7
+            && name[..7].eq_ignore_ascii_case("CLANCY_")
+            && name[7..].bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+        if ok {
+            vars.push((name.to_ascii_uppercase(), value));
+        } else {
+            rejected.push(format!("{name}={value}"));
+        }
+    }
+    (vars, rejected)
+}
+
+/// Whether `chars[from..]` starts another `CLANCY_NAME=` piece (so the
+/// value before it is empty, not that piece's text).
+fn looks_like_variable(chars: &[char], from: usize) -> bool {
+    let mut i = from;
+    while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+        i += 1;
+    }
+    let name: String = chars[from..i].iter().collect();
+    while i < chars.len() && chars[i].is_whitespace() {
+        i += 1;
+    }
+    name.len() > 7
+        && name[..7].eq_ignore_ascii_case("CLANCY_")
+        && i < chars.len()
+        && chars[i] == '='
+}
+
 pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str) -> Vec<(String, String)> {
     let mut e: Vec<(String, String)> = Vec::new();
     let set = |e: &mut Vec<(String, String)>, k: &str, v: String| {
@@ -701,19 +802,16 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
     if !s.on("mods") {
         set(&mut e, "CLANCY_NO_MODS", "1".into());
     }
-    // BIGBIG fix (V2.1): accept space-separated variables too. The V2.0
-    // deploy wrote `extra` space-separated, so the whole string parsed as
-    // one variable with a garbage value and no flag ever turned on.
-    let extra = s.get("extra").replace(" CLANCY_", ";CLANCY_");
-    for piece in extra.split(';') {
-        let Some((name, value)) = piece.split_once('=') else { continue };
-        let name = name.trim();
-        let ok = name.len() > 7
-            && name[..7].eq_ignore_ascii_case("CLANCY_")
-            && name[7..].bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
-        if ok {
-            set(&mut e, &name.to_ascii_uppercase(), value.trim().to_owned());
-        }
+    // The extra variables last, so they replace earlier ones; a piece
+    // that is not CLANCY_NAME=value is said, not silently dropped (the
+    // V2.0 bug: space-separated extras parsed as one garbage variable
+    // and no flag ever turned on).
+    let (vars, rejected) = parse_extra(s.get("extra"));
+    for piece in &rejected {
+        eprintln!("launcher.ini extra: ignored {piece:?} (want CLANCY_NAME=value, separated by ; or space)");
+    }
+    for (name, value) in vars {
+        set(&mut e, &name, value);
     }
     e
 }
@@ -1208,6 +1306,28 @@ mod tests {
         let get = |k: &str| e.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
         assert_eq!(get("CLANCY_A"), Some("1"));
         assert_eq!(get("CLANCY_B"), Some("report"));
+        // Tab/newline separators and a lower-case name with spaces parse too.
+        s.set("extra", "clancy_a=1\tCLANCY_B=2\nclancy_c = 3");
+        let e = environment(&s, &layer_in(&d, false, false), true, "20260101-000000");
+        let get = |k: &str| e.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("CLANCY_A"), Some("1"));
+        assert_eq!(get("CLANCY_B"), Some("2"));
+        assert_eq!(get("CLANCY_C"), Some("3"));
+        // A quoted value keeps its spaces and semicolons whole.
+        let (vars, rejected) = parse_extra("CLANCY_A=\"x y;z\" CLANCY_B=2");
+        assert_eq!(vars, [("CLANCY_A".to_owned(), "x y;z".to_owned()), ("CLANCY_B".to_owned(), "2".to_owned())]);
+        assert!(rejected.is_empty(), "{rejected:?}");
+        // An invalid piece is rejected and said, not dropped in silence;
+        // the valid ones around it still parse.
+        let (vars, rejected) = parse_extra("CLANCY_A=1 bogus CLANCY_B=2 bad=3");
+        assert_eq!(vars.len(), 2);
+        assert_eq!(rejected, ["bogus", "bad=3"]);
+        // A duplicate: the last occurrence wins.
+        s.set("extra", "CLANCY_A=1;CLANCY_A=2");
+        let e = environment(&s, &layer_in(&d, false, false), true, "20260101-000000");
+        let get = |k: &str| e.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("CLANCY_A"), Some("2"));
+        assert_eq!(e.iter().filter(|(n, _)| n == "CLANCY_A").count(), 1);
         let a = arguments(&s);
         assert_eq!(a[0], "run");
         assert_eq!(a[3..5], ["--console".to_owned(), "series-x".to_owned()]);
