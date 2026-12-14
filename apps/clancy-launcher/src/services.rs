@@ -69,12 +69,13 @@ fn newest_in(text: &str) -> Option<Crash> {
 }
 
 /// The crash report as plain text to copy and keep/send by hand. BIGBIG
-/// is a private fork: nothing opens an issue on the upstream repo, and
-/// the text says so, so a fork crash is not filed there by mistake.
+/// is a public fork with its own repo: nothing opens an issue on the
+/// upstream repo, and the text says so, so a fork crash is not filed
+/// there by mistake.
 pub fn report_text(crash: &Crash, version: &str, gpu: &str, vram_gb: f64, ram_gb: f64, when: &str, zip: Option<&Path>) -> String {
     let zip_name = zip.and_then(|z| z.file_name()).map_or_else(|| "from the logs folder".to_owned(), |n| n.to_string_lossy().into_owned());
     format!(
-        "**BIGBIG** {version}\n**GPU** {gpu} ({:.0} GB)\n**RAM** {:.0} GB\n**When** {when}\n\n```\n{}\n```\n\nWhat was happening in the game: \n\n(Logs zip: {zip_name}.)\n\n(BIGBIG is a private fork of Clancy: do not send this to the upstream repo without reproducing it on the official Clancy. / O BIGBIG e um fork privado do Clancy: nao envie isto ao repo upstream sem reproduzir no Clancy oficial.)\n",
+        "**BIGBIG** {version}\n**GPU** {gpu} ({:.0} GB)\n**RAM** {:.0} GB\n**When** {when}\n\n```\n{}\n```\n\nWhat was happening in the game: \n\n(Logs zip: {zip_name}.)\n\n(BIGBIG is a public fork of Clancy with its own repository: do not send this to the upstream repo without reproducing it on the official Clancy. / O BIGBIG e um fork publico do Clancy com repositorio proprio: nao envie isto ao repo upstream sem reproduzir no Clancy oficial.)\n",
         vram_gb.round(),
         ram_gb.round(),
         crash.what
@@ -145,7 +146,11 @@ pub fn other_saves(root: &Root) -> Option<(PathBuf, usize, i64)> {
     let mut best: Option<(PathBuf, usize, std::time::SystemTime)> = None;
     for e in std::fs::read_dir(parent).ok()?.flatten() {
         let p = e.path();
-        if p == root.dir || !p.join("bin").join("clancy.exe").is_file() {
+        // A BIGBIG folder beside this one (its game is bin\\BigBig.exe),
+        // or an old Clancy one (bin\\clancy.exe).
+        if p == root.dir
+            || !(p.join("bin").join("BigBig.exe").is_file() || p.join("bin").join("clancy.exe").is_file())
+        {
             continue;
         }
         let (n, newest) = saves_in(&p.join("data"));
@@ -228,7 +233,7 @@ mod tests {
         assert!(text.contains("**BIGBIG** V2.5"), "{text}");
         assert!(text.contains("**GPU** AMD Radeon RX 9070 (16 GB)"), "{text}");
         assert!(text.contains("clancy-logs-1.zip"), "{text}");
-        assert!(text.contains("private fork"), "{text}");
+        assert!(text.contains("public fork"), "{text}");
         assert!(!text.contains("github.com"), "{text}");
     }
 }

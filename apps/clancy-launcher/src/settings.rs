@@ -158,7 +158,13 @@ impl Settings {
     }
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
-        std::fs::write(path, self.text())
+        // Written beside and renamed over: a crash or a power cut mid-write
+        // leaves the old choices whole, never a truncated ini.
+        let mut tmp = path.as_os_str().to_owned();
+        tmp.push(".tmp");
+        let tmp = std::path::PathBuf::from(tmp);
+        std::fs::write(&tmp, self.text())?;
+        std::fs::rename(&tmp, path)
     }
 
     /// The choices back to their defaults, but the game folder (`game_dir`) and what
@@ -201,6 +207,21 @@ mod tests {
         assert_eq!(s.get("prompts"), "auto");
         s.set("prompts", "xbox");
         assert_eq!(Settings::parse(&s.text()).get("prompts"), "xbox");
+    }
+
+    #[test]
+    fn saving_replaces_the_file_and_leaves_no_temp() {
+        let dir = std::env::temp_dir().join(format!("clancy-launcher-settings-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ini = dir.join("launcher.ini");
+        let mut s = Settings::default();
+        s.set("upscaler", "fsr quality");
+        s.save(&ini).unwrap();
+        s.set("upscaler", "dlss quality");
+        s.save(&ini).unwrap();
+        assert_eq!(Settings::load(&ini).get("upscaler"), "dlss quality");
+        assert!(!dir.join("launcher.ini.tmp").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

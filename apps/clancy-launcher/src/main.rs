@@ -1,7 +1,7 @@
-//! The Clancy launcher (`Clancy Launcher.exe`): what `launcher.ps1` did, as a native window with
+//! The BIGBIG launcher (`BIGBIG.exe`): what `launcher.ps1` did, as a native window with
 //! no script behind it.
 //!
-//! Arguments: `--lang en|pt` (the launcher's language, over `launcher.ini`); `--page 0..6` (the
+//! Arguments: `--lang en|pt` (the launcher's language, over `launcher.ini`); `--page 0..7` (the
 //! page it opens on); `--dry-run` (no window: prints what PLAY would write and start, to the
 //! console it was started from); `--update` (no window: checks the BIGBIG repository's
 //! releases and says whether a newer BIGBIG is out; never the upstream Clancy); `--get-deps` (no window:
@@ -47,6 +47,17 @@ fn main() -> eframe::Result<()> {
     if args.iter().any(|a| a == "--get-deps") {
         std::process::exit(get_deps(&root));
     }
+    // A crash of the launcher itself leaves a line beside the exe, so a
+    // window that vanished can be reported instead of guessed at.
+    let crash_log = root.dir.join("launcher-crash.log");
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&crash_log) {
+            let _ = writeln!(f, "{} BIGBIG launcher panic: {info}", paths::stamp_now());
+        }
+        default_hook(info);
+    }));
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_inner_size([940.0, 720.0])

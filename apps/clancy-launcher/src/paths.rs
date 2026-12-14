@@ -184,13 +184,21 @@ pub fn folder_mb(dir: &Path) -> u64 {
     (walk(dir) + (1 << 19)) >> 20
 }
 
-/// Whether a process named `clancy.exe` (the game) runs.
+/// Whether a process named `BigBig.exe` (the game) runs. The launcher
+/// itself is `BIGBIG.exe` in the folder above the game's, so the names
+/// collide on Windows: a process whose program is this very launcher
+/// file (a second launcher open) is not the game. One whose program
+/// cannot be read counts as the game (the safe side for an update).
 pub fn game_running() -> bool {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
     };
-    // SAFETY: a snapshot of our own, walked with a sized entry, closed at the end.
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW};
+    let me = std::env::current_exe().ok();
+    let me = me.as_ref().map(|p| p.canonicalize().unwrap_or_else(|_| p.clone()));
+    // SAFETY: a snapshot of our own, walked with a sized entry; each
+    // process opened for a query only and closed; all handles closed.
     unsafe {
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if snap == INVALID_HANDLE_VALUE {
@@ -199,20 +207,37 @@ pub fn game_running() -> bool {
         let mut entry = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
         let mut found = false;
         let mut more = Process32FirstW(snap, &mut entry) != 0;
-        while more {
+        while more && !found {
             let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
-            // The launcher itself is BIGBIG.exe and the game BigBig.exe: on Windows
-            // the names collide, so our own process is not "the game running".
             if entry.th32ProcessID != std::process::id()
                 && String::from_utf16_lossy(&entry.szExeFile[..len]).eq_ignore_ascii_case("BigBig.exe")
             {
-                found = true;
-                break;
+                let mut image = None;
+                let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, entry.th32ProcessID);
+                if !h.is_null() {
+                    let mut buf = [0u16; 1024];
+                    let mut n = buf.len() as u32;
+                    if QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut n) != 0 {
+                        let path = PathBuf::from(String::from_utf16_lossy(&buf[..n as usize]));
+                        image = Some(path.canonicalize().unwrap_or(path));
+                    }
+                    CloseHandle(h);
+                }
+                found = is_game_image(image.as_deref(), me.as_deref());
             }
             more = Process32NextW(snap, &mut entry) != 0;
         }
         CloseHandle(snap);
         found
+    }
+}
+
+/// Whether a `BigBig.exe` process is the game: yes, unless its program
+/// is the launcher's own file (`me`). An unreadable program counts.
+fn is_game_image(image: Option<&Path>, me: Option<&Path>) -> bool {
+    match (image, me) {
+        (Some(image), Some(me)) => image != me,
+        _ => true,
     }
 }
 
@@ -392,6 +417,15 @@ pub fn move_cache(from: &Path, to: &Path, progress: &crate::services::Progress) 
         let e = e?;
         let (src, dst) = (e.path(), to.join(e.file_name()));
         if dst.exists() {
+            // Already there (a cache folder chosen again): folders merge
+            // and a file of the same name is the same shader, so the move
+            // still completes instead of silently leaving the old behind.
+            if e.file_type()?.is_dir() && dst.is_dir() {
+                move_cache(&src, &dst, progress)?;
+                let _ = std::fs::remove_dir(&src);
+            } else if !e.file_type()?.is_dir() {
+                std::fs::remove_file(&src)?;
+            }
             continue;
         }
         if std::fs::rename(&src, &dst).is_err() {
@@ -566,5 +600,31 @@ mod cache_folder_tests {
         assert_eq!(std::fs::read(to.join("sub").join("y.bin")).unwrap(), b"67");
         assert!(!from.join("x.bin").exists());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_cache_move_merges_into_what_is_already_there() {
+        let base = std::env::temp_dir().join(format!("clancy-move-merge-{}", std::process::id()));
+        let (from, to) = (base.join("a"), base.join("b"));
+        std::fs::create_dir_all(from.join("sub")).unwrap();
+        std::fs::create_dir_all(to.join("sub")).unwrap();
+        std::fs::write(from.join("sub").join("new.bin"), b"new").unwrap();
+        std::fs::write(from.join("sub").join("same.bin"), b"same").unwrap();
+        std::fs::write(to.join("sub").join("same.bin"), b"same").unwrap();
+        std::fs::write(to.join("sub").join("kept.bin"), b"kept").unwrap();
+        let progress: crate::services::Progress = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        move_cache(&from, &to, &progress).unwrap();
+        assert_eq!(std::fs::read(to.join("sub").join("new.bin")).unwrap(), b"new");
+        assert_eq!(std::fs::read(to.join("sub").join("kept.bin")).unwrap(), b"kept");
+        assert!(!from.join("sub").exists(), "nothing left behind");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_second_launcher_is_not_the_game_running() {
+        let me = Path::new(r"C:\BIGBIG\BIGBIG.exe");
+        assert!(!is_game_image(Some(me), Some(me)));
+        assert!(is_game_image(Some(Path::new(r"C:\BIGBIG\bin\BigBig.exe")), Some(me)));
+        assert!(is_game_image(None, Some(me)), "unreadable counts as the game");
     }
 }

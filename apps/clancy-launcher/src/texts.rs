@@ -207,9 +207,7 @@ mod tests {
                 let english = en.get(k).unwrap_or_else(|| panic!("{}: {k} is no English key", lang.code()));
                 assert_eq!(args(v), args(english), "{}: {k}'s arguments", lang.code());
             }
-            if matches!(lang, Lang::En | Lang::Pt) {
-                assert_eq!(t.len(), en.len(), "{}: every key", lang.code());
-            }
+            assert_eq!(t.len(), en.len(), "{}: every key", lang.code());
         }
     }
 

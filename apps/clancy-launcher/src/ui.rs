@@ -296,6 +296,13 @@ enum UpdMsg {
     Applied(Result<String, String>),
 }
 
+/// Slow file work off the window's thread (the logs' zip, clearing the
+/// shader cache): the window used to freeze until it finished.
+enum BgMsg {
+    Zip(bool),
+    Cleared,
+}
+
 /// A question or a note, shown in the launcher's own window. Not Windows' message box:
 /// called inside a frame, its box never showed (it waits for an idle queue the window's paint
 /// never leaves) while it held the window, so that nothing took a click.
@@ -346,6 +353,9 @@ pub struct App {
     upd_rx: Option<Receiver<UpdMsg>>,
     upd: Option<update::Release>,
     upd_busy: bool,
+    /// Busy installing (not just checking): the header says so.
+    upd_installing: bool,
+    bg_rx: Option<Receiver<BgMsg>>,
     /// The top supporters (Suporte/Apoio), read once at start; empty while
     /// loading, when the list is not published yet, or when the network
     /// fails -- the section then simply says nobody to show yet.
@@ -427,6 +437,8 @@ impl App {
             upd_rx: Some(upd_rx),
             upd: None,
             upd_busy: true,
+            upd_installing: false,
+            bg_rx: None,
             donors: Vec::new(),
             donors_rx: Some(donors_rx),
             root,
@@ -442,7 +454,14 @@ impl App {
         let dlss = self.has_nvidia && play::has_dlss(Some(&layer));
         for (key, value) in play::f10_changes_of(&layer, self.s.get("game_dir"), dlss) {
             let (values, _) = self.choices(key);
-            let offered = if values.is_empty() { value == "on" || value == "off" } else { values.contains(&value) };
+            // The frame-rate cap is a slider (15..=240), not only its chips.
+            let offered = if key == "frame_rate" {
+                value.parse::<u32>().is_ok_and(|r| play::RATE_RANGE.contains(&r))
+            } else if values.is_empty() {
+                value == "on" || value == "off"
+            } else {
+                values.contains(&value)
+            };
             if offered {
                 self.s.set(key, value);
             }
@@ -614,8 +633,14 @@ impl App {
                 self.play(ctx, 5);
             }
             Then::ClearCache(dir) => {
-                services::clear_cache(&dir);
-                self.cache_mb = None;
+                if self.bg_rx.is_none() {
+                    let (tx, rx) = channel();
+                    std::thread::spawn(move || {
+                        services::clear_cache(&dir);
+                        let _ = tx.send(BgMsg::Cleared);
+                    });
+                    self.bg_rx = Some(rx);
+                }
             }
             Then::MoveCache(from, to) => {
                 if paths::game_running() {
@@ -630,6 +655,7 @@ impl App {
             }
             Then::Update(rel) => {
                 self.upd_busy = true;
+                self.upd_installing = true;
                 let (tx, rx) = channel();
                 self.upd_rx = Some(rx);
                 let root = self.root.clone();
@@ -1219,11 +1245,22 @@ impl App {
             self.donors = list;
             self.donors_rx = None;
         }
+        if let Some(rx) = &self.bg_rx
+            && let Ok(msg) = rx.try_recv()
+        {
+            self.bg_rx = None;
+            match msg {
+                BgMsg::Zip(true) => {}
+                BgMsg::Zip(false) => self.say(self.t("m_no_zip"), Kind::Warning),
+                BgMsg::Cleared => self.cache_mb = None,
+            }
+        }
         if let Some(rx) = &self.upd_rx
             && let Ok(msg) = rx.try_recv()
         {
             self.upd_rx = None;
             self.upd_busy = false;
+            self.upd_installing = false;
             match msg {
                 UpdMsg::Checked(Ok(Some(rel)), manual) => {
                     if manual {
@@ -1329,7 +1366,7 @@ impl App {
             self.running = (Some(std::time::Instant::now()), paths::game_processes_of(&layer.exe));
         }
         ctx.request_repaint_after(std::time::Duration::from_secs(poll));
-        if self.task.is_some() || self.hw_rx.is_some() || self.folder_rx.is_some() || self.tdr.1.is_some() || self.upd_rx.is_some() || self.donors_rx.is_some() {
+        if self.task.is_some() || self.hw_rx.is_some() || self.folder_rx.is_some() || self.tdr.1.is_some() || self.upd_rx.is_some() || self.donors_rx.is_some() || self.bg_rx.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
         }
     }
@@ -1599,7 +1636,11 @@ fn neon_slider(ui: &mut egui::Ui, value: &mut f32, min: f32, max: f32, step: f32
             if i.key_pressed(egui::Key::ArrowLeft) || i.key_pressed(egui::Key::ArrowDown) { d -= step; }
             d
         });
-        if delta != 0.0 {
+        if ui.input(|i| i.key_pressed(egui::Key::Home)) {
+            *value = min;
+        } else if ui.input(|i| i.key_pressed(egui::Key::End)) {
+            *value = max;
+        } else if delta != 0.0 {
             *value = snap(*value + delta);
         }
     }
@@ -1691,7 +1732,10 @@ fn button(ui: &mut egui::Ui, s: &str, primary: bool, min_width: f32, height: f32
     if enabled && r.is_pointer_button_down_on() {
         ui.painter().rect_filled(r.rect, CornerRadius::same(8), Color32::from_black_alpha(36));
     } else if enabled && r.hovered() {
-        ui.painter().rect_filled(r.rect, CornerRadius::same(8), Color32::from_white_alpha(if primary { 20 } else { 10 }));
+        // A black veil on the gradient: a white one took the white label
+        // to ~4.0:1 over the orange stop.
+        let veil = if primary { Color32::from_black_alpha(18) } else { Color32::from_white_alpha(10) };
+        ui.painter().rect_filled(r.rect, CornerRadius::same(8), veil);
     }
     if r.has_focus() {
         let ring = if primary { c::WHITE } else { c::FOCUS };
@@ -1820,7 +1864,9 @@ impl App {
         // Verificar/atualizar, beside the language: quiet while up to date,
         // filled pink with the new version when the check on open found one.
         let upd_rect = Rect::from_min_size(pos2(rect.left() + header_update_left(rect.width()), rect.center().y - 18.0), vec2(148.0, 36.0));
-        let upd_label = if self.upd_busy {
+        let upd_label = if self.upd_installing {
+            format!("{}…", fmt(self.t("upd_install"), &[self.upd.as_ref().map_or("", |r| r.tag.as_str())]))
+        } else if self.upd_busy {
             self.t("upd_checking").to_owned()
         } else if let Some(rel) = &self.upd {
             fmt(self.t("upd_install"), &[&rel.tag])
@@ -1843,6 +1889,9 @@ impl App {
             p.rect_stroke(upd_rect, CornerRadius::same(8), Stroke::new(1.0, if self.upd.is_some() { c::ACCENT } else { c::BORDER }), StrokeKind::Inside);
             let upd_label = fit_label(ui, &upd_label, semi(12.5), upd_rect.width() - 16.0);
             paint_text(ui, upd_rect.center(), Align2::CENTER_CENTER, &upd_label, semi(12.5), if self.upd.is_some() { c::WHITE } else { c::SUB });
+            if upd_resp.has_focus() {
+                p.rect_stroke(upd_rect.shrink(1.0), CornerRadius::same(8), Stroke::new(1.5, c::FOCUS), StrokeKind::Inside);
+            }
         }
         if upd_resp.clicked() {
             self.update_click();
@@ -2079,7 +2128,7 @@ impl App {
                     if down {
                         ui.painter().rect_filled(r, CornerRadius::same(10), Color32::from_black_alpha(38));
                     } else if resp.hovered() {
-                        ui.painter().rect_filled(r, CornerRadius::same(10), Color32::from_white_alpha(22));
+                        ui.painter().rect_filled(r, CornerRadius::same(10), Color32::from_black_alpha(18));
                     }
                 } else {
                     let fill = if !on { c::OFF } else if down { c::FIELD_DOWN } else if resp.hovered() { c::FIELD_HOVER } else { c::FIELD };
@@ -2198,6 +2247,7 @@ impl App {
         // The game folder: a field and Browse.
         let mut dir = self.s.get("game_dir").to_owned();
         let mut browse = false;
+        let mut dir_focused = false;
         egui::Frame::new().fill(c::CARD).stroke(Stroke::new(1.0, c::BORDER)).corner_radius(CornerRadius::same(10)).inner_margin(egui::Margin::symmetric(18, 14)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(RichText::new(self.t("game_folder")).font(title_font()));
@@ -2206,7 +2256,9 @@ impl App {
             ui.add_space(10.0);
             ui.horizontal_wrapped(|ui| {
                 let bw = ui.fonts_mut(|f| f.layout_no_wrap(self.t("browse").to_owned(), body(), c::TEXT).size().x) + 36.0;
-                ui.add_sized(vec2((ui.available_width() - bw - 10.0).max(200.0), 36.0), egui::TextEdit::singleline(&mut dir).font(body()).align(Align2::LEFT_CENTER).margin(vec2(10.0, 6.0)));
+                dir_focused = ui
+                    .add_sized(vec2((ui.available_width() - bw - 10.0).max(200.0), 36.0), egui::TextEdit::singleline(&mut dir).font(body()).align(Align2::LEFT_CENTER).margin(vec2(10.0, 6.0)))
+                    .has_focus();
                 browse = button(ui, self.t("browse"), false, bw, 36.0).clicked();
             });
         });
@@ -2219,7 +2271,9 @@ impl App {
             });
             self.folder_rx = Some((rx, "game_dir"));
         }
-        self.s.set("game_dir", dir.trim_end_matches('\\'));
+        // As typed while the field has focus (trimming the trailing
+        // backslash each frame made "D:\\Games" impossible to type).
+        self.s.set("game_dir", if dir_focused { dir.as_str() } else { dir.trim_end_matches('\\') });
         // The suggestion for this PC.
         let note = match &self.hw {
             Some(hw) => fmt(
@@ -2678,14 +2732,17 @@ impl App {
         self.toggle_card(ui, "mmcss", "mmcss", "mmcss_note", true);
         head(ui, self.t("grp_extra"), false);
         let mut extra = self.s.get("extra").to_owned();
+        let mut extra_focused = false;
         egui::Frame::new().fill(c::CARD).stroke(Stroke::new(1.0, c::BORDER)).corner_radius(CornerRadius::same(10)).inner_margin(egui::Margin::symmetric(18, 14)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(RichText::new(self.t("extra_title")).font(title_font()));
             ui.add(egui::Label::new(RichText::new(self.t("extra")).font(desc()).color(c::SUB)).wrap());
             ui.add_space(6.0);
-            ui.add_sized(vec2(ui.available_width(), 36.0), egui::TextEdit::singleline(&mut extra).font(body()).align(Align2::LEFT_CENTER).margin(vec2(10.0, 6.0)));
+            extra_focused = ui
+                .add_sized(vec2(ui.available_width(), 36.0), egui::TextEdit::singleline(&mut extra).font(body()).align(Align2::LEFT_CENTER).margin(vec2(10.0, 6.0)))
+                .has_focus();
         });
-        self.s.set("extra", extra.trim());
+        self.s.set("extra", if extra_focused { extra.as_str() } else { extra.trim() });
     }
 
     /// Where the shader cache lives: Clancy's own `cache` folder by default, or one chosen (another
@@ -3020,7 +3077,7 @@ impl App {
         ui.add_space(8.0);
     }
     fn page_tools(&mut self, ui: &mut egui::Ui) {
-        let keys = ["b_open", "b_zip", "b_clear", "b_reset", "b_check", "b_import", "b_tdr_raise", "b_tdr_reset"];
+        let keys = ["b_open", "b_zip", "b_clear", "b_reset", "b_check", "b_import", "b_tdr_raise", "b_tdr_reset", "b_notes", "upd_check"];
         let bw = keys.iter().map(|k| ui.fonts_mut(|f| f.layout_no_wrap(self.t(k).to_owned(), body(), c::TEXT).size().x) + 36.0).fold(120.0, f32::max);
         let layer = self.root.layer.clone();
         self.support_section(ui);
@@ -3064,9 +3121,21 @@ impl App {
                 act = "page";
             }
         });
+        let upd_label = if self.upd_installing {
+            format!("{}…", fmt(self.t("upd_install"), &[self.upd.as_ref().map_or("", |r| r.tag.as_str())]))
+        } else if self.upd_busy {
+            self.t("upd_checking").to_owned()
+        } else if let Some(rel) = &self.upd {
+            fmt(self.t("upd_install"), &[&rel.tag])
+        } else {
+            self.t("upd_check").to_owned()
+        };
         card(ui, self.t("t_update"), self.t("upd_manual_note"), true, |ui| {
-            if button(ui, self.t("upd_check"), false, bw, 32.0).clicked() {
+            if button(ui, &upd_label, self.upd.is_some(), bw, 32.0).clicked() {
                 act = "updcheck";
+            }
+            if button(ui, self.t("b_notes"), false, bw, 32.0).clicked() {
+                act = "updnotes";
             }
         });
         if matches!(act, "logs" | "saves" | "import" | "zip" | "cache") && layer.is_none() {
@@ -3075,6 +3144,7 @@ impl App {
         }
         match act {
             "updcheck" => self.update_click(),
+            "updnotes" => paths::open(self.upd.as_ref().map_or(update::UPDATE_PAGE, |r| r.page.as_str())),
             "logs" | "saves" => {
                 if let Some(l) = layer {
                     let d = l.home.join(if act == "logs" { "logs" } else { "data" });
@@ -3084,9 +3154,13 @@ impl App {
             }
             "zip" => {
                 if let Some(l) = layer
-                    && services::log_zip(&l).is_none()
+                    && self.bg_rx.is_none()
                 {
-                    self.say(self.t("m_no_zip"), Kind::Warning);
+                    let (tx, rx) = channel();
+                    std::thread::spawn(move || {
+                        let _ = tx.send(BgMsg::Zip(services::log_zip(&l).is_some()));
+                    });
+                    self.bg_rx = Some(rx);
                 }
             }
             "cache" => {

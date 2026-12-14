@@ -61,7 +61,7 @@ end_game = 結束遊戲
 end_game_tip = 關閉正在執行的遊戲（未儲存的進度會遺失）
 exposure = 曝光 (EV)
 exposure_note = 讓畫面更亮或更暗；按兩下：恢復為 0
-extra = CLANCY_名稱=值，多個之間以 ; 分隔（docs\\environment-variables.md）
+extra = CLANCY_NAME=值，多個之間以 ; 分隔（docs\\environment-variables.md）
 extra_title = 環境變數
 fg_backend = DLSS 影格生成後端
 fg_backend_note = BIGBIG 內建，或 NVIDIA Streamline（在「工具 > 狀態」中取得）；後者自行控制 DLSS 的影格節奏，也是 OptiScaler 的接入方式。需要 DLSS 影格生成；下次啟動時生效

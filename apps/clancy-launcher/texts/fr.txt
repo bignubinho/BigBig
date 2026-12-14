@@ -61,7 +61,7 @@ end_game = FERMER
 end_game_tip = Ferme le jeu en cours (la progression non sauvegardée est perdue)
 exposure = Exposition (EV)
 exposure_note = Image plus claire ou plus sombre ; double-clic : retour à 0
-extra = CLANCY_NOM=valeur ; séparées par ;  (docs\\environment-variables.md)
+extra = CLANCY_NAME=valeur ; séparées par ;  (docs\\environment-variables.md)
 extra_title = Variables d'environnement
 fg_backend = Backend de génération d'images DLSS
 fg_backend_note = Celui de BIGBIG, ou NVIDIA Streamline (Outils > État le télécharge), qui cadence lui-même les images de DLSS et sert de porte d'entrée à OptiScaler. Nécessite la génération d'images DLSS ; pris en compte au prochain démarrage

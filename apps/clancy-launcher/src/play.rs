@@ -311,6 +311,8 @@ pub fn f10_changes(before: &str, settings: &str, menu: &str, controls: &str, dls
         ("texture_detail", "texture_detail"),
         ("texture_upgrades_a_frame", "texture_upgrades"),
         ("upscaler_sharpening", "sharpening"),
+        ("crowd_density", "crowd_density"),
+        ("traffic_density", "traffic_density"),
     ] {
         if let Some(v) = st(file_key) {
             out.push((key, v));
@@ -319,8 +321,9 @@ pub fn f10_changes(before: &str, settings: &str, menu: &str, controls: &str, dls
     if let Some(v) = st("language") {
         out.push(("language", if v == "default" { "auto".into() } else { v }));
     }
-    // Only the launcher's own caps: its picker would make any other its first.
-    if let Some(v) = st("frame_rate").filter(|v| ["30", "40", "60"].contains(&v.as_str())) {
+    // Any cap the launcher's slider takes (15..=240): F10's 120/240 steps
+    // used to be dropped here and the old cap came back at the next Play.
+    if let Some(v) = st("frame_rate").filter(|v| v.parse::<u32>().is_ok_and(|r| RATE_RANGE.contains(&r))) {
         out.push(("frame_rate", v));
     }
     const MODES: [&str; 6] = ["native", "ultra quality", "quality", "balanced", "performance", "ultra performance"];
@@ -338,7 +341,9 @@ pub fn f10_changes(before: &str, settings: &str, menu: &str, controls: &str, dls
             (Some("off"), _) => out.push(("frame_generation", "off".into())),
             (Some(factor), Some(by)) => {
                 let choice = format!("{by} {factor}");
-                if ["dlss 2x", "dlss 3x", "dlss 4x", "fsr 2x", "mvfg 2x", "mvfg 3x", "mvfg 4x"].contains(&choice.as_str()) && (by != "dlss" || dlss) {
+                if ["dlss 2x", "dlss 3x", "dlss 4x", "fsr 2x", "mvfg 2x", "mvfg 3x", "mvfg 4x", "xess 2x", "xess 3x", "xess 4x"].contains(&choice.as_str())
+                    && (by != "dlss" || dlss)
+                {
                     out.push(("frame_generation", choice));
                 }
             }
@@ -1044,6 +1049,25 @@ mod tests {
         let before = written_text(&file, &menu, &controls);
         let got = f10_changes(&before, "", "", "; keys\r\nsensitivity = 0.75\r\ninvert_y = 1\r\n", true);
         assert_eq!(got, vec![("mouse_sens", "0.75".to_owned()), ("invert_y", "on".to_owned())]);
+        // Density, a 120 cap and XeSS frame generation changed in F10 come
+        // back too (they used to be dropped and reverted at the next Play).
+        let file: Values = vec![
+            ("crowd_density", "100%".into()),
+            ("traffic_density", "100%".into()),
+            ("frame_rate", "60".into()),
+            ("frame_generation", "off".into()),
+        ];
+        let before = written_text(&file, &Vec::new(), &Vec::new());
+        let settings = "crowd_density = 50%\ntraffic_density = 75%\nframe_rate = 120\nframe_generation = 2x\nframe_generator = xess\n";
+        let got = f10_changes(&before, settings, "", "", true);
+        for want in [
+            ("crowd_density", "50%"),
+            ("traffic_density", "75%"),
+            ("frame_rate", "120"),
+            ("frame_generation", "xess 2x"),
+        ] {
+            assert!(got.contains(&(want.0, want.1.to_owned())), "{want:?} in {got:?}");
+        }
     }
 
     #[test]

@@ -61,7 +61,7 @@ end_game = ENCERRAR
 end_game_tip = Fecha o jogo aberto (o progresso não salvo se perde)
 exposure = Exposição (EV)
 exposure_note = Imagem mais clara ou mais escura; clique duplo: volta a 0
-extra = CLANCY_NOME=valor; separados por ;  (docs\\environment-variables.md)
+extra = CLANCY_NAME=valor; separados por ;  (docs\\environment-variables.md)
 extra_title = Variáveis de ambiente
 fg_backend = Backend da geração de quadros DLSS
 fg_backend_note = O do BIGBIG, ou o NVIDIA Streamline (Ferramentas > Status baixa), que faz o ritmo dos quadros do DLSS e é o caminho do OptiScaler. Precisa da geração de quadros DLSS; vale na próxima abertura
@@ -127,7 +127,7 @@ m_choices_not_saved = Não deu para salvar as escolhas do launcher em {0} ({1}),
 m_clear = Apagar o cache de shaders ({0} MB)? A próxima abertura compila todos os shaders de novo (10 minutos ou mais).
 m_close_game = Feche o jogo primeiro.
 m_crash_copied = Relato copiado e zip de logs mostrado. Cole o relato onde você guarda; nada foi enviado ao Clancy upstream.
-m_crash_found = O jogo fechou com um erro na última vez que rodou ({0}):\n\n{1}\n\nGerar o pacote de logs e copiar um relato local? O zip é gerado (sem o seu usuário do Windows) e mostrado, e o texto do relato é copiado. Nada é enviado a lugar nenhum: o BIGBIG é um fork privado, então nenhuma issue abre no Clancy upstream.
+m_crash_found = O jogo fechou com um erro na última vez que rodou ({0}):\n\n{1}\n\nGerar o pacote de logs e copiar um relato local? O zip é gerado (sem o seu usuário do Windows) e mostrado, e o texto do relato é copiado. Nada é enviado a lugar nenhum: o BIGBIG é um fork público com repositório próprio, então nenhuma issue abre no Clancy upstream.
 m_deps_done = Baixado e conferido:\n\n{0}
 m_deps_first = Esta pasta ainda não tem o DirectX 12 Agility SDK da Microsoft, que o BIGBIG precisa para abrir o jogo, nem o FSR da AMD (e o DLSS da NVIDIA numa placa NVIDIA), que ele usa para uma imagem mais nítida.\n\nBaixar agora das fontes oficiais? (Uns 95 MB, uma vez só. O SHA-256 e a assinatura de quem publicou cada arquivo são conferidos.)
 m_end_game = Fechar o jogo aberto? O progresso desde o último save se perde.
@@ -309,7 +309,7 @@ t_tdr = Tempo-limite da GPU no Windows
 t_tdr_note = O Windows reinicia a placa que passa de {0} s num quadro, e o jogo fecha com "device removed". 10 s pode ajudar se isso acontece; pede administrador e vale depois de reiniciar o Windows
 t_update = Atualizações
 t_upstream = Base: Clancy (upstream)
-t_upstream_note = O BIGBIG é um fork privado do Clancy. Este botão abre o repo original, só como crédito; doações e issues não vão para lá
+t_upstream_note = O BIGBIG é um fork público do Clancy. Este botão abre o repo original, só como crédito; doações e issues não vão para lá
 t_zip = Logs para relatar um bug
 t_zip_note = Um zip dos logs; o seu usuário do Windows é removido
 tab_advanced = Avançado

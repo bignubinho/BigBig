@@ -16,8 +16,6 @@ use anyhow::{Context, Result, bail};
 
 use crate::paths::{self, Root};
 
-/// The BIGBIG repository (owner/name): the only place updates come from.
-pub const UPDATE_REPO: &str = "bignubinho/BigBig";
 /// The latest-release endpoint of that repository (public, no token).
 pub const UPDATE_API: &str = "https://api.github.com/repos/bignubinho/BigBig/releases/latest";
 /// The releases page, for a human.
@@ -32,14 +30,26 @@ pub struct Release {
     pub sha256: Option<String>,
 }
 
-/// `V2.13`, `v2.13.1` or `2.13` as comparable numbers; `None` for anything else.
-pub fn version_of(s: &str) -> Option<(u32, u32, u32)> {
-    let s = s.trim().trim_start_matches(['V', 'v']);
-    let mut parts = s.split(['.', '-', '+']);
+/// `V2.13`, `v2.13.1` or `2.13` as comparable numbers; `None` for anything
+/// else. A pre-release (`V2.19-beta`) sorts before its release, and a
+/// fourth number or a word in the core is not a version at all.
+pub fn version_of(s: &str) -> Option<(u32, u32, u32, u8)> {
+    let s = s.trim();
+    let s = s.strip_prefix(['V', 'v']).unwrap_or(s);
+    let (core, pre) = match s.split_once('-') {
+        Some((core, pre)) if !pre.is_empty() => (core, true),
+        Some(_) => return None,
+        None => (s, false),
+    };
+    let core = core.split('+').next().unwrap_or(core);
+    let mut parts = core.split('.');
     let major = parts.next()?.parse().ok()?;
     let minor = parts.next().unwrap_or("0").parse().ok()?;
-    let patch = parts.next().unwrap_or("0").parse().unwrap_or(0);
-    Some((major, minor, patch))
+    let patch = parts.next().unwrap_or("0").parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch, u8::from(!pre)))
 }
 
 /// Whether `tag` is a newer BIGBIG than `current` (the display version).
@@ -96,8 +106,23 @@ pub fn parse_release(json: &str) -> Result<Release> {
     let tag = json_string(json, "tag_name").context("the release has no tag_name")?;
     let page = json_string(json, "html_url").unwrap_or_else(|| UPDATE_PAGE.to_owned());
     let urls = asset_urls(json);
-    let zip = urls.iter().find(|u| u.to_ascii_lowercase().ends_with(".zip")).cloned();
-    let sha256 = urls.iter().find(|u| u.to_ascii_lowercase().ends_with(".sha256")).cloned();
+    // The BIGBIG zip, not just the first zip a release may carry; and its
+    // own checksum (`<zip>.sha256`), never another asset's.
+    let zips: Vec<&String> = urls.iter().filter(|u| u.to_ascii_lowercase().ends_with(".zip")).collect();
+    let zip = zips
+        .iter()
+        .find(|u| {
+            u.rsplit('/').next().is_some_and(|name| {
+                let name = name.to_ascii_lowercase();
+                name.starts_with("bigbig") && name.contains(&tag.trim_start_matches(['V', 'v']).to_ascii_lowercase())
+            })
+        })
+        .or_else(|| zips.first())
+        .map(|u| (*u).clone());
+    let sha256 = zip
+        .as_ref()
+        .and_then(|z| urls.iter().find(|u| u.eq_ignore_ascii_case(&format!("{z}.sha256"))).cloned())
+        .or_else(|| urls.iter().find(|u| u.to_ascii_lowercase().ends_with(".sha256")).cloned());
     Ok(Release { tag, page, zip, sha256 })
 }
 
@@ -221,10 +246,15 @@ mod tests {
 
     #[test]
     fn versions_compare_as_numbers() {
-        assert_eq!(version_of("V2.13"), Some((2, 13, 0)));
-        assert_eq!(version_of("v2.13.1"), Some((2, 13, 1)));
-        assert_eq!(version_of("1.8.3"), Some((1, 8, 3)));
+        assert_eq!(version_of("V2.13"), Some((2, 13, 0, 1)));
+        assert_eq!(version_of("v2.13.1"), Some((2, 13, 1, 1)));
+        assert_eq!(version_of("1.8.3"), Some((1, 8, 3, 1)));
         assert_eq!(version_of("latest"), None);
+        assert_eq!(version_of("V2.13.1.4"), None);
+        assert_eq!(version_of("V2.13junk"), None);
+        assert!(newer("V2.19", "V2.19-beta"), "a release beats its pre-release");
+        assert!(!newer("V2.19-beta", "V2.19"));
+        assert!(newer("V2.19-beta", "V2.18"));
         assert!(newer("V2.13", "V2.12"));
         assert!(newer("V3.0", "V2.99"));
         assert!(!newer("V2.12", "V2.12"));
@@ -241,5 +271,14 @@ mod tests {
         assert!(r.sha256.unwrap().ends_with(".zip.sha256"));
         assert!(UPDATE_API.contains("bignubinho/BigBig"));
         assert!(!UPDATE_API.contains("ka1qux"));
+    }
+
+    #[test]
+    fn the_zip_and_its_own_checksum_are_paired() {
+        // Another zip first, and its checksum first: the BIGBIG pair wins.
+        let json = r#"{"tag_name":"V2.19","assets":[{"browser_download_url":"https://x/other.zip"},{"browser_download_url":"https://x/other.zip.sha256"},{"browser_download_url":"https://x/BIGBIG-V2.19.zip"},{"browser_download_url":"https://x/BIGBIG-V2.19.zip.sha256"}]}"#;
+        let r = parse_release(json).unwrap();
+        assert!(r.zip.unwrap().ends_with("BIGBIG-V2.19.zip"));
+        assert!(r.sha256.unwrap().ends_with("BIGBIG-V2.19.zip.sha256"));
     }
 }

@@ -61,7 +61,7 @@ end_game = KAPAT
 end_game_tip = Çalışan oyunu kapatır (kaydedilmemiş ilerleme kaybolur)
 exposure = Pozlama (EV)
 exposure_note = Daha parlak ya da daha koyu görüntü; çift tıklama: 0'a döner
-extra = CLANCY_AD=değer; aralarına ; koyun  (docs\\environment-variables.md)
+extra = CLANCY_NAME=değer; aralarına ; koyun  (docs\\environment-variables.md)
 extra_title = Ortam değişkenleri
 fg_backend = DLSS kare üretimi altyapısı
 fg_backend_note = BIGBIG'nin kendisi ya da NVIDIA Streamline (Araçlar > Durum indirir); Streamline DLSS karelerinin ritmini kendisi ayarlar ve OptiScaler'ın giriş yoludur. DLSS kare üretimi gerekir; bir sonraki başlatmada geçerli olur

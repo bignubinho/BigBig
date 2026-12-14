@@ -61,7 +61,7 @@ end_game = CERRAR
 end_game_tip = Cierra el juego abierto (se pierde el progreso no guardado)
 exposure = Exposición (EV)
 exposure_note = Imagen más clara o más oscura; doble clic: vuelve a 0
-extra = CLANCY_NOMBRE=valor; separadas por ;  (docs\\environment-variables.md)
+extra = CLANCY_NAME=valor; separadas por ;  (docs\\environment-variables.md)
 extra_title = Variables de entorno
 fg_backend = Backend de generación de fotogramas DLSS
 fg_backend_note = El propio de BIGBIG, o NVIDIA Streamline (Herramientas > Estado lo descarga), que reparte él mismo los fotogramas de DLSS y es la vía de entrada de OptiScaler. Requiere la generación de fotogramas DLSS; se aplica en el próximo inicio

@@ -61,7 +61,7 @@ end_game = 结束游戏
 end_game_tip = 关闭正在运行的游戏（未保存的进度会丢失）
 exposure = 曝光 (EV)
 exposure_note = 让画面更亮或更暗；双击：恢复为 0
-extra = CLANCY_名称=值，多个之间用 ; 分隔（docs\\environment-variables.md）
+extra = CLANCY_NAME=值，多个之间用 ; 分隔（docs\\environment-variables.md）
 extra_title = 环境变量
 fg_backend = DLSS 帧生成后端
 fg_backend_note = BIGBIG 自带，或 NVIDIA Streamline（在“工具 > 状态”中获取）；后者自行控制 DLSS 的帧节奏，也是 OptiScaler 的接入方式。需要 DLSS 帧生成；下次启动时生效
