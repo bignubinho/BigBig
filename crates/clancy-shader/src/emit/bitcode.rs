@@ -305,6 +305,9 @@ pub(crate) struct Module {
     /// (`opt::IDIOMS` whole-quad derivatives; empty unless that bit was
     /// selected at lowering time).
     whole_quad: HashSet<usize>,
+    /// The declared `WaveSize` (32 or 64) `opt::SCAN` may rewrite at;
+    /// `None` (no declaration: the driver picks) never rewrites.
+    pub(super) scan_wave: Option<u32>,
 }
 
 impl Module {
@@ -317,6 +320,12 @@ impl Module {
     /// (the lowerer's `quad_blocks` proof), for `opt::IDIOMS`.
     pub fn mark_whole_quad(&mut self, block: usize) {
         self.whole_quad.insert(block);
+    }
+
+    /// Declares the wave size `opt::SCAN` rewrites at: the shader's own
+    /// `WaveSize`, kept only when it is 32 or 64.
+    pub fn set_scan_wave(&mut self, wave_size: Option<u32>) {
+        self.scan_wave = wave_size.filter(|w| matches!(w, 32 | 64));
     }
 
     /// Instructions whose f32 result feeds a strict output row
@@ -665,6 +674,11 @@ impl Module {
     pub fn new_block(&mut self) -> usize {
         self.blocks.push(Block::default());
         self.blocks.len() - 1
+    }
+
+    /// Instructions made so far (`CLANCY_F16_NATIVE`'s operation counts).
+    pub fn inst_count(&self) -> usize {
+        self.insts.len()
     }
 
     pub fn type_of(&self, v: V) -> Ty {
@@ -2224,6 +2238,21 @@ mod fast_fp_tests {
         m.set_fast_fp(true, (Vec::new(), Vec::new()));
         assert!(!strict_of(&m, colour));
         assert!(!strict_of(&m, shared));
+    }
+
+    #[test]
+    fn strict_cone_is_recomputed_not_cached_across_mutation() {
+        // No cache between calls: merge rounds and the writer mutate the
+        // module in place between cone computations, so a cached cone
+        // could free a fold/flag on a value that became strict (or keep
+        // one strict that no longer is). The cone follows the module.
+        let (mut m, colour, shared, _neg) = module();
+        m.set_fast_fp(true, (vec![1], Vec::new()));
+        assert!(strict_of(&m, shared));
+        assert!(strict_of(&m, colour));
+        m.set_fast_fp(true, (Vec::new(), Vec::new()));
+        assert!(!strict_of(&m, shared));
+        assert!(!strict_of(&m, colour));
     }
 
     #[test]

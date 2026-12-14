@@ -917,6 +917,8 @@ impl Shader {
         };
         self.m
             .set_fast_fp(fast_fp, (strict(&self.outputs), strict(&self.prims)));
+        // `opt::SCAN` rewrites only at the declared wave size.
+        self.m.set_scan_wave(self.wave_size);
         // The clean-up, before anything is declared about the code: a
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).
@@ -924,6 +926,11 @@ impl Shader {
         if passes != 0 {
             self.m.optimise(passes);
             let used = self.m.usage();
+            // A pass can introduce the first wave operation (`opt::SCAN`):
+            // the flag must then be declared, not only cleared.
+            if used.wave_ops {
+                self.flags |= flags::WAVE_OPS;
+            }
             for (flag, used) in [
                 (flags::WAVE_OPS, used.wave_ops),
                 (flags::INT64, used.int64),

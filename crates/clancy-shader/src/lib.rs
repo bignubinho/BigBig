@@ -74,6 +74,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/bitcode/opt.rs"),
         include_str!("emit/by_hash.rs"),
         include_str!("emit/container.rs"),
+        include_str!("emit/f16native.rs"),
         include_str!("emit/halves.rs"),
         include_str!("emit/key.rs"),
         include_str!("emit/lower.rs"),
@@ -181,6 +182,7 @@ pub const SWITCHES: &[&str] = &[
 /// every player's kept translations stay as they were.
 pub const LATER_SWITCHES: &[&str] = &[
     "CLANCY_CLAMP_HDR",
+    "CLANCY_F16_NATIVE",
     "CLANCY_FAST_FP",
     "CLANCY_MEMORY_40BIT",
     "CLANCY_RT_TMIN",

@@ -106,6 +106,7 @@ pub use by_hash::{code_key, rules_for, rules_for_versioned};
 pub mod sites;
 mod container;
 mod counted;
+mod f16native;
 #[cfg(any(feature = "host", all(test, windows)))]
 pub mod host;
 pub mod key;
@@ -121,6 +122,10 @@ mod threading;
 pub mod validator;
 mod wave;
 
+pub use f16native::{
+    F16Native, f16_native, f16_native_live, f16_native_setting,
+    program_lines as f16_native_programs, summary as f16_native_summary,
+};
 pub use omm::{rt_omm, rt_omm_bake_enabled, rt_omm_refused};
 pub use lower::rayquery::rt_tmin;
 
@@ -863,7 +868,9 @@ pub fn emit(
     res: &resource::Resources,
 ) -> Result<HostShader, ShaderError> {
     let _zone = clancy_tracy::zone!("shader: emit");
-    ir::with_gone(by_hash::stripped_gone(c), || {
+    // `CLANCY_F16_NATIVE` (report or 1): the narrowings of the form that stands, counted once.
+    f16native::begin();
+    let r = ir::with_gone(by_hash::stripped_gone(c), || {
         match emit_forms(c, native, p, st, io, res) {
             // A descriptor only measured: once more with eight-dword loads taken for 2D
             // images ([`lower::with_measured_descriptors`]).
@@ -872,7 +879,13 @@ pub fn emit(
             }
             r => r,
         }
-    })
+    });
+    if f16native::f16_native() != f16native::F16Native::Off
+        && let Ok(shader) = &r
+    {
+        f16native::settle(by_hash::hash(c), native.stage, &shader.dxil);
+    }
+    r
 }
 
 /// [`emit`]: the forms tried.
@@ -1518,7 +1531,8 @@ fn emit_program(
         prims,
         mesh_stride,
     };
-    let l = lower::with_idle_lds_reads(by_hash::idle_lds_reads(c), || lower::lower(&parts))?;
+    let mut l = lower::with_idle_lds_reads(by_hash::idle_lds_reads(c), || lower::lower(&parts))?;
+    f16native::attempt(&l.dxil, std::mem::take(&mut l.f16_sites));
     let wave_size = l.wave_size;
     let shader = HostShader {
         stage: native.stage,
@@ -2379,9 +2393,9 @@ mod tests {
 
     #[test]
     fn shader_opt_default_excludes_idioms_and_wide_but_numbers_select_them() {
-        use crate::emit::bitcode::opt::{ALL, DEDUP_BARRIERS, IDIOMS, SELECTABLE, WIDE};
+        use crate::emit::bitcode::opt::{ALL, DEDUP_BARRIERS, IDIOMS, SCAN, SELECTABLE, WIDE};
         assert_eq!(ALL, 10495);
-        assert_eq!(SELECTABLE, 31999);
+        assert_eq!(SELECTABLE, 64767);
         assert_eq!(parse_shader_opt(None), ALL);
         assert_eq!(parse_shader_opt(Some("junk")), ALL);
         assert_eq!(parse_shader_opt(Some("10495")), ALL);
@@ -2389,7 +2403,8 @@ mod tests {
         assert_eq!(parse_shader_opt(Some("14591")), ALL | WIDE);
         assert_eq!(parse_shader_opt(Some("15615")), ALL | IDIOMS | WIDE);
         assert_eq!(parse_shader_opt(Some("26879")), ALL | DEDUP_BARRIERS);
-        assert_eq!(parse_shader_opt(Some("31999")), SELECTABLE);
+        assert_eq!(parse_shader_opt(Some("43263")), ALL | SCAN);
+        assert_eq!(parse_shader_opt(Some("64767")), SELECTABLE);
         assert_eq!(parse_shader_opt(Some("1024")), IDIOMS);
         assert_eq!(parse_shader_opt(Some("0x1000")), WIDE);
         assert_eq!(parse_shader_opt(Some("0")), 0);
