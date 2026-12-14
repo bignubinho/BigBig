@@ -1635,9 +1635,14 @@ fn detile(
             .iter()
             .map(|&&(mip, _, _, footprint, rows, _, _)| crate::texture::Part { mip: mip - shift, slice: in_layout, footprint, rows })
             .collect();
+        let gate = detile_gate_pieces(layout, shift, offset, bytes, &these, cpu, hashes);
+        let gate_began = gate.as_ref().map(|_| std::time::Instant::now());
         if !crate::texture::detile_into(r, bytes, data, &detile_parts) {
             add(NOT_DETILED, 1);
             continue;
+        }
+        if let (Some(gate), Some(began)) = (gate, gate_began) {
+            detile_gate_record(gate, began.elapsed().as_micros() as u64);
         }
         for &&(level, slice, sub, f, rows, row_bytes, _) in &these {
             d.done.push((level, slice));
@@ -1667,6 +1672,197 @@ fn detile(
         d.base = data.wrapping_sub(at as usize).cast_const();
     }
     d
+}
+
+/// The detile-cache gate (`CLANCY_DETILE_CACHE`, count only; see
+/// [`crate::perf_flags::detile_cache`]): per class (0 small, 1 tail)
+/// the CPU pieces counted, their repetitions, source bytes and
+/// repeated bytes, and their share of the batch's CPU detile
+/// microseconds; beside them every CPU batch's microseconds and
+/// footprint bytes (the denominator), the hashing microseconds the
+/// would-be key cost, and how many pieces found the seen set full.
+/// A piece's class is its size/tail among CPU pieces, not the GPU
+/// refusal reason (that stays `detile_gpu`'s): the population a
+/// cache would serve either way, measured in whatever
+/// `CLANCY_GPU_DETILE` state the run has.
+static DETILE_GATE_PIECES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static DETILE_GATE_REPEATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static DETILE_GATE_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static DETILE_GATE_REPEAT_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static DETILE_GATE_US: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static DETILE_GATE_CPU_US: AtomicU64 = AtomicU64::new(0);
+static DETILE_GATE_CPU_BYTES: AtomicU64 = AtomicU64::new(0);
+static DETILE_GATE_HASH_US: AtomicU64 = AtomicU64::new(0);
+static DETILE_GATE_SEEN_FULL: AtomicU64 = AtomicU64::new(0);
+static DETILE_GATE_TOTAL: AtomicU64 = AtomicU64::new(0);
+/// The seen set's cap: past it repetitions are undercounted, which
+/// the log says (`seen-full`), instead of growing without bound in
+/// a long session. 262,144 keys of 32 bytes is a few MiB.
+const DETILE_GATE_SEEN_CAP: usize = 262_144;
+
+/// Which gate class a CPU piece of `source_bytes` source bytes is:
+/// tail pieces (their source is the tail block) up to 64 KiB, small
+/// pieces under 16 KiB outside the tail; anything larger is not
+/// what a detile cache would serve and is not counted.
+fn detile_gate_class(tail: bool, source_bytes: u64) -> Option<usize> {
+    if source_bytes == 0 || source_bytes > 64 << 10 {
+        None
+    } else if tail {
+        Some(1)
+    } else if source_bytes < 16 << 10 {
+        Some(0)
+    } else {
+        None
+    }
+}
+
+/// A piece's share of its batch's detile microseconds, by footprint
+/// bytes: the batch detiles in one call, so per-piece time is this
+/// proportion, said as such in the log.
+fn detile_gate_share(batch_us: u64, piece_bytes: u64, batch_bytes: u64) -> u64 {
+    if batch_bytes == 0 {
+        0
+    } else {
+        batch_us.saturating_mul(piece_bytes) / batch_bytes
+    }
+}
+
+/// One slice batch's gate pieces, keyed before the detile so the
+/// hashing cost is the key's own, not the detile's.
+struct DetileGateBatch {
+    /// (class, would-be key, source bytes, footprint bytes)
+    pieces: Vec<(usize, [u8; 32], u64, u64)>,
+    /// Every CPU piece of the batch, gate or not, footprint bytes.
+    cpu_bytes: u64,
+    hash_us: u64,
+}
+
+/// The gate pieces of one slice batch (`CLANCY_DETILE_CACHE`), or
+/// none with the flag off or a `cpu`/`hashes` batch, which a cache
+/// would not serve. The key is the source bytes hashed with the
+/// geometry that decides the detiled footprint (level, rows, row
+/// bytes, pitch, mip size, element bytes, tail place): the same
+/// content at another geometry is another entry, as it would be.
+#[allow(clippy::too_many_arguments)]
+fn detile_gate_pieces(
+    layout: &clancy_formats::texture::Layout,
+    shift: u32,
+    offset: u64,
+    bytes: &[u8],
+    these: &[&(u32, u32, u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, u64, u64)],
+    cpu: bool,
+    hashes: bool,
+) -> Option<DetileGateBatch> {
+    if cpu || hashes || !crate::perf_flags::detile_cache() {
+        return None;
+    }
+    let began = std::time::Instant::now();
+    let mut pieces = Vec::new();
+    let mut cpu_bytes = 0u64;
+    for &&(level, slice, _, f, rows, row_bytes, n) in these {
+        cpu_bytes += n;
+        let Some(level) = level.checked_sub(shift) else { continue };
+        let Some(m) = layout.mips.get(level as usize) else { continue };
+        let (start, end) = place(layout, level, slice);
+        let at = |v: u64| v.checked_sub(offset).and_then(|v| usize::try_from(v).ok());
+        let (Some(start), Some(end)) = (at(start), at(end)) else { continue };
+        let Some(source) = bytes.get(start..end) else { continue };
+        let Some(class) = detile_gate_class(m.tail.is_some(), source.len() as u64) else {
+            continue;
+        };
+        let mut h = blake3::Hasher::new();
+        h.update(source);
+        for v in [
+            u64::from(level),
+            u64::from(rows),
+            row_bytes,
+            u64::from(f.Footprint.RowPitch),
+            u64::from(m.width),
+            u64::from(m.height),
+            u64::from(layout.desc.element_bytes),
+            m.tail.map_or(0, |t| u64::from(t.offset)),
+            m.tail.map_or(0, |t| u64::from(t.x)),
+            m.tail.map_or(0, |t| u64::from(t.y)),
+        ] {
+            h.update(&v.to_le_bytes());
+        }
+        pieces.push((class, *h.finalize().as_bytes(), source.len() as u64, n));
+    }
+    Some(DetileGateBatch {
+        pieces,
+        cpu_bytes,
+        hash_us: began.elapsed().as_micros() as u64,
+    })
+}
+
+/// Counts one detiled batch in the gate (`CLANCY_DETILE_CACHE`):
+/// repetitions against every key seen this run, and the totals in
+/// the log every 1,000 gate pieces. The seen lock is held only to
+/// count, never over the hashing or the detile.
+fn detile_gate_record(batch: DetileGateBatch, detile_us: u64) {
+    DETILE_GATE_CPU_US.fetch_add(detile_us, Relaxed);
+    DETILE_GATE_CPU_BYTES.fetch_add(batch.cpu_bytes, Relaxed);
+    DETILE_GATE_HASH_US.fetch_add(batch.hash_us, Relaxed);
+    if batch.pieces.is_empty() {
+        return;
+    }
+    static SEEN: std::sync::OnceLock<Mutex<std::collections::HashSet<[u8; 32]>>> =
+        std::sync::OnceLock::new();
+    let seen_len = {
+        let mut seen = SEEN
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for (class, key, source_bytes, n) in &batch.pieces {
+            DETILE_GATE_PIECES[*class].fetch_add(1, Relaxed);
+            DETILE_GATE_BYTES[*class].fetch_add(*source_bytes, Relaxed);
+            DETILE_GATE_US[*class]
+                .fetch_add(detile_gate_share(detile_us, *n, batch.cpu_bytes), Relaxed);
+            if seen.contains(key) {
+                DETILE_GATE_REPEATS[*class].fetch_add(1, Relaxed);
+                DETILE_GATE_REPEAT_BYTES[*class].fetch_add(*source_bytes, Relaxed);
+            } else if seen.len() < DETILE_GATE_SEEN_CAP {
+                seen.insert(*key);
+            } else {
+                DETILE_GATE_SEEN_FULL.fetch_add(1, Relaxed);
+            }
+        }
+        seen.len()
+    };
+    let total = DETILE_GATE_TOTAL.fetch_add(batch.pieces.len() as u64, Relaxed);
+    if total / 1000 == (total + batch.pieces.len() as u64) / 1000 {
+        return;
+    }
+    let load = |a: &[AtomicU64; 2]| a.each_ref().map(|s| s.load(Relaxed));
+    let pieces = load(&DETILE_GATE_PIECES);
+    let repeats = load(&DETILE_GATE_REPEATS);
+    let bytes = load(&DETILE_GATE_BYTES);
+    let repeat_bytes = load(&DETILE_GATE_REPEAT_BYTES);
+    let us = load(&DETILE_GATE_US);
+    let share = |c: usize| {
+        if bytes[c] > 0 {
+            repeat_bytes[c] as f64 * 100.0 / bytes[c] as f64
+        } else {
+            0.0
+        }
+    };
+    tracing::info!(
+        "detile cache gate (CLANCY_DETILE_CACHE, count only): small {} pieces, {} repeats, {:.2} MiB source, {:.1}% repeated bytes, {} us detile share; tail {} pieces, {} repeats, {:.2} MiB source, {:.1}% repeated bytes, {} us detile share; all CPU detile {} us / {:.2} MiB footprint; key hashing {} us; seen {seen_len} keys, seen-full {}",
+        pieces[0],
+        repeats[0],
+        bytes[0] as f64 / 1048576.0,
+        share(0),
+        us[0],
+        pieces[1],
+        repeats[1],
+        bytes[1] as f64 / 1048576.0,
+        share(1),
+        us[1],
+        DETILE_GATE_CPU_US.load(Relaxed),
+        DETILE_GATE_CPU_BYTES.load(Relaxed) as f64 / 1048576.0,
+        DETILE_GATE_HASH_US.load(Relaxed),
+        DETILE_GATE_SEEN_FULL.load(Relaxed),
+    );
 }
 
 /// The plain image of level 0 of `r` (of `shape`'s layout), once each of its
@@ -3196,7 +3392,10 @@ pub(crate) fn line(frames: f64) {
 
 #[cfg(test)]
 mod read_pool_tests {
-    use super::{POOL_BYTES, POOL_CLASSES, Pool, class_of, pool_class};
+    use super::{
+        POOL_BYTES, POOL_CLASSES, Pool, class_of, detile_gate_class, detile_gate_share,
+        pool_class,
+    };
 
     #[test]
     fn a_read_takes_the_power_of_two_class_that_holds_it() {
@@ -3234,6 +3433,29 @@ mod read_pool_tests {
         assert!(pool.give(15, big, 0x20_0000));
         assert!(!pool.give(0, 4096, 0x3000));
         assert_eq!(pool.bytes, POOL_BYTES);
+    }
+
+    #[test]
+    fn detile_gate_class_counts_only_small_and_tail() {
+        assert_eq!(detile_gate_class(false, 0), None);
+        assert_eq!(detile_gate_class(false, 1), Some(0));
+        assert_eq!(detile_gate_class(false, (16 << 10) - 1), Some(0));
+        assert_eq!(detile_gate_class(false, 16 << 10), None);
+        assert_eq!(detile_gate_class(false, 64 << 10), None);
+        assert_eq!(detile_gate_class(true, 1), Some(1));
+        assert_eq!(detile_gate_class(true, 64 << 10), Some(1));
+        assert_eq!(detile_gate_class(true, (64 << 10) + 1), None);
+        assert_eq!(detile_gate_class(true, 0), None);
+    }
+
+    #[test]
+    fn detile_gate_share_splits_the_batch_by_bytes() {
+        assert_eq!(detile_gate_share(100, 1, 4), 25);
+        assert_eq!(detile_gate_share(100, 4, 4), 100);
+        assert_eq!(detile_gate_share(100, 1, 0), 0);
+        assert_eq!(detile_gate_share(0, 1, 4), 0);
+        // Saturating, never wrapping: the share stays bounded.
+        assert_eq!(detile_gate_share(u64::MAX, u64::MAX, u64::MAX), 1);
     }
 
     /// With the pool off a read's buffer is the zeroed bytes of its own

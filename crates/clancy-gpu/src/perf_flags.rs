@@ -45,6 +45,7 @@ pub(crate) const FLAGS: &[&str] = &[
     "CLANCY_DETILE_STATS",
     "CLANCY_TEX_AGE",
     "CLANCY_DRAIN_DEADLINE",
+    "CLANCY_DETILE_CACHE",
 ];
 
 #[inline]
@@ -462,6 +463,24 @@ pub(crate) fn detile_stats() -> bool {
 pub(crate) fn tex_age() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_flag(&ON, "CLANCY_TEX_AGE", "perf: placeholder age counters (CLANCY_TEX_AGE)", false)
+}
+
+/// Detile-cache gate, count only (`CLANCY_DETILE_CACHE=1`, opt-in):
+/// `crate::mips` counts the CPU-detiled small/tail pieces a
+/// persistent detile cache would serve -- repetitions of the same
+/// source bytes and geometry (the would-be cache key, hashed), the
+/// CPU detile microseconds those pieces cost, and the hashing
+/// microseconds the key itself costs -- and says the totals in the
+/// log every 1,000 such pieces. There is no cache and no disk yet:
+/// this is the measurement that decides whether one is built
+/// (repetitions under 30% of the gate bytes, or detile cheaper than
+/// hashing, kills it). `cpu`/`hashes` pieces are excluded, as a
+/// cache would exclude them. Off: one OnceLock load a detile batch.
+/// Runtime-only in the warm manifest: toggling it does not cool it.
+#[inline]
+pub(crate) fn detile_cache() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_flag(&ON, "CLANCY_DETILE_CACHE", "perf: detile cache gate counters, count only (CLANCY_DETILE_CACHE)", false)
 }
 
 /// The drain's byte budget a submission (`CLANCY_DRAIN_CAP_MB=<n>`,
