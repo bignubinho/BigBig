@@ -383,6 +383,11 @@ pub(crate) struct Stage {
     pub(crate) root_srvs: Vec<(u8, u32)>,
     /// Root UAVs: one-view tables.
     pub(crate) root_uavs: Vec<(u8, u32)>,
+    /// Promoted table bindings (`super::promote`): fixed buffer CBV/SRV
+    /// table entries bound as root descriptors. Empty unless the
+    /// translation declares candidates and the 64-DWORD budget admits
+    /// them; empty is the legacy ABI, byte for byte.
+    pub(crate) promoted: Vec<super::promote::PromotedBinding>,
     /// The program walks structures by the sites table
     /// (`clancy_shader::emit::sites::listed`) and binds no host structure
     /// view: what `crate::rt::walks_bound` is told of at each bind.
@@ -540,6 +545,30 @@ impl Plan {
     /// Whether the shader adds the early bytes of root SRV `slot`'s raw view.
     pub(crate) fn biased(&self, slot: u8) -> bool {
         self.biased[usize::from(slot / 64)] & 1 << (slot % 64) != 0
+    }
+}
+
+/// The legacy root-signature cost of one stage's bindings, in DWORDs
+/// (`super::promote`): what [`HostPipeline::new`] lays out below, counted
+/// the same way it is laid out. A tabled SRV is the table lists
+/// (`SLOT_TABLES`); a root-descriptor UAV is the fault notes, the ray
+/// tracing counts or a positions slot, as in the parameter loop.
+fn stage_cost(t: &clancy_shader::emit::HostShader) -> super::promote::StageCost {
+    super::promote::StageCost {
+        user_data_dwords: t.user_data_dwords(),
+        root_cbvs: t.root_cbvs.len() as u32,
+        root_srvs: t.root_srvs.len() as u32,
+        tabled_srvs: u32::from(t.root_srvs.contains(&clancy_shader::emit::SLOT_TABLES)),
+        root_uavs: t.root_uavs.len() as u32,
+        root_descriptor_uavs: t
+            .root_uavs
+            .iter()
+            .filter(|&&slot| {
+                slot == clancy_shader::emit::SLOT_FAULTS
+                    || slot == clancy_shader::emit::sites::SLOT_RT_COUNTS
+                    || crate::rt::is_positions_slot(slot)
+            })
+            .count() as u32,
     }
 }
 
@@ -894,6 +923,42 @@ impl HostPipeline {
         }
         let host = host()?;
 
+        // The 64-DWORD root-signature budget (`super::promote`), counted
+        // before anything is serialized: a promoted binding that does not
+        // fit falls back to the legacy ABI of this pipeline, never to no
+        // pipeline. No translation declares promoted candidates yet, so
+        // the decision is the legacy ABI with the flag on or off; the
+        // count is the instrumentation the promotion cap is set from.
+        let legacy_dwords = super::promote::pipeline_dwords(
+            &stages
+                .iter()
+                .filter_map(|&(s, _, quad)| translation(s, quad))
+                .map(|t| stage_cost(&t.host))
+                .collect::<Vec<_>>(),
+        );
+        let decision = super::promote::decide(
+            clancy_shader::emit::promote_bindings(),
+            legacy_dwords,
+            &[],
+        );
+        if clancy_shader::emit::promote_bindings() {
+            tracing::trace!(
+                legacy_dwords,
+                budget = super::promote::ROOT_SIGNATURE_DWORD_BUDGET,
+                promoted = decision.promoted.len(),
+                legacy = decision.legacy,
+                ?shaders,
+                "promote bindings: pipeline budget"
+            );
+        }
+        if legacy_dwords > super::promote::ROOT_SIGNATURE_DWORD_BUDGET {
+            tracing::warn!(
+                legacy_dwords,
+                ?shaders,
+                "host root signature: over the 64-DWORD budget, serialization will refuse it"
+            );
+        }
+
         // The root signature the translated shaders' bindings define.
         let mut params: Vec<D3D12_ROOT_PARAMETER1> = Vec::new();
         // The ranges table parameters point at, alive until the root
@@ -912,6 +977,7 @@ impl HostPipeline {
                 root_cbvs: Vec::new(),
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
+                promoted: Vec::new(),
                 walks_listed: !t.root_srvs.iter().any(|&s| clancy_shader::emit::sites::is_rtas_slot(s))
                     && u64::from_str_radix(&shader.hash, 16).is_ok_and(clancy_shader::emit::sites::listed),
                 heap_structures: crate::shader_replace::heap_structures(&shader.hash),
@@ -1673,6 +1739,35 @@ fn cached_root(device: &ID3D12Device, bytes: &[u8]) -> windows::core::Result<ID3
 #[cfg(test)]
 mod cache_tests {
     use super::*;
+
+    #[test]
+    fn stage_cost_counts_tabled_and_root_descriptor_params() {
+        use clancy_shader::emit::{HostShader, SLOT_FAULTS, SLOT_TABLES};
+        let t = HostShader {
+            stage: clancy_shader::HwStage::Cs,
+            dxil: Vec::new(),
+            user_data: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: vec![1],
+            root_srvs: vec![3, SLOT_TABLES],
+            root_uavs: vec![4, SLOT_FAULTS],
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0, 0],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+        };
+        // 1 root CBV (2) + 1 root SRV (2) + the table lists (1)
+        // + 1 tabled root UAV (1) + the fault notes root UAV (2).
+        assert_eq!(stage_cost(&t).dwords(), 8);
+        // The flag off, the decision over this stage is the legacy ABI:
+        // nothing promoted, the legacy cost unchanged.
+        let decision = super::super::promote::decide(false, stage_cost(&t).dwords(), &[]);
+        assert!(decision.legacy && decision.promoted.is_empty());
+        assert_eq!(decision.total_dwords, 8);
+    }
 
     #[test]
     fn borrowed_code_names_blobs_as_copied_code_did() {

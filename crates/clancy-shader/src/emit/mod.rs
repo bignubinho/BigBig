@@ -170,6 +170,47 @@ pub fn loop_limit() -> u32 {
     })
 }
 
+/// Promoted table bindings (`CLANCY_PROMOTE_BINDINGS=1`, `true` or `on`,
+/// default off): a fixed buffer CBV/SRV entry of a view table bound as a
+/// root descriptor instead of through the table's list and the view heap
+/// (`clancy_gpu::pipeline::promote`). It is in
+/// [`crate::LATER_SWITCHES`], so shader caches and the warm manifest key
+/// on it only when set: unset, every kept translation and blob stays as
+/// it was, and the host root signature is byte-identical to the legacy
+/// one. Never a runtime-only knob: it changes what a translation and a
+/// pipeline description mean.
+pub fn promote_bindings() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("CLANCY_PROMOTE_BINDINGS").is_ok_and(|v| parse_promote_bindings(&v))
+    })
+}
+
+/// `CLANCY_PROMOTE_BINDINGS`'s value: the plain on values only. Anything
+/// else, including another switch's scope words, is off.
+fn parse_promote_bindings(value: &str) -> bool {
+    matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on")
+}
+
+#[cfg(test)]
+mod promote_bindings_parse_tests {
+    use super::parse_promote_bindings as parse;
+
+    #[test]
+    fn plain_on_values() {
+        for on in ["1", "true", "on", " On ", "TRUE"] {
+            assert!(parse(on), "{on}");
+        }
+    }
+
+    #[test]
+    fn off_and_junk_values() {
+        for off in ["", "0", "false", "off", "graphics", "all", "yes", "2"] {
+            assert!(!parse(off), "{off}");
+        }
+    }
+}
+
 /// Whether a lane stopped by the iteration limit ([`loop_limit`]) says so:
 /// with the `diagnostics` feature and `CLANCY_LOOP_REPORT` set (not `0`),
 /// the back edge that stops it stores the program's hash and the loop

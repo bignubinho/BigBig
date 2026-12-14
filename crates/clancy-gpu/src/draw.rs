@@ -3869,6 +3869,20 @@ impl State {
                 #[cfg(feature = "diagnostics")]
                 crate::nullviews::root_made(stage.shader.stage, &stage.shader.hash);
             }
+            // Promoted table bindings (`crate::pipeline::promote`): a
+            // fixed buffer entry of a view table as a root descriptor.
+            // None resolved is zeros, as an unset root view: never the
+            // address the slot last held. Empty on the legacy ABI.
+            for binding in &stage.promoted {
+                let gpu = self.promoted_va(list, compute, binding);
+                let kind = match binding.candidate.kind {
+                    crate::pipeline::promote::CandidateKind::Cbv => Arg::Cbv,
+                    crate::pipeline::promote::CandidateKind::Srv => Arg::Srv,
+                };
+                if !root_view_at(&mut self.sent, list, kind, gpu, binding.param, compute) {
+                    return false;
+                }
+            }
         }
         #[cfg(feature = "diagnostics")]
         if CAST_USE.with_borrow(|c| c.both) {
@@ -4019,6 +4033,48 @@ impl State {
                 null(buffer_null::ROOT_OFF_16);
                 None
             }
+        }
+    }
+
+    /// The host address a promoted table binding is bound at
+    /// (`crate::pipeline::promote`): the view at the fixed entry of the
+    /// table the title set for `binding`'s root parameter, resolved to
+    /// the host copy of its bytes by the same paths a root view takes
+    /// ([`root_view`] for a constant buffer, [`State::root_srv`] for a
+    /// raw buffer), refresh and list lifetime included. `None`, for
+    /// zeros: no table set, no view recorded there, a view that is no
+    /// buffer of the binding's kind (a texture, a sampler, an unordered
+    /// access view: promotion never names those), an empty range, no
+    /// host copy, or an address the root descriptor cannot start at.
+    fn promoted_va(
+        &mut self,
+        list: &HostList,
+        compute: bool,
+        binding: &crate::pipeline::promote::PromotedBinding,
+    ) -> Option<u64> {
+        use crate::pipeline::promote::CandidateKind;
+        let candidate = binding.candidate;
+        let &Root::Table(table) = self.roots_ref(compute).get(usize::from(candidate.table_slot))?
+        else {
+            return None;
+        };
+        let handle = table.checked_add(u64::from(candidate.entry) * 32)?;
+        let view = crate::descriptor::view(handle)?;
+        match (candidate.kind, view) {
+            (CandidateKind::Cbv, View::Constant(address, size)) => {
+                root_view(list, &mut self.memo, address, u64::from(size))
+            }
+            (CandidateKind::Srv, View::Constant(address, size)) => {
+                self.root_srv(list, address, u64::from(size), false)
+            }
+            (CandidateKind::Srv, view @ (View::Shader(..) | View::Placed(false, ..))) => {
+                let (address, len) = crate::descriptor::host::buffer_range(&view)?;
+                if address == 0 || len == 0 {
+                    return None;
+                }
+                self.root_srv(list, address, len, false)
+            }
+            _ => None,
         }
     }
 

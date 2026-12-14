@@ -183,5 +183,6 @@ pub const LATER_SWITCHES: &[&str] = &[
     "CLANCY_CLAMP_HDR",
     "CLANCY_FAST_FP",
     "CLANCY_MEMORY_40BIT",
+    "CLANCY_PROMOTE_BINDINGS",
     "CLANCY_RT_TMIN",
 ];
