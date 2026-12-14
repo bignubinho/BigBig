@@ -8627,6 +8627,120 @@ impl Host {
                 seen[i].state = state;
             }
         }
+        /// A run of consecutive `Op::GpuUpload`, recorded with three
+        /// barrier calls however long it is: every destination to
+        /// copy-destination and every distinct scratch arena
+        /// COMMON -> UNORDERED_ACCESS in one call, the dispatches in
+        /// order, the arenas to COPY_SOURCE in one call, the copies in
+        /// order, the arenas back to COMMON in one call. (One op at a
+        /// time this was up to four calls per op.) The dispatches may
+        /// all run before the first copy: each writes its own segment
+        /// of an arena (a reservation is held by its `Prepared`, so
+        /// segments in the run never overlap, even in one arena) and
+        /// reads only its raw upload, and no copy reads a destination
+        /// another copy in the run wrote as a source. Copy order is
+        /// kept, so a subresource written twice still ends with the
+        /// later op's bytes. An op whose texture the host had no
+        /// memory for records nothing, as before; its arena is only
+        /// transitioned if another op in the run uses it.
+        ///
+        /// # Safety
+        /// As the caller's list: open, with the run's textures and
+        /// buffers live through the submission (held in `buffers` and
+        /// `gpu_holds` here).
+        #[allow(clippy::too_many_arguments)]
+        unsafe fn gpu_batch(
+            list: &ID3D12GraphicsCommandList,
+            seen: &mut Vec<Seen>,
+            barriers: &mut Vec<D3D12_RESOURCE_BARRIER>,
+            buffers: &mut Vec<ID3D12Resource>,
+            gpu_holds: &mut Vec<(ID3D12Resource, std::sync::Arc<crate::detile_gpu::Scratch<ID3D12Resource>>)>,
+            run: &[Op],
+        ) {
+            // SAFETY: the caller's contract above.
+            unsafe {
+                let mut dests: Vec<Option<usize>> = Vec::with_capacity(run.len());
+                let mut arenas: Vec<&ID3D12Resource> = Vec::new();
+                for op in run {
+                    let Op::GpuUpload { into, prepared, .. } = op else {
+                        unreachable!("a GpuUpload run")
+                    };
+                    buffers.push(prepared.raw.clone());
+                    gpu_holds.push((prepared.output.clone(), prepared.scratch_hold()));
+                    let dest = find(seen, into);
+                    if let Some(i) = dest {
+                        move_to(seen, i, D3D12_RESOURCE_STATE_COPY_DEST, barriers);
+                        if !arenas.iter().any(|a| a.as_raw() == prepared.output.as_raw()) {
+                            arenas.push(&prepared.output);
+                        }
+                    }
+                    dests.push(dest);
+                }
+                for arena in &arenas {
+                    barriers.push(transition(
+                        arena,
+                        D3D12_RESOURCE_STATE_COMMON,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    ));
+                }
+                if !barriers.is_empty() {
+                    list.ResourceBarrier(&std::mem::take(barriers));
+                }
+                for (op, dest) in run.iter().zip(&dests) {
+                    if dest.is_some() {
+                        let Op::GpuUpload { prepared, .. } = op else {
+                            unreachable!("a GpuUpload run")
+                        };
+                        crate::detile_gpu::record_dispatch(list, prepared);
+                    }
+                }
+                if !arenas.is_empty() {
+                    let to_copy: Vec<_> = arenas
+                        .iter()
+                        .map(|arena| {
+                            transition(
+                                arena,
+                                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                D3D12_RESOURCE_STATE_COPY_SOURCE,
+                            )
+                        })
+                        .collect();
+                    list.ResourceBarrier(&to_copy);
+                }
+                for (op, dest) in run.iter().zip(&dests) {
+                    let Some(i) = dest else { continue };
+                    let Op::GpuUpload { subresource, prepared, .. } = op else {
+                        unreachable!("a GpuUpload run")
+                    };
+                    let to = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::transmute_copy(&seen[*i].texture),
+                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: *subresource },
+                    };
+                    let from = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::transmute_copy(&prepared.output),
+                        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: prepared.footprint },
+                    };
+                    list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                }
+                if !arenas.is_empty() {
+                    // The arenas can hold another mip in this list or a
+                    // later submission; each segment starts in common.
+                    let to_common: Vec<_> = arenas
+                        .iter()
+                        .map(|arena| {
+                            transition(
+                                arena,
+                                D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                D3D12_RESOURCE_STATE_COMMON,
+                            )
+                        })
+                        .collect();
+                    list.ResourceBarrier(&to_common);
+                }
+            }
+        }
         self.graphics_send(crate::queues::SEND_MIP_HANDLES, |_| false);
         let Some((lease, list)) = self.small_list() else {
             fail(format_args!("no host list for the mip handles' copies"));
@@ -8635,15 +8749,37 @@ impl Host {
         let mut seen: Vec<Seen> = Vec::new();
         let mut shows = Vec::new();
         let mut buffers = Vec::new();
-        let mut gpu_holds = Vec::new();
+        let mut gpu_holds: Vec<(ID3D12Resource, std::sync::Arc<crate::detile_gpu::Scratch<ID3D12Resource>>)> = Vec::new();
         // SAFETY: the list's last submission finished; live textures and
         // upload buffers (retired below, held until then), footprints and
         // subresources inside them.
         let sent = unsafe {
             (|| -> windows::core::Result<()> {
                 let mut barriers = Vec::new();
-                for op in &ops {
-                    match op {
+                let mut gpu_run: Option<usize> = None;
+                for at in 0..=ops.len() {
+                    let gpu = at < ops.len() && matches!(ops[at], Op::GpuUpload { .. });
+                    if gpu && gpu_run.is_none() {
+                        gpu_run = Some(at);
+                    }
+                    if !gpu {
+                        if let Some(start) = gpu_run.take() {
+                            // SAFETY: the list is open and buffers/gpu_holds
+                            // retain the run's resources through submission.
+                            gpu_batch(
+                                &list,
+                                &mut seen,
+                                &mut barriers,
+                                &mut buffers,
+                                &mut gpu_holds,
+                                &ops[start..at],
+                            );
+                        }
+                    }
+                    if at == ops.len() {
+                        break;
+                    }
+                    match &ops[at] {
                         Op::Upload { into, buffer, copies } => {
                             buffers.push(buffer.clone());
                             let Some(i) = find(&mut seen, into) else { continue };
@@ -8665,35 +8801,8 @@ impl Host {
                                 list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
                             }
                         }
-                        Op::GpuUpload { into, subresource, prepared } => {
-                            buffers.push(prepared.raw.clone());
-                            gpu_holds.push((prepared.output.clone(), prepared.scratch_hold()));
-                            let Some(i) = find(&mut seen, into) else { continue };
-                            move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
-                            if !barriers.is_empty() {
-                                list.ResourceBarrier(&std::mem::take(&mut barriers));
-                            }
-                            // SAFETY: the list is open and buffers/gpu_holds retain
-                            // prepared resources through submission.
-                            crate::detile_gpu::record(&list, prepared);
-                            let to = D3D12_TEXTURE_COPY_LOCATION {
-                                pResource: std::mem::transmute_copy(&seen[i].texture),
-                                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: *subresource },
-                            };
-                            let from = D3D12_TEXTURE_COPY_LOCATION {
-                                pResource: std::mem::transmute_copy(&prepared.output),
-                                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: prepared.footprint },
-                            };
-                            list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
-                            // The arena can hold another mip in this list or a
-                            // later submission; each segment starts in common.
-                            list.ResourceBarrier(&[transition(
-                                &prepared.output,
-                                D3D12_RESOURCE_STATE_COPY_SOURCE,
-                                D3D12_RESOURCE_STATE_COMMON,
-                            )]);
+                        Op::GpuUpload { .. } => {
+                            unreachable!("a GpuUpload run is batched above")
                         }
                         Op::Copy { from, into, subresources } => {
                             let (Some(f), Some(i)) = (find(&mut seen, from), find(&mut seen, into)) else {

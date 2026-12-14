@@ -691,9 +691,12 @@ fn queue(ops: impl IntoIterator<Item = Op>) {
 }
 
 /// Has `hosted`'s host texture made ahead of the drain that records its
-/// upload, on one dedicated thread (`CLANCY_EARLY_TEXTURES`, ported from
+/// upload, on two dedicated threads (`CLANCY_EARLY_TEXTURES`, ported from
 /// the vodka launcher): bounded by the undrained count, so a burst cannot
-/// run creation far ahead of the drains that use the textures.
+/// run creation far ahead of the drains that use the textures. Each
+/// texture is given once (`give_early` above) and made under its own
+/// lock (`Hosted::make_early`), so two threads making two textures at
+/// once is the same placed-texture creation a drain does.
 fn made_ahead(hosted: &Arc<Hosted>) {
     if hosted.made().is_some() || hosted.unmade() || !hosted.give_early() {
         return;
@@ -701,18 +704,36 @@ fn made_ahead(hosted: &Arc<Hosted>) {
     static MAKER: std::sync::OnceLock<Option<std::sync::mpsc::SyncSender<Arc<Hosted>>>> = std::sync::OnceLock::new();
     let maker = MAKER.get_or_init(|| {
         let (to, from) = std::sync::mpsc::sync_channel::<Arc<Hosted>>(EARLY_MOST as usize);
-        let run = move || {
-            while let Ok(hosted) = from.recv() {
+        // One queue, two takers: whichever thread is free takes the
+        // next texture. The lock is held across the recv, so the
+        // other thread waits on the mutex while this one waits for
+        // work; a texture arriving wakes the waiter, which releases
+        // the lock before making it, and the other thread takes the
+        // next one. No spin, and no queue of its own for a thread to
+        // fall behind on.
+        let from = std::sync::Arc::new(std::sync::Mutex::new(from));
+        let mut spawned = 0;
+        for n in 0..EARLY_THREADS {
+            let from = from.clone();
+            let run = move || loop {
+                let hosted = {
+                    let queue = from.lock().unwrap_or_else(|e| e.into_inner());
+                    queue.recv()
+                };
+                let Ok(hosted) = hosted else { return };
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| make_early(hosted)));
-            }
-        };
-        match std::thread::Builder::new().name("bigbig-mips-textures".into()).spawn(run) {
-            Ok(_) => Some(to),
-            Err(e) => {
-                tracing::warn!("mips: no early texture thread, textures made at the drain: {e}");
-                None
+            };
+            match std::thread::Builder::new()
+                .name(format!("bigbig-mips-textures-{n}"))
+                .spawn(run)
+            {
+                Ok(_) => spawned += 1,
+                Err(e) => {
+                    tracing::warn!("mips: no early texture thread {n}, textures made at the drain: {e}");
+                }
             }
         }
+        (spawned > 0).then_some(to)
     });
     let queued = maker.as_ref().is_some_and(|to| to.try_send(hosted.clone()).is_ok());
     if !queued {
@@ -744,7 +765,8 @@ fn make_early(hosted: Arc<Hosted>) {
     hosted.early_dealt_with();
 }
 
-const EARLY_MOST: u64 = 512;
+const EARLY_MOST: u64 = 2048;
+const EARLY_THREADS: u64 = 2;
 
 /// What waits for the submission about to start, in order.
 pub(crate) fn take() -> Vec<Op> {

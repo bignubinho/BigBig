@@ -653,7 +653,7 @@ static UNDRAINED: Undrained = Undrained::new();
 
 /// Made early and dropped before any drain gave the slot back
 /// ([`Hosted`]'s `Drop`): counted, warned at powers of two. Without
-/// giving it back, 512 such leaks held early making off for good.
+/// giving it back, 2048 such leaks held early making off for good.
 static EARLY_LEAKED: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn early_undrained() -> (u64, u64) {
@@ -926,7 +926,7 @@ impl Drop for Hosted {
     fn drop(&mut self) {
         // Made early and never drained (it never reached a drain's
         // `seen`, or was let go first): give the undrained slot back,
-        // or 512 such leaks switch early making off for the session
+        // or 2048 such leaks switch early making off for the session
         // (`crate::mips`'s cap). Before the early return below on
         // purpose: the slot is owed even if nothing was made.
         if self.early_state.drained(&UNDRAINED) {

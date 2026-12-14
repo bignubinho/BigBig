@@ -15,6 +15,7 @@ cbuffer Params : register(b0) {
     uint block_w_log2, block_h_log2, blocks_per_row, block_bytes;
     uint x0, x1, x2, x3, x4, x5, x6, x7;
     uint y0, y1, y2, y3, y4, y5, y6, y7;
+    uint tail_x, tail_y;
 };
 ByteAddressBuffer tiled : register(t0);
 RWByteAddressBuffer out_bytes : register(u0);
@@ -22,15 +23,19 @@ RWByteAddressBuffer out_bytes : register(u0);
 void main(uint3 id : SV_DispatchThreadID) {
     uint x = id.x, y = id.y;
     if (x >= width || y >= height) return;
-    uint src = (((y >> block_h_log2) * blocks_per_row) + (x >> block_w_log2)) * block_bytes;
-    src |= ((x & 1) != 0 ? x0 : 0) | ((x & 2) != 0 ? x1 : 0);
-    src |= ((x & 4) != 0 ? x2 : 0) | ((x & 8) != 0 ? x3 : 0);
-    src |= ((x & 16) != 0 ? x4 : 0) | ((x & 32) != 0 ? x5 : 0);
-    src |= ((x & 64) != 0 ? x6 : 0) | ((x & 128) != 0 ? x7 : 0);
-    src |= ((y & 1) != 0 ? y0 : 0) | ((y & 2) != 0 ? y1 : 0);
-    src |= ((y & 4) != 0 ? y2 : 0) | ((y & 8) != 0 ? y3 : 0);
-    src |= ((y & 16) != 0 ? y4 : 0) | ((y & 32) != 0 ? y5 : 0);
-    src |= ((y & 64) != 0 ? y6 : 0) | ((y & 128) != 0 ? y7 : 0);
+    // In the mip tail the source is the whole tail block and the mip
+    // starts at (tail_x, tail_y) inside it; elsewhere both are 0 and
+    // the source starts at the mip's first block.
+    uint sx = x + tail_x, sy = y + tail_y;
+    uint src = (((sy >> block_h_log2) * blocks_per_row) + (sx >> block_w_log2)) * block_bytes;
+    src |= ((sx & 1) != 0 ? x0 : 0) | ((sx & 2) != 0 ? x1 : 0);
+    src |= ((sx & 4) != 0 ? x2 : 0) | ((sx & 8) != 0 ? x3 : 0);
+    src |= ((sx & 16) != 0 ? x4 : 0) | ((sx & 32) != 0 ? x5 : 0);
+    src |= ((sx & 64) != 0 ? x6 : 0) | ((sx & 128) != 0 ? x7 : 0);
+    src |= ((sy & 1) != 0 ? y0 : 0) | ((sy & 2) != 0 ? y1 : 0);
+    src |= ((sy & 4) != 0 ? y2 : 0) | ((sy & 8) != 0 ? y3 : 0);
+    src |= ((sy & 16) != 0 ? y4 : 0) | ((sy & 32) != 0 ? y5 : 0);
+    src |= ((sy & 64) != 0 ? y6 : 0) | ((sy & 128) != 0 ? y7 : 0);
     uint dst = y * row_pitch + x * bpe;
     if (bpe == 8) out_bytes.Store2(dst, tiled.Load2(src));
     else out_bytes.Store4(dst, tiled.Load4(src));
@@ -53,13 +58,13 @@ const WIDE_SCRATCH_BYTES: u64 = 16 * 1024 * 1024;
 // Keep a small reusable pool. Overflow is detiled on the requesting CPU
 // worker, which already has the complete source data.
 const SCRATCH_ARENAS: usize = 2;
-const WIDE_SCRATCH_ARENAS: usize = 4;
+const WIDE_SCRATCH_ARENAS: usize = 8;
 
 /// The scratch pool's shape: arena size, arena count, and how many
 /// arenas may be created at once. Narrow is the pool as it always was
 /// (2 x 8 MiB, one creation at a time, so a caller arriving during a
 /// creation falls back to the CPU). Wide (`CLANCY_DETILE_WIDE`) is
-/// 4 x 16 MiB created concurrently: the measured `no-scratch` refusals
+/// 8 x 16 MiB created concurrently: the measured `no-scratch` refusals
 /// were the large eligible mips lost to a burst pinning both arenas,
 /// and to the one-creation-at-a-time warm-up.
 #[derive(Clone, Copy)]
@@ -89,7 +94,7 @@ fn wide() -> bool {
     crate::perf_flags::detile_wide()
 }
 
-struct Scratch<T> {
+pub(crate) struct Scratch<T> {
     buffer: T,
     /// This arena's size, so a reservation never runs past the buffer
     /// it was handed even if the pool's shape ever changed mid-run.
@@ -182,7 +187,7 @@ fn make_pass() -> windows::core::Result<Pass> {
 
 fn make_pass_for(device: &ID3D12Device) -> windows::core::Result<Pass> {
     let params = [
-        crate::host::root_param_constants(0, 24),
+        crate::host::root_param_constants(0, 26),
         crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 0),
         crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
     ];
@@ -220,11 +225,11 @@ pub(crate) struct Prepared {
     output_at: u64,
     _scratch: Arc<Scratch<ID3D12Resource>>,
     pub footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
-    params: [u32; 24],
+    params: [u32; 26],
 }
 
 impl Prepared {
-    pub(crate) fn scratch_hold(&self) -> impl Send + 'static {
+    pub(crate) fn scratch_hold(&self) -> Arc<Scratch<ID3D12Resource>> {
         self._scratch.clone()
     }
 }
@@ -307,13 +312,19 @@ fn prepare_on(
     })
 }
 
-fn parameters(layout: &Layout, mip: u32, row_pitch: u32) -> Option<[u32; 24]> {
-    if !supports(layout, mip) {
-        return None;
-    }
-    let m = &layout.mips[mip as usize];
-    let base = layout.offset(mip, 0, 0, 0).ok()?;
-    let mut params = [0u32; 24];
+/// The shader constants for `mip`. The caller (`prepare_on`) has
+/// already passed `refusal`; this only computes addresses, so the
+/// tests can check every tail mip, including the small ones the
+/// `Small` floor keeps on the CPU. Outside the tail the source starts
+/// at the mip's first block and `tail_x`/`tail_y` are 0; in the tail
+/// the source is the whole tail block (`crate::mips::place` gives it
+/// `layout.alignment` bytes from the slice's start) and the mip starts
+/// at (`tail_x`, `tail_y`) inside it, as `Layout::offset` shifts the
+/// position by the same origin.
+fn parameters(layout: &Layout, mip: u32, row_pitch: u32) -> Option<[u32; 26]> {
+    let m = layout.mips.get(mip as usize)?;
+    let tail = m.tail;
+    let mut params = [0u32; 26];
     params[..8].copy_from_slice(&[
         m.width,
         m.height,
@@ -324,13 +335,37 @@ fn parameters(layout: &Layout, mip: u32, row_pitch: u32) -> Option<[u32; 24]> {
         m.pitch / layout.block[0],
         layout.alignment.try_into().ok()?,
     ]);
+    params[24] = tail.map_or(0, |t| t.x);
+    params[25] = tail.map_or(0, |t| t.y);
+    // The bit patterns are the block-local axis offsets the shader
+    // ORs for sx = x + tail_x. In the tail, offset(x, 0) - offset(0, 0)
+    // is not that pattern (the origin's bits are already in the base,
+    // and x + tail_x carries), so probe a clone with the tail taken
+    // off and the mip widened to the whole block: its offset(1 << bit,
+    // 0) is the pattern itself. Every in-block bit is filled there,
+    // including bits only tail_x/tail_y set. Outside the tail the
+    // probing is as before, bits past the mip's size left 0 (x and y
+    // never set them).
+    let stripped;
+    let probe = if tail.is_some() {
+        let mut l = layout.clone();
+        l.mips[mip as usize].tail = None;
+        l.mips[mip as usize].offset = 0;
+        l.mips[mip as usize].width = l.block[0];
+        l.mips[mip as usize].height = l.block[1];
+        stripped = l;
+        &stripped
+    } else {
+        layout
+    };
+    let base = probe.offset(mip, 0, 0, 0).ok()?;
     for bit in 0..8 {
-        let x = 1 << bit;
-        if x < m.width.min(layout.block[0]) {
-            params[8 + bit] = (layout.offset(mip, x, 0, 0).ok()? - base).try_into().ok()?;
+        let at = 1 << bit;
+        if at < probe.block[0] && (tail.is_some() || at < m.width) {
+            params[8 + bit] = (probe.offset(mip, at, 0, 0).ok()? - base).try_into().ok()?;
         }
-        if x < m.height.min(layout.block[1]) {
-            params[16 + bit] = (layout.offset(mip, 0, x, 0).ok()? - base).try_into().ok()?;
+        if at < probe.block[1] && (tail.is_some() || at < m.height) {
+            params[16 + bit] = (probe.offset(mip, 0, at, 0).ok()? - base).try_into().ok()?;
         }
     }
     Some(params)
@@ -350,6 +385,44 @@ pub(crate) unsafe fn record(list: &ID3D12GraphicsCommandList, prepared: &Prepare
     unsafe { record_with(pass, list, prepared) };
 }
 
+/// Records one dispatch only, with no barriers: the caller moves
+/// `prepared.output` COMMON -> UNORDERED_ACCESS before a run of these
+/// and UNORDERED_ACCESS -> COPY_SOURCE after it, so a run of
+/// `Op::GpuUpload` costs three barrier calls however long it is
+/// (`Host::mips_send`).
+///
+/// # Safety
+/// As [`record`]: an open graphics command list, `prepared`'s
+/// resources alive until the GPU finishes, and its output already in
+/// the unordered-access state.
+// SAFETY: caller supplies an open list, a UAV-state output, and keeps
+// prepared resources alive through execution.
+pub(crate) unsafe fn record_dispatch(list: &ID3D12GraphicsCommandList, prepared: &Prepared) {
+    let Some(pass) = pass() else { return };
+    // SAFETY: as this function's contract above.
+    unsafe { dispatch_with(pass, list, prepared) };
+}
+
+// SAFETY: caller supplies an open list and keeps prepared resources alive through execution.
+unsafe fn dispatch_with(pass: &Pass, list: &ID3D12GraphicsCommandList, prepared: &Prepared) {
+    // SAFETY: the list is open, the resources live through the submission, and
+    // prepare established row, source, and output bounds.
+    unsafe {
+        list.SetComputeRootSignature(&pass.root);
+        list.SetPipelineState(&pass.pipeline);
+        list.SetComputeRoot32BitConstants(0, 26, prepared.params.as_ptr().cast(), 0);
+        list.SetComputeRootShaderResourceView(
+            1,
+            prepared.raw.GetGPUVirtualAddress() + prepared.raw_at,
+        );
+        list.SetComputeRootUnorderedAccessView(
+            2,
+            prepared.output.GetGPUVirtualAddress() + prepared.output_at,
+        );
+        list.Dispatch(prepared.params[0].div_ceil(64), prepared.params[1], 1);
+    }
+}
+
 // SAFETY: caller supplies an open list and keeps prepared resources alive through execution.
 unsafe fn record_with(pass: &Pass, list: &ID3D12GraphicsCommandList, prepared: &Prepared) {
     // SAFETY: the list is open, the resources live through the submission, and
@@ -360,18 +433,7 @@ unsafe fn record_with(pass: &Pass, list: &ID3D12GraphicsCommandList, prepared: &
             D3D12_RESOURCE_STATE_COMMON,
             D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
         )]);
-        list.SetComputeRootSignature(&pass.root);
-        list.SetPipelineState(&pass.pipeline);
-        list.SetComputeRoot32BitConstants(0, 24, prepared.params.as_ptr().cast(), 0);
-        list.SetComputeRootShaderResourceView(
-            1,
-            prepared.raw.GetGPUVirtualAddress() + prepared.raw_at,
-        );
-        list.SetComputeRootUnorderedAccessView(
-            2,
-            prepared.output.GetGPUVirtualAddress() + prepared.output_at,
-        );
-        list.Dispatch(prepared.params[0].div_ceil(64), prepared.params[1], 1);
+        dispatch_with(pass, list, prepared);
         list.ResourceBarrier(&[crate::host::transition(
             &prepared.output,
             D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
@@ -574,8 +636,12 @@ pub(crate) fn supports(layout: &Layout, mip: u32) -> bool {
 /// array's mip is eligible (the dimension check above already kept
 /// 3D out, `thick` still refuses, and the caller hands over one
 /// slice's source with slice-0 parameters), and the small floor
-/// drops from 64 KiB to 16 KiB. Tail still refuses in both modes:
-/// its origin inside the tail block is not in the shader yet.
+/// drops from 64 KiB to 16 KiB. A tail mip is eligible in both
+/// modes, subject to the same floors: its origin inside the tail
+/// block is in the shader (`tail_x`/`tail_y`), and the checks above
+/// have already kept out 3D, thick, linear and XOR layouts, so what
+/// reaches the tail check is a 2D non-XOR tail. Only a tail the
+/// shader cannot address still refuses.
 fn refusal(layout: &Layout, mip: u32, wide: bool) -> Option<Refusal> {
     let d = &layout.desc;
     let Some(m) = layout.mips.get(mip as usize) else {
@@ -600,7 +666,16 @@ fn refusal(layout: &Layout, mip: u32, wide: bool) -> Option<Refusal> {
         Refusal::Xor
     } else if !layout.addressable() {
         Refusal::NotAddressable
-    } else if m.tail.is_some() {
+    } else if m.tail.is_some_and(|t| {
+        t.z != 0
+            || t.x + m.width > layout.block[0]
+            || t.y + m.height > layout.block[1]
+            || t.x + m.width > 256
+            || t.y + m.height > 256
+    }) {
+        // A tail outside the one block the shader addresses (or past
+        // its eight pattern bits): no layout the format library makes
+        // today, kept on the CPU if one ever appears.
         Refusal::Tail
     } else if u64::from(m.width) * u64::from(m.height) * u64::from(d.element_bytes) < min_bytes {
         Refusal::Small
@@ -654,20 +729,20 @@ mod tests {
     }
 
     #[test]
-    fn wide_scratch_pool_is_four_16mib_arenas_created_concurrently() {
+    fn wide_scratch_pool_is_eight_16mib_arenas_created_concurrently() {
         // The shapes themselves: narrow is the pool as it always was.
         assert_eq!(scratch_config(false).arena_bytes, 8 * 1024 * 1024);
         assert_eq!(scratch_config(false).arenas, 2);
         assert_eq!(scratch_config(false).max_creating, 1);
         assert_eq!(scratch_config(true).arena_bytes, 16 * 1024 * 1024);
-        assert_eq!(scratch_config(true).arenas, 4);
-        assert_eq!(scratch_config(true).max_creating, 4);
+        assert_eq!(scratch_config(true).arenas, 8);
+        assert_eq!(scratch_config(true).max_creating, 8);
 
-        // Four whole wide arenas can be in flight at once; the fifth
+        // Eight whole wide arenas can be in flight at once; the ninth
         // reservation falls back, and a retired arena is reused whole.
         let pool = Mutex::new(ScratchPool::<u64>::new());
         let reserve = |size| output_buffer_in(&pool, size, WIDE_SCRATCH, Some);
-        let held: Vec<_> = (0..4)
+        let held: Vec<_> = (0..8)
             .map(|_| reserve(WIDE_SCRATCH_BYTES).unwrap())
             .collect();
         for (i, a) in held.iter().enumerate() {
@@ -807,7 +882,10 @@ mod tests {
         assert_eq!(refusal(&floor, 0, true), None);
         let under = layout(Swizzle::SW_64KB_S, Tex2d, 64, 128, 1);
         assert_eq!(refusal(&under, 0, true), Some(Refusal::Small));
-        // Nothing else widens: 3D, XOR and tail still refuse wide.
+        // Nothing else widens: 3D and XOR still refuse wide. A tail
+        // mip is eligible wide (the shader takes its origin); narrow
+        // it is the small floor that refuses it, not the tail: the
+        // first tail mip here is 32x32 elements at 16 B, 16 KiB.
         assert_eq!(
             refusal(&layout(Swizzle::SW_64KB_S, Tex3d, 512, 512, 8), 0, true),
             Some(Refusal::Not2d)
@@ -820,8 +898,8 @@ mod tests {
         let tail_mip = (0..chained.desc.mips)
             .find(|&mip| chained.mips[mip as usize].tail.is_some())
             .expect("a tail mip in a full chain");
-        assert_eq!(refusal(&chained, tail_mip, true), Some(Refusal::Tail));
-        assert_eq!(refusal(&chained, tail_mip, false), Some(Refusal::Tail));
+        assert_eq!(refusal(&chained, tail_mip, true), None);
+        assert_eq!(refusal(&chained, tail_mip, false), Some(Refusal::Small));
     }
 
     #[test]
@@ -909,6 +987,51 @@ mod tests {
                                 u64::from(offset),
                                 layout.offset(mip, x, y, 0).unwrap() - base,
                                 "swizzle {:?} {bpe}B mip {mip} ({x},{y})",
+                                swizzle
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tail_shader_addresses_match_layout() {
+        for swizzle in [
+            Swizzle::SW_4KB_S,
+            Swizzle::SW_4KB_D,
+            Swizzle::SW_64KB_S,
+            Swizzle::SW_64KB_D,
+        ] {
+            for bpe in [8, 16] {
+                let layout = layout_with(swizzle, Dimension::Tex2d, 512, 512, 1, bpe, 10);
+                assert!(
+                    layout.mips.iter().any(|m| m.tail.is_some()),
+                    "a tail in the chain: swizzle {:?} {bpe}B",
+                    swizzle
+                );
+                for mip in 0..layout.desc.mips {
+                    let m = &layout.mips[mip as usize];
+                    let Some(tail) = m.tail else { continue };
+                    let p = parameters(&layout, mip, 0).expect("shader parameters");
+                    assert_eq!((p[24], p[25]), (tail.x, tail.y), "tail origin, mip {mip}");
+                    for y in 0..m.height {
+                        for x in 0..m.width {
+                            let (sx, sy) = (x + p[24], y + p[25]);
+                            let mut offset = ((sy >> p[5]) * p[6] + (sx >> p[4])) * p[7];
+                            for bit in 0..8 {
+                                if sx & (1 << bit) != 0 {
+                                    offset |= p[8 + bit]
+                                }
+                                if sy & (1 << bit) != 0 {
+                                    offset |= p[16 + bit]
+                                }
+                            }
+                            assert_eq!(
+                                u64::from(offset),
+                                layout.offset(mip, x, y, 0).unwrap(),
+                                "swizzle {:?} {bpe}B tail mip {mip} ({x},{y})",
                                 swizzle
                             );
                         }
@@ -1025,26 +1148,29 @@ mod tests {
                 }
             }
 
-            for (width, height, bpe, swizzle, format) in [
-                (512, 512, 8, Swizzle::SW_256B_S, DXGI_FORMAT_BC1_UNORM),
-                (512, 512, 16, Swizzle::SW_256B_D, DXGI_FORMAT_BC3_UNORM),
-                (512, 512, 8, Swizzle::SW_64KB_S, DXGI_FORMAT_BC4_UNORM),
-                (512, 512, 16, Swizzle::SW_64KB_S, DXGI_FORMAT_BC5_UNORM),
-                (1024, 1024, 8, Swizzle::SW_64KB_D, DXGI_FORMAT_BC1_UNORM),
-                (1024, 1024, 16, Swizzle::SW_64KB_S, DXGI_FORMAT_BC7_UNORM),
-                (384, 256, 16, Swizzle::SW_4KB_S, DXGI_FORMAT_BC6H_UF16),
-                (512, 512, 8, Swizzle::SW_4KB_D, DXGI_FORMAT_BC4_UNORM),
+            for (width, height, bpe, swizzle, format, mip, mips) in [
+                (512, 512, 8, Swizzle::SW_256B_S, DXGI_FORMAT_BC1_UNORM, 0, 1),
+                (512, 512, 16, Swizzle::SW_256B_D, DXGI_FORMAT_BC3_UNORM, 0, 1),
+                (512, 512, 8, Swizzle::SW_64KB_S, DXGI_FORMAT_BC4_UNORM, 0, 1),
+                (512, 512, 16, Swizzle::SW_64KB_S, DXGI_FORMAT_BC5_UNORM, 0, 1),
+                (1024, 1024, 8, Swizzle::SW_64KB_D, DXGI_FORMAT_BC1_UNORM, 0, 1),
+                (1024, 1024, 16, Swizzle::SW_64KB_S, DXGI_FORMAT_BC7_UNORM, 0, 1),
+                (384, 256, 16, Swizzle::SW_4KB_S, DXGI_FORMAT_BC6H_UF16, 0, 1),
+                (512, 512, 8, Swizzle::SW_4KB_D, DXGI_FORMAT_BC4_UNORM, 0, 1),
+                // A tail mip (mip 2 of the chain, in the tail block at
+                // the slice's start, which the raw buffer holds whole).
+                (512, 512, 16, Swizzle::SW_64KB_S, DXGI_FORMAT_BC7_UNORM, 2, 10),
             ] {
-                let layout = layout_with(swizzle, Dimension::Tex2d, width, height, 1, bpe, 1);
-                assert!(supports(&layout, 0));
-                let m = &layout.mips[0];
+                let layout = layout_with(swizzle, Dimension::Tex2d, width, height, 1, bpe, mips);
+                assert_eq!(refusal(&layout, mip, true), None);
+                let m = &layout.mips[mip as usize];
                 let row_bytes = m.width as usize * bpe as usize;
                 let row_pitch = row_bytes.next_multiple_of(256);
                 let output_bytes = row_pitch * m.height as usize;
                 let texture_desc = D3D12_RESOURCE_DESC {
                     Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-                    Width: width as u64,
-                    Height: height,
+                    Width: (width >> mip) as u64,
+                    Height: height >> mip,
                     DepthOrArraySize: 1,
                     MipLevels: 1,
                     Format: format,
@@ -1125,7 +1251,7 @@ mod tests {
                         Offset: output_at,
                         ..footprint
                     },
-                    params: parameters(&layout, 0, row_pitch as u32).expect("parameters"),
+                    params: parameters(&layout, mip, row_pitch as u32).expect("parameters"),
                 };
                 let alloc: ID3D12CommandAllocator = device
                     .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
@@ -1161,7 +1287,7 @@ mod tests {
 
                 let mut expected = vec![0u8; row_bytes * m.height as usize];
                 layout
-                    .detile(&tiled, 0, 0, &mut expected, row_bytes, 0)
+                    .detile(&tiled, mip, 0, &mut expected, row_bytes, 0)
                     .expect("CPU detile");
                 let mut ptr = std::ptr::null_mut();
                 readback.Map(0, None, Some(&mut ptr)).expect("map readback");
