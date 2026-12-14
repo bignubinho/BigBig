@@ -1,5 +1,6 @@
-//! The BIGBIG window: a neon start rail over five areas of its own (Largada, Imagem,
-//! Pilotagem, Oficina, Laboratorio), a permanent command dock with PLAY always visible,
+//! The BIGBIG window: a clean professional tab bar over five areas of its own (Inicio,
+//! Grafico, Controles, Jogo e Mod, Suporte/Apoio), a permanent summary dock with PLAY
+//! always visible,
 //! and the work behind them (the downloads, the installs) on threads of their own so
 //! that the window is never held. The eight functional pages underneath keep their ids,
 //! shortcuts and settings; only their grouping and presentation are reorganised. The
@@ -21,24 +22,25 @@ use crate::{deps, mods, optiscaler, options, play, services, update};
 
 mod ui_colors {
     use eframe::egui::Color32;
-    // Deep blue-black canvas; neon pink, orange and blue carry selection,
-    // focus and the primary action, never body text. The bright neons are
-    // for thin borders, icons and glow; fills under white text use the
-    // darker gradient stops below, each clearing WCAG 4.5:1 with white.
-    pub const BASE: Color32 = Color32::from_rgb(5, 8, 20);
-    pub const SIDE: Color32 = Color32::from_rgb(7, 11, 28);
-    pub const PAGE: Color32 = Color32::from_rgb(5, 8, 20);
-    pub const CARD: Color32 = Color32::from_rgb(11, 16, 38);
-    pub const ELEVATED: Color32 = Color32::from_rgb(18, 27, 61);
-    pub const BORDER: Color32 = Color32::from_rgb(35, 64, 110);
-    pub const BORDER_STRONG: Color32 = Color32::from_rgb(38, 96, 170);
-    pub const FIELD: Color32 = Color32::from_rgb(14, 22, 51);
-    pub const FIELD_HOVER: Color32 = Color32::from_rgb(22, 34, 74);
-    pub const FIELD_DOWN: Color32 = Color32::from_rgb(10, 17, 40);
-    pub const FIELD_OFF: Color32 = Color32::from_rgb(8, 13, 30);
-    pub const TEXT: Color32 = Color32::from_rgb(244, 247, 255);
-    pub const SUB: Color32 = Color32::from_rgb(198, 210, 238);
-    pub const DIM: Color32 = Color32::from_rgb(163, 180, 216);
+    // Neutral graphite-blue canvas, professional and quiet: the neon pink,
+    // orange and blue appear only where they mean something (selected tab,
+    // slider, switch, LivePix, focus, the brand gradient on PLAY and the
+    // mark). Fills under white text use the darker gradient stops below,
+    // each clearing WCAG 4.5:1 with white.
+    pub const BASE: Color32 = Color32::from_rgb(10, 12, 17);
+    pub const SIDE: Color32 = Color32::from_rgb(13, 16, 23);
+    pub const PAGE: Color32 = Color32::from_rgb(10, 12, 17);
+    pub const CARD: Color32 = Color32::from_rgb(18, 22, 31);
+    pub const ELEVATED: Color32 = Color32::from_rgb(23, 28, 40);
+    pub const BORDER: Color32 = Color32::from_rgb(35, 42, 56);
+    pub const BORDER_STRONG: Color32 = Color32::from_rgb(52, 62, 82);
+    pub const FIELD: Color32 = Color32::from_rgb(20, 25, 36);
+    pub const FIELD_HOVER: Color32 = Color32::from_rgb(27, 33, 47);
+    pub const FIELD_DOWN: Color32 = Color32::from_rgb(15, 19, 28);
+    pub const FIELD_OFF: Color32 = Color32::from_rgb(14, 17, 24);
+    pub const TEXT: Color32 = Color32::from_rgb(242, 244, 248);
+    pub const SUB: Color32 = Color32::from_rgb(184, 192, 208);
+    pub const DIM: Color32 = Color32::from_rgb(148, 158, 178);
     pub const WHITE: Color32 = Color32::from_rgb(255, 255, 255);
     pub const ACCENT: Color32 = Color32::from_rgb(194, 24, 107);
     pub const ACCENT_HOVER: Color32 = Color32::from_rgb(214, 36, 124);
@@ -47,14 +49,14 @@ mod ui_colors {
     pub const NEON_PINK: Color32 = PINK_SOFT;
     pub const NEON_ORANGE: Color32 = Color32::from_rgb(255, 122, 26);
     pub const NEON_BLUE: Color32 = Color32::from_rgb(0, 183, 255);
-    pub const NAV_SEL: Color32 = Color32::from_rgb(27, 18, 64);
-    pub const NAV_HOVER: Color32 = Color32::from_rgb(16, 26, 58);
+    pub const NAV_SEL: Color32 = Color32::from_rgb(23, 28, 40);
+    pub const NAV_HOVER: Color32 = Color32::from_rgb(18, 22, 31);
     pub const FOCUS: Color32 = NEON_ORANGE;
     pub const GOOD: Color32 = Color32::from_rgb(74, 222, 128);
     pub const WARN: Color32 = Color32::from_rgb(255, 194, 75);
     pub const BAD: Color32 = Color32::from_rgb(255, 143, 163);
-    pub const OFF: Color32 = Color32::from_rgb(26, 35, 64);
-    pub const SELECTION: Color32 = Color32::from_rgb(59, 29, 94);
+    pub const OFF: Color32 = Color32::from_rgb(27, 33, 47);
+    pub const SELECTION: Color32 = Color32::from_rgb(74, 28, 56);
     // Gradient stops for the mark and the primary action: pink to orange
     // to blue, bridged through violet so orange never muddies into blue.
     pub const GRAD_PINK: Color32 = ACCENT;
@@ -104,15 +106,16 @@ const PAGES: [(&str, &str, char); 8] = [
     ("tools", "tab_tools", '\u{E90F}'),
 ];
 
-/// BIGBIG's own areas on the start rail: id, label key, description key and the first
-/// functional page each one opens. Imagem joins Display+Quality, Pilotagem joins
-/// Controls+Options and Oficina joins Mods+Tools; Laboratorio is Advanced behind a gate.
+/// BIGBIG's own areas on the tab bar: id, label key, description key and the first
+/// functional page each one opens. Grafico joins Display+Quality, Controles joins
+/// Controls+Options, Jogo e Mod is Mods and Suporte/Apoio joins Tools with Advanced
+/// behind an explicit gate.
 const AREAS: [(&str, &str, &str, usize); 5] = [
-    ("largada", "area_start", "area_start_desc", 0),
-    ("imagem", "area_image", "area_image_desc", 1),
-    ("pilotagem", "area_drive", "area_drive_desc", 3),
-    ("oficina", "area_workshop", "area_workshop_desc", 6),
-    ("laboratorio", "area_lab", "area_lab_desc", 5),
+    ("inicio", "area_start", "area_start_desc", 0),
+    ("grafico", "area_image", "area_image_desc", 1),
+    ("controles", "area_drive", "area_drive_desc", 3),
+    ("jogo_mod", "area_workshop", "area_workshop_desc", 6),
+    ("suporte", "area_lab", "area_lab_desc", 7),
 ];
 
 /// Which area a functional page belongs to.
@@ -121,7 +124,7 @@ fn area_of(page: usize) -> usize {
         0 => 0,
         1 | 2 => 1,
         3 | 4 => 2,
-        6 | 7 => 3,
+        6 => 3,
         _ => 4,
     }
 }
@@ -314,7 +317,7 @@ pub struct App {
     hw: Option<Hardware>,
     hw_rx: Option<Receiver<Hardware>>,
     page: usize,
-    /// The Laboratorio gate: Advanced stays hidden until Diego opens it, every run.
+    /// The advanced gate in Suporte/Apoio: hidden until opened, every run.
     lab_open: bool,
     frames: u32,
     task: Option<Task>,
@@ -1338,13 +1341,13 @@ impl App {
 
 // ---- widgets ----
 
-/// Diego's footer signature, kept exact and discreet in the bottom-left corner.
-const FOOTER_PHRASE: &str = "O BigNubinho \u{e9} pika";
+/// Diego's footer signature, kept exact and discreet in the dock.
+const FOOTER_PHRASE: &str = "Projeto de BigNubinho";
 
-/// Header and start-rail heights: roomy at the usual window size, tighter at the
-/// minimum so the content and the command dock keep their space.
+/// Header and tab-bar heights: roomy at the usual window size, tighter at the
+/// minimum so the content and the summary dock keep their space.
 fn chrome_sizes(window_height: f32) -> (f32, f32) {
-    if window_height >= 640.0 { (64.0, 62.0) } else { (58.0, 54.0) }
+    if window_height >= 640.0 { (64.0, 48.0) } else { (58.0, 44.0) }
 }
 
 /// The command dock's width: full summary and PLAY at the usual size, narrower at
@@ -1364,17 +1367,18 @@ fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
     Color32::from_rgba_unmultiplied(ch(a.r(), b.r()), ch(a.g(), b.g()), ch(a.b(), b.b()), ch(a.a(), b.a()))
 }
 
-/// The bright neon ramp, pink to orange to blue: thin lines and glow only.
-fn neon(t: f32) -> Color32 {
-    if t < 0.5 {
-        mix(c::NEON_PINK, c::NEON_ORANGE, t * 2.0)
-    } else {
-        mix(c::NEON_ORANGE, c::NEON_BLUE, (t - 0.5) * 2.0)
-    }
+/// A plain hairline divider, left to right.
+fn neon_hline(p: &egui::Painter, x0: f32, x1: f32, y: f32, width: f32) {
+    p.line_segment([pos2(x0, y), pos2(x1, y)], Stroke::new(width, c::BORDER));
 }
 
-/// The fill ramp under white text: the same hues at a darker stop, bridged
-/// through violet so orange never muddies into blue.
+/// A plain hairline divider, top to bottom.
+fn neon_vline(p: &egui::Painter, x: f32, y0: f32, y1: f32, width: f32) {
+    p.line_segment([pos2(x, y0), pos2(x, y1)], Stroke::new(width, c::BORDER));
+}
+
+/// The fill ramp under white text: pink to orange to blue at a darker stop,
+/// bridged through violet so orange never muddies into blue.
 fn grad(t: f32) -> Color32 {
     if t < 0.38 {
         mix(c::GRAD_PINK, c::GRAD_ORANGE, t / 0.38)
@@ -1387,44 +1391,6 @@ fn grad(t: f32) -> Color32 {
 
 fn alpha(color: Color32, a: u8) -> Color32 {
     Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), a)
-}
-
-/// A hairline in the neon ramp, left to right.
-fn neon_hline(p: &egui::Painter, x0: f32, x1: f32, y: f32, width: f32) {
-    let steps = 48;
-    for i in 0..steps {
-        let t0 = i as f32 / steps as f32;
-        let t1 = (i + 1) as f32 / steps as f32;
-        p.add(egui::Shape::line_segment(
-            [pos2(x0 + (x1 - x0) * t0, y), pos2(x0 + (x1 - x0) * t1, y)],
-            Stroke::new(width, neon((t0 + t1) / 2.0)),
-        ));
-    }
-}
-
-/// A hairline in the neon ramp, top to bottom.
-fn neon_vline(p: &egui::Painter, x: f32, y0: f32, y1: f32, width: f32) {
-    let steps = 48;
-    for i in 0..steps {
-        let t0 = i as f32 / steps as f32;
-        let t1 = (i + 1) as f32 / steps as f32;
-        p.add(egui::Shape::line_segment(
-            [pos2(x, y0 + (y1 - y0) * t0), pos2(x, y0 + (y1 - y0) * t1)],
-            Stroke::new(width, neon((t0 + t1) / 2.0)),
-        ));
-    }
-}
-
-/// A soft halo around a rounded rect: two faint strokes, nothing more.
-fn neon_glow(p: &egui::Painter, rect: Rect, radius: u8, color: Color32) {
-    for (expand, a) in [(6.0, 18), (3.0, 34)] {
-        p.rect_stroke(
-            rect.expand(expand),
-            CornerRadius::same(radius + expand as u8),
-            Stroke::new(2.0, alpha(color, a)),
-            StrokeKind::Inside,
-        );
-    }
 }
 
 /// A rounded rect filled with the pink-to-blue gradient, left to right.
@@ -1451,20 +1417,18 @@ fn gradient_fill(p: &egui::Painter, rect: Rect, radius: f32) {
     p.add(egui::Shape::mesh(mesh));
 }
 
-/// A section heading inside an area: a small neon node, the title and a hairline
-/// running to the edge, like a marker on the start rail.
+/// A section heading inside an area: the title and a hairline to the edge.
 fn head(ui: &mut egui::Ui, s: &str, first: bool) {
     if !first {
-        ui.add_space(18.0);
+        ui.add_space(20.0);
     }
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
-    ui.painter().circle_filled(pos2(r.left() + 5.0, r.center().y), 4.0, c::NEON_ORANGE);
-    let title = paint_text(ui, pos2(r.left() + 18.0, r.center().y), Align2::LEFT_CENTER, s, semi(16.0), c::TEXT);
+    let title = paint_text(ui, pos2(r.left(), r.center().y), Align2::LEFT_CENTER, s, semi(15.0), c::TEXT);
     neon_hline(ui.painter(), title.right() + 14.0, r.right(), r.center().y, 1.0);
-    ui.add_space(8.0);
+    ui.add_space(6.0);
 }
 
-/// One control row in the box: no card shell, just a node, the title and note at
+/// One control row: no card shell, just the title and note at
 /// full width, the control below them wrapping onto its own lines, and a divider
 /// below. Stacked on purpose: a side-by-side row let a wide control (the FPS
 /// slider with its chips) squeeze the title into one letter per line, and the
@@ -1473,11 +1437,9 @@ fn head(ui: &mut egui::Ui, s: &str, first: bool) {
 fn card(ui: &mut egui::Ui, title: &str, note: &str, enabled: bool, control: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::new()
         .fill(Color32::TRANSPARENT)
-        .inner_margin(egui::Margin { left: 18, right: 2, top: 10, bottom: 12 })
+        .inner_margin(egui::Margin { left: 0, right: 2, top: 12, bottom: 14 })
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            let top = ui.min_rect().top();
-            ui.painter().circle_filled(pos2(ui.min_rect().left() - 13.0, top + 11.0), 3.5, if enabled { c::NEON_ORANGE } else { c::DIM });
             let size = if title.chars().count() > 52 { 12.5 } else { 13.5 };
             ui.add(egui::Label::new(RichText::new(title).font(semi(size)).color(if enabled { c::TEXT } else { c::DIM })).wrap());
             if !note.is_empty() {
@@ -1503,7 +1465,7 @@ fn switch_pill(p: &egui::Painter, sw: Rect, on: bool, hover: bool, down: bool, e
         p.rect_stroke(sw, radius, Stroke::new(1.0, c::BORDER), StrokeKind::Inside);
     } else if on {
         p.rect_filled(sw, radius, if down { c::ACCENT_DOWN } else if hover { c::ACCENT_HOVER } else { c::ACCENT });
-        p.rect_stroke(sw, radius, Stroke::new(1.0, c::NEON_PINK), StrokeKind::Inside);
+        p.rect_stroke(sw, radius, Stroke::new(1.0, c::ACCENT), StrokeKind::Inside);
     } else {
         p.rect_filled(sw, radius, if down { c::FIELD_DOWN } else if hover { c::FIELD_HOVER } else { c::FIELD });
         p.rect_stroke(sw, radius, Stroke::new(1.0, c::BORDER_STRONG), StrokeKind::Inside);
@@ -1526,7 +1488,7 @@ fn slider_fraction(value: f32, min: f32, max: f32) -> f32 {
     if max <= min { 0.0 } else { ((value - min) / (max - min)).clamp(0.0, 1.0) }
 }
 
-/// BIGBIG's own slider: a neon-gradient rail with ticks and a ringed knob. Drag,
+/// BIGBIG's own slider: a quiet track, pink fill to the knob. Drag,
 /// click or focus it and use the arrow keys; the value snaps to `step`.
 fn neon_slider(ui: &mut egui::Ui, value: &mut f32, min: f32, max: f32, step: f32, width: f32) -> egui::Response {
     let enabled = ui.is_enabled();
@@ -1557,21 +1519,14 @@ fn neon_slider(ui: &mut egui::Ui, value: &mut f32, min: f32, max: f32, step: f32
         resp.mark_changed();
     }
     let p = ui.painter();
-    if enabled {
-        neon_hline(p, rail.left(), rail.right(), rail.center().y, 5.0);
-    } else {
-        p.rect_filled(rail, CornerRadius::same(3), c::FIELD_OFF);
-    }
-    for i in 0..=8 {
-        let x = rail.left() + rail.width() * i as f32 / 8.0;
-        p.line_segment([pos2(x, rail.bottom() + 5.0), pos2(x, rail.bottom() + 10.0)], Stroke::new(1.0, c::BORDER));
-    }
+    p.rect_filled(rail, CornerRadius::same(3), if enabled { c::FIELD } else { c::FIELD_OFF });
     let kx = rail.left() + rail.width() * slider_fraction(*value, min, max);
-    if enabled && (resp.hovered() || resp.has_focus()) {
-        neon_glow(p, Rect::from_center_size(pos2(kx, rail.center().y), vec2(22.0, 22.0)), 11, c::NEON_PINK);
+    if enabled && kx > rail.left() {
+        let fill = Rect::from_min_max(rail.min, pos2(kx, rail.bottom()));
+        p.rect_filled(fill, CornerRadius::same(3), c::ACCENT);
     }
     p.circle_filled(pos2(kx, rail.center().y), 9.0, if enabled { c::WHITE } else { c::DIM });
-    p.circle_stroke(pos2(kx, rail.center().y), 9.0, Stroke::new(2.5, if enabled { c::NEON_PINK } else { c::BORDER }));
+    p.circle_stroke(pos2(kx, rail.center().y), 9.0, Stroke::new(2.0, if enabled { c::NEON_PINK } else { c::BORDER }));
     if resp.has_focus() {
         p.rect_stroke(rect.shrink(1.0), CornerRadius::same(8), Stroke::new(1.5, c::FOCUS), StrokeKind::Inside);
     }
@@ -1658,15 +1613,15 @@ fn button(ui: &mut egui::Ui, s: &str, primary: bool, min_width: f32, height: f32
 }
 
 /// A selectable chip (presets, rate, the options tabs): the selected one is
-/// a violet tint with a pink-neon border, the rest plain secondary buttons.
+/// an elevated fill with a pink border, the rest plain secondary buttons.
 fn chip_button(ui: &mut egui::Ui, s: &str, selected: bool, min_width: f32, height: f32) -> egui::Response {
     let enabled = ui.is_enabled();
     let (fill, stroke, color) = if !enabled {
         (c::FIELD_OFF, Stroke::new(1.0, c::BORDER), c::DIM)
     } else if selected {
-        (c::NAV_SEL, Stroke::new(1.0, c::NEON_PINK), c::TEXT)
+        (c::ELEVATED, Stroke::new(1.0, c::NEON_PINK), c::TEXT)
     } else {
-        (c::FIELD, Stroke::new(1.0, c::BORDER_STRONG), c::SUB)
+        (c::FIELD, Stroke::new(1.0, c::BORDER), c::SUB)
     };
     let b = egui::Button::new(RichText::new(s).color(color).font(semi(13.0)))
         .fill(fill)
@@ -1766,16 +1721,15 @@ impl App {
         let rect = ui.max_rect();
         neon_hline(ui.painter(), rect.left(), rect.right(), rect.bottom() - 0.5, 1.0);
         let mark = Rect::from_min_size(pos2(rect.left() + 24.0, rect.center().y - 15.0), vec2(30.0, 30.0));
-        neon_glow(ui.painter(), mark, 8, c::NEON_PINK);
         gradient_fill(ui.painter(), mark, 8.0);
-        ui.painter().rect_stroke(mark, CornerRadius::same(8), Stroke::new(1.0, alpha(c::NEON_PINK, 160)), StrokeKind::Inside);
+        ui.painter().rect_stroke(mark, CornerRadius::same(8), Stroke::new(1.0, alpha(c::NEON_PINK, 90)), StrokeKind::Inside);
         paint_text(ui, mark.center(), Align2::CENTER_CENTER, "B", semi(17.0), c::WHITE);
         let lx = mark.right() + 12.0;
         let brand = paint_text(ui, pos2(lx, rect.center().y - 21.0), Align2::LEFT_TOP, "BIGBIG", semi(21.0), c::TEXT);
         let sub = format!("{}  \u{b7}  {}", self.root.display_version, self.t("subtitle"));
         paint_text(ui, pos2(lx, brand.bottom() + 2.0), Align2::LEFT_TOP, &sub, small(), c::DIM);
         // Verificar/atualizar, beside the language: quiet while up to date,
-        // neon pink with the new version when the check on open found one.
+        // filled pink with the new version when the check on open found one.
         let upd_rect = Rect::from_min_size(pos2(rect.right() - 24.0 - 150.0 - 10.0 - 148.0, rect.center().y - 18.0), vec2(148.0, 36.0));
         let upd_label = if self.upd_busy {
             self.t("upd_checking").to_owned()
@@ -1787,20 +1741,18 @@ impl App {
         let upd_resp = ui.interact(upd_rect, ui.scope_id().with("bigbig_update"), Sense::click()).on_hover_text(self.t("upd_check_tip"));
         {
             let p = ui.painter();
-            let accent = if self.upd.is_some() { c::NEON_PINK } else { c::NEON_BLUE };
-            if self.upd.is_some() {
-                neon_glow(p, upd_rect, 10, c::NEON_PINK);
-            }
-            let fill = if upd_resp.is_pointer_button_down_on() {
-                c::ACCENT_DOWN
+            let fill = if self.upd.is_some() {
+                if upd_resp.is_pointer_button_down_on() { c::ACCENT_DOWN } else if upd_resp.hovered() { c::ACCENT_HOVER } else { c::ACCENT }
+            } else if upd_resp.is_pointer_button_down_on() {
+                c::FIELD_DOWN
             } else if upd_resp.hovered() {
                 c::ELEVATED
             } else {
                 c::CARD
             };
-            p.rect_filled(upd_rect, CornerRadius::same(10), fill);
-            p.rect_stroke(upd_rect, CornerRadius::same(10), Stroke::new(if self.upd.is_some() { 2.0 } else { 1.0 }, accent), StrokeKind::Inside);
-            paint_text(ui, upd_rect.center(), Align2::CENTER_CENTER, &upd_label, semi(12.5), c::TEXT);
+            p.rect_filled(upd_rect, CornerRadius::same(8), fill);
+            p.rect_stroke(upd_rect, CornerRadius::same(8), Stroke::new(1.0, if self.upd.is_some() { c::ACCENT } else { c::BORDER }), StrokeKind::Inside);
+            paint_text(ui, upd_rect.center(), Align2::CENTER_CENTER, &upd_label, semi(12.5), if self.upd.is_some() { c::WHITE } else { c::SUB });
         }
         if upd_resp.clicked() {
             self.update_click();
@@ -1827,18 +1779,18 @@ impl App {
     }
 
     fn route_nav(&mut self, ui: &mut egui::Ui) {
-        // The start rail: one neon line, five nodes of BIGBIG's own areas. The
-        // functional page underneath stays in the same area when it changes.
+        // The tab bar: five areas, left aligned, measured labels. The selected
+        // tab is white on a subtle fill with a pink underline; the rest are
+        // muted. No nodes, no gradient line.
         let rect = ui.max_rect();
         neon_hline(ui.painter(), rect.left(), rect.right(), rect.bottom() - 0.5, 1.0);
         let area = area_of(self.page);
-        let left = rect.left() + 32.0;
-        let right = rect.right() - 32.0;
-        let step = (right - left) / AREAS.len() as f32;
-        neon_hline(ui.painter(), left + step / 2.0, right - step / 2.0, rect.top() + 17.0, 2.0);
+        let mut x = rect.left() + 24.0;
         for (n, (_, label, _, first)) in AREAS.iter().enumerate() {
-            let cx = left + step * (n as f32 + 0.5);
-            let item = Rect::from_center_size(pos2(cx, rect.center().y), vec2(step - 10.0, rect.height() - 8.0));
+            let text = self.t(label).to_uppercase();
+            let text_w = ui.fonts_mut(|f| f.layout_no_wrap(text.clone(), semi(12.5), c::TEXT).size().x);
+            let w = text_w + 28.0;
+            let item = Rect::from_min_size(pos2(x, rect.top() + 7.0), vec2(w, rect.height() - 14.0));
             let resp = ui.interact(item, ui.scope_id().with(("area", n)), Sense::click())
                 .on_hover_text(fmt(self.t("nav_tip"), &[&format!("Ctrl+{}", first + 1)]));
             if resp.clicked() {
@@ -1847,24 +1799,24 @@ impl App {
             let sel = area == n;
             let p = ui.painter();
             if sel {
-                neon_glow(p, item, 10, c::NEON_PINK);
-                p.rect_filled(item, CornerRadius::same(10), c::NAV_SEL);
-                p.rect_stroke(item, CornerRadius::same(10), Stroke::new(1.0, c::NEON_PINK), StrokeKind::Inside);
+                p.rect_filled(item, CornerRadius::same(8), c::NAV_SEL);
+                p.line_segment(
+                    [pos2(item.left() + 14.0, rect.bottom() - 1.5), pos2(item.right() - 14.0, rect.bottom() - 1.5)],
+                    Stroke::new(2.0, c::NEON_PINK),
+                );
             } else if resp.hovered() {
-                p.rect_filled(item, CornerRadius::same(10), c::NAV_HOVER);
+                p.rect_filled(item, CornerRadius::same(8), c::NAV_HOVER);
             }
             if resp.has_focus() {
-                p.rect_stroke(item.shrink(1.0), CornerRadius::same(10), Stroke::new(1.5, c::FOCUS), StrokeKind::Inside);
+                p.rect_stroke(item.shrink(1.0), CornerRadius::same(8), Stroke::new(1.5, c::FOCUS), StrokeKind::Inside);
             }
-            let node = pos2(cx, rect.top() + 17.0);
-            p.circle_filled(node, if sel { 7.0 } else { 5.0 }, if sel { c::NEON_PINK } else { c::FIELD });
-            p.circle_stroke(node, if sel { 7.0 } else { 5.0 }, Stroke::new(2.0, if sel { c::NEON_ORANGE } else { c::NEON_BLUE }));
-            paint_text(ui, pos2(cx, rect.bottom() - 15.0), Align2::CENTER_CENTER, self.t(label), if sel { semi(13.5) } else { FontId::new(13.5, FontFamily::Proportional) }, if sel || resp.hovered() { c::TEXT } else { c::SUB });
+            paint_text(ui, item.center(), Align2::CENTER_CENTER, &text, semi(12.5), if sel { c::TEXT } else if resp.hovered() { c::SUB } else { c::DIM });
+            x += w + 6.0;
         }
     }
 
     fn command_dock(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        // The permanent command dock: readiness, a live summary, close-on-play,
+        // The permanent summary dock: readiness, a live summary, close-on-play,
         // Diego's phrase and PLAY, visible from every area and never scrolled away.
         let rect = ui.max_rect();
         neon_vline(ui.painter(), rect.left() + 0.5, rect.top(), rect.bottom(), 1.0);
@@ -1874,7 +1826,7 @@ impl App {
         // summary and close-on-play end above the pinned phrase and PLAY.
         let compact = rect.height() < 500.0;
         let mut y = rect.top() + if compact { 16.0 } else { 22.0 };
-        paint_text(ui, pos2(x, y), Align2::LEFT_CENTER, self.t("dock"), semi(11.0), c::NEON_BLUE);
+        paint_text(ui, pos2(x, y), Align2::LEFT_CENTER, self.t("dock"), semi(11.0), c::DIM);
         y += if compact { 28.0 } else { 30.0 };
         let ok = self.ok();
         let label = if ok { self.t("ready") } else { self.t("missing") };
@@ -1886,7 +1838,13 @@ impl App {
         let dot = if ok { c::GOOD } else { c::BAD };
         p.circle_filled(pos2(x + 16.0, y), 7.0, alpha(dot, 42));
         p.circle_filled(pos2(x + 16.0, y), 4.0, dot);
-        paint_text(ui, pos2(x + 30.0, y), Align2::LEFT_CENTER, label, strong(), c::TEXT);
+        let mut label_size = 12.5;
+        while label_size > 10.5
+            && ui.fonts_mut(|f| f.layout_no_wrap(label.to_owned(), semi(label_size), c::TEXT).size().x) > w - 42.0
+        {
+            label_size -= 0.5;
+        }
+        paint_text(ui, pos2(x + 30.0, y), Align2::LEFT_CENTER, label, semi(label_size), c::TEXT);
         if resp.has_focus() {
             p.rect_stroke(pill.shrink(2.0), CornerRadius::same(8), Stroke::new(1.5, c::FOCUS), StrokeKind::Inside);
         }
@@ -1950,15 +1908,17 @@ impl App {
         // Phrase and Enter hint above the support button, discreet and
         // always in the dock.
         paint_text(ui, pos2(x, rect.bottom() - 142.0), Align2::LEFT_CENTER, FOOTER_PHRASE, small(), c::DIM);
-        paint_text(ui, pos2(x + w, rect.bottom() - 142.0), Align2::RIGHT_CENTER, "Enter", small(), c::DIM);
-        // LivePix support, pinned right above PLAY: a loud neon-orange
+        let phrase_w = ui.fonts_mut(|f| f.layout_no_wrap(FOOTER_PHRASE.to_owned(), small(), c::DIM).size().x);
+        if phrase_w + 44.0 <= w {
+            paint_text(ui, pos2(x + w, rect.bottom() - 142.0), Align2::RIGHT_CENTER, "Enter", small(), c::DIM);
+        }
+        // LivePix support, pinned right above PLAY: an orange-outlined
         // button with the Pix diamond, so helping the project is one click
         // from every area. Opens the public page in the browser.
         if !paths::DONATE_URL.is_empty() {
             let donate_rect = Rect::from_min_size(pos2(x, rect.bottom() - 126.0), vec2(w, 46.0));
             let resp = ui.interact(donate_rect, ui.scope_id().with("donate_livepix"), Sense::click());
             let p = ui.painter();
-            neon_glow(p, donate_rect, 10, c::NEON_ORANGE);
             let fill = if resp.is_pointer_button_down_on() {
                 c::ACCENT_DOWN
             } else if resp.hovered() {
@@ -1967,7 +1927,7 @@ impl App {
                 c::CARD
             };
             p.rect_filled(donate_rect, CornerRadius::same(10), fill);
-            p.rect_stroke(donate_rect, CornerRadius::same(10), Stroke::new(2.0, c::NEON_ORANGE), StrokeKind::Inside);
+            p.rect_stroke(donate_rect, CornerRadius::same(10), Stroke::new(1.5, c::NEON_ORANGE), StrokeKind::Inside);
             let cx = donate_rect.left() + 23.0;
             let cy = donate_rect.center().y;
             p.add(egui::Shape::convex_polygon(
@@ -2007,9 +1967,8 @@ impl App {
                 let on = ui.is_enabled();
                 let down = resp.is_pointer_button_down_on();
                 if on && !ending {
-                    neon_glow(ui.painter(), r, 10, c::NEON_PINK);
                     gradient_fill(ui.painter(), r, 10.0);
-                    ui.painter().rect_stroke(r, CornerRadius::same(10), Stroke::new(1.0, alpha(c::NEON_PINK, 170)), StrokeKind::Inside);
+                    ui.painter().rect_stroke(r, CornerRadius::same(10), Stroke::new(1.0, alpha(c::NEON_PINK, 90)), StrokeKind::Inside);
                     if down {
                         ui.painter().rect_filled(r, CornerRadius::same(10), Color32::from_black_alpha(38));
                     } else if resp.hovered() {
@@ -2047,7 +2006,7 @@ impl App {
     fn area_hero(&mut self, ui: &mut egui::Ui) {
         let area = area_of(self.page);
         let (_, label, desc_key, _) = AREAS[area];
-        ui.label(RichText::new(self.t(label)).font(semi(26.0)).color(c::TEXT));
+        ui.label(RichText::new(self.t(label)).font(semi(24.0)).color(c::TEXT));
         ui.add_space(2.0);
         ui.add(egui::Label::new(RichText::new(self.t(desc_key)).font(desc()).color(c::SUB)).wrap());
         ui.add_space(10.0);
@@ -2055,13 +2014,13 @@ impl App {
             0 => vec![self.label_of("console", self.s.get("console")), self.label_of("resolution", self.s.get("resolution"))],
             1 => vec![self.label_of("upscaler", self.s.get("upscaler")), self.label_of("frame_generation", self.s.get("frame_generation")), self.label_of("texture_detail", self.s.get("texture_detail"))],
             2 => vec![self.label_of("input", self.s.get("input")), self.label_of("prompts", self.s.get("prompts"))],
-            3 => vec![if self.s.on("mods") { self.t("mods_load").to_owned() } else { self.t("off").to_owned() }, self.t("t_logs").to_owned(), self.t("t_cache").to_owned()],
-            _ => vec![self.t("extra_title").to_owned(), self.label_of("pipeline_wait", self.s.get("pipeline_wait"))],
+            3 => vec![if self.s.on("mods") { self.t("mods_load").to_owned() } else { self.t("off").to_owned() }],
+            _ => vec![self.t("t_logs").to_owned(), self.t("t_cache").to_owned(), self.t("extra_title").to_owned()],
         };
         ui.horizontal_wrapped(|ui| {
             for chip in chips {
-                egui::Frame::new().fill(c::CARD).stroke(Stroke::new(1.0, c::NEON_BLUE)).corner_radius(CornerRadius::same(14)).inner_margin(egui::Margin::symmetric(12, 5)).show(ui, |ui| {
-                    ui.label(RichText::new(chip).font(strong()).color(c::TEXT));
+                egui::Frame::new().fill(c::CARD).stroke(Stroke::new(1.0, c::BORDER)).corner_radius(CornerRadius::same(14)).inner_margin(egui::Margin::symmetric(12, 5)).show(ui, |ui| {
+                    ui.label(RichText::new(chip).font(strong()).color(c::SUB));
                 });
             }
         });
@@ -2082,12 +2041,10 @@ impl App {
                 ui.add_space(18.0);
                 self.page_options(ui);
             }
-            3 => {
-                self.page_mods(ui);
-                ui.add_space(18.0);
-                self.page_tools(ui);
-            }
+            3 => self.page_mods(ui),
             _ => {
+                self.page_tools(ui);
+                ui.add_space(18.0);
                 let mut open = self.lab_open;
                 card(ui, self.t("lab_open"), self.t("lab_closed_note"), true, |ui| {
                     if toggle(ui, &mut open, self.t("on"), self.t("off")) {}
@@ -2990,7 +2947,7 @@ impl eframe::App for App {
         egui::Panel::right("dock").exact_size(dock_w).resizable(false).frame(egui::Frame::new().fill(c::SIDE)).show(ui, |ui| self.command_dock(ui, &ctx));
         egui::CentralPanel::default().frame(egui::Frame::new().fill(c::PAGE)).show(ui, |ui| {
             // One scroll state per area: switching areas starts at its hero,
-            // never halfway down with the heading cut off under the rail.
+            // never halfway down with the heading cut off under the tab bar.
             egui::ScrollArea::vertical().id_salt(("area", area_of(self.page))).auto_shrink([false, false]).show(ui, |ui| {
                 egui::Frame::new().inner_margin(egui::Margin { left: 32, right: 28, top: 22, bottom: 24 }).show(ui, |ui| {
                     ui.set_width((ui.available_width()).max(320.0));
@@ -2999,7 +2956,7 @@ impl eframe::App for App {
             });
         });
         self.s.set("last_tab", PAGES[self.page].0);
-        // The mods folders read again when Oficina is next shown.
+        // The mods folders read again when Jogo e Mod is next shown.
         if area_of(self.page) != 3 {
             self.mods_view = None;
         }
@@ -3085,14 +3042,14 @@ mod ui_tests {
 
     #[test]
     fn footer_phrase_is_exact() {
-        assert_eq!(FOOTER_PHRASE, "O BigNubinho \u{e9} pika");
+        assert_eq!(FOOTER_PHRASE, "Projeto de BigNubinho");
         assert_eq!(paths::DONATE_URL, "https://livepix.gg/bignubinho");
     }
 
     #[test]
     fn chrome_and_dock_fit_default_and_minimum() {
-        assert_eq!(chrome_sizes(720.0), (64.0, 62.0));
-        assert_eq!(chrome_sizes(540.0), (58.0, 54.0));
+        assert_eq!(chrome_sizes(720.0), (64.0, 48.0));
+        assert_eq!(chrome_sizes(540.0), (58.0, 44.0));
         assert_eq!(dock_width(940.0), 232.0);
         assert_eq!(dock_width(760.0), 196.0);
         // Content keeps room for the widest control row (picker 250, FPS
@@ -3104,7 +3061,7 @@ mod ui_tests {
     #[test]
     fn areas_group_every_functional_page_once() {
         let grouped: Vec<usize> = (0..PAGES.len()).map(area_of).collect();
-        assert_eq!(grouped, vec![0, 1, 1, 2, 2, 4, 3, 3]);
+        assert_eq!(grouped, vec![0, 1, 1, 2, 2, 4, 3, 4]);
         assert_eq!(AREAS.len(), 5);
         for (_, _, _, first) in AREAS {
             assert!(first < PAGES.len());

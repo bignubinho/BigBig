@@ -2,6 +2,11 @@
 # In a text, \n is a new line and \\ a backslash; {0}, {1}... are filled in by the launcher.
 # A key missing here shows in English.
 agility_missing = manquant (requis)
+area_drive = Contrôles
+area_image = Graphismes
+area_lab = Assistance
+area_start = Accueil
+area_workshop = Jeu et mods
 audio_lock = Garder l'audio du jeu en mémoire
 audio_lock_note = Pour un son qui grésille ou saccade lors de longues sessions ; réserve jusqu'à 1 GB de RAM pour lui. Automatique : activé avec 24 GB de RAM ou plus
 b_check = Vérifier maintenant
@@ -33,6 +38,7 @@ close_on_play = Fermer cette fenêtre au lancement du jeu
 console = Console
 console_note = Series S : moins de mémoire, réglages plus bas
 dlss_missing = absent : cliquez sur Obtenir, ou utilisez les options FSR
+dock = RÉSUMÉ
 donate = Soutenir le projet
 donate_tip = Ouvre livepix.gg/bignubinho dans le navigateur pour soutenir BIGBIG
 drv_old = Pilote graphique obsolète
@@ -93,6 +99,7 @@ input = Entrée
 input_note = Automatique : souris et clavier jusqu'à l'utilisation d'une manette
 invert = Inverser l'axe vertical
 invert_note = Pousser la souris vers le haut fait regarder vers le bas
+lab_open = Ouvrir les options avancées
 lang_tip = Langue de cette fenêtre
 live_note = Ces réglages sont écrits dans les paramètres du jeu : F10 en jeu permet toujours de les modifier ; F9 affiche le panneau de performances.
 m_agility = bin\\D3D12 ne contient pas D3D12Core.dll : aucun périphérique ne peut être créé. Démarrer quand même ?

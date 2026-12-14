@@ -2,6 +2,11 @@
 # In a text, \n is a new line and \\ a backslash; {0}, {1}... are filled in by the launcher.
 # A key missing here shows in English.
 agility_missing = eksik (gerekli)
+area_drive = Kontroller
+area_image = Grafik
+area_lab = Destek
+area_start = Ana sayfa
+area_workshop = Oyun ve modlar
 audio_lock = Oyunun sesini bellekte tut
 audio_lock_note = Uzun oturumlarda cızırdayan veya takılan ses için; bunun için en fazla 1 GB RAM ayırır. Otomatik: 24 GB veya daha fazla RAM varsa açık
 b_check = Şimdi denetle
@@ -33,6 +38,7 @@ close_on_play = Oyun başlayınca bu pencereyi kapat
 console = Konsol
 console_note = Series S: daha az bellek, daha düşük ayarlar
 dlss_missing = yok: İndir'e tıklayın ya da FSR seçeneklerini kullanın
+dock = ÖZET
 donate = Projeyi destekle
 donate_tip = BIGBIG'i desteklemek için livepix.gg/bignubinho adresini tarayıcıda açar
 drv_old = Ekran kartı sürücüsü güncel değil
@@ -93,6 +99,7 @@ input = Giriş
 input_note = Otomatik: bir kumanda kullanılana kadar fare ve klavye
 invert = Dikey ekseni ters çevir
 invert_note = Fareyi yukarı hareket ettirince aşağı bakılır
+lab_open = Gelişmiş seçenekleri aç
 lang_tip = Bu pencerenin dili
 live_note = Bunlar oyunun ayarlarına yazılır: oyunda F10 yine de bunları değiştirebilir; F9 performans panelini gösterir.
 m_agility = bin\\D3D12 içinde D3D12Core.dll yok: cihaz oluşturulamaz. Yine de başlatılsın mı?

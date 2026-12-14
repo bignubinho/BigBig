@@ -2,6 +2,11 @@
 # In a text, \n is a new line and \\ a backslash; {0}, {1}... are filled in by the launcher.
 # A key missing here shows in English.
 agility_missing = 缺少（必要）
+area_drive = 控制
+area_image = 圖形
+area_lab = 支援
+area_start = 主頁
+area_workshop = 遊戲與模組
 audio_lock = 將遊戲音訊保留在記憶體中
 audio_lock_note = 適用於長時間遊玩後聲音爆音或斷續的情況；最多為此占用 1 GB 記憶體。自動：記憶體 24 GB 以上時開啟
 b_check = 立即檢查
@@ -33,6 +38,7 @@ close_on_play = 遊戲啟動後關閉此視窗
 console = 主機
 console_note = Series S：記憶體較少，設定較低
 dlss_missing = 未找到：按「取得」，或使用 FSR 選項
+dock = 摘要
 donate = 支持這個專案
 donate_tip = 在瀏覽器中打開 livepix.gg/bignubinho 支持 BIGBIG
 drv_old = 顯示卡驅動程式已過時
@@ -93,6 +99,7 @@ input = 輸入
 input_note = 自動：使用手把之前為鍵盤與滑鼠
 invert = 反轉垂直軸
 invert_note = 向上移動滑鼠會向下看
+lab_open = 開啟進階選項
 lang_tip = 此視窗的語言
 live_note = 這些設定會寫入遊戲設定：遊戲中按 F10 仍可變更；按 F9 顯示效能面板。
 m_agility = bin\\D3D12 中沒有 D3D12Core.dll：無法建立裝置。仍要啟動嗎？
