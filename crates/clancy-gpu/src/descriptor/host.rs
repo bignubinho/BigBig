@@ -3913,11 +3913,14 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
         }
         View::Sampler(words) => {
             // SAFETY: 13 words in the host's layout.
-            let desc = unsafe {
+            let mut desc = unsafe {
                 std::ptr::from_ref(words)
                     .cast::<D3D12_SAMPLER_DESC>()
                     .read_unaligned()
             };
+            // CLANCY_ANISOTROPY floor, same as console/static samplers.
+            desc.MaxAnisotropy =
+                crate::pipeline::samplers::host_anisotropy(desc.Filter.0 as u32, desc.MaxAnisotropy);
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
             Some((None, 0))

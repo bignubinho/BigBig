@@ -86,7 +86,7 @@ is tailor-made for this PC — generic optimization for everyone is not the goal
 
 ## Test it
 
-1. Download the zip from the [latest release](https://github.com/tomazdih-svg/BigBig/releases)
+1. Download the zip from the [latest release](https://github.com/bignubinho/BigBig/releases)
    and check the `.sha256`.
 2. Extract to its own folder (not over another install).
 3. Open `BIGBIG.exe`, point it at **your own** copy of the game and play.

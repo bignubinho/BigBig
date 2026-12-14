@@ -23,6 +23,12 @@ pub fn run(
     // A title that relaunched itself: the old process must be gone first.
     clancy_hle::modules::lifecycle::wait_for_previous();
     let cfg = clancy_core::Config::load()?;
+    // Store switches (Ultimate/Vice City/extra IDs): answer owned only for
+    // the IDs the launcher put in CLANCY_OWNED / [store] owned.
+    clancy_hle::modules::xstore::set_owned(cfg.store.owned.clone());
+    if !cfg.store.owned.is_empty() {
+        println!("store          {} owned id(s) reported offline", cfg.store.owned.len());
+    }
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let prepared = clancy_loader::prepare(&original).with_context(|| format!("reading the game: {}", exe.display()))?;
     let original_hash = prepared.original_hash;

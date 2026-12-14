@@ -2,8 +2,9 @@
 # (donors.txt on the `donors` branch, read by apps/clancy-launcher/src/donors.rs),
 # from the LivePix page's messages (tools/donors.py).
 #
-# Needs the repository secrets LIVEPIX_CLIENT_ID and LIVEPIX_CLIENT_SECRET
-# (Settings > Secrets and variables > Actions): the LivePix API client
+# Needs the LIVEPIX_CLIENT_ID and LIVEPIX_CLIENT_SECRET secrets, kept in
+# the LIVEPIX_CLIENT_SECRET environment (Settings > Environments): the
+# LivePix API client
 # credentials of the project's own page, scope messages:read. Only the
 # secret NAMES live in this file; the values never enter the repository
 # or the launcher. Without the secrets the run ends green with a notice
@@ -27,6 +28,7 @@ concurrency:
 jobs:
   list:
     runs-on: ubuntu-latest
+    environment: LIVEPIX_CLIENT_SECRET
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4

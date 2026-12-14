@@ -11,7 +11,7 @@ How it works:
 1. On open, and from the header button beside the language (verificar e
    atualizar, tudo junto), the launcher queries the public Releases API of
    the BIGBIG repository only
-   (`api.github.com/repos/tomazdih-svg/BigBig/releases/latest`) and compares
+   (`api.github.com/repos/bignubinho/BigBig/releases/latest`) and compares
    the tag with the display version. No account, no token in the client.
    The check on open is silent; a newer release turns the button neon pink
    with the version.

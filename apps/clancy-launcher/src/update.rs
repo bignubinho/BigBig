@@ -1,5 +1,5 @@
 //! BIGBIG's own update: the launcher checks the public Releases of the BIGBIG
-//! repository (`tomazdih-svg/BigBig`) on open and from the header button, and
+//! repository (`bignubinho/BigBig`) on open and from the header button, and
 //! installs a newer release in place. It never points at the upstream Clancy
 //! repository: credit there is a read-only link, nothing is downloaded from it.
 //!
@@ -17,11 +17,11 @@ use anyhow::{Context, Result, bail};
 use crate::paths::{self, Root};
 
 /// The BIGBIG repository (owner/name): the only place updates come from.
-pub const UPDATE_REPO: &str = "tomazdih-svg/BigBig";
+pub const UPDATE_REPO: &str = "bignubinho/BigBig";
 /// The latest-release endpoint of that repository (public, no token).
-pub const UPDATE_API: &str = "https://api.github.com/repos/tomazdih-svg/BigBig/releases/latest";
+pub const UPDATE_API: &str = "https://api.github.com/repos/bignubinho/BigBig/releases/latest";
 /// The releases page, for a human.
-pub const UPDATE_PAGE: &str = "https://github.com/tomazdih-svg/BigBig/releases";
+pub const UPDATE_PAGE: &str = "https://github.com/bignubinho/BigBig/releases";
 
 /// A published BIGBIG release, as the update needs it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -124,7 +124,11 @@ fn swap(src: &Path, dst: &Path) -> Result<()> {
     if dst.is_file() {
         std::fs::rename(dst, &old).with_context(|| format!("backing up {}", dst.display()))?;
     }
-    std::fs::copy(src, dst).with_context(|| format!("installing {}", dst.display()))?;
+    if let Err(e) = std::fs::copy(src, dst) {
+        // Never leave dst missing: put the backup back before failing.
+        rollback(dst);
+        return Err(e).with_context(|| format!("installing {}", dst.display()));
+    }
     Ok(())
 }
 
@@ -160,14 +164,15 @@ pub fn apply(root: &Root, release: &Release, progress: &dyn Fn(&str)) -> Result<
         let zip = work.join("bigbig.zip");
         progress("downloading");
         clancy_net::download(zip_url, &zip, |_, _| {}).context("downloading the update")?;
-        if let Some(sha_url) = &release.sha256 {
-            progress("verifying");
-            let want = clancy_net::text(sha_url).context("fetching the update checksum")?;
-            let want = want.split_whitespace().next().unwrap_or_default();
-            let got = clancy_net::sha256_file(&zip)?;
-            if !want.eq_ignore_ascii_case(&got) {
-                bail!("the update zip does not match its SHA-256 (wanted {want}, got {got})");
-            }
+        // SHA-256 is mandatory: a release without its checksum is not
+        // installed unverified.
+        let sha_url = release.sha256.as_deref().context("the release has no .sha256 to verify")?;
+        progress("verifying");
+        let want = clancy_net::text(sha_url).context("fetching the update checksum")?;
+        let want = want.split_whitespace().next().unwrap_or_default();
+        let got = clancy_net::sha256_file(&zip)?;
+        if want.is_empty() || !want.eq_ignore_ascii_case(&got) {
+            bail!("the update zip does not match its SHA-256 (wanted {want}, got {got})");
         }
         progress("extracting");
         let extract = work.join("extract");
@@ -176,6 +181,9 @@ pub fn apply(root: &Root, release: &Release, progress: &dyn Fn(&str)) -> Result<
         let game_src = from.join("bin").join("BigBig.exe");
         if !game_src.is_file() {
             bail!("the update zip holds no bin\\BigBig.exe");
+        }
+        if paths::game_running() {
+            bail!("the game started during the download: close it before updating");
         }
         progress("installing");
         let mut swapped: Vec<PathBuf> = Vec::new();
@@ -226,12 +234,12 @@ mod tests {
 
     #[test]
     fn a_release_json_gives_tag_page_and_assets() {
-        let json = r#"{"tag_name":"V2.13","html_url":"https://github.com/tomazdih-svg/BigBig/releases/tag/V2.13","assets":[{"browser_download_url":"https://github.com/tomazdih-svg/BigBig/releases/download/V2.13/BIGBIG-V2.13.zip"},{"browser_download_url":"https://github.com/tomazdih-svg/BigBig/releases/download/V2.13/BIGBIG-V2.13.zip.sha256"}]}"#;
+        let json = r#"{"tag_name":"V2.13","html_url":"https://github.com/bignubinho/BigBig/releases/tag/V2.13","assets":[{"browser_download_url":"https://github.com/bignubinho/BigBig/releases/download/V2.13/BIGBIG-V2.13.zip"},{"browser_download_url":"https://github.com/bignubinho/BigBig/releases/download/V2.13/BIGBIG-V2.13.zip.sha256"}]}"#;
         let r = parse_release(json).unwrap();
         assert_eq!(r.tag, "V2.13");
         assert!(r.zip.unwrap().ends_with("BIGBIG-V2.13.zip"));
         assert!(r.sha256.unwrap().ends_with(".zip.sha256"));
-        assert!(UPDATE_API.contains("tomazdih-svg/BigBig"));
+        assert!(UPDATE_API.contains("bignubinho/BigBig"));
         assert!(!UPDATE_API.contains("ka1qux"));
     }
 }

@@ -1354,7 +1354,7 @@ impl App {
                 play = true;
             }
         });
-        play && !egui::Popup::is_any_open(ctx) && self.task.is_none() && self.dialogs.is_empty() && self.folder_rx.is_none()
+        play && ctx.memory(|m| m.focused().is_none()) && !self.upd_busy && !egui::Popup::is_any_open(ctx) && self.task.is_none() && self.dialogs.is_empty() && self.folder_rx.is_none()
     }
 }
 
@@ -1880,7 +1880,7 @@ impl App {
         let w = rect.width() - 40.0;
         // Short dock (minimum window): tighter rhythm throughout, so the
         // summary and close-on-play end above the pinned phrase and PLAY.
-        let compact = rect.height() < 500.0;
+        let compact = rect.height() < 560.0;
         let mut y = rect.top() + if compact { 16.0 } else { 22.0 };
         paint_text(ui, pos2(x, y), Align2::LEFT_CENTER, self.t("dock"), semi(11.0), c::DIM);
         y += if compact { 28.0 } else { 30.0 };
@@ -1900,7 +1900,8 @@ impl App {
         {
             label_size -= 0.5;
         }
-        paint_text(ui, pos2(x + 30.0, y), Align2::LEFT_CENTER, label, semi(label_size), c::TEXT);
+        let label = fit_label(ui, label, semi(label_size), w - 42.0);
+        paint_text(ui, pos2(x + 30.0, y), Align2::LEFT_CENTER, &label, semi(label_size), c::TEXT);
         if resp.has_focus() {
             p.rect_stroke(pill.shrink(2.0), CornerRadius::same(8), Stroke::new(1.5, c::FOCUS), StrokeKind::Inside);
         }
@@ -1976,7 +1977,7 @@ impl App {
             let resp = ui.interact(donate_rect, ui.scope_id().with("donate_livepix"), Sense::click());
             let p = ui.painter();
             let fill = if resp.is_pointer_button_down_on() {
-                c::ACCENT_DOWN
+                c::FIELD_DOWN
             } else if resp.hovered() {
                 c::ELEVATED
             } else {
@@ -2001,7 +2002,8 @@ impl App {
             {
                 size -= 1.0;
             }
-            paint_text(ui, pos2(cx + 20.0, cy - 9.0), Align2::LEFT_CENTER, label, semi(size), c::TEXT);
+            let label = fit_label(ui, label, semi(size), w - 52.0);
+            paint_text(ui, pos2(cx + 20.0, cy - 9.0), Align2::LEFT_CENTER, &label, semi(size), c::TEXT);
             paint_text(ui, pos2(cx + 20.0, cy + 11.0), Align2::LEFT_CENTER, "LivePix", semi(11.0), c::NEON_ORANGE);
             if resp.has_focus() {
                 p.rect_stroke(donate_rect.expand(2.0), CornerRadius::same(12), Stroke::new(1.5, c::FOCUS), StrokeKind::Inside);

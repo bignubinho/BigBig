@@ -12,7 +12,7 @@ Como funciona:
 1. Ao abrir, e pelo botão no cabeçalho ao lado do idioma (verificar e
    atualizar, tudo junto), o launcher consulta a API pública de Releases
    somente do repositório BIGBIG
-   (`api.github.com/repos/tomazdih-svg/BigBig/releases/latest`) e compara a
+   (`api.github.com/repos/bignubinho/BigBig/releases/latest`) e compara a
    tag com a versão visível. Sem conta, sem token no cliente. A verificação
    ao abrir é silenciosa; release mais nova deixa o botão rosa neon com a
    versão.

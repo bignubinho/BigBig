@@ -85,7 +85,7 @@ não é o objetivo.
 
 ## Como testar
 
-1. Baixe o zip da [release mais recente](https://github.com/tomazdih-svg/BigBig/releases)
+1. Baixe o zip da [release mais recente](https://github.com/bignubinho/BigBig/releases)
    e confira o `.sha256`.
 2. Extraia numa pasta própria (não por cima de outra instalação).
 3. Abra o `BIGBIG.exe`, aponte para a pasta da **sua** cópia do jogo e jogue.

@@ -17,7 +17,7 @@
 
 /// Where the list is published: the `donors` branch of the BIGBIG repo
 /// (chosen over `main` so the hourly list never touches the code branch).
-pub const DONORS_URL: &str = "https://raw.githubusercontent.com/tomazdih-svg/BigBig/donors/donors.txt";
+pub const DONORS_URL: &str = "https://raw.githubusercontent.com/bignubinho/BigBig/donors/donors.txt";
 
 /// At most this many supporters are shown.
 const MOST: usize = 10;

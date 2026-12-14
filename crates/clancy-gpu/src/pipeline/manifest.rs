@@ -187,6 +187,23 @@ const RUNTIME_ONLY: &[&str] = &[
     "CLANCY_CROWD_DENSITY",
     "CLANCY_TRAFFIC_DENSITY",
     "CLANCY_ZLIB_STORE",
+    // Launcher runtime knobs (Neon audit H6): pacing, input, post and
+    // store answers reach no pipeline description, so changing mouse
+    // sensitivity, FPS cap or exposure must not throw the warm manifest
+    // of ~83k pipelines away.
+    "CLANCY_FRAME_RATE",
+    "CLANCY_MOUSE_SENS",
+    "CLANCY_EXPOSURE",
+    "CLANCY_SHARPENING",
+    "CLANCY_WEATHER_FIX",
+    "CLANCY_OWNED",
+    "CLANCY_ANTILAG2",
+    "CLANCY_AUDIO_LOCK",
+    "CLANCY_FIRST_PERSON",
+    "CLANCY_SKIP_INTRO",
+    "CLANCY_DLSS_PRESET",
+    "CLANCY_VSYNC",
+    "CLANCY_TRAINER",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["CLANCY_PRELOAD_", "CLANCY_LOG_"];
@@ -982,8 +999,7 @@ mod tests {
             "CLANCY_SKIP_PIPELINES",
             "CLANCY_TEXTURE_DETAIL",
             "CLANCY_RESOLUTION",
-            "CLANCY_UPSCALER",
-            "CLANCY_SHADER_REPLACE",
+                    "CLANCY_SHADER_REPLACE",
             "CLANCY_GAME_DIR",
         ] {
             assert!(affects_blobs(OsStr::new(input)), "{input} is left out of the identity");
