@@ -106,17 +106,33 @@ pub const WIDE: u32 = 4096;
 /// every path preserves its memory (vodka-rdna/larp 4.7 bit value, so masks
 /// mean the same across the family).
 pub const DOM_LOADS: u32 = 8192;
-/// The passes over the module, including the default-off [`IDIOMS`] and
-/// [`WIDE`].
-pub const MODULE: u32 =
-    DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | INT_RANGE | IDIOMS | GUARDS | WIDE | DOM_LOADS;
+/// Redundant back-to-back `dx.op.barrier` calls collapsed within a block
+/// (vodka's `dedup_barriers`, where it rides on DEAD). Default off here:
+/// not in [`ALL`], selected by number (`CLANCY_SHADER_OPT=26879` is the
+/// default mask plus this), so the A/B is one bit against 10495.
+pub const DEDUP_BARRIERS: u32 = 16384;
+/// The passes over the module, including the default-off [`IDIOMS`],
+/// [`WIDE`] and [`DEDUP_BARRIERS`].
+pub const MODULE: u32 = DEAD
+    | FOLD
+    | REUSE
+    | FACTS
+    | LOADS
+    | FIXED
+    | INT_RANGE
+    | IDIOMS
+    | GUARDS
+    | WIDE
+    | DOM_LOADS
+    | DEDUP_BARRIERS;
 /// The default mask (`CLANCY_SHADER_OPT` unset): every pass except the
-/// default-off [`IDIOMS`] and [`WIDE`], which are selected by number
-/// for A/B measurement. Numerically 10495, as before those bits existed.
-pub const ALL: u32 = (MODULE & !(IDIOMS | WIDE)) | FIRST;
+/// default-off [`IDIOMS`], [`WIDE`] and [`DEDUP_BARRIERS`], which are
+/// selected by number for A/B measurement. Numerically 10495, as before
+/// those bits existed.
+pub const ALL: u32 = (MODULE & !(IDIOMS | WIDE | DEDUP_BARRIERS)) | FIRST;
 /// Every selectable bit, default-off ones included: a numeric
-/// `CLANCY_SHADER_OPT` is masked with this, so 1024 and 4096 can be
-/// named even though they are not in the default [`ALL`].
+/// `CLANCY_SHADER_OPT` is masked with this, so 1024, 4096 and 16384 can
+/// be named even though they are not in the default [`ALL`].
 pub const SELECTABLE: u32 = MODULE | FIRST;
 
 /// [`Module::heap_index_kinds`]: the index of a heap handle that is not marked non-uniform.
@@ -623,10 +639,94 @@ impl Module {
             }
             self.drop_unused_functions();
             self.drop_unused_tables();
+            if passes & DEDUP_BARRIERS != 0 {
+                // Last, after the final DCE (the reference runs it right
+                // after its drop_dead): a barrier pair the earlier passes
+                // brought together collapses here. Only with DEAD, like
+                // IDIOMS/WIDE ride on it, never on its own.
+                self.dedup_barriers();
+            }
         } else if passes & (FOLD | INT_RANGE | FIXED | LOADS | IDIOMS | WIDE | DOM_LOADS) != 0 {
             // Folding can remove the last call to an intrinsic. Its unused
             // declaration is invalid even when instruction DCE is disabled.
             self.drop_unused_functions();
+        }
+    }
+
+    /// The fence mode of a `dx.op.barrier` call, where `i` is one with a
+    /// constant mode.
+    fn barrier_mode(&self, i: u32) -> Option<u32> {
+        let Op::Call(f, args) = &self.insts[i as usize].op else {
+            return None;
+        };
+        if self.funcs[*f as usize].name == "dx.op.barrier"
+            && let Some(&mode) = args.get(1)
+            && let Some((_, bits)) = self.int_k(mode)
+        {
+            return Some(bits as u32);
+        }
+        None
+    }
+
+    /// Drops redundant back-to-back `dx.op.barrier` calls within a block
+    /// when no memory read or write stands between them and one barrier's
+    /// fence flags cover the other's (vodka's `dedup_barriers`, gated
+    /// here on [`DEDUP_BARRIERS`] instead of DEAD). Conservative: any
+    /// load, store, atomic or reading/writing call between two barriers
+    /// keeps both, and a barrier whose mode is not constant breaks the
+    /// run like a memory op.
+    fn dedup_barriers(&mut self) {
+        let effects = self.effects();
+        for b in 0..self.blocks.len() {
+            if self.blocks[b].body.len() < 2 {
+                continue;
+            }
+            let mut body = std::mem::take(&mut self.blocks[b].body);
+            let mut keep = vec![true; body.len()];
+            let mut last: Option<(usize, u32)> = None;
+            let mut changed = false;
+            for (pos, &inst_idx) in body.iter().enumerate() {
+                if let Some(mode) = self.barrier_mode(inst_idx) {
+                    match last {
+                        Some((_, prev_mode)) if (prev_mode & mode) == mode => {
+                            keep[pos] = false;
+                            changed = true;
+                        }
+                        Some((prev_pos, prev_mode)) if (prev_mode & mode) == prev_mode => {
+                            keep[prev_pos] = false;
+                            last = Some((pos, mode));
+                            changed = true;
+                        }
+                        _ => last = Some((pos, mode)),
+                    }
+                } else {
+                    let sync_break = match &self.insts[inst_idx as usize].op {
+                        Op::Load(..) | Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => {
+                            true
+                        }
+                        Op::Call(f, _) => {
+                            self.funcs[*f as usize].name == "dx.op.barrier"
+                                || matches!(
+                                    self.class(&effects, inst_idx),
+                                    Effect::Reads | Effect::Writes
+                                )
+                        }
+                        _ => false,
+                    };
+                    if sync_break {
+                        last = None;
+                    }
+                }
+            }
+            if changed {
+                let mut k = 0;
+                body.retain(|_| {
+                    let r = keep[k];
+                    k += 1;
+                    r
+                });
+            }
+            self.blocks[b].body = body;
         }
     }
 
@@ -5661,6 +5761,42 @@ mod tests {
     }
 
     #[test]
+    fn redundant_barriers_collapse_only_with_the_dedup_bit() {
+        // The reference's test, gated: default mask keeps every barrier,
+        // DEDUP_BARRIERS|DEAD collapses covered pairs unless a memory op
+        // stands between them.
+        assert_eq!(ALL, 10495, "the default mask did not move");
+        assert_eq!(ALL | DEDUP_BARRIERS, 26879);
+        assert_eq!(SELECTABLE & DEDUP_BARRIERS, DEDUP_BARRIERS);
+        let build = || {
+            let mut k = kit();
+            let i32t = k.m.int(32);
+            let void = k.m.void();
+            let fty = k.m.func_ty(void, vec![i32t, i32t]);
+            k.m.ptr(fty);
+            let barrier = k.m.function("dx.op.barrier", fty, Some(Attr::NoDuplicate), false);
+            let (op80, m9, m1, zero) = (k.m.i32(80), k.m.i32(9), k.m.i32(1), k.m.i32(0));
+            k.m.call(k.b, barrier, vec![op80, m1]);
+            k.m.call(k.b, barrier, vec![op80, m9]);
+            k.m.call(k.b, barrier, vec![op80, m9]);
+            k.m.call(k.b, k.writes, vec![zero, zero]);
+            k.m.call(k.b, barrier, vec![op80, m9]);
+            k.m.terminate(k.b, Term::Ret);
+            k
+        };
+        let modes = |k: &Kit| -> Vec<u32> {
+            k.m.blocks[k.b].body.iter().filter_map(|&i| k.m.barrier_mode(i)).collect()
+        };
+        let mut k = build();
+        k.m.optimise(ALL);
+        assert_eq!(modes(&k), vec![1, 9, 9, 9], "default mask keeps barriers");
+        let mut k = build();
+        k.m.optimise(ALL | DEDUP_BARRIERS);
+        assert_eq!(modes(&k), vec![9, 9], "covered pairs collapse, the store keeps its sides apart");
+        k.m.write();
+    }
+
+    #[test]
     fn optimise_single_pass_flags_do_not_panic() {
         for flag in [
             DEAD,
@@ -5673,6 +5809,8 @@ mod tests {
             WIDE,
             WIDE | DEAD,
             DOM_LOADS,
+            DEDUP_BARRIERS,
+            DEDUP_BARRIERS | DEAD,
             SELECTABLE,
             FIRST,
             0,

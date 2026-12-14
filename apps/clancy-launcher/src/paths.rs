@@ -194,113 +194,310 @@ pub fn folder_mb(dir: &Path) -> u64 {
     (walk(dir) + (1 << 19)) >> 20
 }
 
-/// Whether a process named `BigBig.exe` (the game) runs. The launcher
-/// itself is `BIGBIG.exe` in the folder above the game's, so the names
-/// collide on Windows: a process whose program is this very launcher
-/// file (a second launcher open) is not the game. One whose program
-/// cannot be read counts as the game (the safe side for an update).
-pub fn game_running() -> bool {
-    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
-    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
-    };
-    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW};
-    let me = std::env::current_exe().ok();
-    let me = me.as_ref().map(|p| p.canonicalize().unwrap_or_else(|_| p.clone()));
-    // SAFETY: a snapshot of our own, walked with a sized entry; each
-    // process opened for a query only and closed; all handles closed.
-    unsafe {
-        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-        if snap == INVALID_HANDLE_VALUE {
-            return false;
+/// A `BigBig.exe` process the launcher found running, for messages that
+/// must say which process they mean (a bare "the game is open" cannot be
+/// told apart from a helper child, a second launcher in another folder,
+/// or a process whose image cannot be read).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProcInfo {
+    pub pid: u32,
+    /// The process's program, `None` where it could not be read.
+    pub image: Option<PathBuf>,
+}
+
+impl ProcInfo {
+    /// A technical suffix for a translated message (no new i18n keys):
+    /// `(PID 1234 — D:\...\bin\BigBig.exe)`, or the unreadable form.
+    pub fn describe(&self) -> String {
+        match &self.image {
+            Some(image) => format!("(PID {} — {})", self.pid, image.display()),
+            None => format!("(PID {} — imagem ilegível / image unreadable)", self.pid),
         }
-        let mut entry = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
-        let mut found = false;
-        let mut more = Process32FirstW(snap, &mut entry) != 0;
-        while more && !found {
-            let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
-            if entry.th32ProcessID != std::process::id()
-                && String::from_utf16_lossy(&entry.szExeFile[..len]).eq_ignore_ascii_case("BigBig.exe")
-            {
-                let mut image = None;
-                let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, entry.th32ProcessID);
-                if !h.is_null() {
-                    let mut buf = [0u16; 1024];
-                    let mut n = buf.len() as u32;
-                    if QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut n) != 0 {
-                        let path = PathBuf::from(String::from_utf16_lossy(&buf[..n as usize]));
-                        image = Some(path.canonicalize().unwrap_or(path));
-                    }
-                    CloseHandle(h);
-                }
-                found = is_game_image(image.as_deref(), me.as_deref());
+    }
+}
+
+/// What a `BigBig.exe`-named process is, as [`classify`] decides it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProcKind {
+    /// This very process.
+    Own,
+    /// A helper child this launcher spawned and registered
+    /// ([`register_helper`], e.g. `prepare-pipelines`): same image as
+    /// the game, but ours, so it never counts as the game.
+    Helper,
+    /// The launcher's own file (`me`): a second launcher open.
+    Launcher,
+    /// This folder's game (`layer`).
+    GameHere,
+    /// A `BigBig.exe` somewhere else (another install, or the game of a
+    /// folder this launcher does not know): counts as the game.
+    OtherBigBig,
+    /// Its program could not be read: counts as the game (the safe side
+    /// for an update, whose exe swap must not run under a live game).
+    Unreadable,
+    /// Not a `BigBig.exe` at all any more (the pid was recycled between
+    /// the snapshot and the open), or already gone: never counts, and
+    /// is never ended.
+    Ignored,
+}
+
+/// A process's program as read back from Windows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ProcImage {
+    Image(PathBuf),
+    Unreadable,
+    Gone,
+}
+
+/// Whether two paths name the same file, as Windows sees it: the
+/// verbatim prefix `canonicalize` adds (`\\?\`, `\\?\UNC\`) stripped,
+/// separators unified, case ignored. Plain `Path` equality called the
+/// same launcher file a different program whenever one side had
+/// canonicalized and the other had fallen back to the raw path.
+fn same_image(a: &Path, b: &Path) -> bool {
+    fn norm(p: &Path) -> String {
+        let s = p.to_string_lossy().replace('/', "\\");
+        let s = if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+            format!(r"\\{rest}")
+        } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+            rest.to_owned()
+        } else {
+            s
+        };
+        s.trim_end_matches('\\').to_ascii_lowercase()
+    }
+    norm(a) == norm(b)
+}
+
+/// The one classifier both detectors share. `me` is this launcher's own
+/// file, `layer` this folder's game exe where the caller knows it
+/// (`game_running` does not need it: `GameHere` and `OtherBigBig` both
+/// count). In a flat build tree `me` and `layer` are the same file and
+/// a second launcher is indistinguishable from the game; the game
+/// wins there (the safe side), only our own pid is exempt.
+fn classify(
+    pid: u32,
+    own_pid: u32,
+    helper: bool,
+    image: &ProcImage,
+    me: Option<&Path>,
+    layer: Option<&Path>,
+) -> ProcKind {
+    if pid == own_pid {
+        return ProcKind::Own;
+    }
+    if helper {
+        return ProcKind::Helper;
+    }
+    match image {
+        ProcImage::Gone => ProcKind::Ignored,
+        ProcImage::Unreadable => ProcKind::Unreadable,
+        ProcImage::Image(image) => {
+            let named = image
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("BigBig.exe"));
+            if !named {
+                // The pid was recycled: whatever runs there now is not
+                // ours to count or to end.
+                ProcKind::Ignored
+            } else if layer.is_some_and(|layer| same_image(image, layer)) {
+                ProcKind::GameHere
+            } else if me.is_some_and(|me| same_image(image, me)) {
+                ProcKind::Launcher
+            } else {
+                ProcKind::OtherBigBig
             }
-            more = Process32NextW(snap, &mut entry) != 0;
         }
-        CloseHandle(snap);
-        found
     }
 }
 
-/// Whether a `BigBig.exe` process is the game: yes, unless its program
-/// is the launcher's own file (`me`). An unreadable program counts.
-fn is_game_image(image: Option<&Path>, me: Option<&Path>) -> bool {
-    match (image, me) {
-        (Some(image), Some(me)) => image != me,
-        _ => true,
+/// Helper children this launcher spawned (`prepare-pipelines`): their
+/// image is the game's, so without this registry the detectors called
+/// our own child "the game is open" for as long as it ran — and for
+/// good if it was orphaned by a crash, with no window to show for it.
+/// An orphan of an earlier launcher is not registered here and still
+/// counts, but the message now names its pid and path.
+static HELPER_PIDS: std::sync::Mutex<Option<std::collections::HashSet<u32>>> =
+    std::sync::Mutex::new(None);
+
+/// Registers `pid` as our helper until the guard is dropped.
+pub fn register_helper(pid: u32) -> HelperGuard {
+    let mut helpers = HELPER_PIDS.lock().unwrap_or_else(|e| e.into_inner());
+    helpers.get_or_insert_with(Default::default).insert(pid);
+    HelperGuard(pid)
+}
+
+/// See [`register_helper`].
+pub struct HelperGuard(u32);
+
+impl Drop for HelperGuard {
+    fn drop(&mut self) {
+        let mut helpers = HELPER_PIDS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(helpers) = helpers.as_mut() {
+            helpers.remove(&self.0);
+        }
     }
 }
 
-/// The process ids of the running `clancy.exe` processes whose program is `exe` (this folder's
-/// game): a session that did not close keeps its files open, and a second game started over it
-/// fails (the files in use).
-pub fn game_processes_of(exe: &Path) -> Vec<u32> {
+fn is_helper(pid: u32) -> bool {
+    HELPER_PIDS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|helpers| helpers.contains(&pid))
+}
+
+/// This launcher's own file, canonicalized where it can be.
+fn own_image() -> Option<PathBuf> {
+    std::env::current_exe()
+        .ok()
+        .map(|p| p.canonicalize().unwrap_or(p))
+}
+
+/// The program of process `pid`. `ERROR_INVALID_PARAMETER` (87) is a
+/// process that is already gone (it died between the snapshot and the
+/// open); anything else unreadable keeps the safe side. The image
+/// buffer grows once instead of failing on a path over 1023 units.
+fn image_of(pid: u32) -> ProcImage {
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError};
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+        QueryFullProcessImageNameW,
+    };
+    const GONE: u32 = 87; // ERROR_INVALID_PARAMETER
+    const TOO_SMALL: u32 = 122; // ERROR_INSUFFICIENT_BUFFER
+    // SAFETY: a process opened for a query only, closed on every path;
+    // the error read before the close that would overwrite it.
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return if GetLastError() == GONE {
+                ProcImage::Gone
+            } else {
+                ProcImage::Unreadable
+            };
+        }
+        let mut image = ProcImage::Unreadable;
+        for size in [1024usize, 32768] {
+            let mut buf = vec![0u16; size];
+            let mut n = size as u32;
+            if QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut n) != 0 {
+                let path = PathBuf::from(String::from_utf16_lossy(&buf[..n as usize]));
+                image = ProcImage::Image(path.canonicalize().unwrap_or(path));
+                break;
+            }
+            match GetLastError() {
+                GONE => {
+                    image = ProcImage::Gone;
+                    break;
+                }
+                TOO_SMALL => continue,
+                _ => break,
+            }
+        }
+        CloseHandle(h);
+        image
+    }
+}
+
+/// The pids of every process named `BigBig.exe` (the game and the
+/// launcher collide on that name: `BIGBIG.exe` above `bin\BigBig.exe`).
+fn bigbig_pids() -> Vec<u32> {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
     };
-    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW};
-    let want = exe.canonicalize().unwrap_or_else(|_| exe.to_path_buf());
-    let mut found = Vec::new();
-    // SAFETY: a snapshot of our own, walked with a sized entry; each process opened for a query
-    // only and closed; all handles closed at the end.
+    let mut pids = Vec::new();
+    // SAFETY: a snapshot of our own, walked with a sized entry and closed.
     unsafe {
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if snap == INVALID_HANDLE_VALUE {
-            return found;
+            return pids;
         }
-        let mut entry = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        let mut entry =
+            PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
         let mut more = Process32FirstW(snap, &mut entry) != 0;
         while more {
             let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
-            if String::from_utf16_lossy(&entry.szExeFile[..len]).eq_ignore_ascii_case("BigBig.exe") {
-                let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, entry.th32ProcessID);
-                if !h.is_null() {
-                    let mut buf = [0u16; 1024];
-                    let mut n = buf.len() as u32;
-                    if QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut n) != 0 {
-                        let path = PathBuf::from(String::from_utf16_lossy(&buf[..n as usize]));
-                        if path.canonicalize().unwrap_or(path) == want {
-                            found.push(entry.th32ProcessID);
-                        }
-                    }
-                    CloseHandle(h);
-                }
+            if String::from_utf16_lossy(&entry.szExeFile[..len])
+                .eq_ignore_ascii_case("BigBig.exe")
+            {
+                pids.push(entry.th32ProcessID);
             }
             more = Process32NextW(snap, &mut entry) != 0;
         }
         CloseHandle(snap);
     }
-    found
+    pids
 }
 
-/// Ends the processes `pids` and waits (up to 5 s each) until they are gone; the ones that could
-/// not be ended.
+/// The first process that counts as the game running, named: not this
+/// launcher, not a registered helper, not a second launcher of this
+/// very file. One whose program cannot be read counts (the safe side
+/// for an update); one already gone, or recycled into another program,
+/// does not.
+pub fn game_running_info() -> Option<ProcInfo> {
+    let me = own_image();
+    let own = std::process::id();
+    for pid in bigbig_pids() {
+        let image = image_of(pid);
+        let kind = classify(pid, own, is_helper(pid), &image, me.as_deref(), None);
+        if matches!(kind, ProcKind::GameHere | ProcKind::OtherBigBig | ProcKind::Unreadable) {
+            return Some(ProcInfo {
+                pid,
+                image: match image {
+                    ProcImage::Image(path) => Some(path),
+                    _ => None,
+                },
+            });
+        }
+    }
+    None
+}
+
+/// Whether a process that counts as the game runs ([`game_running_info`]).
+pub fn game_running() -> bool {
+    game_running_info().is_some()
+}
+
+/// The process ids of the running game processes whose program is `exe`
+/// (this folder's game): a session that did not close keeps its files
+/// open, and a second game started over it fails (the files in use).
+/// This launcher itself and its registered helpers never count, even
+/// where they share the game's file (a flat build tree).
+pub fn game_processes_of(exe: &Path) -> Vec<u32> {
+    let me = own_image();
+    let own = std::process::id();
+    bigbig_pids()
+        .into_iter()
+        .filter(|&pid| {
+            classify(pid, own, is_helper(pid), &image_of(pid), me.as_deref(), Some(exe))
+                == ProcKind::GameHere
+        })
+        .collect()
+}
+
+/// Ends the processes `pids` and waits (up to 5 s each) until they are
+/// gone; the ones that could not be ended. Each pid is revalidated
+/// first: one whose program is no longer a `BigBig.exe` other than this
+/// launcher (recycled while the dialog waited, already gone, or now
+/// unreadable) is left alone and reported, never terminated blind.
 pub fn end_processes(pids: &[u32]) -> Vec<u32> {
     use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject};
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess,
+        WaitForSingleObject,
+    };
+    let me = own_image();
+    let own = std::process::id();
     let mut left = Vec::new();
     for &pid in pids {
+        let kind = classify(pid, own, is_helper(pid), &image_of(pid), me.as_deref(), None);
+        if !matches!(kind, ProcKind::GameHere | ProcKind::OtherBigBig) {
+            left.push(pid);
+            continue;
+        }
         // SAFETY: a process opened to end it and wait for it, closed after.
         unsafe {
             let h = OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, 0, pid);
@@ -632,9 +829,46 @@ mod cache_folder_tests {
 
     #[test]
     fn a_second_launcher_is_not_the_game_running() {
-        let me = Path::new(r"C:\BIGBIG\BIGBIG.exe");
-        assert!(!is_game_image(Some(me), Some(me)));
-        assert!(is_game_image(Some(Path::new(r"C:\BIGBIG\bin\BigBig.exe")), Some(me)));
-        assert!(is_game_image(None, Some(me)), "unreadable counts as the game");
+        // The classifier table (V2.24): who counts as the game, who does
+        // not, and who is never ended. Pure: literal paths, no processes.
+        let me = Path::new(r"D:\canct\BigBig\BIGBIG.exe");
+        let layer = Path::new(r"D:\canct\BigBig\bin\BigBig.exe");
+        let img = |p: &str| ProcImage::Image(PathBuf::from(p));
+        let kind = |pid, helper, image: &ProcImage, me, layer| {
+            classify(pid, 100, helper, image, me, layer)
+        };
+        // This process, even where it shares the game's file (flat tree).
+        assert_eq!(kind(100, false, &img(r"D:\canct\BigBig\bin\BigBig.exe"), Some(me), Some(layer)), ProcKind::Own);
+        // Our registered prepare-pipelines child: the game's image, not the game.
+        assert_eq!(kind(101, true, &img(r"D:\canct\BigBig\bin\BigBig.exe"), Some(me), Some(layer)), ProcKind::Helper);
+        // A second launcher of this very file, verbatim prefix and case aside.
+        assert_eq!(kind(102, false, &img(r"\\?\d:\CANCT\bigbig\bigbig.exe"), Some(me), Some(layer)), ProcKind::Launcher);
+        // A launcher (or game) of another folder counts as the game.
+        assert_eq!(kind(103, false, &img(r"C:\Users\x\Downloads\BIGBIG.exe"), Some(me), Some(layer)), ProcKind::OtherBigBig);
+        // This folder's game.
+        assert_eq!(kind(104, false, &img(r"D:\canct\BigBig\bin\BigBig.exe"), Some(me), Some(layer)), ProcKind::GameHere);
+        // Unreadable keeps the safe side; gone and recycled never count.
+        assert_eq!(kind(105, false, &ProcImage::Unreadable, Some(me), Some(layer)), ProcKind::Unreadable);
+        assert_eq!(kind(106, false, &ProcImage::Gone, Some(me), Some(layer)), ProcKind::Ignored);
+        assert_eq!(kind(107, false, &img(r"C:\Windows\explorer.exe"), Some(me), Some(layer)), ProcKind::Ignored);
+        // No `me` to compare against: the game's image still counts.
+        assert_eq!(kind(108, false, &img(r"D:\canct\BigBig\bin\BigBig.exe"), None, Some(layer)), ProcKind::GameHere);
+        assert_eq!(kind(109, false, &img(r"D:\elsewhere\BigBig.exe"), None, None), ProcKind::OtherBigBig);
+    }
+
+    #[test]
+    fn same_image_ignores_case_and_the_verbatim_prefix() {
+        assert!(same_image(
+            Path::new(r"\\?\D:\canct\BigBig\BIGBIG.exe"),
+            Path::new(r"d:\CANCT\bigbig\bigbig.exe")
+        ));
+        assert!(!same_image(
+            Path::new(r"\\?\D:\canct\BigBig\BIGBIG.exe"),
+            Path::new(r"D:\canct\BigBig\bin\BigBig.exe")
+        ));
+        assert!(same_image(
+            Path::new(r"\\?\UNC\server\share\BigBig.exe"),
+            Path::new(r"\\server\share\bigbig.exe")
+        ));
     }
 }

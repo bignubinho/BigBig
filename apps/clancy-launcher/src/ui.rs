@@ -672,8 +672,8 @@ impl App {
                 }
             }
             Then::MoveCache(from, to) => {
-                if paths::game_running() {
-                    self.say(self.t("m_close_game"), Kind::Warning);
+                if let Some(info) = paths::game_running_info() {
+                    self.say(format!("{} {}", self.t("m_close_game"), info.describe()), Kind::Warning);
                 } else {
                     self.start_task(Work::MoveCache(from, to));
                 }
@@ -708,8 +708,8 @@ impl App {
                 let _ = std::process::Command::new("SystemPropertiesPerformance.exe").spawn();
             }
             Then::OptiScaler(part) => {
-                if paths::game_running() {
-                    self.say(self.t("m_close_game"), Kind::Warning);
+                if let Some(info) = paths::game_running_info() {
+                    self.say(format!("{} {}", self.t("m_close_game"), info.describe()), Kind::Warning);
                 } else {
                     // OptiScaler takes DLSS frame generation's inputs through Streamline: fetched with it.
                     let streamline = part == optiscaler::Part::OptiScaler && !play::has_streamline(self.root.layer.as_ref());
@@ -775,8 +775,8 @@ impl App {
     }
 
     fn import_saves(&mut self, folder: &std::path::Path) {
-        if paths::game_running() {
-            self.say(self.t("m_close_game"), Kind::Warning);
+        if let Some(info) = paths::game_running_info() {
+            self.say(format!("{} {}", self.t("m_close_game"), info.describe()), Kind::Warning);
             return;
         }
         let Some(layer) = self.root.layer.clone() else { return };
@@ -825,8 +825,8 @@ impl App {
 
     /// The saves of `from` in place of these, which go to the backups first.
     fn replace_saves(&mut self, from: &std::path::Path) {
-        if paths::game_running() {
-            self.say(self.t("m_close_game"), Kind::Warning);
+        if let Some(info) = paths::game_running_info() {
+            self.say(format!("{} {}", self.t("m_close_game"), info.describe()), Kind::Warning);
             return;
         }
         let Some((layer, data)) = self.title_data() else { return };
@@ -1136,11 +1136,13 @@ impl App {
         if from <= 3 {
             let here = paths::game_processes_of(&layer.exe);
             if !here.is_empty() {
-                self.ask(self.t("m_running_here"), Kind::Warning, Then::EndGame(here));
+                let pids = here.iter().map(u32::to_string).collect::<Vec<_>>().join(", ");
+                let msg = format!("{} (PID {} — {})", self.t("m_running_here"), pids, layer.exe.display());
+                self.ask(msg, Kind::Warning, Then::EndGame(here));
                 return;
             }
-            if paths::game_running() {
-                self.ask(self.t("m_running"), Kind::Warning, Then::Play(4));
+            if let Some(info) = paths::game_running_info() {
+                self.ask(format!("{} {}", self.t("m_running"), info.describe()), Kind::Warning, Then::Play(4));
                 return;
             }
         }
@@ -1302,8 +1304,8 @@ impl App {
         if self.task.is_some() || self.upd_installing {
             return;
         }
-        if paths::game_running() {
-            self.say(self.t("m_close_game"), Kind::Warning);
+        if let Some(info) = paths::game_running_info() {
+            self.say(format!("{} {}", self.t("m_close_game"), info.describe()), Kind::Warning);
             return;
         }
         if !self.ok() {
@@ -3122,8 +3124,8 @@ impl App {
         if let Some((i, on)) = flip
             && let Some(m) = view.list.get(i)
         {
-            if paths::game_running() {
-                self.say(self.t("m_close_game"), Kind::Warning);
+            if let Some(info) = paths::game_running_info() {
+                self.say(format!("{} {}", self.t("m_close_game"), info.describe()), Kind::Warning);
             } else if let Err(e) = mods::set_on(m, on) {
                 self.say(fmt(self.t("m_mod_rename"), &[&m.path().display().to_string(), &e.to_string()]), Kind::Warning);
             }
@@ -3253,8 +3255,8 @@ impl App {
             banner(ui, &format!("… {p}"), false);
         }
         let Some((part, on)) = click else { return };
-        if paths::game_running() {
-            self.say(self.t("m_close_game"), Kind::Warning);
+        if let Some(info) = paths::game_running_info() {
+            self.say(format!("{} {}", self.t("m_close_game"), info.describe()), Kind::Warning);
             return;
         }
         let bin = layer.bin.display().to_string();
@@ -3512,8 +3514,8 @@ impl App {
             }
             "cache" => {
                 if let Some(l) = layer {
-                    if paths::game_running() {
-                        self.say(self.t("m_close_game"), Kind::Warning);
+                    if let Some(info) = paths::game_running_info() {
+                        self.say(format!("{} {}", self.t("m_close_game"), info.describe()), Kind::Warning);
                     } else {
                         let dir = paths::cache_dir(&l.home, self.s.get("cache_dir"));
                         let ask = fmt(self.t("m_clear"), &[&paths::folder_mb(&dir).to_string()]);
@@ -3523,8 +3525,8 @@ impl App {
             }
             "import" => {
                 // A backup is the likeliest pick: the dialog opens on the backups folder.
-                if paths::game_running() {
-                    self.say(self.t("m_close_game"), Kind::Warning);
+                if let Some(info) = paths::game_running_info() {
+                    self.say(format!("{} {}", self.t("m_close_game"), info.describe()), Kind::Warning);
                 } else if let Some((layer, _)) = self.title_data()
                     && self.folder_rx.is_none()
                 {

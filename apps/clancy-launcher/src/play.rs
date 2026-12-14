@@ -1157,6 +1157,9 @@ pub fn prepare_pipelines(
         cmd.env(k, v);
     }
     let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    // Our own child wears the game's image: registered, so the
+    // "game is open" detectors never call it the game (V2.24).
+    let _helper = crate::paths::register_helper(child.id());
     let made = std::sync::Arc::new(std::sync::Mutex::new(0u64));
     let saw_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let reader = child.stdout.take().map(|out| {

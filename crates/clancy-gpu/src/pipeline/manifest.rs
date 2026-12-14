@@ -92,6 +92,23 @@ const RUNTIME_ONLY: &[&str] = &[
     "CLANCY_ASYNC_COMPUTE",
     "CLANCY_DEFER_LISTS",
     "CLANCY_THIN_DEMAND",
+    // V2.24 thin knobs: who translates and in what hand-over size, never
+    // a pipeline's description. The legacy `LARP_THIN_*` names never
+    // entered the identity (only `CLANCY_`/`VKD3D_` are hashed); listed
+    // so the whole family is named in one place.
+    "CLANCY_THIN_THREADS",
+    "CLANCY_THIN_CHUNK",
+    "LARP_THIN_THREADS",
+    "LARP_THIN_PRIORITY",
+    "LARP_THIN_CORES",
+    "LARP_THIN_EARLY_PRIORITY",
+    "LARP_THIN_TRACE_MS",
+    "LARP_THIN_LARGEST_FIRST",
+    // V2.24: how many early-maker threads, and the per-thread texture_at
+    // lookup cache (default on): where bytes wait / how a lookup is
+    // answered, never a description, so an A/B keeps the manifest.
+    "CLANCY_EARLY_THREADS",
+    "CLANCY_TEXTURE_AT_CACHE",
     "CLANCY_JOINWAKE",
     "CLANCY_JOINWAKE_MS",
     "CLANCY_GEOMETRY_WHOLE",

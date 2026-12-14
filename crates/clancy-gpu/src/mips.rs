@@ -903,7 +903,7 @@ fn made_ahead_ops_at_creation(ops: &[Op]) {
 }
 
 /// Has `hosted`'s host texture made ahead of the drain that records its
-/// upload, on two dedicated threads (`CLANCY_EARLY_TEXTURES`, ported from
+/// upload, on dedicated threads (`CLANCY_EARLY_TEXTURES`, ported from
 /// the vodka launcher): bounded by the undrained count, so a burst cannot
 /// run creation far ahead of the drains that use the textures. Each
 /// texture is given once (`give_early` above) and made under its own
@@ -925,7 +925,7 @@ fn made_ahead(hosted: &Arc<Hosted>) {
         // fall behind on.
         let from = std::sync::Arc::new(std::sync::Mutex::new(from));
         let mut spawned = 0;
-        for n in 0..EARLY_THREADS {
+        for n in 0..crate::perf_flags::early_threads() {
             let from = from.clone();
             let run = move || loop {
                 let hosted = {
@@ -978,7 +978,8 @@ fn make_early(hosted: Arc<Hosted>) {
 }
 
 const EARLY_MOST: u64 = 2048;
-const EARLY_THREADS: u64 = 2;
+// The maker-thread count is `CLANCY_EARLY_THREADS` (default 2, inert
+// without CLANCY_EARLY_TEXTURES): `crate::perf_flags::early_threads`.
 
 /// What waits for the submission about to start, as groups to
 /// record in order (`Host::mips_send`). With `CLANCY_MIPS_DRAIN`

@@ -3501,7 +3501,8 @@ impl TextureAtCache {
 /// The resource for a texture placed at `address` with the resource
 /// description `desc` (as words), made on first use.
 ///
-/// With `CLANCY_TEXTURE_AT_CACHE=1` (opt-in, default off), each recording thread
+/// With `CLANCY_TEXTURE_AT_CACHE` on (the default here; `0`/`off` turns
+/// it off), each recording thread
 /// caches canonicalized `(address, placed_desc_key(desc)) -> This` entries
 /// locally to avoid locking `PLACED_TEXTURES` and walking its 15-word
 /// `BTreeMap` on repeated draws. `PLACED_TEXTURES` is append-only for the

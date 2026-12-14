@@ -41,6 +41,7 @@ pub(crate) const FLAGS: &[&str] = &[
     "CLANCY_FILLED_LEVELS",
     "CLANCY_EARLY_TEXTURES",
     "CLANCY_EARLY_AT_CREATION",
+    "CLANCY_EARLY_THREADS",
     "CLANCY_MIPS_READ_POOL",
     "CLANCY_MIPS_PARTITION",
     "CLANCY_MIPS_DRAIN",
@@ -478,6 +479,24 @@ pub(crate) fn early_at_creation() -> bool {
     env_flag(&ON, "CLANCY_EARLY_AT_CREATION", "perf: host textures made ahead from creation (CLANCY_EARLY_AT_CREATION)", false)
 }
 
+/// `CLANCY_EARLY_THREADS=<1..8>`: how many dedicated threads make host
+/// textures ahead of the drain (`crate::mips`), for an A/B on another
+/// CPU. Unset is the 2 of before; inert without [`early_textures`].
+/// Runtime-only in the warm manifest.
+pub(crate) fn early_threads() -> u64 {
+    static N: OnceLock<u64> = OnceLock::new();
+    *N.get_or_init(|| {
+        let n = parse_early_threads(std::env::var("CLANCY_EARLY_THREADS").ok().as_deref());
+        tracing::info!(n, "perf: early texture maker threads (CLANCY_EARLY_THREADS)");
+        n
+    })
+}
+
+fn parse_early_threads(raw: Option<&str>) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .map_or(2, |n| n.clamp(1, 8))
+}
+
 /// Partitioned mip-handle drain recording (`CLANCY_MIPS_PARTITION=1`,
 /// opt-in): `Host::mips_send` records a drain's queued ops grouped
 /// by kind -- GPU uploads, uploads, card copies, shows -- stable
@@ -715,6 +734,15 @@ fn parse_drain_budget_ms(value: Option<&str>) -> std::time::Duration {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn early_threads_defaults_to_two_and_clamps() {
+        assert_eq!(super::parse_early_threads(None), 2);
+        assert_eq!(super::parse_early_threads(Some("junk")), 2);
+        assert_eq!(super::parse_early_threads(Some("4")), 4);
+        assert_eq!(super::parse_early_threads(Some("0")), 1);
+        assert_eq!(super::parse_early_threads(Some("64")), 8);
+    }
+
     use clancy_core::switch::flag_in;
     use std::ffi::OsStr;
 

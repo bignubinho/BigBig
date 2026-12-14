@@ -11,6 +11,33 @@ Base: Clancy oficial v1.8.3, fork lado a lado, oficial intacto como rollback.
 Hardware de medição: RX 9070 16 GB + Ryzen 5 5600 + 32 GB DDR4-3200,
 2560×1440. Meta: tudo no full, 35 fps nativos, sem gráfico feio.
 
+## V2.24 — "jogo aberto" sem jogo corrigido, knobs thin/early e DEDUP_BARRIERS
+- Launcher: um classificador puro único decide quem é o jogo nos dois
+  detectores — PID próprio e helper registrado (`prepare-pipelines`)
+  nunca contam, segundo launcher do mesmo arquivo não conta mesmo com
+  caixa/`\\?\` diferentes, imagem reciclada de outro programa e
+  processo já morto são ignorados, e imagem ilegível continua contando
+  (lado seguro do update). As mensagens de "feche o jogo"/"já está
+  aberto" agora citam PID e caminho do processo detectado, e fechar o
+  jogo revalida cada PID antes de encerrar (PID reciclado não é morto).
+- CPU: `CLANCY_DEFER_LISTS=auto` funciona de verdade (antes caía em
+  desligado em silêncio); alias `CLANCY_THIN_THREADS` (o
+  `LARP_THIN_THREADS` legado continua), `CLANCY_THIN_CHUNK=<128..4096>`
+  com padrão 384 idêntico ao de antes; knobs thin, `LARP_THIN_*` e
+  `CLANCY_TEXTURE_AT_CACHE` registrados como runtime-only no manifesto
+  warm (A/B não esfria os pipelines) e as variáveis que faltavam
+  documentadas. Sem variável nova setada, comportamento idêntico.
+- Textura/shader: `CLANCY_EARLY_THREADS=<1..8>` (padrão 2, inerte sem
+  `CLANCY_EARLY_TEXTURES`); passe DEDUP_BARRIERS=16384 portado da
+  referência (barreiras `dx.op.barrier` redundantes colapsam dentro do
+  bloco, nunca atravessando operação de memória), FORA do default —
+  A/B `CLANCY_SHADER_OPT=26879` contra `10495`, segunda rodada de cada
+  lado. RAW_READS não portado nesta versão (um passe por A/B); o store
+  zlib já existia (`CLANCY_ZLIB_STORE=1`, opt-in) e foi só documentado.
+- Testes: launcher 99, shader 230, gpu 807 e hle dstorage 44 verdes.
+- Nenhum ganho de fps declarado: A/B um flag por vez, mesma rota, sem
+  Frame Generation. Não é V3: textura ainda precisa provar dirigindo.
+
 ## V2.23 \u2014 100% da auditoria Neon: IDIOMS, WIDE, made_ready e progresso real
 - Shader: passe IDIOMS=1024 portado (bitfield nativo, countbits, broadcast
   uniforme, joins float, derivadas quad com whole_quad; keep_first_lane

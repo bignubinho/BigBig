@@ -217,8 +217,8 @@ fn extracted_root(dir: &Path) -> Option<PathBuf> {
 /// exe is renamed aside, which Windows allows, and the new one is copied in.
 /// `progress` is told each step in plain words.
 pub fn apply(root: &Root, release: &Release, progress: &dyn Fn(&str)) -> Result<String> {
-    if paths::game_running() {
-        bail!("the game is running: close it before updating");
+    if let Some(info) = paths::game_running_info() {
+        bail!("the game is running {}: close it before updating", info.describe());
     }
     let zip_url = release.zip.as_deref().context("the release has no zip to install")?;
     // Defence in depth: `parse_release` already keeps only pinned assets,
@@ -254,8 +254,8 @@ pub fn apply(root: &Root, release: &Release, progress: &dyn Fn(&str)) -> Result<
         if !game_src.is_file() {
             bail!("the update zip holds no bin\\BigBig.exe");
         }
-        if paths::game_running() {
-            bail!("the game started during the download: close it before updating");
+        if let Some(info) = paths::game_running_info() {
+            bail!("the game started during the download {}: close it before updating", info.describe());
         }
         progress("installing");
         let mut swapped: Vec<PathBuf> = Vec::new();

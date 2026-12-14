@@ -12,6 +12,35 @@ rollback. Measurement hardware: RX 9070 16 GB + Ryzen 5 5600 + 32 GB
 DDR4-3200, 2560×1440. Goal: everything on full, 35 native fps, no ugly
 picture.
 
+## V2.24 — "game is open" with no game fixed, thin/early knobs and DEDUP_BARRIERS
+- Launcher: one pure classifier decides who is the game in both
+  detectors — our own pid and a registered helper (`prepare-pipelines`)
+  never count, a second launcher of the same file does not count even
+  across case/`\\?\` differences, a recycled pid running another
+  program and an already-gone process are ignored, and an unreadable
+  image still counts (the update's safe side). The "close the game" /
+  "already open" messages now name the detected pid and path, and
+  ending the game revalidates each pid first (a recycled pid is never
+  terminated).
+- CPU: `CLANCY_DEFER_LISTS=auto` really works now (it used to fall
+  through to off in silence); `CLANCY_THIN_THREADS` alias (legacy
+  `LARP_THIN_THREADS` still works), `CLANCY_THIN_CHUNK=<128..4096>`
+  with the same 384 default as before; thin knobs, `LARP_THIN_*` and
+  `CLANCY_TEXTURE_AT_CACHE` registered runtime-only in the warm
+  manifest (an A/B does not cool the pipelines) and the missing
+  variables documented. With nothing new set, behaviour is identical.
+- Texture/shader: `CLANCY_EARLY_THREADS=<1..8>` (default 2, inert
+  without `CLANCY_EARLY_TEXTURES`); DEDUP_BARRIERS=16384 pass ported
+  from the reference (redundant `dx.op.barrier` calls collapse within a
+  block, never across a memory op), OUT of the default — A/B
+  `CLANCY_SHADER_OPT=26879` against `10495`, second run of each side.
+  RAW_READS not ported in this version (one pass per A/B); the zlib
+  store already existed (`CLANCY_ZLIB_STORE=1`, opt-in) and was only
+  documented.
+- Tests: launcher 99, shader 230, gpu 807 and hle dstorage 44 green.
+- No fps gain claimed: A/B one flag at a time, same route, without
+  Frame Generation. Not V3: textures still have to prove it driving.
+
 ## V2.23 \u2014 100% of the Neon audit: IDIOMS, WIDE, made_ready and real progress
 - Shader: IDIOMS=1024 pass ported (native bitfield, countbits, uniform
   broadcast, float joins, quad derivatives with whole_quad;

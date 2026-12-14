@@ -2379,15 +2379,17 @@ mod tests {
 
     #[test]
     fn shader_opt_default_excludes_idioms_and_wide_but_numbers_select_them() {
-        use crate::emit::bitcode::opt::{ALL, IDIOMS, SELECTABLE, WIDE};
+        use crate::emit::bitcode::opt::{ALL, DEDUP_BARRIERS, IDIOMS, SELECTABLE, WIDE};
         assert_eq!(ALL, 10495);
-        assert_eq!(SELECTABLE, 15615);
+        assert_eq!(SELECTABLE, 31999);
         assert_eq!(parse_shader_opt(None), ALL);
         assert_eq!(parse_shader_opt(Some("junk")), ALL);
         assert_eq!(parse_shader_opt(Some("10495")), ALL);
         assert_eq!(parse_shader_opt(Some("11519")), ALL | IDIOMS);
         assert_eq!(parse_shader_opt(Some("14591")), ALL | WIDE);
-        assert_eq!(parse_shader_opt(Some("15615")), SELECTABLE);
+        assert_eq!(parse_shader_opt(Some("15615")), ALL | IDIOMS | WIDE);
+        assert_eq!(parse_shader_opt(Some("26879")), ALL | DEDUP_BARRIERS);
+        assert_eq!(parse_shader_opt(Some("31999")), SELECTABLE);
         assert_eq!(parse_shader_opt(Some("1024")), IDIOMS);
         assert_eq!(parse_shader_opt(Some("0x1000")), WIDE);
         assert_eq!(parse_shader_opt(Some("0")), 0);

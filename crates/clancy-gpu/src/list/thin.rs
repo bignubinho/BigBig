@@ -59,8 +59,17 @@ use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
 /// the best of 128, 384, 1024 and 4096 at a heavy spot).
 const CHUNK: usize = 384;
 
+/// `CLANCY_THIN_CHUNK=<128..4096>`: the hand-over size above, for an A/B
+/// on another CPU. Unset, unparsable or out of range clamps to the range
+/// (unset is exactly the 384 of before); read once.
+fn parse_chunk(raw: Option<&str>) -> usize {
+    raw.and_then(|v| v.trim().parse::<usize>().ok())
+        .map_or(CHUNK, |n| n.clamp(128, 4096))
+}
+
 fn chunk() -> usize {
-    CHUNK
+    static CHUNK_N: OnceLock<usize> = OnceLock::new();
+    *CHUNK_N.get_or_init(|| parse_chunk(std::env::var("CLANCY_THIN_CHUNK").ok().as_deref()))
 }
 
 /// Translating threads with a lock of their own of each table ([`LOCKS`]);
@@ -73,10 +82,13 @@ pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let asked = std::env::var("CLANCY_DEFER_LISTS").ok().map(|v| v.trim().to_ascii_lowercase());
-        let auto = false;
-        // Default OFF in BIGBIG for the first A/B (vodka: default ON,
-        // benchmarked +6.8% city FPS); only `CLANCY_DEFER_LISTS=1`/`on` enables.
-        let enabled = matches!(asked.as_deref(), Some("1" | "on"));
+        // `auto` is a real opt-in since V2.24: lists are written down and
+        // `adapt` tries our threads against the title's own and keeps the
+        // better (it used to fall through to off in silence). Default
+        // stays OFF in BIGBIG (vodka: default ON, benchmarked +6.8% city
+        // FPS); only `1`/`on`/`auto` enable.
+        let auto = asked.as_deref() == Some("auto");
+        let enabled = matches!(asked.as_deref(), Some("1" | "on" | "auto"));
         if !enabled {
             return false;
         }
@@ -971,11 +983,15 @@ thread_local! {
 }
 
 fn threads() -> usize {
-    if let Ok(raw) = std::env::var("LARP_THIN_THREADS")
-        && let Ok(n) = raw.trim().parse::<usize>()
-        && n >= 1
-    {
-        return n.min(MOST_THREADS);
+    // `CLANCY_THIN_THREADS` is the launcher-reachable name (the `extra`
+    // line); the legacy `LARP_THIN_THREADS` still works alone.
+    for name in ["CLANCY_THIN_THREADS", "LARP_THIN_THREADS"] {
+        if let Ok(raw) = std::env::var(name)
+            && let Ok(n) = raw.trim().parse::<usize>()
+            && n >= 1
+        {
+            return n.min(MOST_THREADS);
+        }
     }
     let cpus = std::thread::available_parallelism().map_or(8, |n| n.get());
     // Empirical 6C/12T A/B benchmark (Ryzen 6C/12T city pure-CPU): 6 translators
@@ -2530,6 +2546,16 @@ mod table_tests {
 
 #[cfg(test)]
 mod chunk_tests {
+    #[test]
+    fn thin_chunk_defaults_to_384_and_clamps() {
+        assert_eq!(super::parse_chunk(None), 384);
+        assert_eq!(super::parse_chunk(Some("junk")), 384);
+        assert_eq!(super::parse_chunk(Some("192")), 192);
+        assert_eq!(super::parse_chunk(Some(" 768 ")), 768);
+        assert_eq!(super::parse_chunk(Some("1")), 128);
+        assert_eq!(super::parse_chunk(Some("99999")), 4096);
+    }
+
     use super::*;
 
     #[test]
