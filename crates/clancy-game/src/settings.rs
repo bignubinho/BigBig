@@ -100,6 +100,12 @@ pub enum Target {
     /// Display language for the layer's menu, overlay and advisor
     /// (`clancy_core::i18n`): index into `LANGUAGE_TAGS`, or `None` for auto.
     Language,
+    /// The pedestrians the title keeps around, as a part of its own number
+    /// (`clancy_hle::population`): 0.25 to 1.
+    Crowd,
+    /// The vehicles on its roads and parked, as a part of its own number
+    /// (`clancy_hle::population`): 0.25 to 1.
+    Traffic,
     /// A size, two u32 fields of the title's settings block: the width at
     /// `width_at`, the height at `height_at`. Its choices' values are
     /// [`size`]'s.
@@ -138,6 +144,7 @@ impl Target {
             Target::Vignette | Target::FilmGrain | Target::LensFlares => Some("on"),
             Target::VSync => Some("off"),
             Target::Fov(_) => Some("the title's own"),
+            Target::Crowd | Target::Traffic => Some("100%"),
         }
     }
 
@@ -172,6 +179,8 @@ impl Target {
             | Target::LensFlares
             | Target::VSync
             | Target::Fov(_)
+            | Target::Crowd
+            | Target::Traffic
             | Target::Language => false,
         }
     }
@@ -679,6 +688,26 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Start("the hook is placed once, before the title starts"),
         env: Some("CLANCY_WEATHER_FIX"),
+    },
+    Setting {
+        key: "crowd_density",
+        page: Page::Picture,
+        label: "Pedestrian density",
+        about: "How many people the streets have, as a part of the title's own number (those of scenarios too): fewer is lighter on the processor. Changes as people come and go. Game build 1.0.2.1 only.",
+        target: Target::Crowd,
+        choices: &[c("25%", 0.25), c("50%", 0.5), c("75%", 0.75), c("100%", 1.0)],
+        when: When::Now,
+        env: Some("CLANCY_CROWD_DENSITY"),
+    },
+    Setting {
+        key: "traffic_density",
+        page: Page::Picture,
+        label: "Traffic density",
+        about: "How many vehicles drive the roads and stand parked, as a part of the title's own number: fewer is lighter on the processor. Changes as vehicles come and go. Game build 1.0.2.1 only.",
+        target: Target::Traffic,
+        choices: &[c("25%", 0.25), c("50%", 0.5), c("75%", 0.75), c("100%", 1.0)],
+        when: When::Now,
+        env: Some("CLANCY_TRAFFIC_DENSITY"),
     },
     Setting {
         key: "vsync",

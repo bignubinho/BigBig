@@ -1394,6 +1394,23 @@ pub struct Hooks {
     /// earlier is followed by a new one. With 100h the constants lie on
     /// 256 bytes, which a constant buffer view on the PC must.
     pub constant_alignments: &'static [usize],
+    pub population: Option<Population>,
+}
+
+/// The title's population density getters (`clancy_hle::population`): four leaf
+/// functions that read one global multiplier and multiply it by the others the
+/// scripts set (`vmovss xmm0, [rip+a]; vmulss xmm0, [rip+b]...; ret`), returned in
+/// `xmm0`. Each is detoured and its result scaled by the crowd or traffic option.
+#[derive(Debug, Clone, Copy)]
+pub struct Population {
+    /// Ambient pedestrians.
+    pub peds: Function,
+    /// Pedestrians of scenarios (people standing, sitting, working at places).
+    pub scenario_peds: Function,
+    /// Vehicles on the roads.
+    pub road_vehicles: Function,
+    /// Parked vehicles.
+    pub parked_vehicles: Function,
 }
 
 const HOOKS: &[Hooks] = &[Hooks {
@@ -2132,6 +2149,13 @@ const HOOKS: &[Hooks] = &[Hooks {
         select: Function { rva: 0x83_17A0, entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53], rip_relative: &[] },
         view_state: 0x507_3C20,
         view_mode_at: 0x98,
+    }),
+    // vmovss xmm0, [rip+disp32]: the first eight bytes of each; the disp32 at 4.
+    population: Some(Population {
+        peds: Function { rva: 0x4ED_4F00, entry: &[0xC5, 0xFA, 0x10, 0x05, 0x78, 0x09, 0xF0, 0x01], rip_relative: &[4] },
+        scenario_peds: Function { rva: 0xE_9F40, entry: &[0xC5, 0xFA, 0x10, 0x05, 0x3C, 0xB9, 0xCE, 0x06], rip_relative: &[4] },
+        road_vehicles: Function { rva: 0x513_F300, entry: &[0xC5, 0xFA, 0x10, 0x05, 0x0C, 0x8A, 0x36, 0x05], rip_relative: &[4] },
+        parked_vehicles: Function { rva: 0x4F5_66A0, entry: &[0xC5, 0xFA, 0x10, 0x05, 0x78, 0x16, 0x55, 0x05], rip_relative: &[4] },
     }),
 }];
 

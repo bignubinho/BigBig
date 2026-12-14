@@ -629,12 +629,29 @@ pub(crate) struct Wanted<'a> {
     file: &'a FileId,
 }
 
+/// `CLANCY_ZLIB_STORE=1` (opt-in): zlib-only requests join the store
+/// too. Off (the default) only BCPack requests are stored, as before:
+/// a zlib hit reads more bytes than the source it saves. On, repeated
+/// zlib requests (the same file range inflated again every read) are
+/// served decoded instead, trading store reads for inflate CPU; the
+/// A/B is preparing/P95 and the store hit counters in the log.
+fn zlib_store() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("CLANCY_ZLIB_STORE")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
+        if on {
+            tracing::info!("dstorage: zlib-only requests join the decoded-result store (CLANCY_ZLIB_STORE)");
+        }
+        on
+    })
+}
+
 /// The store's interest in a request: a BCPack request (with or without
-/// zlib) from a file the store can tell apart, while the store is open.
-/// zlib alone is not stored: its inflate is a small part of the requests'
-/// time, and a hit would read more bytes than the source it saves.
+/// zlib) from a file the store can tell apart, while the store is open;
+/// with `CLANCY_ZLIB_STORE=1`, a zlib-only request as well.
 pub(crate) fn wanted<'a>(request: &Request, file: Option<&'a FileId>) -> Option<Wanted<'a>> {
-    if request.options & BCPACK == 0 {
+    if request.options & BCPACK == 0 && !(zlib_store() && request.options & ZLIB != 0) {
         return None;
     }
     match STATE.load(Acquire) {

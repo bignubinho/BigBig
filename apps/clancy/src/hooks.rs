@@ -2561,6 +2561,61 @@ extern "system" fn rain_height_range_read() -> usize {
 /// frame's depth into heights with the range that depth was drawn with,
 /// not with what the next tick has made of it (`clancy_hle::rainrange`).
 /// Call before the title runs.
+/// The originals of the title's four density getters (`clancy_game::hooks::Population`).
+static PEDS: AtomicUsize = AtomicUsize::new(0);
+static SCENARIO_PEDS: AtomicUsize = AtomicUsize::new(0);
+static ROAD_VEHICLES: AtomicUsize = AtomicUsize::new(0);
+static PARKED_VEHICLES: AtomicUsize = AtomicUsize::new(0);
+
+/// What the getter whose original is in `original` returns, times `part`.
+fn density_times(original: &AtomicUsize, part: f32) -> f32 {
+    // SAFETY: the getter as it was: a leaf with no argument that returns an f32 in xmm0.
+    let getter: extern "system" fn() -> f32 = unsafe { std::mem::transmute(original.load(Ordering::Acquire)) };
+    getter() * part
+}
+
+extern "system" fn peds_density() -> f32 {
+    density_times(&PEDS, clancy_hle::population::crowd())
+}
+
+extern "system" fn scenario_peds_density() -> f32 {
+    density_times(&SCENARIO_PEDS, clancy_hle::population::crowd())
+}
+
+extern "system" fn road_vehicles_density() -> f32 {
+    density_times(&ROAD_VEHICLES, clancy_hle::population::traffic())
+}
+
+extern "system" fn parked_vehicles_density() -> f32 {
+    density_times(&PARKED_VEHICLES, clancy_hle::population::traffic())
+}
+
+/// Detours the title's pedestrian and vehicle density getters in the image at
+/// `base`, if it is a build we have them for: the crowd and traffic options
+/// (`clancy_hle::population`) scale what they return, live. Call before the
+/// title runs.
+pub fn population(blake3_hex: &str, base: usize) {
+    const WITHOUT: &str = "the crowd and traffic options do nothing";
+    let Some(p) = clancy_game::hooks::hooks(blake3_hex).and_then(|h| h.population.as_ref()) else {
+        tracing::warn!("hook: none for this build (population density): {WITHOUT}");
+        return;
+    };
+    let getters: [(&str, &clancy_game::hooks::Function, usize, &AtomicUsize); 4] = [
+        ("pedestrians", &p.peds, peds_density as *const () as usize, &PEDS),
+        ("scenario pedestrians", &p.scenario_peds, scenario_peds_density as *const () as usize, &SCENARIO_PEDS),
+        ("road vehicles", &p.road_vehicles, road_vehicles_density as *const () as usize, &ROAD_VEHICLES),
+        ("parked vehicles", &p.parked_vehicles, parked_vehicles_density as *const () as usize, &PARKED_VEHICLES),
+    ];
+    for (name, f, hook, original) in getters {
+        // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title
+        // code runs yet; `detour` compares the entry bytes first.
+        match unsafe { clancy_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, original) } {
+            Ok(()) => tracing::debug!("hook: the {name} density getter at title+{:#x}", f.rva),
+            Err(e) => tracing::warn!("hook: the {name} density getter at title+{:#x} not placed: {e}; its option does nothing", f.rva),
+        }
+    }
+}
+
 pub fn rain_height_range(blake3_hex: &str, base: usize) {
     const WITHOUT: &str = "the height map's build reads the range as the tick leaves it (heights off for a frame when it changes)";
     let Some(r) = clancy_game::hooks::hooks(blake3_hex).and_then(|h| h.rain_height_range.as_ref()) else {

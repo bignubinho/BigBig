@@ -33,6 +33,8 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("texture_detail", "full"),
     ("stream_budget", "default"),
     ("texture_upgrades", "default"),
+    ("crowd_density", "100%"),
+    ("traffic_density", "100%"),
     ("input", "auto"),
     ("mouse_sens", "1.0"),
     ("invert_y", "off"),

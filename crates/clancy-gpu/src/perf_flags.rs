@@ -39,6 +39,7 @@ pub(crate) const FLAGS: &[&str] = &[
     "CLANCY_PREP_TIMES",
     "CLANCY_DRAIN_CAP_MB",
     "CLANCY_DRAIN_PRIO",
+    "CLANCY_DRAIN_BUDGET_MS",
     "CLANCY_DETILE_STATS",
 ];
 
@@ -454,6 +455,35 @@ pub(crate) fn drain_prio() -> bool {
     env_flag(&ON, "CLANCY_DRAIN_PRIO", "perf: drain priority smallest first (CLANCY_DRAIN_PRIO)", false)
 }
 
+/// The drain's time budget a submission (`CLANCY_DRAIN_BUDGET_MS=`,
+/// opt-in, 0/absent/garbage = no budget): how long `texevents::take`
+/// may spend reading and detiling waiting uploads on the submitting
+/// thread before the rest wait for the next submission. The byte cap
+/// bounds bytes; this bounds the hitch itself when small uploads are
+/// many. At least one waiting upload is read a drain, however long
+/// it takes, so the queue always moves. Runtime-only in the manifest.
+pub(crate) fn drain_budget() -> std::time::Duration {
+    static BUDGET: OnceLock<std::time::Duration> = OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        let budget = parse_drain_budget_ms(std::env::var("CLANCY_DRAIN_BUDGET_MS").ok().as_deref());
+        tracing::info!(budget_ms = budget.as_secs_f64() * 1000.0, "perf: drain time budget (CLANCY_DRAIN_BUDGET_MS, 0 = no budget)");
+        budget
+    })
+}
+
+/// `CLANCY_DRAIN_BUDGET_MS`'s value: milliseconds, decimals allowed
+/// (`2`, `0.5`), capped at 50 ms so a typo cannot stall a frame
+/// budget into a freeze; anything else is no budget.
+fn parse_drain_budget_ms(value: Option<&str>) -> std::time::Duration {
+    value
+        .map(str::trim)
+        .and_then(|v| v.parse::<f64>().ok())
+        .filter(|ms| ms.is_finite() && *ms > 0.0)
+        .map_or(std::time::Duration::ZERO, |ms| {
+            std::time::Duration::from_secs_f64((ms.min(50.0)) / 1000.0)
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use clancy_core::switch::flag_in;
@@ -481,6 +511,18 @@ mod tests {
         }
         assert_eq!(super::parse_drain_cap_mb(Some("4")), 4 << 20);
         assert_eq!(super::parse_drain_cap_mb(Some(" 8 ")), 8 << 20);
+    }
+
+    #[test]
+    fn drain_budget_ms_parses_or_no_budget() {
+        use std::time::Duration;
+        assert_eq!(super::parse_drain_budget_ms(None), Duration::ZERO);
+        for v in ["", "0", "-1", "off", "garbage", "NaN", "inf"] {
+            assert_eq!(super::parse_drain_budget_ms(Some(v)), Duration::ZERO, "{v:?}");
+        }
+        assert_eq!(super::parse_drain_budget_ms(Some("2")), Duration::from_millis(2));
+        assert_eq!(super::parse_drain_budget_ms(Some(" 0.5 ")), Duration::from_micros(500));
+        assert_eq!(super::parse_drain_budget_ms(Some("999")), Duration::from_millis(50));
     }
 
     #[test]

@@ -157,6 +157,8 @@ pub fn managed(s: &Settings) -> Vec<&'static str> {
         "exposure",
         "texture_detail",
         "texture_upgrades_a_frame",
+        "crowd_density",
+        "traffic_density",
         "first_person",
         "vsync",
         // menu_style.ini, at each Play.

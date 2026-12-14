@@ -1,6 +1,6 @@
-# The launcher's texts in Português (Brasil): one "key = text" a line, sorted by key.
-# In a text, \n is a new line and \\ a backslash; {0}, {1}... are filled in by the launcher.
 # A key missing here shows in English.
+# In a text, \n is a new line and \\ a backslash; {0}, {1}... are filled in by the launcher.
+# The launcher's texts in Português (Brasil): one "key = text" a line, sorted by key.
 agility_missing = faltando (obrigatório)
 area_drive = Pilotagem
 area_drive_desc = Controles e opções do jogo (F10) no mesmo box.
@@ -42,6 +42,10 @@ cache_mb = {0} MB (as próximas aberturas são rápidas)
 close_on_play = Fechar esta janela quando o jogo abrir
 console = Console
 console_note = Series S: menos memória, ajustes menores
+dens_crowd = Densidade de pedestres
+dens_crowd_note = Quantas pessoas há nas ruas, como parte do número do próprio jogo: menos pesa menos no processador. Vale conforme as pessoas vão e vêm, com o jogo aberto
+dens_traffic = Densidade do tráfego
+dens_traffic_note = Quantos veículos circulam e ficam estacionados, como parte do número do próprio jogo: menos pesa menos no processador. Vale conforme os veículos vão e vêm, com o jogo aberto
 dlss_missing = ausente: Baixar, ou as opções de FSR
 dock = DOCA
 donate = Me pague um café
@@ -92,6 +96,7 @@ grp_mods = Mods nativos
 grp_mouse = Mouse
 grp_pad = Controle
 grp_pipelines = Shaders e pipelines
+grp_population = População
 grp_rt = Ray tracing
 grp_status = Status
 grp_ultra = Qualidade ultra (experimental)

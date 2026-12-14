@@ -4441,7 +4441,10 @@ pub(crate) fn take() -> Option<Drained> {
     }
     let snap = with_queue(|q| (q.uploads.len(), q.mirrors.len(), q.unbind.len(), q.remakes.len()));
     let cap = crate::perf_flags::drain_cap_bytes();
+    let budget = crate::perf_flags::drain_budget();
+    let drain_began = std::time::Instant::now();
     let mut read_bytes = 0u64;
+    let mut read_any = false;
     let (pending, mut mirrors, unbind, mut remakes) = loop {
         let unread: Vec<Arc<Late>> = with_queue(|q| {
             let unread = |p: &&Pending| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading);
@@ -4449,7 +4452,7 @@ pub(crate) fn take() -> Option<Drained> {
         });
         // Priority only under a cap: without one the drain reads
         // everything and the FIFO order stands, flag on or off.
-        let unread = if cap > 0 && crate::perf_flags::drain_prio() {
+        let unread = if (cap > 0 || !budget.is_zero()) && crate::perf_flags::drain_prio() {
             drain_order(
                 unread,
                 |late| matches!(*late.state(), Bytes::Reading),
@@ -4465,7 +4468,15 @@ pub(crate) fn take() -> Option<Drained> {
                 if !drain_cap_allows(cap, read_bytes) {
                     continue;
                 }
+                // Time budget (CLANCY_DRAIN_BUDGET_MS): past it, waiting
+                // uploads stay for the next submission instead of
+                // extending this one's hitch. The first waiting upload
+                // always goes, so the queue moves every drain.
+                if read_any && !budget.is_zero() && drain_began.elapsed() >= budget {
+                    continue;
+                }
                 read_bytes += late.shape.size as u64;
+                read_any = true;
             }
             read_late(late, true);
         }
@@ -4475,7 +4486,7 @@ pub(crate) fn take() -> Option<Drained> {
                 return None;
             }
             let deferred = q.uploads[..snap_uploads].iter().any(|p| matches!(*p.late.state(), Bytes::Waiting));
-            if deferred && cap == 0 {
+            if deferred && cap == 0 && budget.is_zero() {
                 // No cap: a waiting upload the read left waiting is read
                 // again, as the drain always did.
                 return None;

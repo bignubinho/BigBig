@@ -1,6 +1,6 @@
-# The launcher's texts in English: one "key = text" a line, sorted by key.
-# In a text, \n is a new line and \\ a backslash; {0}, {1}... are filled in by the launcher.
 # A key missing here shows in English.
+# In a text, \n is a new line and \\ a backslash; {0}, {1}... are filled in by the launcher.
+# The launcher's texts in English: one "key = text" a line, sorted by key.
 agility_missing = missing (required)
 area_drive = Driving
 area_drive_desc = Controls and game options (F10) in one bay.
@@ -42,6 +42,10 @@ cache_mb = {0} MB (later starts are quick)
 close_on_play = Close this window when the game starts
 console = Console
 console_note = Series S: less memory, lower settings
+dens_crowd = Pedestrian density
+dens_crowd_note = How many people the streets have, as a part of the game's own number: fewer is lighter on the processor. Applies as people come and go, with the game open
+dens_traffic = Traffic density
+dens_traffic_note = How many vehicles drive the roads and stand parked, as a part of the game's own number: fewer is lighter on the processor. Applies as vehicles come and go, with the game open
 dlss_missing = not there: Get it, or the FSR choices
 dock = DOCK
 donate = Buy me a coffee
@@ -92,6 +96,7 @@ grp_mods = Native mods
 grp_mouse = Mouse
 grp_pad = Gamepad
 grp_pipelines = Shaders and pipelines
+grp_population = Population
 grp_rt = Ray tracing
 grp_status = Status
 grp_ultra = Ultra quality (experimental)

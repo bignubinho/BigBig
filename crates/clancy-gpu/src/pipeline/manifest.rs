@@ -179,7 +179,13 @@ const RUNTIME_ONLY: &[&str] = &[
     "CLANCY_PREP_TIMES",
     "CLANCY_DRAIN_CAP_MB",
     "CLANCY_DRAIN_PRIO",
+    "CLANCY_DRAIN_BUDGET_MS",
     "CLANCY_DETILE_STATS",
+    // Population density (title getters, no pipeline) and the zlib
+    // decoded-result store (where bytes wait, not a description).
+    "CLANCY_CROWD_DENSITY",
+    "CLANCY_TRAFFIC_DENSITY",
+    "CLANCY_ZLIB_STORE",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["CLANCY_PRELOAD_", "CLANCY_LOG_"];

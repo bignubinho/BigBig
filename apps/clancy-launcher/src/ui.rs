@@ -929,6 +929,7 @@ impl App {
                 v
             }
             "texture_detail" => vec![("full".into(), t("v_full")), ("1 level down".into(), t("v_1down")), ("2 levels down".into(), t("v_2down"))],
+            "crowd_density" | "traffic_density" => ["25%", "50%", "75%", "100%"].iter().map(|v| ((*v).to_owned(), (*v).to_owned())).collect(),
             "stream_budget" => std::iter::once(("default".to_owned(), t("v_default")))
                 .chain(["3977", "3500", "3000", "2800", "2500", "2200"].iter().map(|v| ((*v).to_owned(), format!("{v} MB"))))
                 .collect(),
@@ -2275,6 +2276,9 @@ impl App {
         self.picker_card(ui, "texture_detail", "texture", "texture_note", true);
         self.slider_card(ui, "stream_budget", "budget", "budget_note", true);
         self.slider_card(ui, "texture_upgrades", "upgrades", "upgrades_note", true);
+        head(ui, self.t("grp_population"), false);
+        self.slider_card(ui, "crowd_density", "dens_crowd", "dens_crowd_note", true);
+        self.slider_card(ui, "traffic_density", "dens_traffic", "dens_traffic_note", true);
         head(ui, self.t("grp_ultra"), false);
         let was_ultra = self.s.on("quality_ultra");
         self.toggle_card(ui, "quality_ultra", "ultra", "ultra_note", true);

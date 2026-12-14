@@ -158,6 +158,11 @@ pub fn menu_choices(s: &Settings, layer: Option<&Layer>) -> (Values, Values) {
     file.push(("exposure", exposure(s.get("exposure"))));
     file.push(("texture_detail", s.get("texture_detail").into()));
     file.push(("texture_upgrades_a_frame", s.get("texture_upgrades").into()));
+    // Population density (25% to 100%, live in F10 too): the launcher's
+    // sliders are the choice, written like the other menu choices; a
+    // change made in F10 stays until a slider moves (to_write).
+    file.push(("crowd_density", s.get("crowd_density").into()));
+    file.push(("traffic_density", s.get("traffic_density").into()));
     file.push(("first_person", s.get("first_person").into()));
     // V-Sync: the F10 menu's own switch (each present waits for the screen's refresh).
     file.push(("vsync", s.get("vsync").into()));
