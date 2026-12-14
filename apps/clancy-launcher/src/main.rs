@@ -3,8 +3,8 @@
 //!
 //! Arguments: `--lang en|pt` (the launcher's language, over `launcher.ini`); `--page 0..6` (the
 //! page it opens on); `--dry-run` (no window: prints what PLAY would write and start, to the
-//! console it was started from); `--update` (no window: says the upstream update is off -
-//! BIGBIG updates by the fork's deploy, never over this folder); `--get-deps` (no window:
+//! console it was started from); `--update` (no window: checks the BIGBIG repository's
+//! releases and says whether a newer BIGBIG is out; never the upstream Clancy); `--get-deps` (no window:
 //! the DLLs a new folder is offered, fetched and checked).
 #![windows_subsystem = "windows"]
 
@@ -19,6 +19,7 @@ mod settings;
 mod system;
 mod texts;
 mod ui;
+mod update;
 
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -32,8 +33,15 @@ fn main() -> eframe::Result<()> {
         use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
         // SAFETY: the parent's console, if it has one.
         unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
-        println!("BIGBIG: update upstream desligado; atualize pelo deploy do fork");
-        std::process::exit(2);
+        match update::check(&root.display_version) {
+            Ok(Some(rel)) => println!("BIGBIG {} disponivel (atual {}): {}", rel.tag, root.display_version, rel.page),
+            Ok(None) => println!("BIGBIG {} ja e a versao mais nova publicada", root.display_version),
+            Err(e) => {
+                println!("BIGBIG: nao deu para verificar atualizacao: {e:#}");
+                std::process::exit(2);
+            }
+        }
+        std::process::exit(0);
     }
     if args.iter().any(|a| a == "--get-deps") {
         std::process::exit(get_deps(&root));

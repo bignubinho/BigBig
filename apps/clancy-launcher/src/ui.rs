@@ -2,8 +2,8 @@
 //! Pilotagem, Oficina, Laboratorio), a permanent command dock with PLAY always visible,
 //! and the work behind them (the downloads, the installs) on threads of their own so
 //! that the window is never held. The eight functional pages underneath keep their ids,
-//! shortcuts and settings; only their grouping and presentation are reorganised. No
-//! upstream update check: BIGBIG is a private fork and updates by its own deploy.
+//! shortcuts and settings; only their grouping and presentation are reorganised. The
+//! header checks the BIGBIG repository's releases on open (never the upstream Clancy).
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -17,7 +17,7 @@ use crate::settings::Settings;
 use crate::system::{self, Hardware, RES_SIZES};
 use crate::texts::{Lang, fmt, text};
 use crate::services::Progress;
-use crate::{deps, mods, optiscaler, options, play, services};
+use crate::{deps, mods, optiscaler, options, play, services, update};
 
 mod ui_colors {
     use eframe::egui::Color32;
@@ -281,6 +281,16 @@ enum Then {
     VirtualMemory,
     /// OptiScaler (or MFG Unlocker) downloaded and installed (the Mods page).
     OptiScaler(optiscaler::Part),
+    /// A newer BIGBIG release, downloaded and installed over this folder.
+    Update(update::Release),
+}
+
+/// What the update thread answers: a check (and whether Diego asked for it, so
+/// its result is said out loud; the check on open is silent unless there is a
+/// newer release, which the header button then offers), or an install.
+enum UpdMsg {
+    Checked(Result<Option<update::Release>, String>, bool),
+    Applied(Result<String, String>),
 }
 
 /// A question or a note, shown in the launcher's own window. Not Windows' message box:
@@ -328,6 +338,11 @@ pub struct App {
     /// Windows' GPU timeout as last read (`None` inside: not set, 2 s), and the answer of the
     /// Administrator run that changes it, while it runs (on a thread of its own).
     tdr: (Option<Option<u32>>, Option<Receiver<Option<u32>>>),
+    /// The BIGBIG update: its thread's answer, a newer release waiting, and
+    /// whether a check or an install is running.
+    upd_rx: Option<Receiver<UpdMsg>>,
+    upd: Option<update::Release>,
+    upd_busy: bool,
 }
 
 /// The Game options page's state: F10's catalogue (asked of `clancy.exe` once a language) and
@@ -366,6 +381,13 @@ impl App {
         std::thread::spawn(move || {
             let _ = tx.send(system::hardware(layer.as_ref()));
         });
+        // The update check on open, silent: a newer BIGBIG turns the header
+        // button into the install offer, nothing pops up by itself.
+        let (upd_tx, upd_rx) = channel();
+        let current = root.display_version.clone();
+        std::thread::spawn(move || {
+            let _ = upd_tx.send(UpdMsg::Checked(update::check(&current).map_err(|e| format!("{e:#}")), false));
+        });
         let mut app = App {
             saved: s.clone(),
             s,
@@ -388,6 +410,9 @@ impl App {
             opts: OptionsView::default(),
             running: (None, Vec::new()),
             tdr: (None, None),
+            upd_rx: Some(upd_rx),
+            upd: None,
+            upd_busy: true,
             root,
         };
         app.take_f10_changes();
@@ -509,6 +534,27 @@ impl App {
         Some(if yes { d.yes } else { d.no })
     }
 
+    /// The header's update button (and the Oficina card's): with a newer
+    /// release waiting it asks and installs; otherwise it checks now and
+    /// says the result. One button for verificar e atualizar, tudo junto.
+    fn update_click(&mut self) {
+        if self.upd_busy {
+            return;
+        }
+        if let Some(rel) = self.upd.clone() {
+            let text = fmt(self.t("upd_install_ask"), &[&rel.tag, &self.root.display_version]);
+            self.ask(text, Kind::Info, Then::Update(rel));
+            return;
+        }
+        self.upd_busy = true;
+        let (tx, rx) = channel();
+        self.upd_rx = Some(rx);
+        let current = self.root.display_version.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(UpdMsg::Checked(update::check(&current).map_err(|e| format!("{e:#}")), true));
+        });
+    }
+
     /// What an answer leads to.
     fn run(&mut self, then: Then, ctx: &egui::Context) {
         match then {
@@ -565,6 +611,15 @@ impl App {
             Then::Reset => {
                 let dir = self.s.get("game_dir").to_owned();
                 self.s.reset(&dir);
+            }
+            Then::Update(rel) => {
+                self.upd_busy = true;
+                let (tx, rx) = channel();
+                self.upd_rx = Some(rx);
+                let root = self.root.clone();
+                std::thread::spawn(move || {
+                    let _ = tx.send(UpdMsg::Applied(update::apply(&root, &rel, &|_| {}).map_err(|e| format!("{e:#}"))));
+                });
             }
             Then::VirtualMemory => {
                 let _ = std::process::Command::new("SystemPropertiesPerformance.exe").spawn();
@@ -1142,6 +1197,35 @@ impl App {
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
+        if let Some(rx) = &self.upd_rx
+            && let Ok(msg) = rx.try_recv()
+        {
+            self.upd_rx = None;
+            self.upd_busy = false;
+            match msg {
+                UpdMsg::Checked(Ok(Some(rel)), manual) => {
+                    if manual {
+                        self.say(fmt(self.t("upd_available"), &[&rel.tag]), Kind::Info);
+                    }
+                    self.upd = Some(rel);
+                }
+                UpdMsg::Checked(Ok(None), manual) => {
+                    if manual {
+                        self.say(self.t("upd_uptodate"), Kind::Info);
+                    }
+                }
+                UpdMsg::Checked(Err(e), manual) => {
+                    if manual {
+                        self.say(fmt(self.t("upd_failed"), &[&e]), Kind::Warning);
+                    }
+                }
+                UpdMsg::Applied(Ok(tag)) => {
+                    self.upd = None;
+                    self.say(fmt(self.t("upd_done"), &[&tag]), Kind::Info);
+                }
+                UpdMsg::Applied(Err(e)) => self.say(fmt(self.t("upd_failed"), &[&e]), Kind::Warning),
+            }
+        }
         if let Some(rx) = &self.hw_rx
             && let Ok(hw) = rx.try_recv()
         {
@@ -1223,7 +1307,7 @@ impl App {
             self.running = (Some(std::time::Instant::now()), paths::game_processes_of(&layer.exe));
         }
         ctx.request_repaint_after(std::time::Duration::from_secs(poll));
-        if self.task.is_some() || self.hw_rx.is_some() || self.folder_rx.is_some() || self.tdr.1.is_some() {
+        if self.task.is_some() || self.hw_rx.is_some() || self.folder_rx.is_some() || self.tdr.1.is_some() || self.upd_rx.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
         }
     }
@@ -1690,6 +1774,37 @@ impl App {
         let brand = paint_text(ui, pos2(lx, rect.center().y - 21.0), Align2::LEFT_TOP, "BIGBIG", semi(21.0), c::TEXT);
         let sub = format!("{}  \u{b7}  {}", self.root.display_version, self.t("subtitle"));
         paint_text(ui, pos2(lx, brand.bottom() + 2.0), Align2::LEFT_TOP, &sub, small(), c::DIM);
+        // Verificar/atualizar, beside the language: quiet while up to date,
+        // neon pink with the new version when the check on open found one.
+        let upd_rect = Rect::from_min_size(pos2(rect.right() - 24.0 - 150.0 - 10.0 - 148.0, rect.center().y - 18.0), vec2(148.0, 36.0));
+        let upd_label = if self.upd_busy {
+            self.t("upd_checking").to_owned()
+        } else if let Some(rel) = &self.upd {
+            fmt(self.t("upd_install"), &[&rel.tag])
+        } else {
+            self.t("upd_check").to_owned()
+        };
+        let upd_resp = ui.interact(upd_rect, ui.scope_id().with("bigbig_update"), Sense::click()).on_hover_text(self.t("upd_check_tip"));
+        {
+            let p = ui.painter();
+            let accent = if self.upd.is_some() { c::NEON_PINK } else { c::NEON_BLUE };
+            if self.upd.is_some() {
+                neon_glow(p, upd_rect, 10, c::NEON_PINK);
+            }
+            let fill = if upd_resp.is_pointer_button_down_on() {
+                c::ACCENT_DOWN
+            } else if upd_resp.hovered() {
+                c::ELEVATED
+            } else {
+                c::CARD
+            };
+            p.rect_filled(upd_rect, CornerRadius::same(10), fill);
+            p.rect_stroke(upd_rect, CornerRadius::same(10), Stroke::new(if self.upd.is_some() { 2.0 } else { 1.0 }, accent), StrokeKind::Inside);
+            paint_text(ui, upd_rect.center(), Align2::CENTER_CENTER, &upd_label, semi(12.5), c::TEXT);
+        }
+        if upd_resp.clicked() {
+            self.update_click();
+        }
         // The language; readiness lives in the command dock.
         let mut lang_value = self.lang.code().to_owned();
         let langs: Vec<String> = Lang::ALL.iter().map(|l| l.code().to_owned()).collect();
@@ -2802,12 +2917,17 @@ impl App {
                 act = "page";
             }
         });
-        card(ui, self.t("t_update"), self.t("upd_manual_note"), true, |_| {});
+        card(ui, self.t("t_update"), self.t("upd_manual_note"), true, |ui| {
+            if button(ui, self.t("upd_check"), false, bw, 32.0).clicked() {
+                act = "updcheck";
+            }
+        });
         if matches!(act, "logs" | "saves" | "import" | "zip" | "cache") && layer.is_none() {
             self.say(self.t("m_no_layer"), Kind::Warning);
             return;
         }
         match act {
+            "updcheck" => self.update_click(),
             "logs" | "saves" => {
                 if let Some(l) = layer {
                     let d = l.home.join(if act == "logs" { "logs" } else { "data" });

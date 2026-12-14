@@ -1,26 +1,28 @@
-# BIGBIG automatic update (plan)
+# BIGBIG automatic update
 
-Status: **planned, not implemented.** The upstream Clancy update check stays
-disabled on purpose: BIGBIG must never download or install Clancy over
-itself. Credit to upstream is a read-only link, nothing more.
+Status: **implemented** (`apps/clancy-launcher/src/update.rs`). The upstream
+Clancy update check stays disabled on purpose: BIGBIG never downloads or
+installs Clancy over itself. Credit to upstream is a read-only link.
 
-When the public BIGBIG repository exists, the launcher gets its own update
-button:
+How it works:
 
-1. "Check for updates" in the launcher (optional check on open, can be
-   turned off).
-2. Query the public Releases API of the BIGBIG repository only
-   (`api.github.com/repos/<owner>/BIGBIG/releases/latest`) and compare the
-   tag with `BIGBIG_VERSION`. No account and no token in the client.
-3. If a newer version exists, show the changelog, download the release zip
-   plus its `.sha256` file, and **verify the hash before changing
-   anything**.
-4. Apply only with game and launcher closed: extract to a temporary folder,
-   back up the current executables, swap `BIGBIG.exe` and `bin\BigBig.exe`,
-   and preserve `launcher.ini`, `data\` and `cache\` untouched. Any failure
-   rolls back from the backup automatically.
-5. Never point at the Clancy repository for updates.
+1. On open, and from the header button beside the language (verificar e
+   atualizar, tudo junto), the launcher queries the public Releases API of
+   the BIGBIG repository only
+   (`api.github.com/repos/tomazdih-svg/BigBig/releases/latest`) and compares
+   the tag with the display version. No account, no token in the client.
+   The check on open is silent; a newer release turns the button neon pink
+   with the version.
+2. Installing downloads the release zip plus its `.sha256` and **verifies
+   the hash before changing anything**.
+3. It extracts to `.bigbig-update\` inside the folder, backs the current
+   executables up as `.old`, swaps `BIGBIG.exe` and `bin\BigBig.exe` (plus
+   `VERSION`/`BIGBIG_VERSION`/`LICENSE`/`NOTICE` when the zip carries
+   them), and rolls back from the backup on any failure. The game must be
+   closed; `launcher.ini`, `data\` and `cache\` are never touched.
+4. `--update` on the command line only checks and prints the result.
 
-Prerequisites: public repository plus a first clean release (zip + sha256,
-with `LICENSE` and `NOTICE` inside, no cache, no personal data, no
-`launcher.ini`). Implementation is its own front, after the first release.
+Releases are published from the BIGBIG repository as a clean zip
+(`BIGBIG.exe`, `bin\BigBig.exe`, `VERSION`, `BIGBIG_VERSION`, `LICENSE`,
+`NOTICE`, README) plus its `.sha256`: no cache, no personal data, no
+`launcher.ini`.

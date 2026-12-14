@@ -9,6 +9,11 @@ projects behind it ? see [NOTICE](NOTICE) for the full origin and
 density controls and selective backports, measured on that hardware.
 Other hardware may behave differently; nothing here is tuned for it.
 
+**Support:** [LivePix](https://livepix.gg/bignubinho) - the launcher also has an
+"Ajude o projeto" button above PLAY. **Updates:** the launcher checks this
+repositorys releases on open; the header button verifies and installs.
+
+
 > **This repository contains no game files, code or assets.** You need your
 > own copy of the game. The project is not affiliated with or endorsed by
 > the game's developer or publisher.
