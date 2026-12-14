@@ -152,6 +152,7 @@ pub(crate) fn prep_clock() -> Option<std::time::Instant> {
 /// averages a submission are said and the counters begun again. The
 /// makers are read beside them (`MADE_BY` counts in every build).
 pub(crate) fn prep_submission() {
+    tex_age_submission();
     if !crate::perf_flags::prep_times() {
         return;
     }
@@ -192,6 +193,86 @@ pub(crate) fn prep_submission() {
         made[2],
     );
 }
+
+/// Placeholder-age counters (`CLANCY_TEX_AGE`, default off): per class
+/// (0 first copy -- the placeholder is what the screen shows until it
+/// lands; 1 refill of a texture already ready) and age bucket
+/// ([`age_bucket`]), how many uploads a drain sent and their bytes,
+/// with the class's age sum and max beside them, and the oldest age a
+/// capped drain left deferred. Counted only with the flag on, per
+/// upload a drain sends -- never per draw -- and said/reset by
+/// [`tex_age_submission`] every 1,000 submissions.
+static TEX_AGE_COUNTS: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+static TEX_AGE_BYTES: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+static TEX_AGE_SUM: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static TEX_AGE_MAX: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static TEX_AGE_DEFERRED_MAX: AtomicU64 = AtomicU64::new(0);
+static TEX_AGE_SUBMISSIONS: AtomicU64 = AtomicU64::new(0);
+
+/// The bucket an upload age in frames falls in: 0, 1, 2, 3-4, 5-8,
+/// 9-16, 17-32, over 32. The tail is what a placeholder deadline has
+/// to move, so it is split finer than the body.
+fn age_bucket(age: u64) -> usize {
+    match age {
+        0 => 0,
+        1 => 1,
+        2 => 2,
+        3..=4 => 3,
+        5..=8 => 4,
+        9..=16 => 5,
+        17..=32 => 6,
+        _ => 7,
+    }
+}
+
+/// One upload a drain sends, counted by class and age
+/// (`CLANCY_TEX_AGE`): `ready` is the hosted texture's state before
+/// this copy, so not ready is the first copy ending a placeholder.
+fn tex_age_record(age: u64, ready: bool, bytes: u64) {
+    let class = ready as usize;
+    let at = class * 8 + age_bucket(age);
+    TEX_AGE_COUNTS[at].fetch_add(1, Relaxed);
+    TEX_AGE_BYTES[at].fetch_add(bytes, Relaxed);
+    TEX_AGE_SUM[class].fetch_add(age, Relaxed);
+    TEX_AGE_MAX[class].fetch_max(age, Relaxed);
+}
+
+/// One submission done (`CLANCY_TEX_AGE`): every 1,000, the window's
+/// ages by class and bucket are said and the counters begun again.
+/// Called from [`prep_submission`], the submission cadence the
+/// preparing counters already use; a no-op with the flag off.
+fn tex_age_submission() {
+    if !crate::perf_flags::tex_age() {
+        return;
+    }
+    let n = TEX_AGE_SUBMISSIONS.fetch_add(1, Relaxed) + 1;
+    if !n.is_multiple_of(1000) {
+        return;
+    }
+    let counts: Vec<u64> = TEX_AGE_COUNTS.iter().map(|s| s.swap(0, Relaxed)).collect();
+    let bytes: Vec<u64> = TEX_AGE_BYTES.iter().map(|s| s.swap(0, Relaxed)).collect();
+    let sum = TEX_AGE_SUM.each_ref().map(|s| s.swap(0, Relaxed));
+    let max = TEX_AGE_MAX.each_ref().map(|s| s.swap(0, Relaxed));
+    let deferred = TEX_AGE_DEFERRED_MAX.swap(0, Relaxed);
+    let class = |c: usize| {
+        let total: u64 = counts[c * 8..c * 8 + 8].iter().sum();
+        let mib: u64 = bytes[c * 8..c * 8 + 8].iter().sum();
+        let mean = if total > 0 { sum[c] as f64 / total as f64 } else { 0.0 };
+        (total, mean, mib as f64 / 1048576.0)
+    };
+    let (first, first_mean, first_mib) = class(0);
+    let (refill, refill_mean, refill_mib) = class(1);
+    tracing::info!(
+        "texture age (CLANCY_TEX_AGE), 1000 submissions: first copy {first} uploads, mean {first_mean:.1} frames, max {}, {:.2} MiB, buckets 0/1/2/3-4/5-8/9-16/17-32/>32 {:?}; refill {refill} uploads, mean {refill_mean:.1} frames, max {}, {:.2} MiB, buckets {:?}; oldest deferred {deferred} frames",
+        max[0],
+        first_mib,
+        &counts[0..8],
+        max[1],
+        refill_mib,
+        &counts[8..16],
+    );
+}
+
 /// Upload memory is cut from buffers of this size; a request over
 /// [`OWN_UPLOAD`] gets a buffer of its own.
 const ARENA: u64 = 32 << 20;
@@ -4442,6 +4523,8 @@ pub(crate) fn take() -> Option<Drained> {
     let snap = with_queue(|q| (q.uploads.len(), q.mirrors.len(), q.unbind.len(), q.remakes.len()));
     let cap = crate::perf_flags::drain_cap_bytes();
     let budget = crate::perf_flags::drain_budget();
+    let tex_age = crate::perf_flags::tex_age();
+    let age_now = if tex_age { crate::frame::current() } else { 0 };
     let drain_began = std::time::Instant::now();
     let mut read_bytes = 0u64;
     let mut read_any = false;
@@ -4506,6 +4589,18 @@ pub(crate) fn take() -> Option<Drained> {
             );
             q.uploads = rest;
             q.bytes = q.bytes.saturating_sub(taken_counted);
+            // The oldest upload this drain deferred (`CLANCY_TEX_AGE`):
+            // the snapshot's waiting ones head what stays, ahead of the
+            // arrivals, in queue order.
+            let deferred_oldest = if tex_age {
+                q.uploads[..(snap_uploads - pending.len()).min(q.uploads.len())]
+                    .iter()
+                    .map(|p| age_now.saturating_sub(p.frame))
+                    .max()
+                    .unwrap_or(0)
+            } else {
+                0
+            };
             // Recomputed after the partition: a snapshot upload left
             // behind (deferred, or just started reading) holds the
             // mirrors/remakes/unbind with it.
@@ -4522,12 +4617,17 @@ pub(crate) fn take() -> Option<Drained> {
                 )
             };
             if pending.is_empty() && mirrors.is_empty() && unbind.is_empty() && remakes.is_empty() {
-                return Some(None);
+                return Some((None, deferred_oldest));
             }
-            Some(Some((pending, mirrors, unbind, remakes)))
+            Some((Some((pending, mirrors, unbind, remakes)), deferred_oldest))
         });
         match taken {
-            Some(taken) => break taken?,
+            Some((taken, deferred_oldest)) => {
+                if tex_age && deferred_oldest > 0 {
+                    TEX_AGE_DEFERRED_MAX.fetch_max(deferred_oldest, Relaxed);
+                }
+                break taken?;
+            }
             None => continue,
         }
     };
@@ -4569,6 +4669,13 @@ pub(crate) fn take() -> Option<Drained> {
         late.hosted.queued.fetch_sub(1, Relaxed);
         #[cfg(feature = "diagnostics")]
         waited(now.saturating_sub(p.frame), late.hosted.ready());
+        if tex_age {
+            tex_age_record(
+                age_now.saturating_sub(p.frame),
+                late.hosted.ready(),
+                late.shape.size as u64,
+            );
+        }
         let from = match std::mem::replace(&mut *late.state(), Bytes::Dropped) {
             Bytes::Read(Some((buffer, offset)), _) => Some((buffer, offset, late.shape.clone())),
             _ => None,
@@ -6152,6 +6259,29 @@ mod drain_cap_tests {
         // large one starts too: all five complete.
         assert_eq!(completed(&prio_sizes, cap), 5);
         assert!(completed(&prio_sizes, cap) >= completed(&fifo_sizes, cap));
+    }
+
+    #[test]
+    fn age_bucket_splits_the_placeholder_tail() {
+        // Every boundary: 0/1/2 single, then doubling bands, the tail
+        // open past 32.
+        for (age, bucket) in [
+            (0, 0),
+            (1, 1),
+            (2, 2),
+            (3, 3),
+            (4, 3),
+            (5, 4),
+            (8, 4),
+            (9, 5),
+            (16, 5),
+            (17, 6),
+            (32, 6),
+            (33, 7),
+            (u64::MAX, 7),
+        ] {
+            assert_eq!(age_bucket(age), bucket, "age {age}");
+        }
     }
 
     #[test]

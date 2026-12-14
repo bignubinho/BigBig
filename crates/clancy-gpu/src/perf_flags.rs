@@ -43,6 +43,7 @@ pub(crate) const FLAGS: &[&str] = &[
     "CLANCY_DRAIN_PRIO",
     "CLANCY_DRAIN_BUDGET_MS",
     "CLANCY_DETILE_STATS",
+    "CLANCY_TEX_AGE",
 ];
 
 #[inline]
@@ -444,6 +445,22 @@ pub(crate) fn prep_times() -> bool {
 pub(crate) fn detile_stats() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_flag(&ON, "CLANCY_DETILE_STATS", "perf: GPU detile refusal counters (CLANCY_DETILE_STATS)", false)
+}
+
+/// Placeholder age in release (`CLANCY_TEX_AGE=1`, opt-in):
+/// `crate::texevents::take` counts, by age in frames and by class
+/// (first copy, whose placeholder is on screen, against a refill of a
+/// texture already ready), the uploads a drain sends, their bytes,
+/// mean/max age, and the oldest upload a capped drain deferred; said
+/// in the log every 1,000 submissions, like `CLANCY_PREP_TIMES`. It
+/// only counts: no order, cap or copy changes with it on, so the
+/// deadline A/B (`CLANCY_DRAIN_DEADLINE`) is read against it. Off:
+/// one OnceLock load a drain. Runtime-only in the warm manifest, like
+/// `CLANCY_PREP_TIMES`: toggling it does not cool the manifest.
+#[inline]
+pub(crate) fn tex_age() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_flag(&ON, "CLANCY_TEX_AGE", "perf: placeholder age counters (CLANCY_TEX_AGE)", false)
 }
 
 /// The drain's byte budget a submission (`CLANCY_DRAIN_CAP_MB=<n>`,
