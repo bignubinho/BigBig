@@ -185,11 +185,48 @@ pub fn loop_limit() -> u32 {
 /// one. Never a runtime-only knob: it changes what a translation and a
 /// pipeline description mean.
 pub fn promote_bindings() -> bool {
+    !PROMOTE_OFF.get() && promote_bindings_requested()
+}
+
+/// Whether `CLANCY_PROMOTE_BINDINGS` asks for promotion, whatever a
+/// legacy-variant translation on this thread has overridden
+/// ([`without_promote_bindings`]): what the shader cache keys on
+/// (`key::host_settings`), so a legacy variant made beside the promoted
+/// one never re-keys the promoted translations.
+pub(crate) fn promote_bindings_requested() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         std::env::var("CLANCY_PROMOTE_BINDINGS").is_ok_and(|v| parse_promote_bindings(&v))
     })
 }
+
+thread_local! {
+    /// This thread is translating the legacy variant of a program whose
+    /// promoted form a pipeline's root-signature budget refused whole
+    /// (`clancy_gpu::pipeline::promote::decide` is all-or-nothing now
+    /// that the DXIL reads the root descriptor): promotion is off for
+    /// the translation, so its DXIL reads through the heap as it always
+    /// did and declares no candidate.
+    static PROMOTE_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` translating without promotion ([`PROMOTE_OFF`]).
+pub(crate) fn without_promote_bindings<R>(f: impl FnOnce() -> R) -> R {
+    let was = PROMOTE_OFF.replace(true);
+    let out = f();
+    PROMOTE_OFF.set(was);
+    out
+}
+
+/// The promoted-read form a translation with [`promote_bindings`] on
+/// takes: 1 is the DXIL reading the root descriptor
+/// (`lower::Lower::table_constants` through `t<register>` in
+/// [`PROMOTE_SPACE`]). It is in the host settings the shader cache keys
+/// on, only when the switch is set, so a translation kept by the
+/// earlier instrument step (candidates declared, DXIL still through
+/// the heap, same switch value) is never served for this form, and
+/// with the switch unset every key is as it was.
+pub const PROMOTE_READ_VERSION: u32 = 1;
 
 /// `CLANCY_PROMOTE_BINDINGS`'s value: the plain on values only. Anything
 /// else, including another switch's scope words, is off.
@@ -227,13 +264,13 @@ pub const PROMOTE_SPACE: u32 = 2;
 /// The most promoted candidates one stage declares
 /// ([`select_promoted_candidates`]): a conservative per-stage cap, so a
 /// whole pipeline (two stages at most in one root signature) asks for at
-/// most 16 DWORDs of root descriptors, and the host's budget decision
-/// (`clancy_gpu::pipeline::promote`) admits only what fits under the
-/// 64-DWORD limit less its margin, the rest staying on the legacy ABI.
-/// The cap is set from the budget, not from a measured legacy cost: it
-/// must be revisited with that count before the shader reads a promoted
-/// descriptor, because a dropped candidate is only harmless while the
-/// translation still reads through the heap (below).
+/// most 16 DWORDs of root descriptors. The host's budget decision
+/// (`clancy_gpu::pipeline::promote::decide`) is all-or-nothing now
+/// that the DXIL reads the root descriptor: every candidate of the
+/// pipeline fits under the 64-DWORD limit less its margin, or the
+/// pipeline runs the legacy variant of its stages
+/// ([`translate_without_promote`]), never a promoted DXIL whose root
+/// parameter was dropped.
 pub const PROMOTE_CANDIDATES_PER_STAGE: usize = 4;
 
 /// The furthest table entry a promoted candidate may name, as the table
@@ -252,14 +289,17 @@ pub enum PromotedKind {
 
 /// One table entry a translation declares for promotion
 /// ([`promote_bindings`]): the title root parameter of its table, the
-/// fixed entry in it, and the register in [`PROMOTE_SPACE`] it will
-/// declare at. The register is fixed at translation time, in stable
-/// (table, entry) order, so the step that makes the shader read the root
-/// descriptor is local to the read site. In this step the DXIL still
-/// reads through the table's list and the view heap: the declaration
-/// lets the host emit and bind the root descriptor the budget admits,
-/// unused by the shader, and a candidate the budget drops changes
-/// nothing. Nothing here is a claim the promotion is active.
+/// fixed entry in it, and the register in [`PROMOTE_SPACE`] it declares
+/// at. The register is fixed at translation time, in stable (table,
+/// entry) order. The DXIL reads this entry's constants through the
+/// root descriptor at that register (`lower::Lower::table_constants`,
+/// second lowering pass), not through the table's list and the view
+/// heap, so the host must emit and bind every candidate a translation
+/// declares, or run the stage's legacy variant instead
+/// (`clancy_gpu::pipeline::promote::decide`, all-or-nothing). Only
+/// candidates whose constant reads are all at fixed offsets are
+/// declared for reading ([`promoted_read_candidates`]); a computed
+/// read keeps the whole place on the heap form.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PromotedCandidate {
     pub table_slot: u8,
@@ -308,6 +348,98 @@ pub(crate) fn select_promoted_candidates(
             register: register as u32,
         })
         .collect()
+}
+
+/// The candidates of `declared` the DXIL may read through the root
+/// descriptor: those whose constant reads (`constant_reads`, as
+/// [`HostShader::constant_reads`] gives them) are all at fixed offsets
+/// (no computed read) and reach some byte. A place read at a computed
+/// offset stays through the heap: a root descriptor has no size, so a
+/// computed offset past the view's end would read whatever follows the
+/// bound bytes where the heap form's raw view returns zeros past its
+/// size; fixed reads are bounded by the code, and the draw binds the
+/// same bytes the heap form would read (`clancy_gpu::draw`'s
+/// `promoted_va` resolves through the legacy constant path). Anything
+/// not proven here is not read promoted: fail-closed.
+pub(crate) fn promoted_read_candidates(
+    declared: &[PromotedCandidate],
+    constant_reads: &[(u8, u32, u32, u32)],
+) -> Vec<PromotedCandidate> {
+    declared
+        .iter()
+        .copied()
+        .filter(|c| {
+            c.kind == PromotedKind::Srv
+                && constant_reads.iter().any(|&(slot, dword, end, computed)| {
+                    slot == c.table_slot && dword == c.entry * 8 && end > 0 && computed == 0
+                })
+        })
+        .collect()
+}
+
+/// The promoted candidate a fixed table place (`table_slot`, `dword`
+/// in the table) reads through, if `candidates` declares one for it:
+/// the place must start a descriptor and name the candidate's entry
+/// exactly, and only the raw SRV form is read promoted (a CBV
+/// candidate's load form is not the raw load `table_constants` makes,
+/// so it stays through the heap until that form is designed).
+pub(crate) fn promoted_read_candidate(
+    candidates: &[PromotedCandidate],
+    table_slot: u8,
+    dword: u32,
+) -> Option<PromotedCandidate> {
+    if dword % 8 != 0 {
+        return None;
+    }
+    candidates.iter().copied().find(|c| {
+        c.kind == PromotedKind::Srv
+            && c.table_slot == table_slot
+            && c.entry == dword / 8
+            && c.entry < PROMOTE_ENTRY_MOST
+            && (c.register as usize) < PROMOTE_CANDIDATES_PER_STAGE
+    })
+}
+
+#[cfg(test)]
+mod promote_read_tests {
+    use super::{
+        PromotedCandidate, PromotedKind, promoted_read_candidate, promoted_read_candidates,
+    };
+
+    fn cand(slot: u8, entry: u32, kind: PromotedKind, register: u32) -> PromotedCandidate {
+        PromotedCandidate { table_slot: slot, entry, kind, register }
+    }
+
+    #[test]
+    fn only_fixed_reads_are_read_promoted() {
+        let declared = [
+            cand(2, 0, PromotedKind::Srv, 0),
+            cand(2, 1, PromotedKind::Srv, 1),
+            cand(5, 3, PromotedKind::Srv, 2),
+            cand(5, 4, PromotedKind::Cbv, 0),
+        ];
+        // (slot, dword, end, computed): entry 0 fixed, entry 1 also
+        // computed, entry 3 of table 5 unread, the CBV never raw-read.
+        let reads = [(2, 0, 64, 0), (2, 8, 64, 1), (5, 32, 64, 0)];
+        assert_eq!(promoted_read_candidates(&declared, &reads), vec![declared[0]]);
+        assert!(promoted_read_candidates(&declared, &[]).is_empty());
+        assert!(promoted_read_candidates(&[], &reads).is_empty());
+    }
+
+    #[test]
+    fn a_place_reads_only_its_own_candidate() {
+        let candidates = [cand(2, 1, PromotedKind::Srv, 3), cand(2, 2, PromotedKind::Cbv, 0)];
+        assert_eq!(promoted_read_candidate(&candidates, 2, 8), Some(candidates[0]));
+        // Inside a descriptor, another table, the CBV form, and a
+        // register past the cap: none of them reads promoted.
+        assert_eq!(promoted_read_candidate(&candidates, 2, 12), None);
+        assert_eq!(promoted_read_candidate(&candidates, 3, 8), None);
+        assert_eq!(promoted_read_candidate(&candidates, 2, 16), None);
+        assert_eq!(
+            promoted_read_candidate(&[cand(2, 1, PromotedKind::Srv, 9)], 2, 8),
+            None
+        );
+    }
 }
 
 #[cfg(test)]
@@ -601,13 +733,12 @@ pub struct HostShader {
     /// raw handles of it, which take the dword either way, or none.
     pub slot_views: Vec<(u8, u32)>,
     /// Promoted-binding candidates ([`PromotedCandidate`],
-    /// [`promote_bindings`]): the fixed constant-view table entries this
-    /// translation declares for a root descriptor in [`PROMOTE_SPACE`].
-    /// Empty with the flag off, and for a program with no eligible
-    /// place. The DXIL still reads those entries through the table's
-    /// list and the view heap in this step; the host emits and binds
-    /// the root descriptors its budget decision admits, unused by the
-    /// shader, so a dropped candidate is the legacy ABI whole.
+    /// [`promote_bindings`]): the fixed constant-view table entries
+    /// whose constants this translation's DXIL reads through a root
+    /// descriptor in [`PROMOTE_SPACE`]. Empty with the flag off, and
+    /// for a program with no eligible fixed-read place. The host
+    /// emits and binds every one of them, or runs the legacy variant
+    /// of the stage (`clancy_gpu::pipeline::promote::decide`).
     pub promoted_candidates: Vec<PromotedCandidate>,
 }
 
@@ -716,6 +847,25 @@ fn translate_for_host(container: &[u8]) -> Result<HostShader, ShaderError> {
 /// (`lower::with_quad_mask`). Programs of other stages translate as by [`translate`].
 pub fn translate_quad_masked(container: &[u8]) -> Result<HostShader, ShaderError> {
     lower::with_quad_mask(|| translate(container))
+}
+
+/// [`translate`] with promotion off whatever the switch says: the
+/// legacy variant a pipeline runs when its root-signature budget
+/// cannot admit every promoted candidate its stages declare
+/// (`clancy_gpu::pipeline::promote::decide`). Its DXIL reads constants
+/// through the heap and it declares no candidate. The caller keeps it
+/// out of the promoted translation's cache entry: it is made afresh,
+/// once per program, only for such a pipeline.
+pub fn translate_without_promote(container: &[u8]) -> Result<HostShader, ShaderError> {
+    without_promote_bindings(|| translate(container))
+}
+
+/// [`translate_quad_masked`] of the legacy variant
+/// ([`translate_without_promote`]).
+pub fn translate_quad_masked_without_promote(
+    container: &[u8],
+) -> Result<HostShader, ShaderError> {
+    without_promote_bindings(|| translate_quad_masked(container))
 }
 
 /// The pixel stage of the quad mask variant of a pipeline that has none (depth or

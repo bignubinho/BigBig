@@ -115,7 +115,66 @@ enum Stop {
     Fail(ShaderError),
 }
 
+thread_local! {
+    /// The promoted candidates this lowering reads through their root
+    /// descriptors ([`super::promoted_read_candidates`]), set by
+    /// [`lower`]'s second pass only: empty, every constant view reads
+    /// through the heap as it always did.
+    static PROMOTED_READ: std::cell::RefCell<Vec<super::PromotedCandidate>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Runs `f` lowering with `candidates` read through their root
+/// descriptors ([`PROMOTED_READ`]).
+fn with_promoted_read<R>(candidates: Vec<super::PromotedCandidate>, f: impl FnOnce() -> R) -> R {
+    let was = PROMOTED_READ.replace(candidates);
+    let out = f();
+    PROMOTED_READ.set(was);
+    out
+}
+
+/// The promoted candidate a fixed table place reads through in this
+/// lowering, if any ([`super::promoted_read_candidate`]).
+fn promoted_read_at(table_slot: u8, dword: u32) -> Option<super::PromotedCandidate> {
+    PROMOTED_READ.with_borrow(|candidates| {
+        super::promoted_read_candidate(candidates, table_slot, dword)
+    })
+}
+
 pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
+    let first = lower_once(parts)?;
+    // Promoted bindings (`super::promote_bindings`, default off): the
+    // candidates are only known once a lowering has read the program
+    // (fixed places, slot and half views), so with the flag on and a
+    // candidate whose constant reads are all fixed, lower again
+    // reading those places through their root descriptors. The
+    // second pass must declare the same candidates; anything else
+    // (it fails, or declares others) keeps the first pass, whose DXIL
+    // reads through the heap and whose candidates the host then
+    // emits unused -- never a DXIL reading a root descriptor the
+    // metadata does not name. Off, or no read candidate, this is the
+    // one legacy lowering, byte for byte.
+    if !super::promote_bindings() || first.promoted_candidates.is_empty() {
+        return Ok(first);
+    }
+    let read = super::promoted_read_candidates(&first.promoted_candidates, &first.constant_reads);
+    if read.is_empty() {
+        let mut first = first;
+        first.promoted_candidates.clear();
+        return Ok(first);
+    }
+    match with_promoted_read(read.clone(), || lower_once(parts)) {
+        Ok(mut second) if second.promoted_candidates == first.promoted_candidates => {
+            // Only the candidates the DXIL reads are declared: the
+            // host emits and binds exactly those.
+            second.promoted_candidates = read;
+            Ok(second)
+        }
+        _ => Ok(first),
+    }
+}
+
+fn lower_once(parts: &Parts) -> Result<Lowered, ShaderError> {
     let _zone = clancy_tracy::zone!("shader: lower");
     let fixed = Fixed::new(parts);
     let mut bad = HashMap::new();
@@ -4605,7 +4664,8 @@ impl<'a> Lower<'a> {
             std::mem::take(&mut self.slot_entries).into_iter().collect();
         // Declared only with the flag on; off, this is empty and the
         // translation is the legacy one byte for byte
-        // ([`super::select_promoted_candidates`]).
+        // ([`super::select_promoted_candidates`]). [`lower`] keeps
+        // only the fixed-read ones the second pass reads promoted.
         let promoted_candidates = super::select_promoted_candidates(
             super::promote_bindings(),
             &self.promote_places,
@@ -10757,6 +10817,29 @@ impl<'a> Lower<'a> {
         }
         if !self.through_tables(src, true) {
             return Err("a constant view chosen between a table's and another descriptor");
+        }
+        // A promoted place (`super::promoted_read_candidates`, the
+        // second lowering pass only): the same fixed load that
+        // declared the candidate -- no waterfall lane of its own, the
+        // used-resource entry naming a constant view -- reads its
+        // constants through the root descriptor at byte 0, in place
+        // of the table list's dword and the heap handle. Anything
+        // else (a chosen, computed or per-lane entry, another kind)
+        // falls through to the heap form below: fail-closed.
+        if let Source::Loaded { load, first } = src
+            && !self.x.res.waterfall.loads.contains(load)
+            && self.used_kind(src).is_some_and(|u| u.kind == ResourceType::Cbv)
+            && let Some(place) = self.table_place(src)
+            && let Some(candidate) = promoted_read_at(place.0, place.1)
+        {
+            let key = (self.cur, *load, *first);
+            if let Some(&found) = self.constants.get(&key) {
+                return Ok(Some(found));
+            }
+            let h = self.s.promoted_srv_handle(candidate.register);
+            let at = self.s.m.i32(0);
+            self.constants.insert(key, (h, at));
+            return Ok(Some((h, at)));
         }
         let (entry, per_lane) = match src {
             Source::Loaded { load, first } => {

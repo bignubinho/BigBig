@@ -66,6 +66,13 @@ pub(crate) struct Shader {
     translated: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
+    /// The legacy variant, translated with promotion off
+    /// ([`Shader::legacy_translated`]): only made for a pipeline
+    /// whose root-signature budget cannot admit every promoted
+    /// candidate (`pipeline::promote::decide`).
+    legacy: OnceLock<Option<Translated>>,
+    /// The quad mask variant of the legacy variant.
+    legacy_quad: OnceLock<Option<Translated>>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -115,6 +122,8 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
                 container: Arc::from(bytes),
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
+                legacy: OnceLock::new(),
+                legacy_quad: OnceLock::new(),
             })
         })
         .clone()
@@ -322,6 +331,53 @@ impl Shader {
     }
 }
 
+impl Shader {
+    /// The legacy variant of the translation (or, with `quad`, of its
+    /// quad mask variant): translated with promotion off
+    /// (`clancy_shader::emit::translate_without_promote`), so its
+    /// DXIL reads constants through the heap and declares no
+    /// promoted candidate. Made on first use, only for a pipeline
+    /// whose budget refused the promoted form whole
+    /// (`pipeline::promote::decide`); kept out of the shader cache,
+    /// whose entry under the switch is the promoted form. A replaced
+    /// program has no promoted form to fall back from (applying a
+    /// replacement clears its candidates), and neither has the
+    /// synthetic quad mask stage: both give their translation.
+    pub(crate) fn legacy_translated(&self, quad: bool) -> Option<&Translated> {
+        let plain = if quad { self.quad_translated() } else { self.translated() };
+        if plain.is_some_and(|t| t.replaced) || self.container.is_empty() {
+            return plain;
+        }
+        let cell = if quad { &self.legacy_quad } else { &self.legacy };
+        timed(cell, || {
+            let zone =
+                clancy_tracy::zone!("shader translation (legacy variant)", "{} {}", self.stage, self.hash);
+            let done = translate_legacy(&self.container, quad);
+            drop(zone);
+            match done {
+                Ok(t) => {
+                    tracing::debug!(
+                        stage = self.stage,
+                        hash = %self.hash,
+                        quad,
+                        "shader: legacy variant translated (promote budget)"
+                    );
+                    Some(t)
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        stage = self.stage,
+                        hash = %self.hash,
+                        error = %e,
+                        "shader: legacy variant does not translate, its pipelines' draws are dropped"
+                    );
+                    None
+                }
+            }
+        })
+    }
+}
+
 /// The time taken to have a shader's translation (or its quad mask
 /// variant's), in ns since the start: by the thread that made it (with the
 /// cache's read and the console program's parse; a variant's includes its
@@ -397,6 +453,8 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         container: Arc::from([]),
         translated,
         quad: OnceLock::new(),
+        legacy: OnceLock::new(),
+        legacy_quad: OnceLock::new(),
     }))
 }
 
@@ -429,6 +487,27 @@ fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> 
     } else {
         crate::shader_cache::host_shader(container)?
     };
+    Ok(native_half(host, programs))
+}
+
+/// The legacy variant of [`translate`]: the translation made with
+/// promotion off, bypassing the shader cache (its entry under the
+/// switch is the promoted form, and this form must never be served
+/// for it, nor it for this).
+fn translate_legacy(container: &[u8], quad_masked: bool) -> Result<Translated, String> {
+    use clancy_shader::{Container, FourCC};
+    crate::descriptor::host::probe_view_limit();
+    let c = Container::parse(container).map_err(|e| e.to_string())?;
+    let programs = match c.part(FourCC::DXIL) {
+        Some(part) => clancy_shader::native_programs(part.data).map_err(|e| e.to_string())?,
+        None => Vec::new(),
+    };
+    let host = if quad_masked {
+        clancy_shader::emit::translate_quad_masked_without_promote(container)
+    } else {
+        clancy_shader::emit::translate_without_promote(container)
+    }
+    .map_err(|e| e.to_string())?;
     Ok(native_half(host, programs))
 }
 

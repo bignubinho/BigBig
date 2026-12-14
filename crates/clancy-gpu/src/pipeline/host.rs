@@ -398,6 +398,11 @@ pub(crate) struct Stage {
     pub(crate) heap_structures: bool,
     /// The stage runs its program's quad mask variant (`Shader::quad_translated`).
     pub(crate) quad: bool,
+    /// The stage runs its program's legacy variant
+    /// (`Shader::legacy_translated`): the pipeline's budget could not
+    /// admit every promoted candidate, so no stage reads a root
+    /// descriptor and the root signature is the legacy one.
+    pub(crate) legacy: bool,
     /// What a bind reads of the stage's program ([`Plan`]).
     pub(crate) plan: Plan,
 }
@@ -600,8 +605,14 @@ fn promoted_param(
 
 impl Stage {
     pub(crate) fn translated(&self) -> &Translated {
-        if self.quad { self.shader.quad_translated() } else { self.shader.translated() }
-            .expect("host pipelines are made from translated shaders")
+        let t = if self.legacy {
+            self.shader.legacy_translated(self.quad)
+        } else if self.quad {
+            self.shader.quad_translated()
+        } else {
+            self.shader.translated()
+        };
+        t.expect("host pipelines are made from translated shaders")
     }
 }
 
@@ -924,52 +935,63 @@ impl HostPipeline {
             (true, None, Some(first)) => Some(super::quad_mask_stage(first)?),
             _ => None,
         };
-        // Each stage, and whether it runs its program's quad mask variant.
-        let stages = if let Some(cs) = compute {
-            vec![(cs, D3D12_SHADER_VISIBILITY_ALL, false)]
+        // Each stage, whether it runs its program's quad mask
+        // variant, and whether its legacy variant (the promote
+        // budget's fallback, decided below).
+        let mut stages = if let Some(cs) = compute {
+            vec![(cs, D3D12_SHADER_VISIBILITY_ALL, false, false)]
         } else {
             let first = match (mesh, find("vertex")) {
-                (Some(ms), _) => (ms, D3D12_SHADER_VISIBILITY_MESH, false),
-                (None, Some(vs)) => (vs, D3D12_SHADER_VISIBILITY_VERTEX, false),
+                (Some(ms), _) => (ms, D3D12_SHADER_VISIBILITY_MESH, false, false),
+                (None, Some(vs)) => (vs, D3D12_SHADER_VISIBILITY_VERTEX, false, false),
                 (None, None) => return refuse("no vertex or mesh shader", shaders),
             };
             let mut stages = vec![first];
-            stages.extend(find("pixel").map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL, quad)));
-            stages.extend(quad_stage.as_ref().map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL, false)));
+            stages.extend(find("pixel").map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL, quad, false)));
+            stages.extend(
+                quad_stage.as_ref().map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL, false, false)),
+            );
             stages
         };
         if mesh.is_some() && !host()?.mesh_shaders() {
             return refuse("the host GPU has no mesh shaders (or no shader model 6.6)", shaders);
         }
-        fn translation(s: &Shader, quad: bool) -> Option<&Translated> {
-            if quad { s.quad_translated() } else { s.translated() }
+        fn translation(s: &Shader, quad: bool, legacy: bool) -> Option<&Translated> {
+            if legacy {
+                s.legacy_translated(quad)
+            } else if quad {
+                s.quad_translated()
+            } else {
+                s.translated()
+            }
         }
-        for &(s, _, quad) in &stages {
-            translation(s, quad)?;
+        for &(s, _, quad, legacy) in &stages {
+            translation(s, quad, legacy)?;
         }
         let host = host()?;
 
         // The 64-DWORD root-signature budget (`super::promote`), counted
-        // before anything is serialized: a promoted binding that does not
-        // fit falls back to the legacy ABI of this pipeline, never to no
-        // pipeline. The candidates are what each stage's translation
-        // declares (`HostShader::promoted_candidates`, empty with the
-        // flag off); the admitted ones are emitted below, after the
-        // stage's legacy parameters, and bound at the draw, unused by
-        // the shader in this step (`super::promote`). The count is the
-        // instrumentation the promotion cap is set from.
+        // before anything is serialized. The candidates are what each
+        // stage's translation declares and its DXIL reads through root
+        // descriptors (`HostShader::promoted_candidates`, empty with
+        // the flag off), so the decision is all-or-nothing: admitted
+        // whole, they are emitted below after the stage's legacy
+        // parameters and bound at the draw; refused whole, every
+        // stage runs its legacy variant and the signature is the
+        // legacy one -- never a partial ABI, never no pipeline for a
+        // budget refusal.
         let legacy_dwords = super::promote::pipeline_dwords(
             &stages
                 .iter()
-                .filter_map(|&(s, _, quad)| translation(s, quad))
+                .filter_map(|&(s, _, quad, legacy)| translation(s, quad, legacy))
                 .map(|t| stage_cost(&t.host))
                 .collect::<Vec<_>>(),
         );
         let candidates: Vec<super::promote::Candidate> = stages
             .iter()
             .enumerate()
-            .filter_map(|(stage, &(s, _, quad))| {
-                translation(s, quad)
+            .filter_map(|(stage, &(s, _, quad, legacy))| {
+                translation(s, quad, legacy)
                     .map(|t| super::promote::candidates_of(stage as u8, &t.host.promoted_candidates))
             })
             .flatten()
@@ -992,6 +1014,18 @@ impl HostPipeline {
                 "promote bindings: pipeline budget"
             );
         }
+        if decision.legacy && decision.dropped > 0 {
+            // The promoted form does not fit whole: every stage
+            // falls back to its legacy variant before anything is
+            // laid out, so the DXIL, the plan and the signature all
+            // agree on the legacy ABI.
+            for stage in &mut stages {
+                stage.3 = true;
+            }
+            for &(s, _, quad, legacy) in &stages {
+                translation(s, quad, legacy)?;
+            }
+        }
         if legacy_dwords > super::promote::ROOT_SIGNATURE_DWORD_BUDGET {
             tracing::warn!(
                 legacy_dwords,
@@ -1009,8 +1043,8 @@ impl HostPipeline {
         let mut bound = Vec::new();
         // Where the driver keeps the static samplers (`super::samplers`).
         let mut places = Vec::new();
-        for (stage_index, &(shader, visibility, quad)) in stages.iter().enumerate() {
-            let translated = translation(shader, quad)?;
+        for (stage_index, &(shader, visibility, quad, legacy)) in stages.iter().enumerate() {
+            let translated = translation(shader, quad, legacy)?;
             let t = &translated.host;
             let mut stage = Stage {
                 shader: shader.clone(),
@@ -1023,6 +1057,7 @@ impl HostPipeline {
                     && u64::from_str_radix(&shader.hash, 16).is_ok_and(clancy_shader::emit::sites::listed),
                 heap_structures: crate::shader_replace::heap_structures(&shader.hash),
                 quad,
+                legacy,
                 plan: Plan::of(translated),
             };
             let dwords = t.user_data_dwords();
@@ -1165,7 +1200,7 @@ impl HostPipeline {
         // Only names the cached blobs from here on.
         root_blob.extend(places);
         let code = |i: usize| {
-            stages.get(i).and_then(|&(s, _, quad)| translation(s, quad)).map_or(
+            stages.get(i).and_then(|&(s, _, quad, legacy)| translation(s, quad, legacy)).map_or(
                 D3D12_SHADER_BYTECODE::default(),
                 |t| D3D12_SHADER_BYTECODE {
                     pShaderBytecode: t.host.dxil.as_ptr().cast(),
@@ -1175,7 +1210,9 @@ impl HostPipeline {
         };
         // The same code as bytes for the pipeline's name on disk, borrowed
         // (a stage's DXIL runs to hundreds of kilobytes).
-        let dxil = |i: usize| code_slice(stages.get(i).and_then(|&(s, _, quad)| translation(s, quad)));
+        let dxil = |i: usize| {
+            code_slice(stages.get(i).and_then(|&(s, _, quad, legacy)| translation(s, quad, legacy)))
+        };
         if compute.is_some() {
             let wants_omm = crate::rt_hw::omm_pipelines()
                 && (bound[0].plan.structures || bound[0].heap_structures);
@@ -1317,8 +1354,8 @@ impl HostPipeline {
         // fall back on what `draw` does for rectangles.
         let mut rect_gs = None;
         if g.topology.0 == RECTANGLES {
-            let ps = stages.get(1).and_then(|&(s, _, quad)| translation(s, quad));
-            let vs = &stages[0].0.translated()?.host.dxil;
+            let ps = stages.get(1).and_then(|&(s, _, quad, legacy)| translation(s, quad, legacy));
+            let vs = &translation(stages[0].0, stages[0].2, stages[0].3)?.host.dxil;
             match clancy_shader::emit::rect_list_gs(vs, ps.map(|t| &t.host.dxil[..])) {
                 Ok(gs) => rect_gs = Some(gs),
                 Err(e) => tracing::warn!(error = %e, ?shaders, "rectangle geometry stage: not made, the draws fall back"),

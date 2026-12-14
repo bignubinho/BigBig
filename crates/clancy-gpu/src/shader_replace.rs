@@ -865,9 +865,12 @@ fn interface(host: &HostShader) -> String {
 
 /// The promoted candidates a translation declares, for the log: empty
 /// when it declares none, else `; promoted t<register> space2 = table
-/// <slot> entry <entry>` each. The shader does not read them yet
-/// (`clancy_shader::emit::PromotedCandidate`); they are named so a
-/// refused replacement's log says the whole interface.
+/// <slot> entry <entry>` each. The translation's DXIL reads them
+/// through their root descriptors
+/// (`clancy_shader::emit::PromotedCandidate`); a replacement still
+/// declares nothing in that space and clears the candidates, so it
+/// runs under the legacy signature. They are named so a refused
+/// replacement's log says the whole interface.
 fn promoted_text(host: &HostShader) -> String {
     use clancy_shader::emit::PromotedKind;
     host.promoted_candidates
