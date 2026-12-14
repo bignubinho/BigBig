@@ -383,8 +383,12 @@ pub fn run(
 /// replacement shaders, the console), then the listed queue drains
 /// (`prepare_listed`) and the cache is saved as at a run's end.
 /// Progress is one line a change on stdout, for the launcher to show:
-/// `prepare-pipelines made=<n> of=<m>`, and at the end
-/// `prepare-pipelines done made=<n>`. A first run has no list yet, so
+/// `prepare-pipelines phase=<step> made=<n> of=<m>` (`starting`,
+/// `compiling`, then `saving` while the cache is written), and at the
+/// end `prepare-pipelines done made=<n>`. The counts are the queue's
+/// own (finished of queued so far; the total grows while the list is
+/// read, and is 0 until the first pipeline is queued). A first run
+/// has no list yet, so
 /// it makes none and says so by the count; the title itself is never
 /// mapped or executed.
 pub fn prepare_pipelines(exe: &Path, console: Option<Console>) -> Result<()> {
@@ -410,12 +414,14 @@ pub fn prepare_pipelines(exe: &Path, console: Option<Console>) -> Result<()> {
         Console::SeriesX => clancy_hle::console::Console::SeriesX,
         Console::SeriesS => clancy_hle::console::Console::SeriesS,
     });
-    println!("prepare-pipelines made=0 of=0");
+    println!("prepare-pipelines phase=starting made=0 of=0");
     let _ = std::io::stdout().flush();
     let made = clancy_hle::modules::d3d12x::prepare_listed(&|made, of| {
-        println!("prepare-pipelines made={made} of={of}");
+        println!("prepare-pipelines phase=compiling made={made} of={of}");
         let _ = std::io::stdout().flush();
     });
+    println!("prepare-pipelines phase=saving made={made} of={made}");
+    let _ = std::io::stdout().flush();
     clancy_hle::modules::d3d12x::save_pipeline_cache();
     println!("prepare-pipelines done made={made}");
     let _ = std::io::stdout().flush();

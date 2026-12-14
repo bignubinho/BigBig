@@ -893,6 +893,30 @@ impl Shader {
     pub fn finish(mut self) -> Vec<u8> {
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
+        // Program kinds: 0 pixel, 1 vertex, 2 geometry, 5 compute, 13 mesh.
+        let kind = match (self.threads, self.pixel) {
+            _ if self.mesh.is_some() => 13u32,
+            _ if self.geometry.is_some() => 2,
+            (Some(_), _) => 5,
+            (None, true) => 0,
+            (None, false) => 1,
+        };
+        // Fast float math (`CLANCY_FAST_FP`, default off) is a graphics
+        // switch: a compute shader (kind 5) never gets LLVM `fast` flags
+        // (0x1f) nor the fast-fp idiom folds, whatever the switch says.
+        // It is set before the clean-up so `opt::IDIOMS` can see it; the
+        // strict cone (position, clip/cull, depth outputs) is computed
+        // from these rows when the module is written.
+        let fast_fp = super::lower::fast_fp() && kind != 5;
+        let strict = |els: &[SigElement]| {
+            els.iter()
+                .enumerate()
+                .filter(|(_, e)| matches!(e.kind, 3 | 6 | 7 | 14 | 15 | 17 | 18 | 19 | 20 | 30))
+                .map(|(i, _)| i as u32)
+                .collect()
+        };
+        self.m
+            .set_fast_fp(fast_fp, (strict(&self.outputs), strict(&self.prims)));
         // The clean-up, before anything is declared about the code: a
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).
@@ -1213,13 +1237,12 @@ impl Shader {
         let version = self.m.md_node(vec![Some(one), Some(six)]);
         self.m.named_md("dx.version", vec![version]);
         self.m.named_md("dx.valver", vec![version]);
-        // Program kinds: 0 pixel, 1 vertex, 2 geometry, 5 compute, 13 mesh.
-        let (name, kind) = match (self.threads, self.pixel) {
-            _ if self.mesh.is_some() => ("ms", 13u32),
-            _ if self.geometry.is_some() => ("gs", 2),
-            (Some(_), _) => ("cs", 5u32),
-            (None, true) => ("ps", 0),
-            (None, false) => ("vs", 1),
+        let name = match kind {
+            13 => "ms",
+            2 => "gs",
+            5 => "cs",
+            0 => "ps",
+            _ => "vs",
         };
         let name = self.m.md_str(name);
         let sm = self.m.md_node(vec![Some(name), Some(six), Some(six)]);
@@ -1240,19 +1263,11 @@ impl Shader {
             self.m.unify_pixel_discards();
         }
         self.m.single_latches();
-        // Fast float math (`CLANCY_FAST_FP`, default off) never touches the
-        // cone of a position, clip/cull or depth output (DXIL semantic
-        // kinds 3, 6, 7, 14, 15, 17, 18, 19, 20 and the cull primitive
-        // 30): jitter, z-fighting and trembling shadows are what an A/B
-        // would otherwise have to rule out by eye alone.
-        let strict = |els: &[SigElement]| {
-            els.iter()
-                .enumerate()
-                .filter(|(_, e)| matches!(e.kind, 3 | 6 | 7 | 14 | 15 | 17 | 18 | 19 | 20 | 30))
-                .map(|(i, _)| i as u32)
-                .collect()
-        };
-        self.m.set_fast_fp(super::lower::fast_fp(), (strict(&self.outputs), strict(&self.prims)));
+        // `fast_fp` was set before the clean-up above; it never touches
+        // the cone of a position, clip/cull or depth output (DXIL
+        // semantic kinds 3, 6, 7, 14, 15, 17, 18, 19, 20 and the cull
+        // primitive 30): jitter, z-fighting and trembling shadows are
+        // what an A/B would otherwise have to rule out by eye alone.
         let bitcode = self.m.write();
         let mut dxil = Vec::with_capacity(24 + bitcode.len());
         dxil.extend((kind << 16 | 0x66).to_le_bytes());

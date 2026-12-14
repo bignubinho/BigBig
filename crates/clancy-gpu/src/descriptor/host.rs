@@ -85,6 +85,14 @@ pub(crate) struct HostHeap {
     stripes: Stripes,
     made_locks: Box<[MadeStripe]>,
     made: Box<[std::sync::atomic::AtomicU64]>,
+    /// With `CLANCY_OPT_MADE_READY`: the key of the record each slot was
+    /// last fully made from, published with a release store at the end
+    /// of its making and zeroed with a release store before every
+    /// mutation of the slot (or of its record, `HostHeap::apart`), so a
+    /// draw can tell lock-free that the slot already shows the record
+    /// it holds. Empty with the flag off. 0 is never a hit: a made
+    /// slot's key is never 0, and 0 is a slot being made or unmade.
+    made_ready: Box<[std::sync::atomic::AtomicU64]>,
     /// Per-slot null descriptor kind (protected by the same stripe)
     /// so repeated `By::Write` buffer views skip redundant `null_for` driver calls.
     null_kind: Box<[std::sync::atomic::AtomicU8]>,
@@ -150,6 +158,66 @@ pub(crate) struct HostHeap {
 /// and no record of another kind can: their generations carry the kind's
 /// bits), and not 0, which is a slot that shows nothing.
 const REMADE_AWAY: u64 = u32::MAX as u64;
+
+/// `HostHeap::made_ready` at `index` zeroed with a release store,
+/// before the slot (or its record) is mutated: a lock-free reader that
+/// loads the old key acquires everything published before it, and one
+/// that loads after this sees 0 and takes the locked path. A slot past
+/// the title's (a dynamic one) or the flag off (no array) is nothing.
+fn ready_clear(ready: &[std::sync::atomic::AtomicU64], index: u32) {
+    if let Some(slot) = ready.get(index as usize) {
+        slot.store(0, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// `HostHeap::made_ready` at `index` published as `key` with a release
+/// store, once the slot is fully made from that record: the descriptor,
+/// the kept resource and the shift written before it are visible to a
+/// reader that acquires the key.
+fn ready_publish(ready: &[std::sync::atomic::AtomicU64], index: u32, key: u64) {
+    if let Some(slot) = ready.get(index as usize) {
+        slot.store(key, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Whether `made_ready` says slot `index` already shows the record
+/// `key` names (never for 0, which no made slot carries).
+fn ready_hit(ready: &[std::sync::atomic::AtomicU64], index: u32, key: u64) -> bool {
+    key != 0
+        && ready
+            .get(index as usize)
+            .is_some_and(|slot| slot.load(std::sync::atomic::Ordering::Acquire) == key)
+}
+
+#[cfg(test)]
+mod made_ready_tests {
+    use super::{ready_clear, ready_hit, ready_publish};
+    use std::sync::atomic::AtomicU64;
+
+    #[test]
+    fn a_published_key_hits_until_cleared_and_zero_never_does() {
+        let ready: Vec<AtomicU64> = (0..4).map(|_| AtomicU64::new(0)).collect();
+        assert!(!ready_hit(&ready, 2, 7), "nothing published yet");
+        assert!(!ready_hit(&ready, 2, 0), "0 is no made slot's key");
+        ready_publish(&ready, 2, 7);
+        assert!(ready_hit(&ready, 2, 7));
+        assert!(!ready_hit(&ready, 2, 8), "another record");
+        assert!(!ready_hit(&ready, 1, 7), "another slot");
+        ready_clear(&ready, 2);
+        assert!(!ready_hit(&ready, 2, 7), "a mutation zeroed it");
+        ready_publish(&ready, 2, 9);
+        assert!(ready_hit(&ready, 2, 9), "made again from the new record");
+    }
+
+    #[test]
+    fn slots_past_the_array_are_inert() {
+        let ready: Vec<AtomicU64> = Vec::new();
+        ready_clear(&ready, 0);
+        ready_publish(&ready, 3, 7);
+        assert!(!ready_hit(&ready, 0, 7));
+        assert!(!ready_hit(&ready, u32::MAX, 7));
+    }
+}
 
 /// Who makes a title slot's host slot ([`HostHeap::mirror_by`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -609,6 +677,13 @@ impl HostHeap {
             made: (0..count as usize)
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
                 .collect(),
+            made_ready: if crate::perf_flags::opt_made_ready() {
+                (0..count as usize)
+                    .map(|_| std::sync::atomic::AtomicU64::new(0))
+                    .collect()
+            } else {
+                Box::new([])
+            },
             null_kind: (0..count as usize)
                 .map(|_| std::sync::atomic::AtomicU8::new(if sampler { NULL_KIND_OTHER } else { NULL_KIND_DEFAULT_SRV }))
                 .collect(),
@@ -1417,12 +1492,16 @@ impl HostHeap {
                 lock.lock().unwrap_or_else(|e| e.into_inner())
             }
         };
+        // The record is about to change under the lock: no lock-free
+        // reader may answer from the key it held (`made_ready`).
+        ready_clear(&self.made_ready, index);
         f()
     }
 
     /// Makes host slot `index` null again, as it is before its view is
     /// made: a null view of the kind it held.
     fn unmake(&self, index: u32) {
+        ready_clear(&self.made_ready, index);
         let Some(slot) = self.made.get(index as usize) else {
             return;
         };
@@ -1600,6 +1679,7 @@ impl HostHeap {
 
     /// Makes slot `index` read nothing: a null view, or a plain sampler.
     pub(crate) fn make_null(&self, index: u32) {
+        ready_clear(&self.made_ready, index);
         if self.sampler {
             self.null_sampler(index);
         } else {
@@ -1624,6 +1704,7 @@ impl HostHeap {
     /// Makes slot `index` (a single slot of a list) from `view`, a null view if the host cannot: the host resource it
     /// shows, for the list to hold.
     pub(crate) fn make_held(&self, index: u32, view: &View) -> Option<ID3D12Resource> {
+        ready_clear(&self.made_ready, index);
         #[cfg(feature = "diagnostics")]
         {
             crate::nullviews::clear();
@@ -1651,6 +1732,7 @@ impl HostHeap {
     /// Makes slot `index` (as [`HostHeap::make_held`]) a null view of the
     /// kind `view` is.
     pub(crate) fn make_null_for(&self, index: u32, view: &View) {
+        ready_clear(&self.made_ready, index);
         null_for(view, self.cpu(index));
         self.set_shift(index, 0);
     }
@@ -1699,6 +1781,7 @@ impl HostHeap {
     /// size, whose reads past it return zeros instead of reaching whatever
     /// the host placed after the buffer.
     pub(crate) fn raw_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
+        ready_clear(&self.made_ready, index);
         let Some(host) = host() else { return };
         let elements = (len / 4).clamp(1, u64::from(u32::MAX)) as u32;
         let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
@@ -1722,6 +1805,7 @@ impl HostHeap {
     /// Makes slot `index` (a dynamic one) a raw buffer view that reads
     /// zeros.
     pub(crate) fn null_raw_at(&self, index: u32) {
+        ready_clear(&self.made_ready, index);
         null_buffer_view(self.cpu(index));
         self.set_shift(index, 0);
         self.keep(index, None);
@@ -1732,6 +1816,7 @@ impl HostHeap {
     /// root UAV with a size, whose accesses past it do nothing instead of
     /// reaching whatever the host placed after the buffer.
     pub(crate) fn raw_uav_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
+        ready_clear(&self.made_ready, index);
         let Some(host) = host() else { return };
         let elements = (len / 4).clamp(1, u64::from(u32::MAX)) as u32;
         let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
@@ -1764,6 +1849,7 @@ impl HostHeap {
     /// Makes slot `index` (a dynamic one) a raw unordered access view of
     /// nothing: reads give zeros, writes are dropped.
     pub(crate) fn null_raw_uav_at(&self, index: u32) {
+        ready_clear(&self.made_ready, index);
         self.keep(index, None);
         self.set_shift(index, 0);
         let Some(host) = host() else { return };
@@ -1881,6 +1967,34 @@ impl HostHeap {
             }
             return None;
         }
+        // With `CLANCY_OPT_MADE_READY`, a draw whose slot already shows
+        // the record it holds answers without the stripe lock: the
+        // locked path below would find `made` already the record's key
+        // and return the view with no other effect for a draw (the
+        // freed-held question is only asked of a making that would
+        // change the slot, and `record_as_made` is only for writes).
+        // The record is read again after the key: a writer zeroing the
+        // key before it mutates the slot or its record (`ready_clear`)
+        // either lands before the load (no hit), between the reads
+        // (the second differs), or after both, in which case this
+        // answer linearizes before that mutation, as a locked making
+        // that returned before it would. Writes, drains and remakes
+        // keep the locked path and its side effects exactly.
+        if !again && for_draw && crate::perf_flags::opt_made_ready() {
+            let record = super::read_record::<3>(handle);
+            let [tag, i, generation] = record;
+            if tag == VIEW_TAG {
+                let key = u64::from(generation) << 32 | u64::from(i);
+                if ready_hit(&self.made_ready, index, key)
+                    && super::read_record::<3>(handle) == record
+                    && let Some(view) = view_at(i, generation)
+                {
+                    #[cfg(feature = "diagnostics")]
+                    drawstat::add(drawstat::LOOKED, 1);
+                    return Some(view);
+                }
+            }
+        }
         let stripe = &self.made_locks[self.stripes.at(index)].0;
         #[cfg(not(feature = "diagnostics"))]
         let _made_guard = stripe.lock().unwrap_or_else(|e| e.into_inner());
@@ -1918,6 +2032,7 @@ impl HostHeap {
             // Not a view of ours (never written, or of a resource the
             // title released): nothing to read.
             if prev_made != 0 {
+                ready_clear(&self.made_ready, index);
                 #[cfg(feature = "diagnostics")]
                 {
                     let buffer = self.buffers.lock().unwrap_or_else(|e| e.into_inner()).contains(&index);
@@ -2015,7 +2130,11 @@ impl HostHeap {
             if !for_draw {
                 crate::texevents::record_as_made(handle);
             }
+            ready_publish(&self.made_ready, index, key);
         } else {
+            // The slot is about to be made (or held on what it shows):
+            // no lock-free reader may answer from its old key meanwhile.
+            ready_clear(&self.made_ready, index);
             // A record of `crate::texevents` whose texture's copy may not
             // have run before a list that reads this slot: the slot keeps
             // showing the same texture at its old levels until it has
@@ -2174,6 +2293,13 @@ impl HostHeap {
             self.set_null_why(index, Some(crate::nullviews::last()).filter(|&w| w != crate::nullviews::NOT_FILLED).unwrap_or(0));
             if !skip_keep_none {
                 self.keep(index, kept.flatten());
+            }
+            // Fully made: publish the key a draw may answer from, but
+            // only where the slot counts as made from this record (not
+            // one left for later, and not one whose event texture could
+            // not be shown, both `made` 0 above).
+            if self.made[index as usize].load(std::sync::atomic::Ordering::Relaxed) == key {
+                ready_publish(&self.made_ready, index, key);
             }
         }
         Some(view)

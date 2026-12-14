@@ -12,6 +12,35 @@ rollback. Measurement hardware: RX 9070 16 GB + Ryzen 5 5600 + 32 GB
 DDR4-3200, 2560×1440. Goal: everything on full, 35 native fps, no ugly
 picture.
 
+## V2.23 \u2014 100% of the Neon audit: IDIOMS, WIDE, made_ready and real progress
+- Shader: IDIOMS=1024 pass ported (native bitfield, countbits, uniform
+  broadcast, float joins, quad derivatives with whole_quad;
+  keep_first_lane preserved, sNaN blocks the join) and WIDE=4096 with
+  only contiguous raw-load coalesce/narrow \u2014 the Wave32 cooperative
+  scan was deliberately excluded (it wastes VMEM in Wave64 on the
+  RX 9070). Both bits stay OUT of the default: A/B via
+  `CLANCY_SHADER_OPT=11519` (IDIOMS), `14591` (WIDE) or `15615` (both)
+  against `10495`, second run of each side.
+- `CLANCY_HOST_FLOAT=1` enables `host_float_bits=0b111` on AMD
+  independently of `CLANCY_FAST_FP`; FAST_FP is graphics-only now \u2014
+  compute never gets the writer's `0x1f` flags.
+- GPU: `CLANCY_OPT_MADE_READY=1` (default OFF) removes the stripe lock
+  from the ready-descriptor draw path (AtomicU64, Release publish/zero
+  audited on every slot mutation); `CLANCY_OPT_SUBMIT_COALESCE=1`
+  (default OFF) merges the 6 graphics-queue pre-sends into one
+  ExecuteCommandLists in the same order; `execute_late` drops
+  `submitted.lock` before `relay_wait`. `CLANCY_POOL_ZEROS` verified
+  with no gaps (flag, RUNTIME_ONLY, counter only when it really zeroes).
+- Launcher: Prepare shaders with real progress \u2014 phase
+  (starting/compiling/saving), done/total (%) from the real pipeline
+  queue, progress bar, cancel that wins the race, closing the window
+  while preparing cancels instead of orphaning the child, and exit 0
+  without `done` is a visible error, not fake success. 6 new keys in
+  all 11 languages.
+- Tests: clancy-shader 229, clancy-gpu 805 and launcher 98 green.
+- No fps gain claimed: A/B one flag at a time, same route, no Frame
+  Generation. Not V3: texture still has to prove itself driving.
+
 ## V2.22 — Neon audit by phases, Prepare shaders and DOM_LOADS
 - Phase 1 integrity: updater host pinning (only assets under
   `github.com/bignubinho/BigBig/releases/download/<tag>/`), ZipSlip/symlink

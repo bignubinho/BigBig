@@ -2744,15 +2744,20 @@ pub(crate) fn set_test_host_float_bits(bits: Option<u32>) -> Option<u32> {
     TEST_HOST_FLOAT_BITS.replace(bits)
 }
 
-pub(crate) fn resolve_host_float_bits(raw_bits: u32, is_nvidia: bool) -> u32 {
-    if is_nvidia { raw_bits & 0b111 } else { 0 }
+/// The host float bits an explicit `CLANCY_HOST_FLOAT` opt-in enables:
+/// the same on AMD as on NVIDIA. The switch is the opt-in; there is no
+/// vendor gate on top of it.
+pub(crate) fn resolve_host_float_bits(raw_bits: u32) -> u32 {
+    raw_bits & 0b111
 }
 
-/// Fast float math for RDNA4 (`CLANCY_FAST_FP=1`, default off): the host
-/// float fast-paths (FMax/FMin, legacy_mul, med3 clamp) on any vendor plus
-/// LLVM `fast` flags on f32 arithmetic in the bitcode writer, as the
-/// vodka-rdna 1.4.0 line enables by default on Navi 48. Part of the
-/// translation through `host_float_bits`, so shader caches key on it.
+/// Fast float math (`CLANCY_FAST_FP=1`, default off): LLVM `fast` flags
+/// on f32 arithmetic in the bitcode writer, graphics shaders only
+/// (never compute; `Shader::finish` decides), as the vodka-rdna 1.4.0
+/// line enables by default on Navi 48. Decoupled from
+/// [`host_float_bits`]: it neither enables nor is enabled by
+/// `CLANCY_HOST_FLOAT`, so the two A/B independently. It is in
+/// `LATER_SWITCHES`, so shader caches key on it when set.
 pub fn fast_fp() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -2763,8 +2768,10 @@ pub fn fast_fp() -> bool {
 }
 
 /// Bitmask of enabled host float fast-paths (bit 0: FMax/FMin, bit 1: legacy_mul,
-/// bit 2: med3 clamp). Opt-in on NVIDIA via `CLANCY_HOST_FLOAT=1` (or bitmask `1..7`);
-/// defaults to `0` (off) so existing shader caches and default lowering stay unchanged.
+/// bit 2: med3 clamp). Opt-in on any vendor, AMD included, via
+/// `CLANCY_HOST_FLOAT=1` (or bitmask `1..7`), independent of
+/// `CLANCY_FAST_FP`; defaults to `0` (off) so existing shader caches
+/// and default lowering stay unchanged.
 pub fn host_float_bits() -> u32 {
     #[cfg(test)]
     if let Some(bits) = TEST_HOST_FLOAT_BITS.get() {
@@ -2783,10 +2790,7 @@ pub fn host_float_bits() -> u32 {
             }
         }).unwrap_or(0)
     });
-    if fast_fp() {
-        return 0b111;
-    }
-    resolve_host_float_bits(bits, HOST_NVIDIA.load(std::sync::atomic::Ordering::Relaxed))
+    resolve_host_float_bits(bits)
 }
 
 #[cfg(test)]
@@ -7457,6 +7461,19 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let i32t = self.s.t.i32;
         if pick.iter().all(|&q| q == pick[0]) {
+            // A synthetic DXIL split can be lane-divergent even if its
+            // original IR block executes in whole quads.
+            if self.s.pixel
+                && self.block[self.cur_ir] == Some(c)
+                && super::shader_opt() & super::bitcode::opt::IDIOMS != 0
+                && self
+                    .quad_whole
+                    .get_or_insert_with(|| quad_blocks(self.x.st))
+                    .as_ref()
+                    .is_some_and(|blocks| blocks[self.cur_ir])
+            {
+                self.s.m.mark_whole_quad(c);
+            }
             let k = self.s.m.i32(pick[0]);
             return self.s.op(c, "quadReadLaneAt.i32", Attr::NoUnwind, i32t, 122, &[x, k]);
         }

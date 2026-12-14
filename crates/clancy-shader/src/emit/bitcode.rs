@@ -5,7 +5,7 @@
 //! it is written: functions, then constants (all at module level), then the
 //! instructions of `main` in block order.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 
 pub mod opt;
@@ -301,12 +301,22 @@ pub(crate) struct Module {
     /// Output rows (per-vertex, then per-primitive) whose value cone keeps
     /// strict float math under `fast_fp`: position, clip/cull, depth.
     strict_rows: (Vec<u32>, Vec<u32>),
+    /// Pixel blocks where the lowerer proved the quad executes together
+    /// (`opt::IDIOMS` whole-quad derivatives; empty unless that bit was
+    /// selected at lowering time).
+    whole_quad: HashSet<usize>,
 }
 
 impl Module {
     pub fn set_fast_fp(&mut self, on: bool, strict_rows: (Vec<u32>, Vec<u32>)) {
         self.fast_fp = on;
         self.strict_rows = strict_rows;
+    }
+
+    /// Marks `block` as executing with its whole pixel quad together
+    /// (the lowerer's `quad_blocks` proof), for `opt::IDIOMS`.
+    pub fn mark_whole_quad(&mut self, block: usize) {
+        self.whole_quad.insert(block);
     }
 
     /// Instructions whose f32 result feeds a strict output row

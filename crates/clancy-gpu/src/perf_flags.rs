@@ -27,6 +27,8 @@ pub(crate) const FLAGS: &[&str] = &[
     "CLANCY_OPT_FENCE_WAIT",
     "CLANCY_BUFOBJ_MAPPED",
     "CLANCY_OPT_SKIP_UNTOUCHED_LISTS",
+    "CLANCY_OPT_MADE_READY",
+    "CLANCY_OPT_SUBMIT_COALESCE",
     "CLANCY_UPLOAD_ARENA_SHARED",
     "CLANCY_UPLOAD_ARENA_AHEAD",
     "CLANCY_GPU_DETILE",
@@ -278,6 +280,37 @@ pub(crate) fn bufobj_mapped() -> bool {
 pub(crate) fn opt_skip_untouched_lists() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_flag(&ON, "CLANCY_OPT_SKIP_UNTOUCHED_LISTS", "perf: skip submitting untouched title command lists (CLANCY_OPT_SKIP_UNTOUCHED_LISTS)", false)
+}
+
+/// Off by default (`CLANCY_OPT_MADE_READY=1` turns it on): a draw that
+/// reads a title slot whose host slot was already made from the record
+/// it still holds answers from the heap's lock-free `made_ready` key
+/// (`descriptor::host::HostHeap::make_from`) instead of taking the
+/// slot's stripe lock. Every slot mutation zeroes the key with a
+/// release store before it touches the slot, and the key is published
+/// with a release store only once the slot is fully made, so a hit
+/// linearizes before any mutation that follows it. Off, the array is
+/// not even allocated and the locked path is the only one.
+#[inline]
+pub(crate) fn opt_made_ready() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_flag(&ON, "CLANCY_OPT_MADE_READY", "perf: lock-free made-slot check for draws (CLANCY_OPT_MADE_READY)", false)
+}
+
+/// Off by default (`CLANCY_OPT_SUBMIT_COALESCE=1` turns it on): the
+/// submission's graphics-queue pre-sends (texture-object uploads, alias
+/// pool initialisations, mip and texture-event uploads, readback bytes
+/// up) are recorded as ever, in the same order, but their closed lists
+/// go to the queue in one `ExecuteCommandLists` call just before the
+/// copy fence is signalled, instead of one call each. Nothing else
+/// moves: the tile mappings, the card copies, the sends signal and the
+/// title's lists keep their places behind them, and the card clock is
+/// signalled once behind the merged call. Off, each pre-send executes
+/// where it always did.
+#[inline]
+pub(crate) fn opt_submit_coalesce() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_flag(&ON, "CLANCY_OPT_SUBMIT_COALESCE", "perf: graphics pre-sends in one ExecuteCommandLists (CLANCY_OPT_SUBMIT_COALESCE)", false)
 }
 
 /// Texture events' upload arenas (`crate::texevents`), opt-in

@@ -65,6 +65,71 @@ thread_local! {
     static TARGET_VIEWS: std::cell::OnceCell<TargetViews> = const { std::cell::OnceCell::new() };
 }
 
+/// A submission's graphics-queue pre-sends while they are being
+/// collected for one merged `ExecuteCommandLists`
+/// (`CLANCY_OPT_SUBMIT_COALESCE`, `Host::pre_send`): the submitting
+/// thread's own, under the submission lock from `Host::submit`'s start
+/// to its flush, so no other submission's sends can join or overtake
+/// them. Inactive (the flag off) every pre-send executes where it is.
+struct PreSends<T> {
+    active: bool,
+    lists: Vec<T>,
+}
+
+impl<T> PreSends<T> {
+    const fn new() -> Self {
+        Self { active: false, lists: Vec::new() }
+    }
+
+    /// Starts collecting, dropping anything a failed submission left.
+    fn begin(&mut self) {
+        self.active = true;
+        self.lists.clear();
+    }
+
+    /// Takes `list` for the merged call: true if it was collected,
+    /// false if collecting is off and the caller must send it itself.
+    fn push(&mut self, list: T) -> bool {
+        if !self.active {
+            return false;
+        }
+        self.lists.push(list);
+        true
+    }
+
+    /// Ends collecting: the lists, in the order they were recorded.
+    fn take(&mut self) -> Vec<T> {
+        self.active = false;
+        std::mem::take(&mut self.lists)
+    }
+}
+
+thread_local! {
+    static PRE_SENDS: std::cell::RefCell<PreSends<Option<ID3D12CommandList>>> =
+        const { std::cell::RefCell::new(PreSends::new()) };
+}
+
+#[cfg(test)]
+mod pre_sends_tests {
+    use super::PreSends;
+
+    #[test]
+    fn inactive_collects_nothing_and_active_keeps_order() {
+        let mut sends: PreSends<u32> = PreSends::new();
+        assert!(!sends.push(1), "off: the caller sends it itself");
+        assert!(sends.take().is_empty());
+        sends.begin();
+        assert!(sends.push(1));
+        assert!(sends.push(2));
+        assert_eq!(sends.take(), vec![1, 2], "recorded order is queue order");
+        assert!(!sends.push(3), "the flush ended collecting");
+        sends.begin();
+        assert!(sends.push(4));
+        sends.begin();
+        assert!(sends.take().is_empty(), "a new submission drops a failed one's leftovers");
+    }
+}
+
 pub(crate) struct Host {
     pub(crate) device: ID3D12Device,
     /// The host queues, by `crate::queues::GRAPHICS` and `COMPUTE`.
@@ -8259,18 +8324,13 @@ impl Host {
                     list.CopyBufferRegion(&send.copy.buffer, 0, &send.upload, send.offset, send.len);
                 }
                 crate::cardzones::layer_close(&list);
-                crate::submitzones::host(|| -> windows::core::Result<()> {
-                    list.Close()?;
-                    self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
-                    Ok(())
-                })?;
+                self.pre_send(&list)?;
                 Ok(())
             })()
         };
         if let Err(e) = sent {
             fail(format_args!("readback objects' bytes could not be sent up ({e})"));
         }
-        self.card_sent(crate::queues::GRAPHICS);
         let mut held: Vec<std::sync::Arc<crate::shadow::Shadow>> = Vec::with_capacity(owned.len());
         let mut retired_up: Vec<ID3D12Resource> = Vec::new();
         let mut retired_bytes: usize = 0;
@@ -8337,18 +8397,13 @@ impl Host {
                     list.CopyBufferRegion(&send.copy.buffer, 0, &send.upload, send.offset, send.len);
                 }
                 crate::cardzones::layer_close(&list);
-                crate::submitzones::host(|| -> windows::core::Result<()> {
-                    list.Close()?;
-                    self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
-                    Ok(())
-                })?;
+                self.pre_send(&list)?;
                 Ok(())
             })()
         };
         if let Err(e) = sent {
             fail(format_args!("readback objects' bytes could not be sent up ({e})"));
         }
-        self.card_sent(crate::queues::GRAPHICS);
         let mut held: Vec<std::sync::Arc<crate::shadow::Shadow>> = Vec::new();
         for send in owned {
             // Until this submission has finished (it is counted started);
@@ -8732,11 +8787,7 @@ impl Host {
                         list.ResourceBarrier(&to_read);
                     }
                     crate::cardzones::layer_close(&list);
-                    crate::submitzones::host(|| -> windows::core::Result<()> {
-                        list.Close()?;
-                        self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
-                        Ok(())
-                    })?;
+                    self.pre_send(&list)?;
                     Ok(())
                 })()
             };
@@ -8747,7 +8798,6 @@ impl Host {
                 h.set_sent(number);
             }
             keep_small(number, (lease, list), Vec::new());
-            self.card_sent(crate::queues::GRAPHICS);
         }
         // Until this submission has finished (it is counted started).
         for upload in drained.uploads {
@@ -9146,11 +9196,7 @@ impl Host {
                     list.ResourceBarrier(&barriers);
                 }
                 crate::cardzones::layer_close(&list);
-                crate::submitzones::host(|| -> windows::core::Result<()> {
-                    list.Close()?;
-                    self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
-                    Ok(())
-                })?;
+                self.pre_send(&list)?;
                 Ok(())
             })()
         };
@@ -9178,7 +9224,6 @@ impl Host {
             crate::mips::sent(*handle);
         }
         keep_small(number, (lease, list), Vec::new());
-        self.card_sent(crate::queues::GRAPHICS);
         // Until this submission has finished (it is counted started).
         for buffer in buffers {
             retire(buffer);
@@ -9251,11 +9296,7 @@ impl Host {
                 }
                 crate::barriers::record_textures(&list, &back);
                 crate::cardzones::layer_close(&list);
-                crate::submitzones::host(|| -> windows::core::Result<()> {
-                    list.Close()?;
-                    self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
-                    Ok(())
-                })?;
+                self.pre_send(&list)?;
                 Ok(())
             })()
         };
@@ -9263,7 +9304,6 @@ impl Host {
             fail(format_args!("the texture events' uploads into texture objects could not be sent ({e})"));
         }
         keep_small(number, (lease, list), Vec::new());
-        self.card_sent(crate::queues::GRAPHICS);
         // Until this submission has finished (it is counted started).
         for u in uploads {
             retire(u.buffer);
@@ -9297,11 +9337,7 @@ impl Host {
             (|| -> windows::core::Result<()> {
                 crate::barriers::record_textures(&list, &barriers);
                 crate::cardzones::layer_close(&list);
-                crate::submitzones::host(|| -> windows::core::Result<()> {
-                    list.Close()?;
-                    self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
-                    Ok(())
-                })?;
+                self.pre_send(&list)?;
                 Ok(())
             })()
         };
@@ -9309,7 +9345,6 @@ impl Host {
             fail(format_args!("the alias pool's initialisations could not be sent ({e})"));
         }
         keep_small(number, (lease, list), Vec::new());
-        self.card_sent(crate::queues::GRAPHICS);
         {
             static TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let total = TOTAL.fetch_add(textures.len() as u64, Ordering::Relaxed) + textures.len() as u64;
@@ -10861,6 +10896,52 @@ impl Host {
         }
     }
 
+    /// A pre-send's closed list to the graphics queue, with the card
+    /// clock signalled behind it (`Host::card_sent`): at once, as ever,
+    /// or, while `Host::submit` collects them
+    /// (`CLANCY_OPT_SUBMIT_COALESCE`), held for the one merged call of
+    /// `Host::flush_pre_sends`, whose clock signal stands for all of
+    /// them. The list is closed here either way, in the order the
+    /// pre-sends recorded them, so the queue sees the same lists in
+    /// the same order; only the calls between them go.
+    fn pre_send(&self, list: &ID3D12GraphicsCommandList) -> windows::core::Result<()> {
+        let collected = crate::submitzones::host(|| -> windows::core::Result<bool> {
+            // SAFETY: the list is open, recorded by the caller, and
+            // kept by it until this submission has finished.
+            unsafe { list.Close()? };
+            let cast = list.cast::<ID3D12CommandList>()?;
+            if PRE_SENDS.with(|sends| sends.borrow_mut().push(Some(cast.clone()))) {
+                return Ok(true);
+            }
+            // SAFETY: a closed list and our queue.
+            unsafe { self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(cast)]) };
+            Ok(false)
+        })?;
+        if !collected {
+            self.card_sent(crate::queues::GRAPHICS);
+        }
+        Ok(())
+    }
+
+    /// The collected pre-sends (`Host::pre_send`) to the graphics
+    /// queue in one call, the card clock signalled once behind them.
+    /// Called in `Host::submit` where the last of them would have
+    /// gone: behind every wait their sends put on the queue, ahead of
+    /// the tile mappings, the card copies, the sends signal and the
+    /// title's lists, as each of them was.
+    fn flush_pre_sends(&self) {
+        let lists = PRE_SENDS.with(|sends| sends.borrow_mut().take());
+        if lists.is_empty() {
+            return;
+        }
+        crate::submitzones::host(|| {
+            // SAFETY: closed lists, kept by their senders until this
+            // submission has finished, and our queue.
+            unsafe { self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&lists) };
+        });
+        self.card_sent(crate::queues::GRAPHICS);
+    }
+
     /// After a submission's sends to the graphics queue (if it made any):
     /// the graphics queue's fence is signalled behind them, and the value is
     /// what every compute queue submission from here on goes behind
@@ -11157,6 +11238,14 @@ impl Host {
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         RELAY_MOVED.notify_one();
         crate::submitzones::to(crate::submitzones::Place::Most);
+        // The flight is in the line and its fence values are signalled:
+        // the submission lock protects nothing from here, so it goes
+        // before the wait below, and another submission may be prepared
+        // and join the line while this one waits for room. The wait's
+        // backpressure is then per submitting thread (each blocks after
+        // its own submission) instead of global, which bounds the line
+        // by the threads that submit.
+        drop(submitted);
         if most {
             // Until there are fewer, not until there are none.
             relay_wait(WHY_MOST, |line| line.lists < LATE_MOST);
@@ -11166,7 +11255,6 @@ impl Host {
         // (The lists of landed flights are reset by the lander, which each
         // landing wakes: not here, on the thread the frame waits for, nor
         // on the relay, whose landings every settle waits for.)
-        drop(submitted);
     }
 
     /// Runs `list`, a closed list of frame generation's
@@ -11288,6 +11376,14 @@ impl Host {
         // One submission at a time from preparation to copy-back: snapshots
         // and the ranges shaders write are per host copy, not per submission.
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        // The graphics pre-sends of this submission in one call at
+        // their flush below (`CLANCY_OPT_SUBMIT_COALESCE`); collected
+        // under the submission lock, on this thread, so nothing else
+        // can join them or go between them on the queue.
+        let coalesce = crate::perf_flags::opt_submit_coalesce();
+        if coalesce {
+            PRE_SENDS.with(|sends| sends.borrow_mut().begin());
+        }
         #[cfg(feature = "diagnostics")]
         let locked = std::time::Instant::now();
         crate::submitzones::to(crate::submitzones::Place::Plan);
@@ -11658,6 +11754,9 @@ impl Host {
             if crate::heapfeed::queued() {
                 crate::heapfeed::send(self, this_submission);
             }
+        }
+        if coalesce {
+            self.flush_pre_sends();
         }
         // Signal the copy fence immediately after all copy uploads for this
         // submission are sent so the copy queue completes and signals

@@ -368,6 +368,9 @@ pub struct App {
     upd_close_warned: bool,
     /// "Preparar shaders" asked to stop: its process is ended.
     prepare_cancel: Arc<std::sync::atomic::AtomicBool>,
+    /// The refused close during a preparation was already explained
+    /// once this run of it.
+    prepare_close_warned: bool,
     bg_rx: Option<Receiver<BgMsg>>,
     /// Whether `logs\preflight-latest.txt` is there to keep as the baseline.
     preflight_latest: bool,
@@ -459,6 +462,7 @@ impl App {
             upd_swapping: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             upd_close_warned: false,
             prepare_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            prepare_close_warned: false,
             bg_rx: None,
             preflight_latest,
             donors: Vec::new(),
@@ -1239,6 +1243,7 @@ impl App {
                 let s = self.s.clone();
                 let cancel = self.prepare_cancel.clone();
                 cancel.store(false, std::sync::atomic::Ordering::Relaxed);
+                self.prepare_close_warned = false;
                 std::thread::spawn(move || {
                     let _ = tx.send(play::prepare_pipelines(&s, &layer, &p, &cancel));
                 });
@@ -1399,7 +1404,13 @@ impl App {
                 (Some(Work::Prepare), Ok(lines)) => {
                     self.cache_mb = None;
                     let made = lines.first().map_or("0", String::as_str);
-                    self.say(fmt(self.t("m_prepare_done"), &[made]), Kind::Info);
+                    // Nothing listed yet (no earlier start): said as
+                    // such, not as "0 pipelines ready".
+                    if made == "0" {
+                        self.say(self.t("m_prepare_none").to_owned(), Kind::Info);
+                    } else {
+                        self.say(fmt(self.t("m_prepare_done"), &[made]), Kind::Info);
+                    }
                 }
                 (Some(Work::Prepare), Err(e)) if e == play::PREPARE_CANCELLED => {
                     self.cache_mb = None;
@@ -1517,10 +1528,25 @@ fn can_install_update(upd_installing: bool, task: bool) -> bool {
     !upd_installing && !task
 }
 
-/// Whether closing the window is refused: only while the update is
-/// swapping files, never during its download.
-fn close_blocked(swapping: bool, requested: bool) -> bool {
-    swapping && requested
+/// Whether closing the window is refused: while the update is
+/// swapping files (never during its download), and while shaders are
+/// being prepared -- closing then would leave the preparation running
+/// with no window, beside the next start's own making. A refused
+/// close during a preparation cancels it instead, so the next close
+/// goes through once it has stopped.
+fn close_blocked(swapping: bool, preparing: bool, requested: bool) -> bool {
+    (swapping || preparing) && requested
+}
+
+/// The prepare card's status line: the phase, and once a total exists
+/// the real count with its percent (`Compiling pipelines: 12 / 340
+/// (3%)`). At a zero total the phase alone, with an ellipsis -- never
+/// `0 / 0` and never a made-up percent.
+fn prepare_status_line(phase: &str, report: play::PrepareProgress) -> String {
+    match report.percent() {
+        Some(percent) => format!("{phase}: {} / {} ({percent}%)", report.made, report.of),
+        None => format!("{phase}…"),
+    }
 }
 
 /// Header and tab-bar heights: roomy at the usual window size, tighter at the
@@ -2418,26 +2444,62 @@ impl App {
         }
         // "Preparar shaders": make the pipelines earlier runs listed
         // now, without opening the game, so the next start skips the
-        // compiling bar. Progress and cancel on the card itself.
+        // compiling bar. On the card itself: the phase, the real
+        // made / total count with its percent and bar (a spinner
+        // while the total is still 0), and cancel.
         {
             let preparing = matches!(self.task.as_ref().map(|t| &t.work), Some(Work::Prepare));
-            let progress = if preparing {
-                self.task.as_ref().and_then(|t| t.progress.lock().ok().map(|p| p.clone())).unwrap_or_default()
+            let report = if preparing {
+                self.task
+                    .as_ref()
+                    .and_then(|t| t.progress.lock().ok().and_then(|p| play::PrepareProgress::decode(&p)))
+                    .unwrap_or(play::PrepareProgress { phase: play::PreparePhase::Starting, made: 0, of: 0 })
             } else {
-                String::new()
+                play::PrepareProgress { phase: play::PreparePhase::Starting, made: 0, of: 0 }
             };
+            let cancelling = preparing && self.prepare_cancel.load(std::sync::atomic::Ordering::Relaxed);
             let mut note = self.t("t_prepare_note").to_owned();
-            if preparing && !progress.is_empty() {
-                note = format!("{note}\n{} {progress}", self.t("b_prepare_busy"));
+            if preparing {
+                let phase = self.t(match report.phase {
+                    play::PreparePhase::Starting => "prepare_phase_starting",
+                    play::PreparePhase::Compiling => "prepare_phase_compiling",
+                    play::PreparePhase::Saving => "prepare_phase_saving",
+                    play::PreparePhase::Done => "prepare_phase_saving",
+                });
+                note = format!("{note}\n{}", prepare_status_line(phase, report));
             }
             let can = self.ok() && self.task.is_none() && !self.upd_installing && self.running.1.is_empty();
             let (mut start, mut cancel) = (false, false);
-            let (prepare_label, busy_label, cancel_label) =
-                (self.t("b_prepare").to_owned(), self.t("b_prepare_busy").to_owned(), self.t("b_prepare_cancel").to_owned());
+            let (prepare_label, busy_label, cancel_label) = (
+                self.t("b_prepare").to_owned(),
+                self.t(if cancelling { "b_prepare_cancelling" } else { "b_prepare_busy" }).to_owned(),
+                self.t("b_prepare_cancel").to_owned(),
+            );
             card(ui, self.t("t_prepare"), &note, true, |ui| {
                 if preparing {
-                    let _ = button(ui, &busy_label, true, 190.0, 32.0);
-                    cancel = button(ui, &cancel_label, false, 120.0, 32.0).clicked();
+                    ui.vertical(|ui| {
+                        match (report.fraction(), report.percent()) {
+                            (Some(fill), Some(percent)) => {
+                                ui.add(egui::ProgressBar::new(fill).desired_width(320.0).text(format!("{percent}%")));
+                            }
+                            _ => {
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                });
+                            }
+                        }
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(10.0, 8.0);
+                            // The busy label is a state, not a button.
+                            ui.add_enabled_ui(false, |ui| {
+                                let _ = button(ui, &busy_label, true, 190.0, 32.0);
+                            });
+                            ui.add_enabled_ui(!cancelling, |ui| {
+                                cancel = button(ui, &cancel_label, false, 120.0, 32.0).clicked();
+                            });
+                        });
+                    });
                 } else {
                     ui.add_enabled_ui(can, |ui| {
                         start = button(ui, &prepare_label, true, 190.0, 32.0).clicked();
@@ -3489,13 +3551,25 @@ impl eframe::App for App {
         // Closing during the update's file swap would kill it midway
         // and leave a mixed install: refused, and said once. Only the
         // swap blocks closing -- a stuck download never traps the
-        // player in the window.
+        // player in the window. Closing during "Preparar shaders"
+        // would leave its process compiling with no window, beside
+        // the next start's own making: refused too, and the
+        // preparation is cancelled instead, so closing again once it
+        // has stopped goes through.
+        let preparing = matches!(self.task.as_ref().map(|t| &t.work), Some(Work::Prepare));
         if close_blocked(
             self.upd_swapping.load(std::sync::atomic::Ordering::Relaxed),
+            preparing,
             ctx.input(|i| i.viewport().close_requested()),
         ) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            if !self.upd_close_warned {
+            if preparing {
+                self.prepare_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                if !self.prepare_close_warned {
+                    self.prepare_close_warned = true;
+                    self.say(self.t("m_prepare_close").to_owned(), Kind::Warning);
+                }
+            } else if !self.upd_close_warned {
                 self.upd_close_warned = true;
                 self.say(self.t("upd_installing_wait").to_owned(), Kind::Warning);
             }
@@ -3618,10 +3692,19 @@ mod ui_tests {
         assert!(can_install_update(false, false));
         assert!(!can_install_update(true, false));
         assert!(!can_install_update(false, true));
-        assert!(close_blocked(true, true));
-        assert!(!close_blocked(true, false));
-        assert!(!close_blocked(false, true));
-        assert!(!close_blocked(false, false));
+        assert!(close_blocked(true, false, true));
+        assert!(close_blocked(false, true, true));
+        assert!(!close_blocked(true, true, false));
+        assert!(!close_blocked(false, false, true));
+    }
+
+    #[test]
+    fn prepare_status_line_shows_the_real_count_or_the_phase_alone() {
+        let at = |made, of| play::PrepareProgress { phase: play::PreparePhase::Compiling, made, of };
+        assert_eq!(prepare_status_line("Compiling pipelines", at(12, 340)), "Compiling pipelines: 12 / 340 (3%)");
+        assert_eq!(prepare_status_line("Compiling pipelines", at(340, 340)), "Compiling pipelines: 340 / 340 (100%)");
+        // A zero total: no 0 / 0, no made-up percent.
+        assert_eq!(prepare_status_line("Starting the preparation", at(0, 0)), "Starting the preparation…");
     }
 
     #[test]

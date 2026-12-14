@@ -352,7 +352,8 @@ enum Command {
     },
     /// Make the pipelines earlier runs listed, without starting the
     /// title: the launcher's "Preparar shaders". Progress on stdout,
-    /// one `prepare-pipelines made=<n> of=<m>` line a change.
+    /// one `prepare-pipelines phase=<step> made=<n> of=<m>` line a
+    /// change.
     PreparePipelines {
         exe: PathBuf,
         /// The console model the title sees, as `run` takes it.

@@ -11,6 +11,33 @@ Base: Clancy oficial v1.8.3, fork lado a lado, oficial intacto como rollback.
 Hardware de medição: RX 9070 16 GB + Ryzen 5 5600 + 32 GB DDR4-3200,
 2560×1440. Meta: tudo no full, 35 fps nativos, sem gráfico feio.
 
+## V2.23 \u2014 100% da auditoria Neon: IDIOMS, WIDE, made_ready e progresso real
+- Shader: passe IDIOMS=1024 portado (bitfield nativo, countbits, broadcast
+  uniforme, joins float, derivadas quad com whole_quad; keep_first_lane
+  preservado, sNaN bloqueia join) e WIDE=4096 s\u00f3 com coalesce/narrow de
+  loads raw cont\u00edguos \u2014 o scan cooperativo Wave32 foi exclu\u00eddo de
+  prop\u00f3sito (desperdi\u00e7a VMEM em Wave64 na RX 9070). Os dois bits ficam
+  FORA do default: A/B por `CLANCY_SHADER_OPT=11519` (IDIOMS), `14591`
+  (WIDE) ou `15615` (os dois) contra `10495`, segunda rodada de cada lado.
+- `CLANCY_HOST_FLOAT=1` libera `host_float_bits=0b111` em AMD independente
+  de `CLANCY_FAST_FP`; FAST_FP agora \u00e9 s\u00f3 graphics \u2014 compute nunca recebe
+  as flags `0x1f` do writer.
+- GPU: `CLANCY_OPT_MADE_READY=1` (default OFF) tira o stripe lock do
+  caminho de draw com descritor pronto (AtomicU64, publish/zero Release
+  auditados em toda muta\u00e7\u00e3o de slot); `CLANCY_OPT_SUBMIT_COALESCE=1`
+  (default OFF) junta os 6 pre-sends da graphics queue num \u00fanico
+  ExecuteCommandLists na mesma ordem; `execute_late` solta o
+  `submitted.lock` antes do `relay_wait`. `CLANCY_POOL_ZEROS` conferido
+  sem lacuna (flag, RUNTIME_ONLY, contador s\u00f3 quando zera de verdade).
+- Launcher: Preparar shaders com progresso real \u2014 fase
+  (iniciando/compilando/salvando), feitos/total (%) da fila real de
+  pipelines, barra, cancelar que vence a corrida, fechar a janela
+  preparando cancela em vez de deixar filho \u00f3rf\u00e3o, e exit 0 sem `done`
+  vira erro vis\u00edvel, n\u00e3o sucesso falso. 6 chaves novas nos 11 idiomas.
+- Testes: clancy-shader 229, clancy-gpu 805 e launcher 98 verdes.
+- Nenhum ganho de fps declarado: A/B um flag por vez, mesma rota, sem
+  Frame Generation. N\u00e3o \u00e9 V3: textura ainda precisa provar dirigindo.
+
 ## V2.22 — auditoria Neon por fases, Preparar shaders e DOM_LOADS
 - Fase 1 integridade: updater com host pinning (só assets de
   `github.com/bignubinho/BigBig/releases/download/<tag>/`), pré-checagem

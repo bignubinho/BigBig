@@ -1008,34 +1008,118 @@ pub fn start(s: &Settings, layer: &Layer) -> anyhow::Result<Vec<String>> {
 /// window tells apart from a failure.
 pub const PREPARE_CANCELLED: &str = "cancelled";
 
+/// Which step of "Preparar shaders" the child is on, as it says on
+/// stdout (`phase=`): starting (its caches opening, the list not read
+/// yet), compiling (the listed queue draining), saving (the pipeline
+/// cache written as at a run's end), done.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreparePhase {
+    Starting,
+    Compiling,
+    Saving,
+    Done,
+}
+
+impl PreparePhase {
+    fn as_str(self) -> &'static str {
+        match self {
+            PreparePhase::Starting => "starting",
+            PreparePhase::Compiling => "compiling",
+            PreparePhase::Saving => "saving",
+            PreparePhase::Done => "done",
+        }
+    }
+
+    fn parse(s: &str) -> Option<PreparePhase> {
+        match s {
+            "starting" => Some(PreparePhase::Starting),
+            "compiling" => Some(PreparePhase::Compiling),
+            "saving" => Some(PreparePhase::Saving),
+            "done" => Some(PreparePhase::Done),
+            _ => None,
+        }
+    }
+}
+
+/// One progress report of `clancy.exe prepare-pipelines`: `made` of the
+/// `of` pipelines queued so far are finished (made or passed over as
+/// already on disk). Both are the child's own counters, never an
+/// estimate; `of` grows while the list is still being read, and is 0
+/// until the first pipeline is queued, when no percent exists yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PrepareProgress {
+    pub phase: PreparePhase,
+    pub made: u64,
+    pub of: u64,
+}
+
+impl PrepareProgress {
+    /// Whole percent made, or `None` while the total is still 0 (the
+    /// window then shows the phase alone, never a made-up 0%).
+    /// Clamped: a count past its total still reads 100, never more.
+    pub fn percent(&self) -> Option<u32> {
+        (self.of > 0).then(|| (self.made.min(self.of) * 100 / self.of) as u32)
+    }
+
+    /// The bar's fill, 0..1, or `None` while the total is still 0.
+    pub fn fraction(&self) -> Option<f32> {
+        (self.of > 0).then(|| self.made.min(self.of) as f32 / self.of as f32)
+    }
+
+    /// How the report rides the task's progress string (the other
+    /// tasks write plain text there; the window tells this apart by
+    /// the prefix and decodes it back).
+    fn encode(&self) -> String {
+        format!("prepare:{}:{}:{}", self.phase.as_str(), self.made, self.of)
+    }
+
+    pub fn decode(s: &str) -> Option<PrepareProgress> {
+        let mut fields = s.strip_prefix("prepare:")?.split(':');
+        let phase = PreparePhase::parse(fields.next()?)?;
+        let made = fields.next()?.parse().ok()?;
+        let of = fields.next()?.parse().ok()?;
+        fields.next().is_none().then_some(PrepareProgress { phase, made, of })
+    }
+}
+
 /// One progress line of `clancy.exe prepare-pipelines`
-/// (`prepare-pipelines made=<n> of=<m>`, or `... done made=<n>`):
-/// `(made, of)`, `of` being `made` itself at the end. Other lines
-/// (the runtime's own) are none.
-fn parse_prepare_line(line: &str) -> Option<(u64, u64)> {
+/// (`prepare-pipelines phase=<step> made=<n> of=<m>`, or
+/// `... done made=<n>`; an older child's lines have no `phase=`, and
+/// the step is then read off the counts). Other lines (the runtime's
+/// own) are none, as is a line whose phase is not one of ours.
+fn parse_prepare_line(line: &str) -> Option<PrepareProgress> {
     let rest = line.trim().strip_prefix("prepare-pipelines ")?;
     let (done, rest) = match rest.strip_prefix("done ") {
         Some(rest) => (true, rest),
         None => (false, rest),
     };
-    let mut made = None;
-    let mut of = None;
+    let (mut made, mut of, mut phase) = (None, None, None);
     for field in rest.split_whitespace() {
         if let Some(n) = field.strip_prefix("made=") {
             made = n.parse().ok();
         } else if let Some(n) = field.strip_prefix("of=") {
             of = n.parse().ok();
+        } else if let Some(step) = field.strip_prefix("phase=") {
+            phase = Some(PreparePhase::parse(step)?);
         }
     }
     let made = made?;
-    Some((made, if done { made } else { of? }))
+    let of = if done { made } else { of? };
+    let phase = if done {
+        PreparePhase::Done
+    } else {
+        phase.unwrap_or(if of == 0 { PreparePhase::Starting } else { PreparePhase::Compiling })
+    };
+    Some(PrepareProgress { phase, made, of })
 }
 
 /// "Preparar shaders": `clancy.exe prepare-pipelines` with the very
 /// environment and console a Play would start with, so what it makes
-/// is what the next start needs. Its progress lines go to `progress`
-/// as `made / of`; `cancel` ends the process (blobs already written
-/// stay). Ok: the count made, as one line for the window's message.
+/// is what the next start needs. Its progress reports go to `progress`
+/// encoded ([`PrepareProgress::encode`]); `cancel` ends the process
+/// (blobs already written stay). Ok: the count made, as one line for
+/// the window's message. A child that ends without its `done` line is
+/// a failure even on a clean exit, never a silent 0.
 pub fn prepare_pipelines(
     s: &Settings,
     layer: &Layer,
@@ -1044,6 +1128,9 @@ pub fn prepare_pipelines(
 ) -> Result<Vec<String>, String> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    if let Ok(mut p) = progress.lock() {
+        *p = PrepareProgress { phase: PreparePhase::Starting, made: 0, of: 0 }.encode();
+    }
     for d in ["data", "cache", "logs"] {
         std::fs::create_dir_all(layer.home.join(d)).map_err(|e| e.to_string())?;
     }
@@ -1071,16 +1158,20 @@ pub fn prepare_pipelines(
     }
     let mut child = cmd.spawn().map_err(|e| e.to_string())?;
     let made = std::sync::Arc::new(std::sync::Mutex::new(0u64));
+    let saw_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let reader = child.stdout.take().map(|out| {
-        let (progress, made) = (progress.clone(), made.clone());
+        let (progress, made, saw_done) = (progress.clone(), made.clone(), saw_done.clone());
         std::thread::spawn(move || {
             for line in BufReader::new(out).lines().map_while(Result::ok) {
-                if let Some((done, of)) = parse_prepare_line(&line) {
+                if let Some(report) = parse_prepare_line(&line) {
+                    if report.phase == PreparePhase::Done {
+                        saw_done.store(true, Ordering::Relaxed);
+                    }
                     if let Ok(mut m) = made.lock() {
-                        *m = done;
+                        *m = report.made;
                     }
                     if let Ok(mut p) = progress.lock() {
-                        *p = format!("{done} / {of}");
+                        *p = report.encode();
                     }
                 }
             }
@@ -1106,9 +1197,16 @@ pub fn prepare_pipelines(
     if let Some(reader) = reader {
         let _ = reader.join();
     }
-    if status.success() {
+    // Cancel clicked while the child was finishing on its own: the
+    // click wins over the clean exit it raced with.
+    if cancel.load(Ordering::Relaxed) {
+        return Err(PREPARE_CANCELLED.to_owned());
+    }
+    if status.success() && saw_done.load(Ordering::Relaxed) {
         let made = made.lock().map(|m| *m).unwrap_or(0);
         Ok(vec![made.to_string()])
+    } else if status.success() {
+        Err(format!("{status} without finishing (logs\\prepare.log)"))
     } else {
         Err(format!("{status} (logs\\prepare.log)"))
     }
@@ -1120,11 +1218,53 @@ mod tests {
 
     #[test]
     fn prepare_progress_lines_are_read_and_others_passed_over() {
-        assert_eq!(parse_prepare_line("prepare-pipelines made=12 of=340"), Some((12, 340)));
-        assert_eq!(parse_prepare_line("prepare-pipelines done made=340"), Some((340, 340)));
-        assert_eq!(parse_prepare_line("prepare-pipelines made=0 of=0"), Some((0, 0)));
+        let compiling = PrepareProgress { phase: PreparePhase::Compiling, made: 12, of: 340 };
+        assert_eq!(parse_prepare_line("prepare-pipelines phase=compiling made=12 of=340"), Some(compiling));
+        // An older child's lines, without `phase=`: the step is read off the counts.
+        assert_eq!(parse_prepare_line("prepare-pipelines made=12 of=340"), Some(compiling));
+        assert_eq!(
+            parse_prepare_line("prepare-pipelines made=0 of=0"),
+            Some(PrepareProgress { phase: PreparePhase::Starting, made: 0, of: 0 })
+        );
+        assert_eq!(
+            parse_prepare_line("prepare-pipelines phase=saving made=340 of=340"),
+            Some(PrepareProgress { phase: PreparePhase::Saving, made: 340, of: 340 })
+        );
+        assert_eq!(
+            parse_prepare_line("prepare-pipelines done made=340"),
+            Some(PrepareProgress { phase: PreparePhase::Done, made: 340, of: 340 })
+        );
         assert_eq!(parse_prepare_line("D3D12 runtime: asking Windows"), None);
         assert_eq!(parse_prepare_line("prepare-pipelines made=x of=3"), None);
+        assert_eq!(parse_prepare_line("prepare-pipelines phase=guessing made=1 of=3"), None);
+        assert_eq!(parse_prepare_line("prepare-pipelines made=1"), None);
+    }
+
+    #[test]
+    fn prepare_percent_is_the_real_count_and_none_at_a_zero_total() {
+        let at = |made, of| PrepareProgress { phase: PreparePhase::Compiling, made, of };
+        // No total yet: no percent and no fill, never a made-up 0%.
+        assert_eq!(at(0, 0).percent(), None);
+        assert_eq!(at(0, 0).fraction(), None);
+        assert_eq!(at(0, 340).percent(), Some(0));
+        assert_eq!(at(170, 340).percent(), Some(50));
+        assert_eq!(at(339, 340).percent(), Some(99));
+        assert_eq!(at(340, 340).percent(), Some(100));
+        // A count past its total clamps instead of reading over 100.
+        assert_eq!(at(400, 340).percent(), Some(100));
+        assert_eq!(at(400, 340).fraction(), Some(1.0));
+    }
+
+    #[test]
+    fn prepare_progress_rides_the_progress_string_and_back() {
+        for phase in [PreparePhase::Starting, PreparePhase::Compiling, PreparePhase::Saving, PreparePhase::Done] {
+            let report = PrepareProgress { phase, made: 12, of: 340 };
+            assert_eq!(PrepareProgress::decode(&report.encode()), Some(report));
+        }
+        // Another task's plain text is not a report.
+        assert_eq!(PrepareProgress::decode("12 / 340"), None);
+        assert_eq!(PrepareProgress::decode("prepare:guessing:1:3"), None);
+        assert_eq!(PrepareProgress::decode("prepare:compiling:1"), None);
     }
 
     #[test]

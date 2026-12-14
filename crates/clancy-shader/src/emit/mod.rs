@@ -263,7 +263,8 @@ fn loop_report_enabled(value: Option<&std::ffi::OsStr>) -> bool {
 /// is exact, so the switch is for telling a translator fault from a
 /// clean-up fault, and for measuring what the clean-up is worth.
 /// `CLANCY_SHADER_OPT`:
-/// - unset: every pass.
+/// - unset: the default mask (10495): every pass except the default-off
+///   1024 and 4096 below, which are selected by number for A/B.
 /// - `0`: none (the module as the lowering made it).
 /// - a number (decimal or `0x` hex): those passes; 1 dead code, 2 constants
 ///   and identities, 4 one instruction for one value, 8 what a branch taken
@@ -273,11 +274,18 @@ fn loop_report_enabled(value: Option<&std::ffi::OsStr>) -> bool {
 ///   64 one read for one place of a buffer the program cannot change,
 ///   over the blocks above it; 128 redundant unsigned address clamps and
 ///   masks removed using integer bounds, and chains of integer casts
-///   collapsed to one cast; 2048 guarded register selects traced through
+///   collapsed to one cast; 1024 native bitfield/float idioms, uniform
+///   lane broadcasts, float register joins and whole-quad derivatives
+///   (default off); 2048 guarded register selects traced through
 ///   shared ALU (a select read only on one side of its guard gives that
-///   arm); 8192 raw SRV load reuse across write-free dominated blocks.
-///   A/B: 2303 (without DOM_LOADS) against 10495 (with), second run of
-///   each side, first run of each is a cold prewarm.
+///   arm); 4096 contiguous raw SRV loads coalesced into wide loads and
+///   unused trailing components trimmed (default off; no interval-scan
+///   rewrite); 8192 raw SRV load reuse across write-free dominated
+///   blocks.
+///   A/B, one bit at a time against the default 10495: 11519 adds
+///   IDIOMS, 14591 adds WIDE, 15615 adds both; second run of each side,
+///   first run of each is a cold prewarm (the mask is in the cache key
+///   and the manifest identity, so alternating sides re-describes).
 ///
 /// Part of the translation: the shader cache keys on it (`clancy-gpu`'s
 /// does).
@@ -301,8 +309,9 @@ pub fn defer_pixel_discards() -> bool {
     })
 }
 
-/// `CLANCY_SHADER_OPT`'s value; every pass when it is unset or
-/// unreadable.
+/// `CLANCY_SHADER_OPT`'s value; the default mask when it is unset or
+/// unreadable. A number is masked with every selectable bit, so the
+/// default-off IDIOMS (1024) and WIDE (4096) can be named.
 fn parse_shader_opt(value: Option<&str>) -> u32 {
     let parsed = value
         .map(str::trim)
@@ -310,7 +319,7 @@ fn parse_shader_opt(value: Option<&str>) -> u32 {
             Some(hex) => u32::from_str_radix(hex, 16).ok(),
             None => v.parse().ok(),
         });
-    parsed.map_or(bitcode::opt::ALL, |n| n & bitcode::opt::ALL)
+    parsed.map_or(bitcode::opt::ALL, |n| n & bitcode::opt::SELECTABLE)
 }
 
 /// `CLANCY_SHADER_LOOP_LIMIT`'s value; the default when it is unset,
@@ -2366,7 +2375,25 @@ mod widen_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::loop_report_enabled;
+    use super::{loop_report_enabled, parse_shader_opt};
+
+    #[test]
+    fn shader_opt_default_excludes_idioms_and_wide_but_numbers_select_them() {
+        use crate::emit::bitcode::opt::{ALL, IDIOMS, SELECTABLE, WIDE};
+        assert_eq!(ALL, 10495);
+        assert_eq!(SELECTABLE, 15615);
+        assert_eq!(parse_shader_opt(None), ALL);
+        assert_eq!(parse_shader_opt(Some("junk")), ALL);
+        assert_eq!(parse_shader_opt(Some("10495")), ALL);
+        assert_eq!(parse_shader_opt(Some("11519")), ALL | IDIOMS);
+        assert_eq!(parse_shader_opt(Some("14591")), ALL | WIDE);
+        assert_eq!(parse_shader_opt(Some("15615")), SELECTABLE);
+        assert_eq!(parse_shader_opt(Some("1024")), IDIOMS);
+        assert_eq!(parse_shader_opt(Some("0x1000")), WIDE);
+        assert_eq!(parse_shader_opt(Some("0")), 0);
+        // Bits that name no pass are masked out.
+        assert_eq!(parse_shader_opt(Some("262144")), 0);
+    }
     use std::ffi::OsStr;
 
     fn enabled(value: &str) -> bool {
