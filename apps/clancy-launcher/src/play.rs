@@ -792,6 +792,9 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
     }
     if !files_written {
         // No title id to find the game's files by: the choices as variables.
+        // (`texture_upgrades_a_frame` has no variable in the engine --
+        // its setting there is `env: None` -- so that one choice cannot
+        // be passed this way; no invented `CLANCY_` name is set for it.)
         let (file, menu) = menu_choices(s, Some(layer));
         let names = [
             ("language", "CLANCY_LANGUAGE"),
@@ -804,12 +807,16 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
             ("frame_generation", "CLANCY_FRAME_GENERATION"),
             ("frame_generator", "CLANCY_FRAME_GENERATOR"),
             ("texture_detail", "CLANCY_TEXTURE_DETAIL"),
+            ("vsync", "CLANCY_VSYNC"),
+            ("crowd_density", "CLANCY_CROWD_DENSITY"),
+            ("traffic_density", "CLANCY_TRAFFIC_DENSITY"),
             ("first_person", "CLANCY_FIRST_PERSON"),
             ("display_mode", "CLANCY_DISPLAY_MODE"),
             ("prompts", "CLANCY_PROMPTS"),
             ("controls", "CLANCY_CONTROLS"),
             ("ds_triggers", "CLANCY_DS_TRIGGERS"),
             ("perf_overlay", "CLANCY_PERF_OVERLAY"),
+            ("fg_backend", "CLANCY_FG_BACKEND"),
         ];
         for (k, v) in file.iter().chain(menu.iter()) {
             if *k == "upscaler_mode" {
@@ -928,6 +935,56 @@ fn stream_budget(value: &str) -> Option<u32> {
     value.trim().parse::<u32>().ok().filter(|mb| (2000..=16000).contains(mb))
 }
 
+/// The title's INIs written as a Play writes them (`settings.ini`,
+/// `menu_style.ini`, `controls.ini`, and the record of what was
+/// written): only what the launcher's pages changed since the last
+/// write, so a change made in F10 stays. Ok: the files that could not
+/// be written, each with why (none: all were). Shared by a Play
+/// ([`start`]) and "Preparar shaders" ([`prepare_pipelines`]), so the
+/// preparation makes pipelines for the choices the next start reads,
+/// not for whatever the files happened to hold.
+fn write_title_inis(s: &Settings, layer: &Layer, id: &str) -> anyhow::Result<Vec<String>> {
+    let mut unwritten = Vec::new();
+    let (file, menu) = menu_choices(s, Some(layer));
+    let data = layer.home.join("data").join(id);
+    let ini = data.join("settings.ini");
+    let mut file = file;
+    // Ultra only while the switch is on: turned off, [`ultra_off`] put the options back once,
+    // so that a level chosen on the Game options page (or in F10) stays.
+    if s.on("quality_ultra") {
+        file.extend(ultra_values(true, ""));
+    }
+    // Only what the launcher's pages changed since the last Play (or what the file lacks):
+    // a change made in F10 since then stays.
+    let menu_ini = data.join("menu_style.ini");
+    let kept = data.join(WRITTEN);
+    let before = crate::options::read_text(&kept);
+    let read = |p: &Path| crate::options::read_text(p);
+    // The mouse as F10 keeps it, in controls.ini (a variable would fix F10's rows).
+    let controls_ini = crate::options::controls_path(layer);
+    let controls = controls_choices(s);
+    // A file that cannot be written (made read-only by hand, #569) does not stop the Play: the
+    // game takes it as it is, and the record is left as it was, so the next Play tries again.
+    let wrote = [
+        ("settings.ini", set_ini_values(&ini, &to_write("settings", &file, &before, &read(&ini)))),
+        ("menu_style.ini", set_ini_values(&menu_ini, &to_write("menu", &menu, &before, &read(&menu_ini)))),
+        (
+            "controls.ini",
+            crate::options::set_values(&controls_ini, &to_write("controls", &controls, &before, &crate::options::read_text(&controls_ini))),
+        ),
+    ];
+    for (name, r) in wrote {
+        if let Err(e) = r {
+            eprintln!("{name} not written, the game takes it as it is: {e}");
+            unwritten.push(format!("{name} ({e})"));
+        }
+    }
+    if unwritten.is_empty() {
+        std::fs::write(&kept, written_text(&file, &menu, &controls))?;
+    }
+    Ok(unwritten)
+}
+
 /// Writes the game's files (where the title id is known) and starts `clancy.exe` with the
 /// environment, its output into `logs\play.log` and `logs\play-out.log`, no console window.
 /// Starts the game with the choices `s`. Ok: the game's settings files that could not be
@@ -941,49 +998,13 @@ pub fn start(s: &Settings, layer: &Layer) -> anyhow::Result<Vec<String>> {
     }
     let id = crate::paths::title_id(s.get("game_dir"));
     if let Some(id) = &id {
-        let (file, menu) = menu_choices(s, Some(layer));
-        let data = layer.home.join("data").join(id);
         // The saves as they are before this start (a save cut short, a script gone wrong).
         if s.on("save_backup")
-            && let Err(e) = backup_saves(&data, &layer.home.join("backups"), &crate::paths::stamp_now())
+            && let Err(e) = backup_saves(&layer.home.join("data").join(id), &layer.home.join("backups"), &crate::paths::stamp_now())
         {
             eprintln!("saves not backed up: {e}");
         }
-        let ini = data.join("settings.ini");
-        let mut file = file;
-        // Ultra only while the switch is on: turned off, [`ultra_off`] put the options back once,
-        // so that a level chosen on the Game options page (or in F10) stays.
-        if s.on("quality_ultra") {
-            file.extend(ultra_values(true, ""));
-        }
-        // Only what the launcher's pages changed since the last Play (or what the file lacks):
-        // a change made in F10 since then stays.
-        let menu_ini = data.join("menu_style.ini");
-        let kept = data.join(WRITTEN);
-        let before = crate::options::read_text(&kept);
-        let read = |p: &Path| crate::options::read_text(p);
-        // The mouse as F10 keeps it, in controls.ini (a variable would fix F10's rows).
-        let controls_ini = crate::options::controls_path(layer);
-        let controls = controls_choices(s);
-        // A file that cannot be written (made read-only by hand, #569) does not stop the Play: the
-        // game takes it as it is, and the record is left as it was, so the next Play tries again.
-        let wrote = [
-            ("settings.ini", set_ini_values(&ini, &to_write("settings", &file, &before, &read(&ini)))),
-            ("menu_style.ini", set_ini_values(&menu_ini, &to_write("menu", &menu, &before, &read(&menu_ini)))),
-            (
-                "controls.ini",
-                crate::options::set_values(&controls_ini, &to_write("controls", &controls, &before, &crate::options::read_text(&controls_ini))),
-            ),
-        ];
-        for (name, r) in wrote {
-            if let Err(e) = r {
-                eprintln!("{name} not written, the game takes it as it is: {e}");
-                unwritten.push(format!("{name} ({e})"));
-            }
-        }
-        if unwritten.is_empty() {
-            std::fs::write(&kept, written_text(&file, &menu, &controls))?;
-        }
+        unwritten = write_title_inis(s, layer, id)?;
     }
     let env = environment(s, layer, id.is_some(), &crate::paths::stamp_now());
     let logs = layer.home.join("logs");
@@ -1135,6 +1156,16 @@ pub fn prepare_pipelines(
         std::fs::create_dir_all(layer.home.join(d)).map_err(|e| e.to_string())?;
     }
     let id = crate::paths::title_id(s.get("game_dir"));
+    if let Some(id) = &id {
+        // The title's INIs first, as a Play writes them: the child
+        // reads the choices the next start will read, not stale ones.
+        // A file that cannot be written stops the preparation rather
+        // than making pipelines for choices that are not the player's.
+        let unwritten = write_title_inis(s, layer, id).map_err(|e| format!("{e:#}"))?;
+        if !unwritten.is_empty() {
+            return Err(format!("the game's settings files could not be written first: {}", unwritten.join(", ")));
+        }
+    }
     let env = environment(s, layer, id.is_some(), &crate::paths::stamp_now());
     let log = layer.home.join("logs").join("prepare.log");
     let err = std::fs::File::create(&log).map_err(|e| e.to_string())?;
@@ -1722,6 +1753,54 @@ mod tests {
         assert_eq!(fg_backend_choice(true, false, "streamline"), "ngx");
         assert_eq!(fg_backend_choice(true, true, "ngx"), "ngx");
         assert_eq!(fg_backend_choice(true, true, "bogus"), "ngx");
+    }
+
+    #[test]
+    fn without_files_the_choices_go_by_the_engines_own_variables() {
+        let d = scratch("env-nofiles");
+        let mut s = Settings::default();
+        s.set("vsync", "on");
+        s.set("crowd_density", "50%");
+        s.set("traffic_density", "75%");
+        s.set("texture_upgrades", "5");
+        s.set("fg_backend", "ngx");
+        // No title files written: vsync, the densities and the FG
+        // backend go by the variables the engine really reads.
+        let e = environment(&s, &layer_in(&d, false, false), false, "20260101-000000");
+        let get = |k: &str| e.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("CLANCY_VSYNC"), Some("on"));
+        assert_eq!(get("CLANCY_CROWD_DENSITY"), Some("50%"));
+        assert_eq!(get("CLANCY_TRAFFIC_DENSITY"), Some("75%"));
+        assert_eq!(get("CLANCY_FG_BACKEND"), Some("ngx"));
+        // Texture upgrades has no engine variable: none is invented.
+        assert!(!e.iter().any(|(n, _)| n.contains("TEXTURE_UPGRADES")), "{e:?}");
+        // With the files written, the INIs carry them and no variable
+        // overrides what F10 may change.
+        let e = environment(&s, &layer_in(&d, false, false), true, "20260101-000000");
+        for name in ["CLANCY_VSYNC", "CLANCY_CROWD_DENSITY", "CLANCY_TRAFFIC_DENSITY", "CLANCY_FG_BACKEND"] {
+            assert!(!e.iter().any(|(n, _)| n == name), "{name}");
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_title_inis_are_written_as_a_play_writes_them() {
+        // The helper prepare_pipelines shares with start: the files
+        // land in the title's data folder before any child reads them.
+        let d = scratch("title-inis");
+        let mut s = Settings::default();
+        s.set("vsync", "on");
+        s.set("crowd_density", "50%");
+        let layer = layer_in(&d, false, false);
+        let unwritten = write_title_inis(&s, &layer, "7952987A").unwrap();
+        assert!(unwritten.is_empty(), "{unwritten:?}");
+        let data = d.join("data").join("7952987A");
+        let settings = std::fs::read_to_string(data.join("settings.ini")).unwrap();
+        assert!(settings.contains("vsync = on"), "{settings}");
+        assert!(settings.contains("crowd_density = 50%"), "{settings}");
+        assert!(data.join("menu_style.ini").is_file());
+        assert!(data.join(WRITTEN).is_file());
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

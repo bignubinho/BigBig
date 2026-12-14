@@ -202,6 +202,7 @@ m_saves_copied = Os saves foram copiados. Abra o jogo normalmente e carregue o s
 m_saves_failed = Não foi possível copiar os saves ({0}). Você pode copiar a pasta data da outra pasta do BIGBIG manualmente.
 m_saves_found = Esta pasta do BIGBIG ainda não tem saves do jogo, e outra pasta do BIGBIG ao lado dela tem:\n\n{0}\n({1} arquivos de save, o mais novo de {2})\n\nCopiar os saves e as configurações do jogo para cá? A outra pasta fica como está.
 m_shaders = Esta versão traduz parte dos shaders de novo. A primeira abertura pode levar alguns minutos a mais na barra de Compilando pipelines; o jogo não travou. As aberturas seguintes voltam a ser rápidas.
+m_task_close = Algo ainda está sendo instalado ou movido, então a janela fica aberta. Espere terminar antes de fechar.
 m_tdr_done = Pronto. Reinicie o Windows para o novo tempo-limite da GPU valer.
 m_tdr_failed = Não deu para mudar o tempo-limite da GPU. Rode BigBig.exe tdr num terminal de administrador para ver o motivo.
 mem_check = Checagem de memória

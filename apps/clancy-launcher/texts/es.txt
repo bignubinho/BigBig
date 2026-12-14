@@ -202,6 +202,7 @@ m_saves_copied = Se copiaron las partidas guardadas. Inicia el juego como siempr
 m_saves_failed = No se pudieron copiar las partidas guardadas ({0}). Puedes copiar a mano la carpeta data de la otra carpeta de BIGBIG.
 m_saves_found = Esta carpeta de BIGBIG aún no tiene partidas guardadas, y otra carpeta de BIGBIG junto a ella sí:\n\n{0}\n({1} archivos de guardado, el más reciente: {2})\n\n¿Copiar aquí sus partidas guardadas y los ajustes del juego? La otra carpeta queda como está.
 m_shaders = Esta versión vuelve a traducir parte de los shaders. El primer inicio puede tardar unos minutos más en la barra Compilando pipelines; el juego no se ha detenido. Los siguientes inicios vuelven a ser rápidos.
+m_task_close = Algo todavía se está instalando o moviendo, así que la ventana permanece abierta. Espera a que termine antes de cerrarla.
 m_tdr_done = Listo. Reinicia Windows para que valga el nuevo tiempo límite de la GPU.
 m_tdr_failed = No se pudo cambiar el tiempo límite de la GPU. Ejecuta BigBig.exe tdr en una terminal de administrador para ver por qué.
 mem_check = Comprobación de memoria

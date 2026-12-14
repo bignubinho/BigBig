@@ -279,6 +279,7 @@ fn classify(
     pid: u32,
     own_pid: u32,
     helper: bool,
+    command: Option<&str>,
     image: &ProcImage,
     me: Option<&Path>,
     layer: Option<&Path>,
@@ -300,6 +301,11 @@ fn classify(
                 // The pid was recycled: whatever runs there now is not
                 // ours to count or to end.
                 ProcKind::Ignored
+            } else if command.is_some() && !is_game_command_line(command) {
+                // A known command line that is not `run`: an orphaned
+                // helper (`prepare-pipelines` of an earlier launcher) or
+                // another copy's launcher. Neither is the game running.
+                ProcKind::Helper
             } else if layer.is_some_and(|layer| same_image(image, layer)) {
                 ProcKind::GameHere
             } else if me.is_some_and(|me| same_image(image, me)) {
@@ -337,6 +343,101 @@ impl Drop for HelperGuard {
             helpers.remove(&self.0);
         }
     }
+}
+
+/// Whether a `BigBig.exe` process is the game. This launcher's own
+/// file (`me`) never is. Otherwise a known command line decides:
+/// `run ...` is the game; no subcommand (another copy's launcher) and
+/// the helpers (`prepare-pipelines`, `shader-key`,
+/// `settings-catalog`) are not. An unreadable command line counts as
+/// the game (the safe side for an update).
+#[cfg(test)]
+fn is_game_image(image: Option<&Path>, me: Option<&Path>, command_line: Option<&str>) -> bool {
+    if let (Some(image), Some(me)) = (image, me) && image == me {
+        return false;
+    }
+    is_game_command_line(command_line)
+}
+
+/// Whether a command line is the game's (`run ...`); an unreadable
+/// one counts as the game.
+fn is_game_command_line(command_line: Option<&str>) -> bool {
+    match command_line {
+        Some(line) => first_argument(line) == Some("run"),
+        None => true,
+    }
+}
+
+/// The first argument after the program in a command line, quoted
+/// program or not (`"C:\BIGBIG\bin\BigBig.exe" run ...`).
+fn first_argument(command_line: &str) -> Option<&str> {
+    let s = command_line.trim_start();
+    let rest = if let Some(quoted) = s.strip_prefix('"') {
+        &quoted[quoted.find('"')? + 1..]
+    } else {
+        match s.find(char::is_whitespace) {
+            Some(at) => &s[at..],
+            None => return None,
+        }
+    };
+    rest.split_whitespace().next()
+}
+
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn NtQueryInformationProcess(
+        process: *mut std::ffi::c_void,
+        class: i32,
+        info: *mut std::ffi::c_void,
+        length: u32,
+        returned: *mut u32,
+    ) -> i32;
+}
+
+/// A process's command line (`ProcessCommandLineInformation`, the
+/// query a limited-information handle allows), or `None` where it
+/// cannot be read.
+///
+/// # Safety
+/// `process` is a live process handle opened for a query.
+unsafe fn command_line_of(process: *mut std::ffi::c_void) -> Option<String> {
+    const PROCESS_COMMAND_LINE_INFORMATION: i32 = 60;
+    let mut needed = 0u32;
+    // SAFETY: the caller's handle; a null buffer only asks the size.
+    unsafe {
+        NtQueryInformationProcess(process, PROCESS_COMMAND_LINE_INFORMATION, std::ptr::null_mut(), 0, &mut needed);
+    }
+    if needed > 1 << 16 {
+        return None;
+    }
+    // No size given back: a fixed room a command line fits in, and
+    // the second call's own answer decides.
+    let room = if needed == 0 { 8192 } else { needed };
+    let mut buf = vec![0u16; (room as usize).div_ceil(2)];
+    let mut returned = 0u32;
+    // SAFETY: the caller's handle; `buf` holds `room` bytes.
+    let status = unsafe {
+        NtQueryInformationProcess(process, PROCESS_COMMAND_LINE_INFORMATION, buf.as_mut_ptr().cast(), room, &mut returned)
+    };
+    if status < 0 || buf.len() < size_of::<usize>() {
+        return None;
+    }
+    // A UNICODE_STRING at the buffer's start: its length in bytes,
+    // then (after the padding a pointer needs) where the text is.
+    let length = buf[0] as usize;
+    // SAFETY: `buf` is at least a pointer wide past the length, and
+    // the pointer read is only used inside the checks below.
+    let buffer = unsafe {
+        std::ptr::read_unaligned(buf.as_ptr().cast::<u8>().add(size_of::<usize>()).cast::<*const u16>())
+    };
+    let base = buf.as_ptr() as usize;
+    let at = buffer as usize;
+    if length % 2 != 0 || at < base || at + length > base + buf.len() * 2 {
+        return None;
+    }
+    // SAFETY: the text lies inside `buf`, `length` bytes of it.
+    let chars = unsafe { std::slice::from_raw_parts(buffer, length / 2) };
+    Some(String::from_utf16_lossy(chars))
 }
 
 fn is_helper(pid: u32) -> bool {
@@ -400,6 +501,22 @@ fn image_of(pid: u32) -> ProcImage {
     }
 }
 
+/// The command line of process `pid`, where it can be read.
+fn command_of(pid: u32) -> Option<String> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    // SAFETY: a process opened for a query only and closed.
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return None;
+        }
+        let command = command_line_of(h);
+        CloseHandle(h);
+        command
+    }
+}
+
 /// The pids of every process named `BigBig.exe` (the game and the
 /// launcher collide on that name: `BIGBIG.exe` above `bin\BigBig.exe`).
 fn bigbig_pids() -> Vec<u32> {
@@ -442,7 +559,8 @@ pub fn game_running_info() -> Option<ProcInfo> {
     let own = std::process::id();
     for pid in bigbig_pids() {
         let image = image_of(pid);
-        let kind = classify(pid, own, is_helper(pid), &image, me.as_deref(), None);
+        let command = command_of(pid);
+        let kind = classify(pid, own, is_helper(pid), command.as_deref(), &image, me.as_deref(), None);
         if matches!(kind, ProcKind::GameHere | ProcKind::OtherBigBig | ProcKind::Unreadable) {
             return Some(ProcInfo {
                 pid,
@@ -472,7 +590,8 @@ pub fn game_processes_of(exe: &Path) -> Vec<u32> {
     bigbig_pids()
         .into_iter()
         .filter(|&pid| {
-            classify(pid, own, is_helper(pid), &image_of(pid), me.as_deref(), Some(exe))
+            let command = command_of(pid);
+            classify(pid, own, is_helper(pid), command.as_deref(), &image_of(pid), me.as_deref(), Some(exe))
                 == ProcKind::GameHere
         })
         .collect()
@@ -493,7 +612,8 @@ pub fn end_processes(pids: &[u32]) -> Vec<u32> {
     let own = std::process::id();
     let mut left = Vec::new();
     for &pid in pids {
-        let kind = classify(pid, own, is_helper(pid), &image_of(pid), me.as_deref(), None);
+        let command = command_of(pid);
+        let kind = classify(pid, own, is_helper(pid), command.as_deref(), &image_of(pid), me.as_deref(), None);
         if !matches!(kind, ProcKind::GameHere | ProcKind::OtherBigBig) {
             left.push(pid);
             continue;
@@ -835,7 +955,7 @@ mod cache_folder_tests {
         let layer = Path::new(r"D:\canct\BigBig\bin\BigBig.exe");
         let img = |p: &str| ProcImage::Image(PathBuf::from(p));
         let kind = |pid, helper, image: &ProcImage, me, layer| {
-            classify(pid, 100, helper, image, me, layer)
+            classify(pid, 100, helper, None, image, me, layer)
         };
         // This process, even where it shares the game's file (flat tree).
         assert_eq!(kind(100, false, &img(r"D:\canct\BigBig\bin\BigBig.exe"), Some(me), Some(layer)), ProcKind::Own);
@@ -854,6 +974,17 @@ mod cache_folder_tests {
         // No `me` to compare against: the game's image still counts.
         assert_eq!(kind(108, false, &img(r"D:\canct\BigBig\bin\BigBig.exe"), None, Some(layer)), ProcKind::GameHere);
         assert_eq!(kind(109, false, &img(r"D:\elsewhere\BigBig.exe"), None, None), ProcKind::OtherBigBig);
+        // An orphaned helper of an earlier launcher: known command line,
+        // not `run`, so it never says the game is open.
+        assert_eq!(
+            classify(110, 100, false, Some(r#""D:\canct\BigBig\bin\BigBig.exe" prepare-pipelines"#), &img(r"D:\canct\BigBig\bin\BigBig.exe"), Some(me), Some(layer)),
+            ProcKind::Helper
+        );
+        // The game itself by command line still counts.
+        assert_eq!(
+            classify(111, 100, false, Some(r#""D:\canct\BigBig\bin\BigBig.exe" run "D:\Game\game.exe""#), &img(r"D:\canct\BigBig\bin\BigBig.exe"), Some(me), Some(layer)),
+            ProcKind::GameHere
+        );
     }
 
     #[test]
@@ -870,5 +1001,27 @@ mod cache_folder_tests {
             Path::new(r"\\?\UNC\server\share\BigBig.exe"),
             Path::new(r"\\server\share\bigbig.exe")
         ));
+    }
+
+    #[test]
+    fn a_helper_command_line_is_not_the_game_running() {
+        let me = Path::new(r"C:\BIGBIG\BIGBIG.exe");
+        let game = Path::new(r"C:\BIGBIG\bin\BigBig.exe");
+        assert!(!is_game_image(Some(me), Some(me), None));
+        assert!(is_game_image(Some(game), Some(me), None), "unreadable counts as the game");
+        assert!(is_game_image(None, Some(me), None), "unreadable counts as the game");
+        // The game itself, quoted program with spaces and all.
+        assert!(is_game_image(Some(game), Some(me), Some(r#""C:\BIGBIG\bin\BigBig.exe" run "D:\Game\game.exe" --execute"#)));
+        assert!(is_game_image(Some(game), Some(me), Some(r"C:\BIGBIG\bin\BigBig.exe run D:\Game\game.exe")));
+        // Its helpers of the same file are not the game running: a
+        // preparation left going must not say the game is open.
+        for helper in ["prepare-pipelines", "shader-key", "settings-catalog"] {
+            let line = format!(r#""C:\BIGBIG\bin\BigBig.exe" {helper} "D:\Game\game.exe""#);
+            assert!(!is_game_image(Some(game), Some(me), Some(&line)), "{helper}");
+        }
+        // Another copy's launcher (a different folder, no subcommand).
+        let other = Path::new(r"D:\Downloads\BIGBIG\BIGBIG.exe");
+        assert!(!is_game_image(Some(other), Some(me), Some(r#""D:\Downloads\BIGBIG\BIGBIG.exe""#)));
+        assert!(!is_game_image(Some(other), Some(me), Some(r"D:\Downloads\BIGBIG\BIGBIG.exe --lang pt")));
     }
 }

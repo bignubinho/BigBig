@@ -596,6 +596,14 @@ fn memory_cap(ram_gib: Option<u64>) -> usize {
     }
 }
 
+/// `CLANCY_DSTORAGE_PRIORITY=normal`: run the decompression workers at
+/// normal thread priority instead of below-normal, so texture streaming
+/// is not queued behind every title thread while driving. Anything else
+/// (including unset) keeps the historical below-normal behaviour.
+fn dstorage_priority_normal(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim().eq_ignore_ascii_case("normal"))
+}
+
 fn dstorage_workers_for(ram_gib: Option<u64>, parallelism: usize) -> usize {
     parallelism.max(1).min(memory_cap(ram_gib))
 }
@@ -695,11 +703,19 @@ fn depth_now() -> (usize, usize, usize) {
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
     #[cfg(windows)]
-    // SAFETY: pseudo-handle is valid for the current thread; keep decompression below title threads.
+    // SAFETY: pseudo-handle is valid for the current thread. Decompression
+    // stays below title threads unless CLANCY_DSTORAGE_PRIORITY=normal.
     unsafe {
+        let priority =
+            if dstorage_priority_normal(std::env::var("CLANCY_DSTORAGE_PRIORITY").ok().as_deref())
+            {
+                windows_sys::Win32::System::Threading::THREAD_PRIORITY_NORMAL
+            } else {
+                windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL
+            };
         windows_sys::Win32::System::Threading::SetThreadPriority(
             windows_sys::Win32::System::Threading::GetCurrentThread(),
-            windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
+            priority,
         );
     }
     let mut lanes = scheduler.lock();
@@ -2199,6 +2215,16 @@ mod queue_tests {
             .unsubmitted
             .push(Command::Read(QueuedRequest::new(test_req(source_size, 0)), None));
         lanes.submit(id);
+    }
+
+    #[test]
+    #[test]
+    fn dstorage_priority_is_normal_only_when_asked() {
+        assert!(super::dstorage_priority_normal(Some("normal")));
+        assert!(super::dstorage_priority_normal(Some(" Normal ")));
+        assert!(!super::dstorage_priority_normal(None));
+        assert!(!super::dstorage_priority_normal(Some("below")));
+        assert!(!super::dstorage_priority_normal(Some("1")));
     }
 
     #[test]

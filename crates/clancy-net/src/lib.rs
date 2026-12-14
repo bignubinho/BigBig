@@ -217,17 +217,7 @@ pub fn download(url: &str, out: &Path, mut progress: impl FnMut(u64, Option<u64>
         Ok(()) => Ok(()),
         // A raw GitHub address that failed: once more through GitHub's API, another host.
         Err(first) => match github_api_url(url) {
-            Some(api) => download_from(&api, out, GITHUB_RAW, &mut progress).map_err(|second| {
-                // GitHub's API serves 60 requests an hour to a connection without an account
-                // (shared by everyone behind the same address): 403 or 429 when they are used up.
-                let text = format!("{second:#}");
-                let limit = if text.ends_with("answered 403") || text.ends_with("answered 429") {
-                    " (GitHub's API limit for this connection, 60 requests an hour, is used up: try again later)"
-                } else {
-                    ""
-                };
-                first.context(format!("also from api.github.com: {text}{limit}"))
-            }),
+            Some(api) => download_from(&api, out, GITHUB_RAW, &mut progress).map_err(|second| also_from_api(first, second)),
             None => Err(first),
         },
     }
@@ -264,9 +254,42 @@ fn download_from(url: &str, out: &Path, headers: &str, progress: &mut impl FnMut
     Ok(())
 }
 
-/// The small text at `url` (a checksum file, a release's JSON).
+/// A failed first try and a failed api.github.com try, as one error
+/// that says both (the second with its rate limit named, where that
+/// is what it was).
+fn also_from_api(first: anyhow::Error, second: anyhow::Error) -> anyhow::Error {
+    let text = format!("{second:#}");
+    let limit = github_api_limit_note(&text);
+    first.context(format!("also from api.github.com: {text}{limit}"))
+}
+
+/// GitHub's API serves 60 requests an hour to a connection without an
+/// account (shared by everyone behind the same address): 403 or 429
+/// when they are used up.
+fn github_api_limit_note(error: &str) -> &'static str {
+    if error.ends_with("answered 403") || error.ends_with("answered 429") {
+        " (GitHub's API limit for this connection, 60 requests an hour, is used up: try again later)"
+    } else {
+        ""
+    }
+}
+
+/// The small text at `url` (a checksum file, a release's JSON). A raw
+/// GitHub address that fails is tried once more through GitHub's API,
+/// as [`download`] does: another host, for networks that block the
+/// raw one.
 pub fn text(url: &str) -> Result<String> {
-    let answer = ask(url, "GET", true)?;
+    match text_from(url, "") {
+        Ok(text) => Ok(text),
+        Err(first) => match github_api_url(url) {
+            Some(api) => text_from(&api, GITHUB_RAW).map_err(|second| also_from_api(first, second)),
+            None => Err(first),
+        },
+    }
+}
+
+fn text_from(url: &str, headers: &str) -> Result<String> {
+    let answer = ask_with(url, "GET", true, headers)?;
     if answer.status != 200 {
         bail!("{url} answered {}", answer.status);
     }
@@ -503,6 +526,17 @@ mod tests {
             assert_eq!(sha256_file(&out).unwrap(), sha, "{url}");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_api_rate_limit_is_named_on_403_and_429_only() {
+        assert!(github_api_limit_note("https://api.github.com/x answered 403").contains("60 requests an hour"));
+        assert!(github_api_limit_note("https://api.github.com/x answered 429").contains("60 requests an hour"));
+        assert_eq!(github_api_limit_note("https://api.github.com/x answered 404"), "");
+        assert_eq!(github_api_limit_note("could not connect"), "");
+        // The fallback text() takes is the same twin download() takes.
+        assert!(github_api_url("https://raw.githubusercontent.com/a/b/main/donors.txt").is_some());
+        assert!(github_api_url("https://api.github.com/repos/a/b/releases/latest").is_none());
     }
 
     #[test]

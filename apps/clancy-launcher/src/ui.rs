@@ -371,6 +371,9 @@ pub struct App {
     /// The refused close during a preparation was already explained
     /// once this run of it.
     prepare_close_warned: bool,
+    /// The refused close during another task (deps, a cache move,
+    /// OptiScaler) was already explained once this run of it.
+    task_close_warned: bool,
     bg_rx: Option<Receiver<BgMsg>>,
     /// Whether `logs\preflight-latest.txt` is there to keep as the baseline.
     preflight_latest: bool,
@@ -463,6 +466,7 @@ impl App {
             upd_close_warned: false,
             prepare_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             prepare_close_warned: false,
+            task_close_warned: false,
             bg_rx: None,
             preflight_latest,
             donors: Vec::new(),
@@ -1094,9 +1098,11 @@ impl App {
     fn play(&mut self, ctx: &egui::Context, from: u8) {
         // Guarded here too, not only at the button and Enter: a
         // dialog's continuation reaches Play without either. Never
-        // during an update install (the swap), nor while shaders are
-        // being prepared (the same cache, two makers).
-        if self.upd_installing || matches!(self.task.as_ref().map(|t| &t.work), Some(Work::Prepare)) {
+        // during an update install (the swap), nor beside any task
+        // writing in `bin\` or the cache (deps, OptiScaler, a cache
+        // move, preparing shaders): the game would start over files
+        // half-written, or make pipelines beside the preparation.
+        if play_blocked(self.upd_installing, self.task.is_some()) {
             return;
         }
         let Some(layer) = self.root.layer.clone() else { return };
@@ -1234,6 +1240,7 @@ impl App {
             return;
         }
         let Some(layer) = self.root.layer.clone() else { return };
+        self.task_close_warned = false;
         let progress: Progress = Arc::new(Mutex::new(String::new()));
         let (tx, rx) = channel();
         let p = progress.clone();
@@ -1530,14 +1537,21 @@ fn can_install_update(upd_installing: bool, task: bool) -> bool {
     !upd_installing && !task
 }
 
+/// Whether PLAY is refused where it stands: during an update install,
+/// or beside any task writing in the folder ([`App::play`]).
+fn play_blocked(upd_installing: bool, task: bool) -> bool {
+    upd_installing || task
+}
+
 /// Whether closing the window is refused: while the update is
-/// swapping files (never during its download), and while shaders are
-/// being prepared -- closing then would leave the preparation running
-/// with no window, beside the next start's own making. A refused
-/// close during a preparation cancels it instead, so the next close
-/// goes through once it has stopped.
-fn close_blocked(swapping: bool, preparing: bool, requested: bool) -> bool {
-    (swapping || preparing) && requested
+/// swapping files (never during its download), and beside any task --
+/// closing then would leave it writing in `bin\` or the cache with no
+/// window, beside the next start. A refused close during a
+/// preparation cancels it instead, so the next close goes through
+/// once it has stopped; the other tasks cannot be cancelled safely
+/// half-written, so they are waited out and said so.
+fn close_blocked(swapping: bool, task: Option<&Work>, requested: bool) -> bool {
+    requested && (swapping || task.is_some())
 }
 
 /// The prepare card's status line: the phase, and once a total exists
@@ -3561,7 +3575,7 @@ impl eframe::App for App {
         let preparing = matches!(self.task.as_ref().map(|t| &t.work), Some(Work::Prepare));
         if close_blocked(
             self.upd_swapping.load(std::sync::atomic::Ordering::Relaxed),
-            preparing,
+            self.task.as_ref().map(|t| &t.work),
             ctx.input(|i| i.viewport().close_requested()),
         ) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -3570,6 +3584,13 @@ impl eframe::App for App {
                 if !self.prepare_close_warned {
                     self.prepare_close_warned = true;
                     self.say(self.t("m_prepare_close").to_owned(), Kind::Warning);
+                }
+            } else if self.task.is_some() {
+                // Deps, a cache move, OptiScaler: no safe cancel
+                // half-written, so the close waits for the task.
+                if !self.task_close_warned {
+                    self.task_close_warned = true;
+                    self.say(self.t("m_task_close").to_owned(), Kind::Warning);
                 }
             } else if !self.upd_close_warned {
                 self.upd_close_warned = true;
@@ -3694,10 +3715,26 @@ mod ui_tests {
         assert!(can_install_update(false, false));
         assert!(!can_install_update(true, false));
         assert!(!can_install_update(false, true));
-        assert!(close_blocked(true, false, true));
-        assert!(close_blocked(false, true, true));
-        assert!(!close_blocked(true, true, false));
-        assert!(!close_blocked(false, false, true));
+        // PLAY beside an install or any task: refused; alone: allowed.
+        assert!(!play_blocked(false, false));
+        assert!(play_blocked(true, false));
+        assert!(play_blocked(false, true));
+        assert!(play_blocked(true, true));
+        // Closing: the swap and every task block it, each named; no
+        // request, or nothing running, never does.
+        let tasks = [
+            Work::Deps(Vec::new()),
+            Work::Prepare,
+            Work::MoveCache(PathBuf::from("a"), PathBuf::from("b")),
+            Work::OptiScaler(optiscaler::Part::OptiScaler, true),
+        ];
+        for task in &tasks {
+            assert!(close_blocked(false, Some(task), true));
+            assert!(!close_blocked(false, Some(task), false));
+        }
+        assert!(close_blocked(true, None, true));
+        assert!(!close_blocked(true, None, false));
+        assert!(!close_blocked(false, None, true));
     }
 
     #[test]

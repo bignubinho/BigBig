@@ -202,6 +202,7 @@ m_saves_copied = Kayıtlar kopyalandı. Oyunu her zamanki gibi başlatın ve ile
 m_saves_failed = Kayıtlar kopyalanamadı ({0}). data klasörünü diğer BIGBIG klasöründen elle kopyalayabilirsiniz.
 m_saves_found = Bu BIGBIG klasöründe henüz oyun kaydı yok, yanındaki başka bir BIGBIG klasöründe ise var:\n\n{0}\n({1} kayıt dosyası, en yenisi {2} tarihli)\n\nOnun kayıtları ve oyun ayarları buraya kopyalansın mı? Diğer klasör olduğu gibi kalır.
 m_shaders = Bu sürüm gölgelendiricilerin bir kısmını yeniden çevirir. İlk açılış, Ardışık düzenler derleniyor çubuğunda birkaç dakika daha sürebilir; oyun donmadı. Sonraki açılışlar yine hızlıdır.
+m_task_close = Bir şey hâlâ kuruluyor veya taşınıyor, bu yüzden pencere açık kalıyor. Kapatmadan önce bitmesini bekleyin.
 m_tdr_done = Tamam. Yeni GPU zaman aşımının geçerli olması için Windows'u yeniden başlatın.
 m_tdr_failed = GPU zaman aşımı değiştirilemedi. Nedenini görmek için yönetici terminalinde BigBig.exe tdr çalıştırın.
 mem_check = Bellek denetimi

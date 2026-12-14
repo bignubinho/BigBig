@@ -94,12 +94,16 @@ pub(crate) fn stand_in_for(p: &HostProfile) {
 /// The variables a translation reads besides the host's device: a profile is checked with each
 /// at its default, as players run.
 fn translation_variables() -> impl Iterator<Item = &'static str> {
-    clancy_shader::SWITCHES.iter().copied().chain([
-        "CLANCY_NO_LIVE_QUADS",
-        "CLANCY_RT_OMM",
-        "CLANCY_RT_OMM_REPLACE",
-        "CLANCY_HOST_FLOAT",
-    ])
+    clancy_shader::SWITCHES
+        .iter()
+        .copied()
+        .chain(clancy_shader::LATER_SWITCHES.iter().copied())
+        .chain([
+            "CLANCY_NO_LIVE_QUADS",
+            "CLANCY_RT_OMM",
+            "CLANCY_RT_OMM_REPLACE",
+            "CLANCY_HOST_FLOAT",
+        ])
 }
 
 /// The deduplicated corpus: every container found under `paths`, by program hash, in order.
@@ -427,6 +431,17 @@ mod tests {
             profile: Profile { name: name.into(), signature: format!("sig-{name}"), settings: String::new() },
             digests: digests.to_vec(),
         }
+    }
+
+    #[test]
+    fn translation_variables_include_later_switches() {
+        let vars: Vec<&str> = translation_variables().collect();
+        for name in clancy_shader::LATER_SWITCHES {
+            assert!(vars.contains(name), "{name} missing from {vars:?}");
+        }
+        assert!(vars.contains(&"CLANCY_FAST_FP"));
+        let unique: BTreeSet<_> = vars.iter().copied().collect();
+        assert_eq!(unique.len(), vars.len(), "duplicated variable in {vars:?}");
     }
 
     #[test]

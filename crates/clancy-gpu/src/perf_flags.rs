@@ -622,7 +622,7 @@ pub(crate) fn detile_cache() -> bool {
 #[inline]
 pub(crate) fn blob_fsync() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_flag(&ON, "CLANCY_BLOB_FSYNC", "perf: sync_data pipeline blobs before rename (CLANCY_BLOB_FSYNC)", false)
+    env_flag(&ON, "CLANCY_BLOB_FSYNC", "perf: sync_data pipeline blobs before rename", false)
 }
 
 /// Demand-driven thin-list scheduling (`CLANCY_THIN_DEMAND=1`, opt-in):

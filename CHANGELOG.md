@@ -11,6 +11,25 @@ Base: Clancy oficial v1.8.3, fork lado a lado, oficial intacto como rollback.
 Hardware de medição: RX 9070 16 GB + Ryzen 5 5600 + 32 GB DDR4-3200,
 2560×1440. Meta: tudo no full, 35 fps nativos, sem gráfico feio.
 
+## V2.25 — patch Neon (5 bugs) + streaming de textura ligado
+- Shader: WIDE só funde loads alinhados de 4 bytes e com prova de não
+  wraparound, Phi em loop coalesce, IDIOMS respeita o cone estrito com
+  FAST_FP e `CLANCY_FAST_FP=graphics` é aceito (compute blindado).
+- Textura: MIPS_DRAIN × MIPS_PARTITION volta a agrupar GpuUpload entre
+  handles, gpu_holds só com destino, Map com range {0,0}, joinwake
+  aninhado não acorda, thin handoff respeita o bound, chave do gate de
+  detile inclui tail. Kept mips automático sobe em placa de 16 GiB
+  (1536–2048 MiB em vez do teto de 512) e
+  `CLANCY_DSTORAGE_PRIORITY=normal` tira os workers de descompressão
+  de below-normal quando pedido.
+- Launcher/net: updater só lê URLs do array `assets`, pré-release
+  beta1 < beta2 < final, guards de PLAY/fechar cobrem todas as tasks
+  de escrita, Preparar shaders grava os INIs antes, options atômico,
+  donors com fallback de API e checkout pinado por SHA; helper órfão
+  de launcher anterior não diz mais "jogo aberto" (linha de comando).
+- Sem ganho de fps declarado sem A/B na mesma rota sem Frame
+  Generation. Não é V3 ainda.
+
 ## V2.24 — "jogo aberto" sem jogo corrigido, knobs thin/early e DEDUP_BARRIERS
 - Launcher: um classificador puro único decide quem é o jogo nos dois
   detectores — PID próprio e helper registrado (`prepare-pipelines`)

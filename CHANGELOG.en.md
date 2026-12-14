@@ -12,6 +12,25 @@ rollback. Measurement hardware: RX 9070 16 GB + Ryzen 5 5600 + 32 GB
 DDR4-3200, 2560×1440. Goal: everything on full, 35 native fps, no ugly
 picture.
 
+## V2.25 — Neon patch (5 bugs) + texture streaming on
+- Shader: WIDE only merges 4-byte-aligned loads with a no-wraparound
+  proof, loop Phis coalesce, IDIOMS respects the strict cone under
+  FAST_FP and `CLANCY_FAST_FP=graphics` is accepted (compute shielded).
+- Texture: MIPS_DRAIN x MIPS_PARTITION batches GpuUpload across
+  handles again, gpu_holds only with a destination, Map with a {0,0}
+  range, nested joinwake does not wake, thin handoff respects its
+  bound, the detile gate key includes tail. Kept mips scale
+  automatically on 16 GiB cards (1536-2048 MiB instead of the 512
+  ceiling) and `CLANCY_DSTORAGE_PRIORITY=normal` lifts decompression
+  workers out of below-normal when asked.
+- Launcher/net: the updater only reads URLs from the `assets` array,
+  pre-release beta1 < beta2 < final, PLAY/close guards cover every
+  writing task, Prepare shaders writes the INIs first, atomic options,
+  donors API fallback and SHA-pinned checkout; an orphaned helper from
+  an earlier launcher no longer says "game is open" (command line).
+- No fps gain claimed without a same-route A/B without Frame
+  Generation. Not V3 yet.
+
 ## V2.24 — "game is open" with no game fixed, thin/early knobs and DEDUP_BARRIERS
 - Launcher: one pure classifier decides who is the game in both
   detectors — our own pid and a registered helper (`prepare-pipelines`)

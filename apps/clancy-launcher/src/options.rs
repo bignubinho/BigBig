@@ -338,9 +338,26 @@ pub fn write(files: &Files, values: &mut Values, opt: &Opt, value: &str) -> std:
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(e),
     };
-    std::fs::write(path, with_value(&text, &opt.key, value))?;
+    write_atomically(path, &with_value(&text, &opt.key, value))?;
     values.set(opt, value);
     Ok(())
+}
+
+/// `text` into `path` whole: its folder made first, the text written
+/// to a temporary beside it and renamed over, so a crash or a full
+/// disk mid-write never leaves the game's file cut in half. A failed
+/// rename leaves the old file as it was and no temporary behind.
+fn write_atomically(path: &Path, text: &str) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() && !dir.as_os_str().is_empty() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "options.ini".to_owned());
+    let tmp = path.with_file_name(format!(".{name}.tmp-{}", std::process::id()));
+    let done = std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, path));
+    if done.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    done
 }
 
 /// `text` with `key = value` (its last line of the key replaced, or one added at the end).
@@ -455,6 +472,34 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(again, values);
         assert_eq!((again.get(wheel), again.get(gamma)), ("1", "default"));
+    }
+
+    #[test]
+    fn a_write_makes_its_folder_and_leaves_no_temporary() {
+        let dir = std::env::temp_dir().join(format!("clancy-options-atomic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // The settings file's folder does not exist yet: the write
+        // makes it instead of failing on the missing path.
+        let files = Files {
+            settings: dir.join("data").join("title").join("settings.ini"),
+            menu: dir.join("menu_style.ini"),
+            controls: dir.join("controls.ini"),
+        };
+        let cat = parse(SAMPLE).unwrap();
+        let mut values = Values::read(&cat, &files);
+        let gamma = &cat.tabs[0].sections[0].opts[0];
+        write(&files, &mut values, gamma, "1.2").unwrap();
+        assert_eq!(value_in(&read_text(&files.settings), "gamma").as_deref(), Some("1.2"));
+        // Over an existing file too, and no temporary left beside it.
+        write(&files, &mut values, gamma, "0.8").unwrap();
+        assert_eq!(value_in(&read_text(&files.settings), "gamma").as_deref(), Some("0.8"));
+        let left: Vec<String> = std::fs::read_dir(files.settings.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(left, vec!["settings.ini".to_owned()]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
