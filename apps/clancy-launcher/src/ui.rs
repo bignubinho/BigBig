@@ -1265,7 +1265,7 @@ fn chrome_sizes(window_height: f32) -> (f32, f32) {
 /// The command dock's width: full summary and PLAY at the usual size, narrower at
 /// the minimum window so the controls keep a usable column.
 fn dock_width(window_width: f32) -> f32 {
-    if window_width >= 860.0 { 196.0 } else { 176.0 }
+    if window_width >= 900.0 { 232.0 } else if window_width >= 820.0 { 212.0 } else { 196.0 }
 }
 
 fn paint_text(ui: &egui::Ui, pos: egui::Pos2, anchor: Align2, s: &str, font: FontId, color: Color32) -> Rect {
@@ -1379,9 +1379,12 @@ fn head(ui: &mut egui::Ui, s: &str, first: bool) {
     ui.add_space(8.0);
 }
 
-/// One control row in the box: no card shell, just a node, the title and note on the
-/// left, the control on the right and a divider below. Rows stack into one panel
-/// instead of a pile of coloured boxes.
+/// One control row in the box: no card shell, just a node, the title and note at
+/// full width, the control below them wrapping onto its own lines, and a divider
+/// below. Stacked on purpose: a side-by-side row let a wide control (the FPS
+/// slider with its chips) squeeze the title into one letter per line, and the
+/// dock summary painted name and value over each other. Nothing here can be
+/// squeezed below the content width, at any window size or language.
 fn card(ui: &mut egui::Ui, title: &str, note: &str, enabled: bool, control: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::new()
         .fill(Color32::TRANSPARENT)
@@ -1390,20 +1393,17 @@ fn card(ui: &mut egui::Ui, title: &str, note: &str, enabled: bool, control: impl
             ui.set_width(ui.available_width());
             let top = ui.min_rect().top();
             ui.painter().circle_filled(pos2(ui.min_rect().left() - 13.0, top + 11.0), 3.5, if enabled { c::NEON_ORANGE } else { c::DIM });
-            egui::Sides::new().shrink_left().spacing(24.0).show(
-                ui,
-                |ui| {
-                    let size = if title.chars().count() > 52 { 12.5 } else { 13.5 };
-                    ui.add(egui::Label::new(RichText::new(title).font(semi(size)).color(if enabled { c::TEXT } else { c::DIM })).wrap());
-                    if !note.is_empty() {
-                        ui.add_space(3.0);
-                        ui.add(egui::Label::new(RichText::new(note).font(desc()).color(if enabled { c::SUB } else { c::DIM })).wrap());
-                    }
-                },
-                |ui| {
-                    ui.add_enabled_ui(enabled, control);
-                },
-            );
+            let size = if title.chars().count() > 52 { 12.5 } else { 13.5 };
+            ui.add(egui::Label::new(RichText::new(title).font(semi(size)).color(if enabled { c::TEXT } else { c::DIM })).wrap());
+            if !note.is_empty() {
+                ui.add_space(3.0);
+                ui.add(egui::Label::new(RichText::new(note).font(desc()).color(if enabled { c::SUB } else { c::DIM })).wrap());
+            }
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(10.0, 8.0);
+                ui.add_enabled_ui(enabled, control);
+            });
         });
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
     ui.painter().line_segment([pos2(r.left(), r.center().y), pos2(r.right(), r.center().y)], Stroke::new(1.0, c::BORDER));
@@ -1754,9 +1754,12 @@ impl App {
         neon_vline(ui.painter(), rect.left() + 0.5, rect.top(), rect.bottom(), 1.0);
         let x = rect.left() + 20.0;
         let w = rect.width() - 40.0;
-        let mut y = rect.top() + 22.0;
+        // Short dock (minimum window): tighter rhythm throughout, so the
+        // summary and close-on-play end above the pinned phrase and PLAY.
+        let compact = rect.height() < 500.0;
+        let mut y = rect.top() + if compact { 16.0 } else { 22.0 };
         paint_text(ui, pos2(x, y), Align2::LEFT_CENTER, self.t("dock"), semi(11.0), c::NEON_BLUE);
-        y += 30.0;
+        y += if compact { 28.0 } else { 30.0 };
         let ok = self.ok();
         let label = if ok { self.t("ready") } else { self.t("missing") };
         let pill = Rect::from_min_size(pos2(x, y - 18.0), vec2(w, 38.0));
@@ -1774,24 +1777,44 @@ impl App {
         if !ok && resp.on_hover_text(self.t("missing_tip")).clicked() {
             self.page = 0;
         }
-        y += 52.0;
+        y += if compact { 44.0 } else { 52.0 };
         let summary = [
             (self.t("console"), self.label_of("console", self.s.get("console"))),
             (self.t("upscaler"), self.label_of("upscaler", self.s.get("upscaler"))),
             (self.t("framegen"), self.label_of("frame_generation", self.s.get("frame_generation"))),
             (self.t("texture"), self.label_of("texture_detail", self.s.get("texture_detail"))),
         ];
+        // Compact summary: name over a shortened value, tight rows.
         for (name, value) in summary {
-            paint_text(ui, pos2(x, y), Align2::LEFT_CENTER, name, desc(), c::DIM);
-            paint_text(ui, pos2(x + w, y), Align2::RIGHT_CENTER, &value, strong(), c::TEXT);
-            y += 24.0;
+            if compact {
+                let short = value.split(" (").next().unwrap_or(&value);
+                paint_text(ui, pos2(x, y), Align2::LEFT_CENTER, name, small(), c::DIM);
+                paint_text(ui, pos2(x, y + 16.0), Align2::LEFT_CENTER, short, strong(), c::TEXT);
+                y += 27.0;
+                ui.painter().line_segment([pos2(x, y), pos2(x + w, y)], Stroke::new(1.0, c::BORDER));
+                y += 9.0;
+                continue;
+            }
+            // Measured, never painted blind: when name and value do not share
+            // the dock's width they stack, so they can never overlap.
+            let name_w = ui.fonts_mut(|f| f.layout_no_wrap(name.to_owned(), desc(), c::DIM).size().x);
+            let value_w = ui.fonts_mut(|f| f.layout_no_wrap(value.clone(), strong(), c::TEXT).size().x);
+            if name_w + value_w + 16.0 <= w {
+                paint_text(ui, pos2(x, y), Align2::LEFT_CENTER, name, desc(), c::DIM);
+                paint_text(ui, pos2(x + w, y), Align2::RIGHT_CENTER, &value, strong(), c::TEXT);
+                y += 24.0;
+            } else {
+                paint_text(ui, pos2(x, y), Align2::LEFT_CENTER, name, desc(), c::DIM);
+                paint_text(ui, pos2(x, y + 20.0), Align2::LEFT_CENTER, &value, strong(), c::TEXT);
+                y += 44.0;
+            }
             ui.painter().line_segment([pos2(x, y), pos2(x + w, y)], Stroke::new(1.0, c::BORDER));
             y += 14.0;
         }
         // Close-on-play, stacked so its long label never collides with PLAY.
         let mut close = self.s.on("close_on_play");
         let cap = self.t("close_on_play");
-        let tr = Rect::from_min_size(pos2(x, y), vec2(w, 52.0));
+        let tr = Rect::from_min_size(pos2(x, y), vec2(w, 76.0));
         let resp = ui.interact(tr, ui.scope_id().with("close_on_play"), Sense::click());
         if resp.clicked() {
             close = !close;
@@ -1799,7 +1822,11 @@ impl App {
         let sw = Rect::from_min_size(pos2(x, y + 2.0), vec2(44.0, 24.0));
         switch_pill(ui.painter(), sw, close, resp.hovered(), resp.is_pointer_button_down_on(), true);
         paint_text(ui, pos2(sw.right() + 10.0, y + 14.0), Align2::LEFT_CENTER, if close { self.t("on") } else { self.t("off") }, body(), c::TEXT);
-        paint_text(ui, pos2(x, y + 42.0), Align2::LEFT_CENTER, cap, small(), c::DIM);
+        // The caption wraps inside the dock instead of running off its edge.
+        let cap_rect = Rect::from_min_size(pos2(x, y + 34.0), vec2(w, 40.0));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(cap_rect), |ui| {
+            ui.add(egui::Label::new(RichText::new(cap).font(small()).color(c::DIM)).wrap());
+        });
         if resp.has_focus() {
             ui.painter().rect_stroke(tr.shrink(1.0), CornerRadius::same(8), Stroke::new(1.5, c::FOCUS), StrokeKind::Inside);
         }
@@ -2794,7 +2821,9 @@ impl eframe::App for App {
         egui::Panel::top("route").exact_size(route_h).frame(egui::Frame::new().fill(c::SIDE)).show(ui, |ui| self.route_nav(ui));
         egui::Panel::right("dock").exact_size(dock_w).resizable(false).frame(egui::Frame::new().fill(c::SIDE)).show(ui, |ui| self.command_dock(ui, &ctx));
         egui::CentralPanel::default().frame(egui::Frame::new().fill(c::PAGE)).show(ui, |ui| {
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            // One scroll state per area: switching areas starts at its hero,
+            // never halfway down with the heading cut off under the rail.
+            egui::ScrollArea::vertical().id_salt(("area", area_of(self.page))).auto_shrink([false, false]).show(ui, |ui| {
                 egui::Frame::new().inner_margin(egui::Margin { left: 32, right: 28, top: 22, bottom: 24 }).show(ui, |ui| {
                     ui.set_width((ui.available_width()).max(320.0));
                     self.area_content(ui);
@@ -2895,9 +2924,12 @@ mod ui_tests {
     fn chrome_and_dock_fit_default_and_minimum() {
         assert_eq!(chrome_sizes(720.0), (64.0, 62.0));
         assert_eq!(chrome_sizes(540.0), (58.0, 54.0));
-        assert_eq!(dock_width(940.0), 196.0);
-        assert_eq!(dock_width(760.0), 176.0);
-        assert!(760.0 - dock_width(760.0) >= 560.0);
+        assert_eq!(dock_width(940.0), 232.0);
+        assert_eq!(dock_width(760.0), 196.0);
+        // Content keeps room for the widest control row (picker 250, FPS
+        // slider block ~290) plus margins, even at the minimum window.
+        assert!(760.0 - dock_width(760.0) - 60.0 >= 480.0);
+        assert!(940.0 - dock_width(940.0) - 60.0 >= 620.0);
     }
 
     #[test]
