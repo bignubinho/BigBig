@@ -390,6 +390,8 @@ struct ModsView {
     failures: Vec<mods::Failure>,
     /// OptiScaler in `bin`, as the launcher installed it.
     opti: optiscaler::State,
+    /// The optional SpotifyRadio mod as detected (loader, mod, config, source).
+    radio: mods::RadioState,
 }
 
 impl App {
@@ -2865,12 +2867,14 @@ impl App {
                 let dirs = mods::dirs(&layer);
                 let list = mods::list(&dirs);
                 let log = std::fs::read(layer.home.join("logs").join("play.log")).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
-                let v = ModsView { failures: mods::failures(&log), dirs, list, opti: optiscaler::state(&layer.bin) };
+                let radio = mods::radio_state_of(&layer, &dirs);
+                let v = ModsView { failures: mods::failures(&log), dirs, list, opti: optiscaler::state(&layer.bin), radio };
                 self.mods_view = Some(v.clone());
                 v
             }
         };
         self.optiscaler_cards(ui, &layer, &view.opti);
+        self.spotify_card(ui, &layer, &view.radio);
         head(ui, self.t("grp_mods"), false);
         self.toggle_card(ui, "mods", "mods_load", "mods_load_note", true);
         let keys = ["b_open", "b_refresh"];
@@ -2928,6 +2932,67 @@ impl App {
                 self.say(fmt(self.t("m_mod_rename"), &[&m.path().display().to_string(), &e.to_string()]), Kind::Warning);
             }
             self.mods_view = None;
+        }
+    }
+
+    /// The optional Spotify radio (a third-party mod, not in BIGBIG and not tested on it):
+    /// what was detected of its loader, mod, config and desktop source, said in the note,
+    /// with the configuration opened where it is there and the project's page and the mods
+    /// folder always reachable. No installer is bundled or downloaded, and a button that
+    /// cannot work yet is disabled with the reason in the note, never a dead click.
+    fn spotify_card(&mut self, ui: &mut egui::Ui, layer: &paths::Layer, radio: &mods::RadioState) {
+        head(ui, self.t("grp_radio"), false);
+        let mut note = self.t("spotify_note").to_owned();
+        match &radio.loader {
+            Some(name) => note = format!("{note}\nLoader: {name}"),
+            None => note = format!("{note}\n{}", self.t("spotify_no_loader")),
+        }
+        match &radio.radio_mod {
+            Some(name) => {
+                let word = self.t(if radio.mod_on { "on" } else { "off" });
+                note = format!("{note}\nSpotifyRadio: {name} ({word})");
+            }
+            None => note = format!("{note}\n{}", self.t("spotify_no_mod")),
+        }
+        if radio.loader.is_some() && radio.mod_on && radio.source.is_some() {
+            note = format!("{note}\n{}", self.t("spotify_ready"));
+        } else if radio.radio_mod.is_some() && radio.source.is_none() {
+            note = format!("{note}\n{}", self.t("spotify_no_source"));
+        }
+        if !self.s.on("mods") {
+            note = format!("{note}\n{}", self.t("spotify_mods_off"));
+        }
+        let keys = ["b_spotify_config", "b_spotify_page", "b_open"];
+        let bw = keys.iter().map(|k| ui.fonts_mut(|f| f.layout_no_wrap(self.t(k).to_owned(), body(), c::TEXT).size().x) + 36.0).fold(120.0, f32::max);
+        let (config_label, page_label, open_label) = (self.t("b_spotify_config"), self.t("b_spotify_page"), self.t("b_open"));
+        let has_config = radio.config.is_some();
+        let mut act = "";
+        card(ui, self.t("spotify_title"), &note, true, |ui| {
+            ui.add_enabled_ui(has_config, |ui| {
+                if button(ui, config_label, false, bw, 32.0).clicked() {
+                    act = "config";
+                }
+            });
+            if button(ui, page_label, false, bw, 32.0).clicked() {
+                act = "page";
+            }
+            if button(ui, open_label, false, bw, 32.0).clicked() {
+                act = "folder";
+            }
+        });
+        match act {
+            "config" => {
+                if let Some(path) = &radio.config {
+                    paths::open(&path.display().to_string());
+                }
+            }
+            "page" => paths::open(paths::SPOTIFY_RADIO_PAGE),
+            "folder" => {
+                let dir = mods::main_dir(layer);
+                let _ = std::fs::create_dir_all(&dir);
+                paths::open(&dir.display().to_string());
+            }
+            _ => {}
         }
     }
 

@@ -197,9 +197,148 @@ pub fn failure_of<'a>(m: &Mod, failures: &'a [Failure]) -> Option<&'a Failure> {
     })
 }
 
+/// What the optional SpotifyRadio card (Jogo e Mod) finds on this PC, by name and presence
+/// only -- nothing is run, downloaded or installed: a ViceHook/VISE loader and the
+/// SpotifyRadio mod in the mods folders or `bin`, its `SpotifyRadio.ini`, and a desktop
+/// source app (Spotify or YTMDesktop). A name not found is "not detected", never "not
+/// installed": a loader under another name is missed, and the card says so.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RadioState {
+    /// The loader file's name (`vicehook...`/`vise...`), where one is there.
+    pub loader: Option<String>,
+    /// The mod file's name as loaded (`SpotifyRadio.asi`), without a turned-off `.off`.
+    pub radio_mod: Option<String>,
+    /// The mod is there and not turned off (`.off`).
+    pub mod_on: bool,
+    /// `SpotifyRadio.ini` where it is (a mods folder, `bin`, or the BIGBIG folder).
+    pub config: Option<PathBuf>,
+    /// The desktop source found: `Spotify` or `YTMDesktop`.
+    pub source: Option<String>,
+}
+
+/// A folder's file names, sorted; none where the folder is not there.
+fn file_names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter(|e| e.metadata().is_ok_and(|m| m.is_file()))
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+
+/// The radio state of the mods folders `dirs`, the layer's `bin` and folder `home`, and the
+/// profile's `appdata`/`localappdata` (where the source apps live).
+pub fn radio_state(dirs: &[PathBuf], bin: &Path, home: &Path, appdata: Option<&Path>, localappdata: Option<&Path>) -> RadioState {
+    let mut state = RadioState::default();
+    let places: Vec<&Path> = dirs.iter().map(PathBuf::as_path).chain([bin]).collect();
+    for dir in &places {
+        for name in file_names(dir) {
+            let lower = name.to_ascii_lowercase();
+            if state.loader.is_none()
+                && !lower.contains("spotifyradio")
+                && (lower.contains("vicehook")
+                    || lower.starts_with("vise")
+                    || lower.contains("_vise")
+                    || lower.contains("-vise")
+                    || lower.contains(".vise"))
+            {
+                state.loader = Some(name.clone());
+            }
+            if state.radio_mod.is_none() && lower.contains("spotifyradio") {
+                let (base, on) = match lower.strip_suffix(OFF) {
+                    Some(_) => (&name[..name.len() - OFF.len()], false),
+                    None => (name.as_str(), true),
+                };
+                if is_mod_name(base) {
+                    state.radio_mod = Some(base.to_owned());
+                    state.mod_on = on;
+                }
+            }
+            if state.config.is_none() && lower == "spotifyradio.ini" {
+                state.config = Some(dir.join(&name));
+            }
+        }
+    }
+    if state.config.is_none() {
+        for name in file_names(home) {
+            if name.eq_ignore_ascii_case("spotifyradio.ini") {
+                state.config = Some(home.join(name));
+                break;
+            }
+        }
+    }
+    let sources: [(Option<PathBuf>, &str); 4] = [
+        (appdata.map(|d| d.join("Spotify").join("Spotify.exe")), "Spotify"),
+        (localappdata.map(|d| d.join("Microsoft").join("WindowsApps").join("Spotify.exe")), "Spotify"),
+        (localappdata.map(|d| d.join("Programs").join("ytmdesktop").join("YTMDesktop.exe")), "YTMDesktop"),
+        (localappdata.map(|d| d.join("YTMDesktop").join("YTMDesktop.exe")), "YTMDesktop"),
+    ];
+    state.source = sources
+        .into_iter()
+        .find_map(|(path, name)| path.filter(|p| p.is_file()).map(|_| name.to_owned()));
+    state
+}
+
+/// [`radio_state`] of `layer` and this profile.
+pub fn radio_state_of(layer: &Layer, dirs: &[PathBuf]) -> RadioState {
+    let appdata = std::env::var_os("APPDATA").map(PathBuf::from);
+    let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    radio_state(dirs, &layer.bin, &layer.home, appdata.as_deref(), local.as_deref())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_radio_is_not_detected_where_nothing_is_there() {
+        let d = scratch("radio-none");
+        let (mods_dir, bin, home) = (d.join("mods"), d.join("bin"), d.join("home"));
+        std::fs::create_dir_all(&mods_dir).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(mods_dir.join("other.asi"), b"x").unwrap();
+        std::fs::write(bin.join("advisor.dll"), b"x").unwrap();
+        let state = radio_state(&[mods_dir], &bin, &home, Some(&d.join("roaming")), Some(&d.join("local")));
+        assert_eq!(state, RadioState::default());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_radio_states_name_what_is_missing() {
+        let d = scratch("radio-states");
+        let (mods_dir, bin, home, roaming, local) =
+            (d.join("mods"), d.join("bin"), d.join("home"), d.join("roaming"), d.join("local"));
+        for dir in [&mods_dir, &bin, &home, &roaming, &local] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        // Loader without the mod.
+        std::fs::write(bin.join("vicehook.asi"), b"x").unwrap();
+        let state = radio_state(std::slice::from_ref(&mods_dir), &bin, &home, Some(&roaming), Some(&local));
+        assert_eq!(state.loader.as_deref(), Some("vicehook.asi"));
+        assert!(state.radio_mod.is_none() && state.source.is_none());
+        // The mod turned off, its config in the BIGBIG folder, still no source app.
+        std::fs::write(mods_dir.join("SpotifyRadio.asi.off"), b"x").unwrap();
+        std::fs::write(home.join("SpotifyRadio.ini"), b"[x]").unwrap();
+        let state = radio_state(std::slice::from_ref(&mods_dir), &bin, &home, Some(&roaming), Some(&local));
+        assert_eq!(state.radio_mod.as_deref(), Some("SpotifyRadio.asi"));
+        assert!(!state.mod_on);
+        assert_eq!(state.config.as_deref(), Some(home.join("SpotifyRadio.ini").as_path()));
+        assert!(state.source.is_none());
+        // All there: the mod on and Spotify's desktop app.
+        std::fs::rename(mods_dir.join("SpotifyRadio.asi.off"), mods_dir.join("SpotifyRadio.asi")).unwrap();
+        std::fs::create_dir_all(roaming.join("Spotify")).unwrap();
+        std::fs::write(roaming.join("Spotify").join("Spotify.exe"), b"x").unwrap();
+        let state = radio_state(&[mods_dir], &bin, &home, Some(&roaming), Some(&local));
+        assert!(state.loader.is_some() && state.mod_on);
+        assert_eq!(state.source.as_deref(), Some("Spotify"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     fn scratch(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("clancy-launcher-mods-{name}-{}", std::process::id()));

@@ -17,6 +17,9 @@ pub const DLSS_PAGE: &str = "https://github.com/NVIDIA/DLSS";
 pub const STREAMLINE_PAGE: &str = "https://github.com/NVIDIA-RTX/Streamline/releases/tag/v2.14.16";
 pub const SDL_PAGE: &str = "https://github.com/libsdl-org/SDL/releases/tag/release-3.4.22";
 pub const XESS_PAGE: &str = "https://github.com/intel/xess/releases/tag/v3.0.2";
+/// The third-party SpotifyRadio mod's releases (Jogo e Mod's optional radio card): the
+/// launcher only points there, it bundles no installer and downloads nothing.
+pub const SPOTIFY_RADIO_PAGE: &str = "https://github.com/alexguale0508/LARP-SpotifyRadio/releases";
 pub const GAME_EXE: &str = "game_scarlett_master.exe";
 /// The launcher's own file name in a packaged folder (not `clancy.exe`: a process of that name
 /// is the game to [`game_running`]).
