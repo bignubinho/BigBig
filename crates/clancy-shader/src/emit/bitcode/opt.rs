@@ -38,6 +38,11 @@
 //!   graphics heap, where its constants are).
 //! - [`INT_RANGE`]: redundant unsigned address clamps and masks are removed
 //!   using integer bounds, and chains of integer casts collapse to one cast.
+//! - [`GUARDS`]: a value used only where a select's guard holds (or only
+//!   where it does not) is traced back through shared ALU: a guarded
+//!   register select inside it gives the arm those lanes actually read,
+//!   so the other arm's preservation select disappears. Exact: lanes that
+//!   never read the result cannot tell.
 //!
 //! Which passes run is `emit::shader_opt()` (`CLANCY_SHADER_OPT`), part of
 //! the translation and so of the shader cache's key.
@@ -70,8 +75,11 @@ pub const FIXED: u32 = 64;
 pub const FIRST: u32 = 32;
 /// Unsigned address bounds and integer cast chains.
 pub const INT_RANGE: u32 = 128;
+/// Guarded register selects traced through shared ALU (vodka-rdna/larp 4.7
+/// bit value, so masks mean the same across the family).
+pub const GUARDS: u32 = 2048;
 /// The passes over the module.
-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | INT_RANGE;
+pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | INT_RANGE | GUARDS;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST;
 
@@ -381,6 +389,30 @@ impl Facts {
     }
 }
 
+/// Which lanes read a value, for [`GUARDS`]: every lane, only the lanes
+/// where a guard holds (or only where it does not), or none yet. Two
+/// different demands on one value widen to `Always`.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Demand {
+    #[default]
+    Unused,
+    When(V, bool),
+    Always,
+}
+
+impl Demand {
+    fn record(self, demands: &mut [Self], operand: V) {
+        if let V::Inst(i) = operand {
+            let previous = &mut demands[i as usize];
+            if *previous == Self::Unused {
+                *previous = self;
+            } else if *previous != self && self != Self::Unused {
+                *previous = Self::Always;
+            }
+        }
+    }
+}
+
 fn mask(bits: u32) -> u64 {
     if bits >= 64 { !0 } else { (1 << bits) - 1 }
 }
@@ -502,6 +534,18 @@ impl Module {
                     break;
                 }
             }
+        }
+        if passes & (GUARDS | DEAD) == (GUARDS | DEAD) && !self.blocks.is_empty() {
+            // Dead code first, so demand is traced only from live uses;
+            // then a guarded select every use reads on one side gives
+            // that side's arm, and one more merge round folds what the
+            // replacement exposed. Final DCE below removes the rest.
+            let effects = self.effects();
+            self.drop_dead_insts(&effects);
+            if self.remove_guarded_selects() {
+                self.merge(passes, &effects);
+            }
+            dead_clean = false;
         }
         if passes & DEAD != 0 {
             if !dead_clean {
@@ -2085,6 +2129,116 @@ impl Module {
         }
 
         any_changed
+    }
+
+    /// Whether demand on `op`'s result says which lanes read its operands:
+    /// plain ALU and the pure dx.op arithmetic families. Anything that can
+    /// observe lanes, memory or execution (wave/quad, loads, derivatives)
+    /// demands its operands on every lane.
+    fn propagates_demand(&self, op: &Op) -> bool {
+        match op {
+            Op::Bin(..) | Op::Cast(..) | Op::Cmp(..) => true,
+            Op::Call(f, args) => {
+                let Some(name) = self.funcs[*f as usize].name.strip_prefix("dx.op.") else {
+                    return false;
+                };
+                match name.split('.').next().unwrap() {
+                    "unary" => args
+                        .first()
+                        .and_then(|&v| self.int_k(v))
+                        .is_some_and(|(_, code)| matches!(code, 6..=29)),
+                    "binary"
+                    | "tertiary"
+                    | "unaryBits"
+                    | "isSpecialFloat"
+                    | "legacyF16ToF32"
+                    | "legacyF32ToF16" => true,
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// [`GUARDS`]: trace use conditions back from register selects,
+    /// including through shared ALU expressions if every use needs the
+    /// same lanes. A select read only where its own guard holds (or only
+    /// where it does not) is replaced by that arm. Ported from
+    /// vodka-rdna 1.2.0 / larp 4.7 `remove_guarded_selects`, adapted to
+    /// this tree's `int_k` and DCE; the narrow/select-tree companions are
+    /// not ported in this round.
+    fn remove_guarded_selects(&mut self) -> bool {
+        let tree = self.dominator_tree();
+        let effects = self.effects();
+        let mut demands = vec![Demand::Unused; self.insts.len()];
+        let mut repl = vec![None; self.insts.len()];
+        // A phi is an edge use and can refer to an instruction on a back
+        // edge. Seed it before the walk and keep it outside select domains.
+        for &b in &tree.order {
+            if let Some(Term::CondBr(c, ..)) = self.blocks[b].term {
+                Demand::Always.record(&mut demands, c);
+            }
+            for &p in &self.blocks[b].phis {
+                for_each_operand(&self.insts[p as usize].op, |v| {
+                    Demand::Always.record(&mut demands, v);
+                });
+            }
+        }
+        let mut changed = false;
+        for &b in tree.order.iter().rev() {
+            for &i in self.blocks[b].body.iter().rev() {
+                let op = &self.insts[i as usize].op;
+                let demand = demands[i as usize];
+                if demand == Demand::Unused && !self.has_effect(&effects, i) {
+                    continue;
+                }
+                if let Op::Select(c, t, f) = *op {
+                    if let Demand::When(guard, holds) = demand
+                        && guard == c
+                    {
+                        let chosen = if holds { t } else { f };
+                        demand.record(&mut demands, chosen);
+                        repl[i as usize] = Some(chosen);
+                        changed = true;
+                    } else {
+                        Demand::Always.record(&mut demands, c);
+                        Demand::When(c, true).record(&mut demands, t);
+                        Demand::When(c, false).record(&mut demands, f);
+                    }
+                } else {
+                    let operands = if self.propagates_demand(op) {
+                        demand
+                    } else {
+                        Demand::Always
+                    };
+                    for_each_operand(op, |v| operands.record(&mut demands, v));
+                }
+            }
+        }
+        if changed {
+            for blk in &mut self.blocks {
+                blk.body.retain(|&i| repl[i as usize].is_none());
+            }
+            self.rewrite_values(&repl);
+        }
+        changed
+    }
+
+    /// Everything that read a replaced value reads its replacement
+    /// (joins read values from blocks walked after them).
+    fn rewrite_values(&mut self, repl: &[Option<V>]) {
+        for blk in &mut self.blocks {
+            blk.phis.retain(|&p| repl[p as usize].is_none());
+            if let Some(Term::CondBr(c, t, f)) = blk.term {
+                blk.term = Some(Term::CondBr(resolve(repl, c), t, f));
+            }
+        }
+        let (blocks, insts) = (&self.blocks, &mut self.insts);
+        for blk in blocks {
+            for &i in blk.phis.iter().chain(&blk.body) {
+                map_operands(&mut insts[i as usize].op, |v| resolve(repl, v));
+            }
+        }
     }
 
     /// Whether instruction `i` must stay whatever reads it.
@@ -3690,6 +3844,93 @@ mod tests {
         k.m.write();
     }
 
+    #[test]
+    fn guarded_selects_fold_through_shared_arithmetic_in_either_arm() {
+        // Ported from vodka-rdna 1.2.0 (same graph): the inner guarded
+        // select is read, through shared ALU in both branches, only on
+        // one side of its guard, so it gives that arm.
+        for holds in [true, false] {
+            let mut m = Module::default();
+            let (entry, left, right) = (m.new_block(), m.new_block(), m.new_block());
+            let i32t = m.int(32);
+            let ptr = m.global("varying", i32t, 3);
+            let x = m.load(entry, ptr);
+            let zero = m.i32(0);
+            let one = m.i32(1);
+            let two = m.i32(2);
+            let guard = m.cmp(entry, pred::NE, x, zero);
+            let choose_path = m.cmp(entry, pred::IUGT, x, two);
+            let inner = m.select(entry, guard, x, one);
+            let sum = m.bin(entry, Bin::Add, inner, two);
+            m.terminate(entry, Term::CondBr(choose_path, left, right));
+            for (b, op) in [(left, Bin::Mul), (right, Bin::Sub)] {
+                let v = m.bin(b, op, sum, x);
+                let (yes, no) = if holds { (v, x) } else { (x, v) };
+                let result = m.select(b, guard, yes, no);
+                m.store(b, ptr, result);
+                m.terminate(b, Term::Ret);
+            }
+            m.optimise(GUARDS | DEAD);
+            let chosen = if holds { x } else { one };
+            assert!(matches!(instruction(&m, sum), Op::Bin(Bin::Add, v, _) if *v == chosen));
+            assert!(matches!(inner, V::Inst(i) if !m.blocks[entry].body.contains(&i)));
+            m.write();
+        }
+    }
+
+    #[test]
+    fn guarded_selects_preserve_different_demands_and_loop_edges() {
+        // Adapted from vodka-rdna 1.2.0: a second demand on the other
+        // side, under another guard, unguarded, or through a phi keeps
+        // the inner select exactly as it was.
+        for consumer in 0..4 {
+            let mut m = Module::default();
+            let entry = m.new_block();
+            let i32t = m.int(32);
+            let ptr = m.global("varying", i32t, 3);
+            let x = m.load(entry, ptr);
+            let zero = m.i32(0);
+            let one = m.i32(1);
+            let guard = m.cmp(entry, pred::NE, x, zero);
+            let other_guard = m.cmp(entry, pred::SGT, x, one);
+            let inner = m.select(entry, guard, x, one);
+            let sum = m.bin(entry, Bin::Add, inner, one);
+            let result = m.select(entry, guard, sum, x);
+            m.store(entry, ptr, result);
+            let end = match consumer {
+                0 => {
+                    let result = m.select(entry, guard, x, sum);
+                    m.store(entry, ptr, result);
+                    entry
+                }
+                1 => {
+                    let result = m.select(entry, other_guard, sum, x);
+                    m.store(entry, ptr, result);
+                    entry
+                }
+                2 => {
+                    m.store(entry, ptr, sum);
+                    entry
+                }
+                _ => {
+                    let (header, exit) = (m.new_block(), m.new_block());
+                    m.terminate(entry, Term::Br(header));
+                    let p = m.phi(header, i32t);
+                    let next = m.select(header, guard, sum, p);
+                    m.set_phi(p, vec![(sum, entry), (next, header)]);
+                    m.terminate(header, Term::CondBr(other_guard, header, exit));
+                    m.store(exit, ptr, p);
+                    exit
+                }
+            };
+            m.terminate(end, Term::Ret);
+            m.optimise(GUARDS | DEAD);
+            assert!(matches!(instruction(&m, sum), Op::Bin(Bin::Add, v, _) if *v == inner));
+            assert!(matches!(inner, V::Inst(i) if m.blocks[entry].body.contains(&i)));
+            m.write();
+        }
+    }
+
     fn instruction(m: &Module, v: V) -> &Op {
         let V::Inst(i) = v else { unreachable!() };
         &m.insts[i as usize].op
@@ -3952,7 +4193,7 @@ mod tests {
 
     #[test]
     fn optimise_single_pass_flags_do_not_panic() {
-        for flag in [DEAD, FOLD, INT_RANGE, FIRST, 0] {
+        for flag in [DEAD, FOLD, INT_RANGE, GUARDS, GUARDS | DEAD, FIRST, 0] {
             let mut m = build_random_module(7);
             m.optimise(flag);
             m.write();
