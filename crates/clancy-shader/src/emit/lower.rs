@@ -17235,12 +17235,16 @@ mod int_image_load_tests {
         // A pixel program cannot declare its wave size, and the host may run a
         // wave32 one in waves of 64 lanes (RADV does). Its lane's own number,
         // `v_mbcnt_lo_u32_b32 vN, -1, x`, is 0 to 31 on the console, so the host
-        // lane is masked to the console's wave: one `and` more than the same
-        // program as wave64, whose lanes count to 63. Without it lanes 32 to 63
-        // all get 32, and glass that dithers by lane number shows bands.
+        // lane is masked to the console's wave. Without it lanes 32 to 63
+        // all get 32, and glass that dithers by lane number shows bands. The
+        // count of `and`s is the same as the same program as wave64, whose
+        // lanes count to 63: wave64's one `and` masks the shift amount, and
+        // in wave32 that second mask is redundant once the lane is masked,
+        // so INT_RANGE folds it and the lane mask is the one left. The high
+        // half below still counts the mask itself.
         let ands = |wave64, lo, hi| dxil_ands(&emit_lane_number_ps(wave64, lo, hi));
         let (wave32, wave64) = (ands(false, true, false), ands(true, true, false));
-        assert_eq!(wave32, wave64 + 1, "`and`s, low half: wave32 {wave32}, wave64 {wave64}");
+        assert_eq!(wave32, wave64, "`and`s, low half: wave32 {wave32}, wave64 {wave64}");
         // `v_mbcnt_hi_u32_b32 vN, -1, x` counts the lanes below from lane 32 on.
         // It takes the same lane, so in a wave32 program it is masked too (one
         // `and` more): no lane of the console's wave is past 31, and it adds
@@ -17248,10 +17252,10 @@ mod int_image_load_tests {
         let (wave32, wave64) = (ands(false, false, true), ands(true, false, true));
         assert_eq!(wave32, wave64 + 1, "`and`s, high half: wave32 {wave32}, wave64 {wave64}");
         // The pair, low half then high half added to it, is how a 64-lane wave's
-        // lane number is taken. Both instructions use the one masked lane: one
-        // `and` more for the two of them.
+        // lane number is taken. Both instructions use the one masked lane, and
+        // the low half's shift mask folds as above: the same count as wave64.
         let (wave32, wave64) = (ands(false, true, true), ands(true, true, true));
-        assert_eq!(wave32, wave64 + 1, "`and`s, the pair: wave32 {wave32}, wave64 {wave64}");
+        assert_eq!(wave32, wave64, "`and`s, the pair: wave32 {wave32}, wave64 {wave64}");
     }
 
     /// A pixel program that interpolates a 16-bit input (attribute 0's x, at the

@@ -271,7 +271,9 @@ fn loop_report_enabled(value: Option<&std::ffi::OsStr>) -> bool {
 ///   32 a first-lane read of two host waves without the round that asks
 ///   which half has a lane (where every lane has one).
 ///   64 one read for one place of a buffer the program cannot change,
-///   over the blocks above it.
+///   over the blocks above it; 128 redundant unsigned address clamps and
+///   masks removed using integer bounds, and chains of integer casts
+///   collapsed to one cast.
 ///
 /// Part of the translation: the shader cache keys on it (`clancy-gpu`'s
 /// does).
