@@ -107,7 +107,8 @@ static DIFFERENT: AtomicU64 = AtomicU64::new(0);
 static ENTRIES: AtomicU64 = AtomicU64::new(0);
 // The zlib-only share of the above (CLANCY_ZLIB_STORE), counted apart so a
 // play.log can prove or refute the store's gain: the general counters mix
-// BCPack in and only reach the diagnostics report, never a release log.
+// BCPack in and only reach the stats report (diagnostics, or release
+// with CLANCY_DS_STATS=1).
 // Swapped to zero by each periodic line below.
 static ZLIB_HITS: AtomicU64 = AtomicU64::new(0);
 static ZLIB_HIT_BYTES: AtomicU64 = AtomicU64::new(0);
@@ -954,9 +955,19 @@ impl Wanted<'_> {
     }
 }
 
-/// The store's line of the diagnostics report.
-#[cfg(feature = "diagnostics")]
+/// The store's line of the stats report (diagnostics at debug, release
+/// with `CLANCY_DS_STATS=1` at info, so a play log carries it; the
+/// counters above are kept either way).
 pub(crate) fn report() {
+    macro_rules! say {
+        ($($arg:tt)*) => {
+            if cfg!(feature = "diagnostics") {
+                tracing::debug!($($arg)*)
+            } else {
+                tracing::info!($($arg)*)
+            }
+        };
+    }
     let take = |a: &AtomicU64| a.swap(0, Relaxed);
     let state = match STATE.load(Acquire) {
         OFF => "off",
@@ -967,7 +978,7 @@ pub(crate) fn report() {
         _ => "failed",
     };
     let mb = |b: u64| b as f64 / 1e6;
-    tracing::debug!(
+    say!(
         "dstorage store ({state}): BCPack requests served {} ({:.1} MB), not found {}, bad entries {}, \
          not looked up: memory source {}, store not read yet {}, file not known {}; stored {} ({:.1} MB), \
          already stored {}, not stored: writer's queue full {}, over the cap {}; in the store {} entries, \

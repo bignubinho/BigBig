@@ -19,7 +19,8 @@
 //! A BCPack request from a file is served from the decoded-result store
 //! when it holds the same request's bytes, and its decoded bytes are kept
 //! there when not ([`store`]); every other request is decoded.
-//! Diagnostics builds count the requests and their time ([`stats`]).
+//! Diagnostics builds count the requests and their time, and release
+//! builds do with `CLANCY_DS_STATS=1` ([`stats`], off by default).
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
@@ -644,7 +645,14 @@ fn scheduler() -> Option<&'static Scheduler> {
             })
             .count();
         scheduler.workers_started.store(started, Ordering::Release);
+        #[cfg(feature = "diagnostics")]
         tracing::debug!(workers = started, "dstorage: workers");
+        #[cfg(not(feature = "diagnostics"))]
+        if stats::ds_stats() {
+            tracing::info!(workers = started, "dstorage: workers");
+        } else {
+            tracing::debug!(workers = started, "dstorage: workers");
+        }
         #[cfg(feature = "diagnostics")]
         clancy_gpu::on_report(stats::report);
     });
@@ -669,17 +677,19 @@ pub fn use_cache(dir: std::path::PathBuf) {
     store::open(dir);
 }
 
-/// Requests waiting for a worker and running, over every queue.
-#[cfg(feature = "diagnostics")]
-fn depth_now() -> (usize, usize) {
+/// Requests waiting for a worker and running, over every queue, and
+/// the workers there are to run them (the stats report's line).
+fn depth_now() -> (usize, usize, usize) {
     let Some(scheduler) = scheduler() else {
-        return (0, 0);
+        return (0, 0, 0);
     };
+    let workers = scheduler.workers_started.load(Ordering::Acquire);
     let lanes = scheduler.lock();
-    lanes
+    let (waiting, running) = lanes
         .lanes
         .values()
-        .fold((0, 0), |(w, r), l| (w + l.reads.len(), r + l.running.len()))
+        .fold((0, 0), |(w, r), l| (w + l.reads.len(), r + l.running.len()));
+    (waiting, running, workers)
 }
 
 /// A worker: runs the next read of the most deserving queue.
@@ -805,6 +815,7 @@ impl Lanes {
             if let Some(blocked) = &mut self.blocked {
                 blocked.bypasses += 1;
             }
+            stats::hol_bypass();
             bypass_id
         };
         let lane = self.lanes.get_mut(&id)?;
@@ -813,6 +824,7 @@ impl Lanes {
         let staging = staging_bytes(&request);
         lane.running.insert(seq, request.address_destination());
         self.staged += staging;
+        stats::staged_peak(self.staged, self.staging);
         let size = u64::from(request.destination_size.max(request.source_size)).max(1);
         self.now = self.clock[class];
         self.clock[class] += size * COST[class];
@@ -877,7 +889,9 @@ impl Lanes {
             }
         }
         lane.flush();
-        stats::depth(self.lanes.values().map(|l| l.reads.len()).sum());
+        if stats::ds_stats() {
+            stats::depth(self.lanes.values().map(|l| l.reads.len()).sum());
+        }
     }
 }
 
@@ -1204,10 +1218,12 @@ fn queue(this: QueueRef, command: Command) {
             scheduler.work.notify_all();
             continue;
         }
+        let waited = Stamp::now();
         lanes = scheduler
             .finished
             .wait(lanes)
             .unwrap_or_else(|e| e.into_inner());
+        stats::queue_blocked(waited);
     }
     let Lanes { lanes: queues, destinations, .. } = &mut *lanes;
     let Some(lane) = queues.get_mut(&id) else {
@@ -1411,11 +1427,84 @@ fn unpacked_source(request: &Request, bc: u8) -> Result<Cow<'static, [u8]>, HRES
 /// `tables`, else zlib. Returns the bytes it produced.
 fn unpack(request: &Request, bc: u8, tables: Option<&Tables>, source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     match tables {
-        Some(tables) => stats::timed(Phase::Unpack, || bcpack::decode(bc, source, out, tables))
+        Some(tables) => stats::timed(Phase::Unpack, || unpack_bcpack(bc, source, out, tables))
             .map(|()| out.len())
-            .map_err(|e| fail(request, INVALID_DATA, &e.to_string())),
+            .map_err(|e| fail(request, INVALID_DATA, &e)),
         None => inflate(source, out).map_err(|hr| fail(request, hr, "zlib")),
     }
+}
+
+/// One BCPack stream into `out`: the fast decoder when
+/// `CLANCY_FAST_BCPACK` is on (see [`fast_bcpack_tables`]), the scalar
+/// one otherwise and whenever the fast one refuses a stream. The
+/// fallback is safe because the crate leaves `out` untouched on an
+/// error; it warns once, so a refusal the scalar decoder then accepts
+/// is visible in the log instead of silently masking a crate bug.
+fn unpack_bcpack(bc: u8, source: &[u8], out: &mut [u8], tables: &Tables) -> Result<(), String> {
+    if let Some(fast) = fast_bcpack_tables() {
+        match fast_bcpack::decode(bc, source, out, fast) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                static WARNED: AtomicBool = AtomicBool::new(false);
+                if !WARNED.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(
+                        bc,
+                        "dstorage: fast-bcpack refused a BCPack stream ({e}); \
+                         the scalar decoder takes it and any later refusal \
+                         (warned once)"
+                    );
+                }
+            }
+        }
+    }
+    bcpack::decode(bc, source, out, tables).map_err(|e| e.to_string())
+}
+
+/// `CLANCY_FAST_BCPACK=1` (opt-in, off by default): decode BCPack with
+/// the `fast-bcpack` crate (AVX2 rANS lanes, scalar fallback inside
+/// the crate on older CPUs) instead of the scalar decoder in
+/// `clancy-formats`. The tables are the ones clancy ships, parsed
+/// once from the same bytes (`bcpack::IDENTITY[1]`), so the decoded
+/// bytes, the store's identity and its keys do not change with the
+/// flag: entries either decoder wrote serve the other, which the
+/// byte-equality bench and the store check have to keep proving.
+/// `CLANCY_BCPACK_OLD_BC7` keeps the scalar decoder, whose old BC7
+/// dictionary reading the crate does not reproduce. A table file the
+/// crate refuses also keeps the scalar decoder, with one warning.
+/// The gain shows only where decoding happens at all: store misses,
+/// memory requests and first passes over new areas.
+fn fast_bcpack_tables() -> Option<&'static fast_bcpack::Tables> {
+    static TABLES: OnceLock<Option<fast_bcpack::Tables>> = OnceLock::new();
+    TABLES
+        .get_or_init(|| {
+            if !clancy_core::switch::flag("CLANCY_FAST_BCPACK", false) {
+                return None;
+            }
+            if bcpack::old_bc7_reading() {
+                tracing::info!(
+                    "dstorage: CLANCY_BCPACK_OLD_BC7 keeps the scalar BCPack \
+                     decoder (CLANCY_FAST_BCPACK ignored)"
+                );
+                return None;
+            }
+            match fast_bcpack::Tables::parse(bcpack::IDENTITY[1]) {
+                Ok(tables) => {
+                    tracing::info!(
+                        version = fast_bcpack::VERSION,
+                        "dstorage: BCPack decoded by fast-bcpack (CLANCY_FAST_BCPACK)"
+                    );
+                    Some(tables)
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "dstorage: fast-bcpack refused the built-in BCPack \
+                         tables ({e}); the scalar decoder stays"
+                    );
+                    None
+                }
+            }
+        })
+        .as_ref()
 }
 
 /// Inflates a zlib stream into `out`, returning the bytes written. A stream

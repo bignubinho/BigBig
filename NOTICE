@@ -57,6 +57,18 @@ Third-party code with its own notices: D3D12 Memory Allocator
 (crates/clancy-gpu/d3d12ma, MIT, AMD) and NVIDIA Image Scaling
 (crates/clancy-gpu/src/nis, MIT, NVIDIA); their license files are beside them.
 
+The optional fast BCPack decoder (CLANCY_FAST_BCPACK) is fast-bcpack by
+Sergey Aksenov (https://github.com/SergeAx/fast-bcpack), MIT OR Apache-2.0,
+a fork of bcpack-rs by Ahmet Dedeler (MIT, Copyright (c) 2026 Ahmet
+Dedeler). It carries, under their own notices in its THIRD_PARTY_NOTICES.md
+and LICENSE files: Microsoft's silicon-rans rANS tables and lane decoder
+(MIT, Copyright (c) Microsoft Corporation), the Xbox2Windows BC2
+reconstruction (MIT, Copyright (c) 2026 Xbox2Windows contributors), the
+gta6x BC6H reconstruction by HolyRoses (MIT, Copyright (c) 2026 HolyRoses)
+and the bcdec BC6H field layouts by Sergii "iOrange" Kudlai (MIT or
+Unlicense, Copyright (c) 2022 Sergii Kudlai). The MDU rANS design is also
+described in patent US11234023B2.
+
 Changes in this tree were made with Claude Code (https://claude.com/claude-code).
 
 This repository contains no game files, code or assets, and it is not

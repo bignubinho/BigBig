@@ -13,6 +13,7 @@ clancy-gpu.workspace = true
 clancy-loader.workspace = true
 clancy-pe.workspace = true
 clancy-formats.workspace = true
+fast-bcpack.workspace = true
 clancy-game.workspace = true
 opus-pure.workspace = true
 zlib-rs.workspace = true
