@@ -676,6 +676,7 @@ const DESCRIPTION_EPOCH: u32 = 2;
 /// manual epoch bump being remembered.
 const DESCRIPTION_SOURCES: &[(&str, &str)] = &[
     ("pipeline/host.rs", include_str!("host.rs")),
+    ("pipeline/promote.rs", include_str!("promote.rs")),
     ("pipeline/samplers.rs", include_str!("samplers.rs")),
     ("sampler.rs", include_str!("../sampler.rs")),
     ("pipeline/make.rs", include_str!("make.rs")),
@@ -1081,6 +1082,7 @@ mod tests {
         }
         for input in [
             "CLANCY_FAST_FP",
+            "CLANCY_PROMOTE_BINDINGS",
             "CLANCY_HOST_FLOAT",
             "CLANCY_NO_MODS",
             "CLANCY_SKIP_PIPELINES",
