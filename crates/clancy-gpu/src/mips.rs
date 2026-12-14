@@ -1932,8 +1932,32 @@ fn detile(
     // (`CLANCY_GPU_DETILE`); a piece whose GPU preparation declines (flag
     // off, no pass, no scratch) stays here and is detiled by the CPU as
     // before.
+    // V3 Sprint 1 (`CLANCY_DETILE_BATCH_SMALL`): the pieces refused
+    // only by the small floor form a lot where there are at least
+    // four of them and their aggregate reaches the floor in force;
+    // a lot piece then prepares with the floor lifted
+    // (`prepare_batch_small`, which re-checks the sole refusal).
+    // No lot, or a piece that fails to prepare, is the CPU detile
+    // below exactly as before. Off, no candidate is computed.
+    let batch_small: Vec<bool> = if gpu && !cpu && !hashes && crate::perf_flags::detile_batch_small() {
+        let candidates: Vec<Option<u64>> = parts
+            .iter()
+            .map(|&(level, ..)| crate::detile_gpu::batch_small_bytes(layout, level - shift))
+            .collect();
+        let pieces = candidates.iter().filter(|c| c.is_some()).count();
+        let aggregate: u64 = candidates.iter().flatten().sum();
+        if detile_batch_small_lot(pieces, aggregate, crate::detile_gpu::floor_bytes()) {
+            add(BATCH_SMALL_LOTS, 1);
+            candidates.iter().map(|c| c.is_some()).collect()
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
     let mut cpu_parts = Vec::new();
-    for (level, slice, sub, f, rows, row_bytes, n) in parts {
+    for (at, (level, slice, sub, f, rows, row_bytes, n)) in parts.into_iter().enumerate() {
+        let in_lot = batch_small.get(at).copied().unwrap_or(false);
         let source = (|| {
             if !gpu || cpu || hashes { return None; }
             let m = &layout.mips[(level - shift) as usize];
@@ -1946,9 +1970,16 @@ fn detile(
             let start = usize::try_from(start.checked_sub(offset)?).ok()?;
             let end = usize::try_from(end.checked_sub(offset)?).ok()?;
             let source = bytes.get(start..end)?;
-            crate::detile_gpu::prepare(layout, level - shift, source, f, n)
+            if in_lot {
+                crate::detile_gpu::prepare_batch_small(layout, level - shift, source, f, n)
+            } else {
+                crate::detile_gpu::prepare(layout, level - shift, source, f, n)
+            }
         })();
         if let Some(prepared) = source {
+            if in_lot {
+                add(BATCH_SMALL_PIECES, 1);
+            }
             d.done.push((level, slice));
             add(count, u64::from(f.Footprint.RowPitch) * u64::from(rows) * u64::from(f.Footprint.Depth));
             d.gpu.push(Op::GpuUpload { into: hosted.clone(), subresource: sub, prepared });
@@ -2461,6 +2492,13 @@ struct Stored {
     users: u32,
     since: u64,
     bytes: u64,
+    /// V3 Sprint 1 (`CLANCY_KEPT_LRU2`): kept hits so far, the frame
+    /// the current shown spell began, and the kept segment it sits
+    /// in while kept (0 probation, 1 protected; always 0 with the
+    /// flag off, which is the plain order).
+    hits: u32,
+    shown_since: u64,
+    segment: u8,
     /// With [`kept_check`]: its pieces' hashes.
     hashes: Option<Arc<Hashes>>,
 }
@@ -2470,10 +2508,14 @@ struct Stored {
 #[derive(Default)]
 struct Store {
     by_name: HashMap<Name, Stored>,
-    /// The kept side, least recently kept first: by when, the name.
-    kept: BTreeMap<u64, Name>,
+    /// The kept side, least recently kept first: by segment then
+    /// when, the name (`CLANCY_KEPT_LRU2`; segment always 0 with
+    /// the flag off, so the order is then by when alone, as before).
+    kept: BTreeMap<(u8, u64), Name>,
     tick: u64,
     kept_bytes: u64,
+    /// Kept bytes in the protected segment (segment 1).
+    protected_bytes: u64,
     /// Bytes dropped that the system may count still: submissions started
     /// and the frame at the drop, the bytes.
     going: VecDeque<(u64, u64, u64)>,
@@ -2505,8 +2547,16 @@ impl Store {
             return None;
         }
         if s.users == 0 {
-            self.kept.remove(&s.since);
+            self.kept.remove(&(s.segment, s.since));
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
+            if s.segment == 1 {
+                self.protected_bytes = self.protected_bytes.saturating_sub(s.bytes);
+            }
+            s.segment = 0;
+            if crate::perf_flags::kept_lru2() {
+                s.hits = s.hits.saturating_add(1);
+                s.shown_since = crate::frame::current();
+            }
             add(FROM_KEPT, 1);
         } else {
             add(FROM_SHOWN, 1);
@@ -2526,11 +2576,18 @@ impl Store {
                 add(NOT_INDEXED, 1);
                 return false;
             }
-            self.kept.remove(&s.since);
+            self.kept.remove(&(s.segment, s.since));
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
+            if s.segment == 1 {
+                self.protected_bytes = self.protected_bytes.saturating_sub(s.bytes);
+            }
             add(SUPERSEDED, 1);
         }
-        self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes });
+        let shown_since = if crate::perf_flags::kept_lru2() { crate::frame::current() } else { 0 };
+        self.by_name.insert(
+            name,
+            Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hits: 0, shown_since, segment: 0, hashes },
+        );
         true
     }
 
@@ -2548,9 +2605,20 @@ impl Store {
             return;
         };
         self.tick += 1;
+        let lru2 = crate::perf_flags::kept_lru2();
+        let shown_frames = if lru2 {
+            crate::frame::current().saturating_sub(s.shown_since)
+        } else {
+            0
+        };
+        s.segment = lru2_segment(lru2, s.hits, shown_frames);
         (s.since, s.bytes) = (self.tick, bytes);
-        self.kept.insert(self.tick, name);
+        self.kept.insert((s.segment, self.tick), name);
         self.kept_bytes += bytes;
+        if s.segment == 1 {
+            self.protected_bytes += bytes;
+            add(KEPT_PROTECTED, 1);
+        }
         add(KEPT_ENTERED, 1);
         self.trim();
     }
@@ -2608,9 +2676,27 @@ impl Store {
     /// The least recently kept texture leaves the store (counted): its
     /// bytes, none with nothing kept.
     fn drop_oldest(&mut self, frame: u64) -> Option<u64> {
-        let (_, name) = self.kept.pop_first()?;
+        // Probation first; protected only where probation is empty
+        // or protected has passed its share of the limit
+        // (`lru2_drop_segment`). With the flag off every entry is
+        // probation and this is the old pop_first order.
+        let first_segment = self.kept.first_key_value().map(|(&(segment, _), _)| segment)?;
+        let segment = lru2_drop_segment(
+            crate::perf_flags::kept_lru2(),
+            first_segment,
+            self.protected_bytes,
+            self.limit,
+        );
+        let key = *self.kept.range((segment, 0)..).next()?.0;
+        let name = self.kept.remove(&key)?;
         let s = self.by_name.remove(&name)?;
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
+        if s.segment == 1 {
+            self.protected_bytes = self.protected_bytes.saturating_sub(s.bytes);
+            add(DROPPED_PROTECTED, 1);
+        } else {
+            add(DROPPED_PROBATION, 1);
+        }
         self.going.push_back((crate::host::started(), frame, s.bytes));
         add(DROPPED, 1);
         add(DROPPED_BYTES, s.bytes);
@@ -2618,6 +2704,45 @@ impl Store {
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, s.bytes);
         Some(s.bytes)
     }
+}
+
+/// Frames shown in one spell at or past which a kept texture enters
+/// the protected segment (`CLANCY_KEPT_LRU2`): a proxy for "was on
+/// screen a while, likely back", to calibrate by the counters, not
+/// a measured optimum.
+const LRU2_SHOWN_FRAMES: u64 = 180;
+
+/// The kept segment a release enters (0 probation, 1 protected):
+/// protected only with the flag on and proven reuse (`hits`) or a
+/// long shown spell. Pure, unit-tested below.
+fn lru2_segment(enabled: bool, hits: u32, shown_frames: u64) -> u8 {
+    if enabled && (hits > 0 || shown_frames >= LRU2_SHOWN_FRAMES) { 1 } else { 0 }
+}
+
+/// Which segment `drop_oldest` takes from: probation, unless the
+/// flag is on and either probation is empty (the first kept entry
+/// is protected) or protected bytes pass three quarters of a
+/// nonzero limit, where the oldest protected goes instead so one
+/// phase's textures cannot pin the whole cache. Pure.
+fn lru2_drop_segment(enabled: bool, first_segment: u8, protected_bytes: u64, limit: u64) -> u8 {
+    if !enabled {
+        return 0;
+    }
+    if first_segment == 1 || (limit > 0 && protected_bytes > limit / 4 * 3) {
+        1
+    } else {
+        0
+    }
+}
+
+/// Whether one `detile` call's small-floor pieces form a lot
+/// (`CLANCY_DETILE_BATCH_SMALL`): at least four pieces, at least
+/// the floor in force in aggregate, and bounded so a burst cannot
+/// pin the scratch arenas (64 pieces, 4 MiB). Pure.
+fn detile_batch_small_lot(pieces: usize, aggregate_bytes: u64, floor_bytes: u64) -> bool {
+    (4..=64).contains(&pieces)
+        && aggregate_bytes >= floor_bytes
+        && aggregate_bytes <= 4 * 1024 * 1024
 }
 
 /// An explicit launch limit takes precedence over the target-based ceiling,
@@ -2657,7 +2782,48 @@ fn parse_kept_cap(value: Option<&str>) -> Option<u64> {
 
 #[cfg(test)]
 mod kept_cap_tests {
-    use super::{kept_limit, parse_kept_cap};
+    use super::{
+        detile_batch_small_lot, kept_limit, lru2_drop_segment, lru2_segment, parse_kept_cap,
+    };
+
+    #[test]
+    fn lru2_protects_only_proven_reuse_or_a_long_shown_spell() {
+        // Off: always probation, the plain order.
+        assert_eq!(lru2_segment(false, 9, 100_000), 0);
+        // On: a kept hit, or 180 shown frames, protects; neither does not.
+        assert_eq!(lru2_segment(true, 1, 0), 1);
+        assert_eq!(lru2_segment(true, 0, 180), 1);
+        assert_eq!(lru2_segment(true, 0, 179), 0);
+        assert_eq!(lru2_segment(true, 0, 0), 0);
+    }
+
+    #[test]
+    fn lru2_drops_probation_first_until_protected_passes_its_share() {
+        // Off: probation whatever the bytes.
+        assert_eq!(lru2_drop_segment(false, 1, 1 << 30, 1 << 20), 0);
+        // Probation present and protected within 3/4 of the limit.
+        assert_eq!(lru2_drop_segment(true, 0, 768, 1024), 0);
+        // Protected past its share: the oldest protected goes.
+        assert_eq!(lru2_drop_segment(true, 0, 769, 1024), 1);
+        // Probation empty: protected is all there is.
+        assert_eq!(lru2_drop_segment(true, 1, 10, 1024), 1);
+        // No limit (nothing may be kept): probation first, then the
+        // empty-probation case above drains the rest.
+        assert_eq!(lru2_drop_segment(true, 0, 1 << 30, 0), 0);
+    }
+
+    #[test]
+    fn a_batch_small_lot_needs_count_aggregate_and_bounds() {
+        // Four 8 KiB pieces reach a 16 KiB floor together.
+        assert!(detile_batch_small_lot(4, 32 * 1024, 16 * 1024));
+        // Too few pieces, or under the floor in aggregate: no lot.
+        assert!(!detile_batch_small_lot(3, 64 * 1024, 16 * 1024));
+        assert!(!detile_batch_small_lot(8, 8 * 1024, 16 * 1024));
+        // Bounds: a burst lot is refused whole, not trimmed.
+        assert!(!detile_batch_small_lot(65, 512 * 1024, 16 * 1024));
+        assert!(!detile_batch_small_lot(64, 5 * 1024 * 1024, 16 * 1024));
+        assert!(!detile_batch_small_lot(0, 0, 16 * 1024));
+    }
 
     #[test]
     fn the_mip_ceiling_scales_with_the_target_and_honours_explicit_limits() {
@@ -3683,7 +3849,12 @@ const NOT_INDEXED: usize = 40;
 const CHECK_COMPARED: usize = 41;
 const CHECK_DIFFERENT: usize = 42;
 const CHECK_UNCOMPARED: usize = 43;
-const COUNTS: usize = 44;
+const KEPT_PROTECTED: usize = 44;
+const DROPPED_PROBATION: usize = 45;
+const DROPPED_PROTECTED: usize = 46;
+const BATCH_SMALL_PIECES: usize = 47;
+const BATCH_SMALL_LOTS: usize = 48;
+const COUNTS: usize = 49;
 
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
@@ -3756,7 +3927,10 @@ pub(crate) fn line(frames: f64) {
             );
         }
         let (kept, kept_bytes, stored) = with_mips(|m| (m.store.kept.len(), m.store.kept_bytes, m.store.by_name.len()));
-        let found = [FROM_SHOWN, FROM_KEPT, NOT_FOUND, KEPT_ENTERED, DROPPED, CHECK_COMPARED, CHECK_UNCOMPARED];
+        let found = [
+            FROM_SHOWN, FROM_KEPT, NOT_FOUND, KEPT_ENTERED, DROPPED, CHECK_COMPARED, CHECK_UNCOMPARED,
+            KEPT_PROTECTED, BATCH_SMALL_LOTS,
+        ];
         if kept > 0 || found.iter().any(|&i| c[i] > 0.0) {
             let card = crate::cardmem::figures().map_or("not reported".to_owned(), |f| {
                 let heaps = crate::texheap::bytes().map_or(String::new(), |[heaps, taken]| {
@@ -3780,7 +3954,9 @@ pub(crate) fn line(frames: f64) {
                  found {:.2}; reads not made {:.2}, {:.2} MB; textures kept {:.2}, dropped for the limit {:.2} ({:.2} \
                  MB), kept ones replaced by a new texture of their name {:.2}, new textures of a name shown elsewhere \
                  (not indexed) {:.2}; the check: pieces compared {:.1}, different {:.2} (expected 0), with nothing to \
-                 compare {:.1}; now {kept} kept textures, {:.1} MB, {} shown; the card: {card}",
+                 compare {:.1}; lru2 protected entered {:.2}, dropped probation {:.2} protected {:.2}; \
+                 detile batch-small {:.2} pieces in {:.2} lots; now {kept} kept textures, {:.1} MB, {} shown; \
+                 the card: {card}",
                 c[FROM_SHOWN],
                 c[FROM_KEPT],
                 c[NOT_FOUND],
@@ -3794,6 +3970,11 @@ pub(crate) fn line(frames: f64) {
                 c[CHECK_COMPARED],
                 c[CHECK_DIFFERENT],
                 c[CHECK_UNCOMPARED],
+                c[KEPT_PROTECTED],
+                c[DROPPED_PROBATION],
+                c[DROPPED_PROTECTED],
+                c[BATCH_SMALL_PIECES],
+                c[BATCH_SMALL_LOTS],
                 kept_bytes as f64 / 1e6,
                 stored - kept,
             );

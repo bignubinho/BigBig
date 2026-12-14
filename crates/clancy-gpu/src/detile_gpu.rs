@@ -320,11 +320,43 @@ pub(crate) fn prepare(
     footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
     output_bytes: u64,
 ) -> Option<Prepared> {
+    prepare_floor(layout, mip, source, footprint, output_bytes, None)
+}
+
+/// [`prepare`] for one piece of a small-mip lot
+/// (`CLANCY_DETILE_BATCH_SMALL`, V3 Sprint 1): the small floor is
+/// lifted for this piece only, and only where
+/// [`batch_small_bytes`] says the floor was its sole refusal, so a
+/// structural refusal can never ride the lot onto the GPU. The lot
+/// gate itself (count and aggregate bytes) is the caller's
+/// (`crate::mips::detile`); a failed preparation falls back to the
+/// CPU detile there, piece by piece, as a declined [`prepare`] does.
+pub(crate) fn prepare_batch_small(
+    layout: &Layout,
+    mip: u32,
+    source: &[u8],
+    footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    output_bytes: u64,
+) -> Option<Prepared> {
+    if batch_small_bytes(layout, mip).is_none() {
+        return None;
+    }
+    prepare_floor(layout, mip, source, footprint, output_bytes, Some(0))
+}
+
+fn prepare_floor(
+    layout: &Layout,
+    mip: u32,
+    source: &[u8],
+    footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    output_bytes: u64,
+    floor: Option<u64>,
+) -> Option<Prepared> {
     if !enabled() {
         return None;
     }
     let bytes = source.len() as u64;
-    match prepare_on(layout, mip, source, footprint, output_bytes) {
+    match prepare_on(layout, mip, source, footprint, output_bytes, floor) {
         Ok(prepared) => {
             note(None, bytes, output_bytes);
             Some(prepared)
@@ -345,9 +377,12 @@ fn prepare_on(
     source: &[u8],
     mut footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
     output_bytes: u64,
+    floor: Option<u64>,
 ) -> Result<Prepared, Refusal> {
     let config = scratch_config(wide());
-    if let Some(reason) = refusal_floor(layout, mip, wide(), min_bytes(wide(), small())) {
+    if let Some(reason) =
+        refusal_floor(layout, mip, wide(), floor.unwrap_or_else(|| min_bytes(wide(), small())))
+    {
         return Err(reason);
     }
     if pass().is_none() {
@@ -757,6 +792,35 @@ fn summary(
     line
 }
 
+/// The small-mip floor in force now ([`min_bytes`] of the wide/small
+/// flags): the aggregate a small-mip lot must reach
+/// (`CLANCY_DETILE_BATCH_SMALL`).
+pub(crate) fn floor_bytes() -> u64 {
+    min_bytes(wide(), small())
+}
+
+/// A mip refused only by the small floor, with its element bytes:
+/// the lot candidate of `CLANCY_DETILE_BATCH_SMALL` (V3 Sprint 1).
+/// None where the mip is eligible already, missing, or refused for
+/// any structural reason at a zero floor.
+pub(crate) fn batch_small_bytes(layout: &Layout, mip: u32) -> Option<u64> {
+    batch_small_bytes_at(layout, mip, wide(), floor_bytes())
+}
+
+fn batch_small_bytes_at(layout: &Layout, mip: u32, wide: bool, floor: u64) -> Option<u64> {
+    if !matches!(
+        refusal_floor(layout, mip, wide, floor),
+        Some(Refusal::Small | Refusal::SmallPitch)
+    ) {
+        return None;
+    }
+    if refusal_floor(layout, mip, wide, 0).is_some() {
+        return None;
+    }
+    let m = layout.mips.get(mip as usize)?;
+    Some(u64::from(m.width) * u64::from(m.height) * u64::from(layout.desc.element_bytes))
+}
+
 /// Only layouts whose addresses the format library can calculate are eligible.
 /// The caller retains the CPU detile path for every other layout.
 pub(crate) fn supports(layout: &Layout, mip: u32) -> bool {
@@ -1079,6 +1143,24 @@ mod tests {
             ),
             Some(Refusal::Xor)
         );
+    }
+
+    #[test]
+    fn a_batch_small_candidate_is_refused_by_the_floor_alone() {
+        use Dimension::Tex2d;
+        // 64x128 at 16 B an element is 8 KiB of elements: small at the
+        // narrow and wide floors, a lot candidate with those bytes.
+        let small = layout(Swizzle::SW_64KB_S, Tex2d, 64, 128, 1);
+        assert_eq!(batch_small_bytes_at(&small, 0, false, min_bytes(false, false)), Some(8 * 1024));
+        assert_eq!(batch_small_bytes_at(&small, 0, true, min_bytes(true, false)), Some(8 * 1024));
+        // At the wide+small floor it is eligible already, not a candidate.
+        assert_eq!(batch_small_bytes_at(&small, 0, true, min_bytes(true, true)), None);
+        // Eligible at the floor, structurally refused, and missing: none.
+        let big = layout(Swizzle::SW_64KB_S, Tex2d, 512, 512, 1);
+        assert_eq!(batch_small_bytes_at(&big, 0, false, min_bytes(false, false)), None);
+        assert_eq!(batch_small_bytes_at(&big, 9, false, min_bytes(false, false)), None);
+        let xor = layout(Swizzle::SW_64KB_S_X, Tex2d, 64, 128, 1);
+        assert_eq!(batch_small_bytes_at(&xor, 0, false, min_bytes(false, false)), None);
     }
 
     #[test]

@@ -264,6 +264,13 @@ static COPIES_UNSIGNALLED: std::sync::atomic::AtomicBool = std::sync::atomic::At
 /// was put on the queue).
 static COPY_WAITS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// Since the last frame line, with `CLANCY_MIPS_COPY_QUEUE` (V3
+/// Sprint 1, count only): mip drain chunks with an upload the copy
+/// queue could take ([`copy_queue_eligible`]), those uploads, and
+/// their footprint bytes. Recording never moves in this sprint.
+static MIPS_COPY_COUNTS: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
 /// Since the last frame line: per [`CopyClass`], the copies the copy queue
 /// was sent and their bytes; then its lists (each an `ExecuteCommandLists`
 /// call of its own) and its fence signals.
@@ -716,7 +723,8 @@ pub(crate) fn copy_line(frames: f64) {
     let c: [u64; 2 * COPY_CLASSES + 2] = std::array::from_fn(|i| COPY_COUNTS[i].swap(0, Ordering::Relaxed));
     crate::record_stats::report(frames, &c[..2 * COPY_CLASSES]);
     let waits = COPY_WAITS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
-    if c.iter().all(|&v| v == 0) && waits == [0, 0] {
+    let mip_copy: [u64; 3] = std::array::from_fn(|i| MIPS_COPY_COUNTS[i].swap(0, Ordering::Relaxed));
+    if c.iter().all(|&v| v == 0) && waits == [0, 0] && mip_copy == [0, 0, 0] {
         return;
     }
     let n = |v: u64| v as f64 / frames;
@@ -732,7 +740,8 @@ pub(crate) fn copy_line(frames: f64) {
     copy_say!(
         "the copy queue per frame: copies sent (MB) of the fed graphics heap {:.1} ({:.2}), of buffer objects {:.1} \
          ({:.2}), of taken buffers {:.1} ({:.2}), of pieces {:.1} ({:.2}); {:.1} lists, {:.1} fence \
-         signals; host submissions put behind it {:.1}, of them {:.1} it had not reached",
+         signals; host submissions put behind it {:.1}, of them {:.1} it had not reached; \
+         mip uploads eligible for it, count only (CLANCY_MIPS_COPY_QUEUE) {:.1} in {:.1} drains, {:.2} MB",
         h.0,
         h.1,
         o.0,
@@ -745,6 +754,9 @@ pub(crate) fn copy_line(frames: f64) {
         n(c[COPY_SIGNAL_COUNT]),
         n(waits[0]),
         n(waits[1]),
+        n(mip_copy[1]),
+        n(mip_copy[0]),
+        mb(mip_copy[2]),
     );
 }
 
@@ -7893,6 +7905,59 @@ fn partition_mips_ops(ops: Vec<crate::mips::Op>) -> Vec<crate::mips::Op> {
         .collect()
 }
 
+/// Which uploads of one drain chunk the copy queue could take
+/// (`CLANCY_MIPS_COPY_QUEUE`, V3 Sprint 1): an `Upload` (rank 1)
+/// whose texture no other op of the chunk touches, a `Shows`
+/// (rank 3) of it apart. A second upload, a GPU upload, or a card
+/// copy reading or writing the texture keeps the upload on the
+/// graphics list: intra-chunk order on one texture is semantic
+/// (the later write wins), and this conservative subset needs no
+/// per-texture fence. Pure, unit-tested below. FAIL-CLOSED: the
+/// sprint only counts these ([`note_mips_copy_eligible`]); moving
+/// the recording waits on the fence order against the collected
+/// pre-sends and a debug-layer run.
+fn copy_queue_eligible(keys: &[MipOpKey]) -> Vec<bool> {
+    keys.iter()
+        .enumerate()
+        .map(|(at, key)| {
+            key.rank == 1
+                && keys.iter().enumerate().all(|(other_at, other)| {
+                    other_at == at
+                        || other.rank == 3
+                        || (other.into != key.into && other.from != Some(key.into))
+                })
+        })
+        .collect()
+}
+
+/// Counts one chunk's copy-queue-eligible uploads
+/// ([`copy_queue_eligible`], [`MIPS_COPY_COUNTS`]); records
+/// nothing anywhere new.
+fn note_mips_copy_eligible(ops: &[crate::mips::Op]) {
+    let keys: Vec<MipOpKey> = ops.iter().map(mip_op_key).collect();
+    let eligible = copy_queue_eligible(&keys);
+    let mut count = 0u64;
+    let mut bytes = 0u64;
+    for (op, &yes) in ops.iter().zip(&eligible) {
+        if !yes {
+            continue;
+        }
+        count += 1;
+        if let crate::mips::Op::Upload { copies, .. } = op {
+            for &(_, footprint) in copies {
+                bytes += u64::from(footprint.Footprint.RowPitch)
+                    * u64::from(footprint.Footprint.Height)
+                    * u64::from(footprint.Footprint.Depth);
+            }
+        }
+    }
+    if count > 0 {
+        MIPS_COPY_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+        MIPS_COPY_COUNTS[1].fetch_add(count, Ordering::Relaxed);
+        MIPS_COPY_COUNTS[2].fetch_add(bytes, Ordering::Relaxed);
+    }
+}
+
 impl Host {
     /// Whether the host runs mesh shaders at shader model 6.6 (translated
     /// mesh shaders need both); logged once.
@@ -9064,6 +9129,9 @@ impl Host {
                     let ops: Vec<Op> =
                         flatten_mip_groups(chunk).into_iter().map(|q| q.op).collect();
                     let ops = if partitioned { partition_mips_ops(ops) } else { ops };
+                    if crate::perf_flags::mips_copy_queue() {
+                        note_mips_copy_eligible(&ops);
+                    }
                     for step in mip_steps(&ops, |op| matches!(op, Op::GpuUpload { .. })) {
                         let at = match step {
                             MipStep::GpuRun(run) => {
@@ -20338,8 +20406,8 @@ mod fault_address_tests {
 #[cfg(test)]
 mod mip_steps_tests {
     use super::{
-        MipOpKey, MipStep, flatten_mip_groups, mip_chunk_len, mip_steps, partition_order,
-        partition_safe,
+        MipOpKey, MipStep, copy_queue_eligible, flatten_mip_groups, mip_chunk_len, mip_steps,
+        partition_order, partition_safe,
     };
 
     fn steps(gpu: &[bool]) -> Vec<MipStep> {
@@ -20474,6 +20542,45 @@ mod mip_steps_tests {
             key(0, 10, None, &[5], &[]),
         ];
         assert!(partition_safe(&keys));
+    }
+
+    #[test]
+    fn only_a_lone_upload_is_copy_queue_eligible() {
+        // A lone upload, and one with only its Shows beside it.
+        assert_eq!(copy_queue_eligible(&[key(1, 10, None, &[0], &[])]), vec![true]);
+        assert_eq!(
+            copy_queue_eligible(&[key(1, 10, None, &[0], &[]), key(3, 10, None, &[], &[])]),
+            vec![true, false]
+        );
+        assert_eq!(copy_queue_eligible(&[]), Vec::<bool>::new());
+        assert_eq!(copy_queue_eligible(&[key(3, 10, None, &[], &[])]), vec![false]);
+        // Another texture's upload does not block either.
+        assert_eq!(
+            copy_queue_eligible(&[key(1, 10, None, &[0], &[]), key(1, 20, None, &[0], &[])]),
+            vec![true, true]
+        );
+    }
+
+    #[test]
+    fn a_touched_texture_keeps_its_upload_on_the_graphics_list() {
+        // Two uploads of one texture: neither moves (order is semantic).
+        assert_eq!(
+            copy_queue_eligible(&[key(1, 10, None, &[0], &[]), key(1, 10, None, &[1], &[])]),
+            vec![false, false]
+        );
+        // A card copy writing it, reading it, or a GPU upload into it.
+        assert_eq!(
+            copy_queue_eligible(&[key(1, 10, None, &[0], &[]), key(2, 10, Some(20), &[1], &[0])]),
+            vec![false, false]
+        );
+        assert_eq!(
+            copy_queue_eligible(&[key(1, 10, None, &[0], &[]), key(2, 20, Some(10), &[0], &[1])]),
+            vec![false, false]
+        );
+        assert_eq!(
+            copy_queue_eligible(&[key(1, 10, None, &[0], &[]), key(0, 10, None, &[1], &[])]),
+            vec![false, false]
+        );
     }
 
     #[test]

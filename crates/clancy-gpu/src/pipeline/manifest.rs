@@ -138,6 +138,11 @@ const RUNTIME_ONLY: &[&str] = &[
     "CLANCY_MIPS_READ_POOL",
     "CLANCY_MIPS_PARTITION",
     "CLANCY_MIPS_DRAIN",
+    // V3 Sprint 1: eviction policy, which thread detiles a small mip,
+    // and a count-only copy-queue partition; never a description.
+    "CLANCY_KEPT_LRU2",
+    "CLANCY_DETILE_BATCH_SMALL",
+    "CLANCY_MIPS_COPY_QUEUE",
     // Threads, priority and queues: where and when work runs.
     "CLANCY_PIPELINE_HOLD",
     "CLANCY_PIPELINE_WORKERS",
