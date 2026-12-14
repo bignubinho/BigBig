@@ -394,10 +394,10 @@ mod tests {
     #[test]
     fn the_profile_folder_is_redacted_either_slash_any_case() {
         assert_eq!(
-            redact_profile(r"C:\Users\Dih_T\AppData\Local\clancy\mods and c:/users/dih_t/x", r"C:\Users\dih_t"),
+            redact_profile(r"C:\Users\Alguem\AppData\Local\clancy\mods and c:/users/alguem/x", r"C:\Users\alguem"),
             r"%USERPROFILE%\AppData\Local\clancy\mods and %USERPROFILE%/x"
         );
-        assert_eq!(redact_profile(r"D:\canct\BigBig", ""), r"D:\canct\BigBig");
+        assert_eq!(redact_profile(r"D:\Jogos\BigBig", ""), r"D:\Jogos\BigBig");
     }
 
     #[test]
