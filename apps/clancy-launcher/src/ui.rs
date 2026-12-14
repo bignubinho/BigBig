@@ -18,7 +18,7 @@ use crate::settings::Settings;
 use crate::system::{self, Hardware, RES_SIZES};
 use crate::texts::{Lang, fmt, text};
 use crate::services::Progress;
-use crate::{deps, donors, mods, optiscaler, options, play, services, update};
+use crate::{deps, donors, mods, optiscaler, options, play, preflight, services, update};
 
 mod ui_colors {
     use eframe::egui::Color32;
@@ -301,6 +301,8 @@ enum UpdMsg {
 enum BgMsg {
     Zip(bool),
     Cleared,
+    /// A measurement preflight written and compared with its baseline (Suporte/Apoio).
+    Preflight(Result<preflight::Report, String>),
 }
 
 /// A question or a note, shown in the launcher's own window. Not Windows' message box:
@@ -356,6 +358,8 @@ pub struct App {
     /// Busy installing (not just checking): the header says so.
     upd_installing: bool,
     bg_rx: Option<Receiver<BgMsg>>,
+    /// Whether `logs\preflight-latest.txt` is there to keep as the baseline.
+    preflight_latest: bool,
     /// The top supporters (Suporte/Apoio), read once at start; empty while
     /// loading, when the list is not published yet, or when the network
     /// fails -- the section then simply says nobody to show yet.
@@ -412,6 +416,7 @@ impl App {
         std::thread::spawn(move || {
             let _ = donors_tx.send(donors::fetch().unwrap_or_default());
         });
+        let preflight_latest = root.layer.as_ref().is_some_and(|l| preflight::latest_path(&l.home).is_file());
         let mut app = App {
             saved: s.clone(),
             s,
@@ -439,6 +444,7 @@ impl App {
             upd_busy: true,
             upd_installing: false,
             bg_rx: None,
+            preflight_latest,
             donors: Vec::new(),
             donors_rx: Some(donors_rx),
             root,
@@ -1253,6 +1259,25 @@ impl App {
                 BgMsg::Zip(true) => {}
                 BgMsg::Zip(false) => self.say(self.t("m_no_zip"), Kind::Warning),
                 BgMsg::Cleared => self.cache_mb = None,
+                BgMsg::Preflight(Ok(report)) => {
+                    self.preflight_latest = true;
+                    let mut text = fmt(self.t("m_preflight_done"), &[&report.path.display().to_string()]);
+                    match &report.diff {
+                        None => text = format!("{text}\n\n{}", self.t("m_preflight_no_base")),
+                        Some(d) if d.is_empty() => text = format!("{text}\n\n{}", self.t("m_preflight_same")),
+                        Some(d) => {
+                            let shown = d.iter().take(10).cloned().collect::<Vec<_>>().join("\n");
+                            let more = if d.len() > 10 { "\n..." } else { "" };
+                            let head = fmt(self.t("m_preflight_diff"), &[&d.len().to_string(), &format!("{shown}{more}")]);
+                            text = format!("{text}\n\n{head}");
+                        }
+                    }
+                    if report.metrics_off {
+                        text = format!("{text}\n\n{}", self.t("m_preflight_no_metrics"));
+                    }
+                    self.say(text, Kind::Info);
+                }
+                BgMsg::Preflight(Err(e)) => self.say(fmt(self.t("m_preflight_failed"), &[&e]), Kind::Warning),
             }
         }
         if let Some(rx) = &self.upd_rx
@@ -3077,14 +3102,43 @@ impl App {
         ui.add_space(8.0);
     }
     fn page_tools(&mut self, ui: &mut egui::Ui) {
-        let keys = ["b_open", "b_zip", "b_clear", "b_reset", "b_check", "b_import", "b_tdr_raise", "b_tdr_reset", "b_notes", "upd_check"];
+        let keys = ["b_open", "b_zip", "b_clear", "b_reset", "b_check", "b_import", "b_tdr_raise", "b_tdr_reset", "b_notes", "upd_check", "b_preflight", "b_preflight_busy", "b_preflight_base"];
         let bw = keys.iter().map(|k| ui.fonts_mut(|f| f.layout_no_wrap(self.t(k).to_owned(), body(), c::TEXT).size().x) + 36.0).fold(120.0, f32::max);
         let layer = self.root.layer.clone();
         self.support_section(ui);
         head(ui, self.t("grp_files"), false);
         self.toggle_card(ui, "save_backup", "save_backup", "save_backup_note", true);
         self.toggle_card(ui, "memory_check", "mem_check", "mem_check_note", true);
+        head(ui, self.t("grp_measure"), false);
         let mut act = "";
+        {
+            // One click: flags, config, hashes, driver, page file and the shader manifest
+            // into logs\preflight-latest.txt, compared with the baseline. Nothing is changed;
+            // while it (or the logs' zip) runs, the button says so instead of taking a click.
+            let busy = self.bg_rx.is_some();
+            let mut note = self.t("t_preflight_note").to_owned();
+            if !self.preflight_latest {
+                note = format!("{note}\n{}", self.t("m_preflight_no_base"));
+            }
+            let run_label = self.t(if busy { "b_preflight_busy" } else { "b_preflight" });
+            let (base_label, open_label) = (self.t("b_preflight_base"), self.t("b_open"));
+            let has_latest = self.preflight_latest;
+            card(ui, self.t("t_preflight"), &note, true, |ui| {
+                ui.add_enabled_ui(!busy, |ui| {
+                    if button(ui, run_label, true, bw, 32.0).clicked() {
+                        act = "preflight";
+                    }
+                });
+                ui.add_enabled_ui(!busy && has_latest, |ui| {
+                    if button(ui, base_label, false, bw, 32.0).clicked() {
+                        act = "preflight_base";
+                    }
+                });
+                if button(ui, open_label, false, bw, 32.0).clicked() {
+                    act = "logs";
+                }
+            });
+        }
         card(ui, self.t("t_logs"), self.t("t_logs_note"), true, |ui| {
             if button(ui, self.t("b_open"), false, bw, 32.0).clicked() {
                 act = "logs";
@@ -3138,7 +3192,7 @@ impl App {
                 act = "updnotes";
             }
         });
-        if matches!(act, "logs" | "saves" | "import" | "zip" | "cache") && layer.is_none() {
+        if matches!(act, "logs" | "saves" | "import" | "zip" | "cache" | "preflight" | "preflight_base") && layer.is_none() {
             self.say(self.t("m_no_layer"), Kind::Warning);
             return;
         }
@@ -3150,6 +3204,24 @@ impl App {
                     let d = l.home.join(if act == "logs" { "logs" } else { "data" });
                     let _ = std::fs::create_dir_all(&d);
                     paths::open(&d.display().to_string());
+                }
+            }
+            "preflight" => {
+                if self.bg_rx.is_none() {
+                    let (root, s, hw, lang) = (self.root.clone(), self.s.clone(), self.hw.clone(), self.lang);
+                    let (tx, rx) = channel();
+                    std::thread::spawn(move || {
+                        let _ = tx.send(BgMsg::Preflight(preflight::run(&root, &s, hw.as_ref(), lang)));
+                    });
+                    self.bg_rx = Some(rx);
+                }
+            }
+            "preflight_base" => {
+                if let Some(l) = layer {
+                    match preflight::use_baseline(&l.home) {
+                        Ok(path) => self.say(fmt(self.t("m_preflight_base_done"), &[&path.display().to_string()]), Kind::Info),
+                        Err(e) => self.say(fmt(self.t("m_preflight_failed"), &[&e]), Kind::Warning),
+                    }
                 }
             }
             "zip" => {

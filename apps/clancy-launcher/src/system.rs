@@ -471,6 +471,15 @@ pub fn blocks(reach_gb: f64) -> bool {
     reach_gb < BLOCK_GB
 }
 
+/// The page files as the registry has them (`PagingFiles`, a line each: path and sizes, or
+/// `?:\pagefile.sys` where Windows manages it); empty where they cannot be read. The raw
+/// entries the measurement preflight records; [`memory_check`] judges them.
+pub fn page_files() -> Vec<String> {
+    reg_text(r"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management", "PagingFiles")
+        .map(|files| files.split('\0').map(str::trim).filter(|e| !e.is_empty()).map(str::to_owned).collect())
+        .unwrap_or_default()
+}
+
 /// The warning when Windows can commit less than a run needs (RAM and page files, 40 GB), and
 /// whether PLAY is refused ([`blocks`]), or `None`. A file of a fixed size counts at its maximum; one Windows manages grows only as far
 /// as the drive's free space and Windows' own cap for it (three times the RAM, at least 4 GB, at

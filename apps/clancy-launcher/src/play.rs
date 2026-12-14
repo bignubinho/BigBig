@@ -605,7 +605,7 @@ pub fn set_ini_values(path: &Path, values: &Values) -> std::io::Result<()> {
 /// Anything else is rejected whole and returned, so the caller can say
 /// it instead of dropping it in silence. Duplicates are all returned;
 /// applying them in order makes the last one win.
-fn parse_extra(extra: &str) -> (Vec<(String, String)>, Vec<String>) {
+pub(crate) fn parse_extra(extra: &str) -> (Vec<(String, String)>, Vec<String>) {
     let chars: Vec<char> = extra.chars().collect();
     let mut vars = Vec::new();
     let mut rejected = Vec::new();
