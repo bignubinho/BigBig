@@ -27,6 +27,11 @@
 //! - `CLANCY_JOINWAKE_MS=<ms>`: the under/over mark of the counters (default
 //!   12, clamped 1-1000).
 //!
+//! A join opened inside another join (the main thread helping run a
+//! node that joins a sub-graph) wakes nobody: the outer join already
+//! asked, and asking again only re-signals the same sleepers. It is
+//! still counted (`nested`), with no wake counted for it.
+//!
 //! Only the title's main thread acts (learned at its world join,
 //! `World_JoinGraphUpdate` 0x14067b774, update list 2 #3, main thread); joins
 //! made by job workers are not touched. Only joins that will wait for nodes
@@ -400,6 +405,15 @@ fn title_wake(pool: usize, ask: u32) {
     }
 }
 
+/// Whether a join at stack `depth` may call [`title_wake`]: only the
+/// outermost join of a waking mode. A nested join's wake would
+/// re-signal workers the outer join already asked for, and its
+/// counters (`woken`, `would_wake`, spill, wake calls, and the
+/// woke/not duration split) must say no wake happened.
+fn should_wake(m: Mode, depth: usize) -> bool {
+    m.wakes() && depth == 0
+}
+
 // ---- the join ----
 
 fn ticks_ms() -> u64 {
@@ -428,11 +442,11 @@ fn entered(graph: u64, ret_off: u64, count: u32, nodes: u32, t: u64) {
         return;
     }
     let m = mode();
+    let depth = OPEN.try_with(|o| o.get().1).unwrap_or(0);
     // Our part, guarded; the title's wake loop is called outside the guard.
     let plan: [(usize, u32); 3] =
         guard(|| {
             C.joins.fetch_add(1, Relaxed);
-            let depth = OPEN.try_with(|o| o.get().1).unwrap_or(0);
             if depth > 0 {
                 C.nested.fetch_add(1, Relaxed);
                 // The first few, to tell real re-entry (depth 2, the same
@@ -475,12 +489,12 @@ fn entered(graph: u64, ret_off: u64, count: u32, nodes: u32, t: u64) {
                         _ => (p.busy + p.queued).min(p.n),
                     };
                     let wake = ask.saturating_sub(p.busy);
-                    if m == Mode::Report {
+                    if m == Mode::Report && depth == 0 {
                         C.would_wake.fetch_add(
                             u64::from((p.busy + p.queued).min(p.n).saturating_sub(p.busy)),
                             Relaxed,
                         );
-                    } else if wake > 0 {
+                    } else if wake > 0 && depth == 0 {
                         plan[i] = (pool_addr(i), ask);
                         C.woken[i].fetch_add(u64::from(wake), Relaxed);
                     }
@@ -489,6 +503,7 @@ fn entered(graph: u64, ret_off: u64, count: u32, nodes: u32, t: u64) {
             // Pool 0's demand above its workers, to its linked pool (as the
             // title's signal spills it).
             if m == Mode::Queued
+                && depth == 0
                 && let Some(p) = s[0]
             {
                 let excess = (p.busy + p.queued).saturating_sub(p.n);
@@ -525,7 +540,7 @@ fn entered(graph: u64, ret_off: u64, count: u32, nodes: u32, t: u64) {
             plan
         });
     let mut woke = 0u64;
-    if m.wakes() {
+    if should_wake(m, depth) {
         for &(pool, ask) in plan.iter().filter(|p| p.0 != 0) {
             C.wake_calls.fetch_add(1, Relaxed);
             title_wake(pool, ask);
@@ -831,7 +846,7 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::{open_pop, open_push, queued_from, OpenStack};
+    use super::{Mode, OpenStack, open_pop, open_push, queued_from, should_wake};
 
     #[test]
     fn queued_jobs_are_the_cursors_apart_and_a_torn_pair_counts_nothing() {
@@ -839,6 +854,19 @@ mod tests {
         assert_eq!(queued_from(&[(2, u32::MAX)]), 3);
         assert_eq!(queued_from(&[(4, 5), (7, 6)]), 1);
         assert_eq!(queued_from(&[]), 0);
+    }
+
+    #[test]
+    fn only_the_outermost_join_wakes() {
+        assert!(should_wake(Mode::Queued, 0));
+        assert!(should_wake(Mode::All, 0));
+        // Nested: the outer join already asked; asking again would
+        // only re-signal the same sleepers.
+        assert!(!should_wake(Mode::Queued, 1));
+        assert!(!should_wake(Mode::All, 2));
+        // Report and off never wake, at any depth.
+        assert!(!should_wake(Mode::Report, 0));
+        assert!(!should_wake(Mode::Off, 0));
     }
 
     #[test]

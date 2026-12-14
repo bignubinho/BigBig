@@ -543,6 +543,15 @@ fn handoff(
     if current.required.load(Acquire) || current.waiters.load(Acquire) != 0 {
         return None;
     }
+    if demand && *bypasses >= DEMAND_BYPASS_MAX {
+        // The bound `take_ready` enforces: this background recording
+        // has been bypassed enough and keeps its translator instead
+        // of swapping out again, so the quantum cannot leak the
+        // anti-starvation bound one handoff at a time. The streak
+        // resets when a free translator takes the oldest background
+        // recording (`take_ready`), as before.
+        return None;
+    }
     let next = take_required(ready)?;
     if demand {
         // The swapped-out background recording keeps its seniority at
@@ -2325,6 +2334,34 @@ mod scheduler_tests {
         assert!(Arc::ptr_eq(
             &take_ready(&mut queue, true, true, &mut bypasses).unwrap(),
             &other
+        ));
+    }
+
+    #[test]
+    fn demand_handoff_stops_at_the_bypass_bound() {
+        let active = job(false);
+        let urgent = job(true);
+        let mut queue = VecDeque::from([urgent.clone()]);
+        // One below the bound the swap still happens, and counts.
+        let mut bypasses = DEMAND_BYPASS_MAX - 1;
+        assert!(Arc::ptr_eq(
+            &handoff(&mut queue, &active, true, &mut bypasses).unwrap(),
+            &urgent
+        ));
+        assert_eq!(bypasses, DEMAND_BYPASS_MAX);
+        // At the bound the background recording keeps its translator:
+        // nothing is taken, nothing is queued, the streak stands.
+        let later = job(true);
+        queue.push_back(later.clone());
+        assert!(handoff(&mut queue, &active, true, &mut bypasses).is_none());
+        assert_eq!(bypasses, DEMAND_BYPASS_MAX);
+        assert_eq!(queue.len(), 2);
+        assert!(Arc::ptr_eq(&queue[0], &active));
+        assert!(Arc::ptr_eq(&queue[1], &later));
+        // Demand off (legacy early priority): unbounded, as before.
+        assert!(Arc::ptr_eq(
+            &handoff(&mut queue, &active, false, &mut bypasses).unwrap(),
+            &later
         ));
     }
 

@@ -2931,12 +2931,15 @@ fn create() -> windows::core::Result<Host> {
             on = clancy_shader::emit::fast_fp(),
             "shader translation: fast float math (CLANCY_FAST_FP, default off; strict position/clip/depth cone)"
         );
-        if nvidia && clancy_shader::emit::host_float_bits() != 0 {
-            tracing::info!(
-                bits = clancy_shader::emit::host_float_bits(),
-                "NVIDIA float forms enabled (CLANCY_HOST_FLOAT: FMax/FMin, med3 clamp, legacy_mul)"
-            );
-        }
+        // Said on every vendor, once, like FAST_FP above: the bits are
+        // CLANCY_HOST_FLOAT's on AMD too, and a log silent there made
+        // the A/B unprovable on the card it is measured on.
+        tracing::info!(
+            bits = clancy_shader::emit::host_float_bits(),
+            amd = is_amd,
+            nvidia,
+            "shader translation: host float forms (CLANCY_HOST_FLOAT, default off; FMax/FMin, med3 clamp, legacy_mul)"
+        );
         if native {
             set_windows_identity(adapter.as_ref().and_then(|adapter| windows_pipeline_identity(adapter, pix)));
         }
@@ -7716,6 +7719,31 @@ fn mip_steps<'a, T>(
     })
 }
 
+/// Handle groups recorded between two drain-budget checks
+/// (`CLANCY_MIPS_DRAIN` + `CLANCY_DRAIN_BUDGET_MS`): the budget is
+/// read once a chunk, not once a group, so the groups of a chunk
+/// record as one flattened batch and a GPU-upload run crosses
+/// handle boundaries inside it. Without a budget every selected
+/// group is the one chunk.
+const MIPS_BUDGET_CHUNK_GROUPS: usize = 16;
+
+fn mip_chunk_len(remaining: usize, budgeted: bool) -> usize {
+    if budgeted {
+        remaining.min(MIPS_BUDGET_CHUNK_GROUPS)
+    } else {
+        remaining
+    }
+}
+
+/// The selected handle groups as one queue-ordered batch: flattening
+/// is what lets [`mip_steps`] see two handles' consecutive GPU
+/// uploads as one `GpuRun` (and `CLANCY_MIPS_PARTITION` phase the
+/// whole batch, safety-checked as one) instead of breaking the run
+/// at every group boundary. Pure, so it is unit-tested below.
+fn flatten_mip_groups<T>(groups: Vec<Vec<T>>) -> Vec<T> {
+    groups.into_iter().flatten().collect()
+}
+
 /// One queued mip op as the partition check sees it
 /// (`CLANCY_MIPS_PARTITION`): its phase rank, the texture it writes
 /// (`into`, by `Arc` address), a card copy's source, and the
@@ -8901,10 +8929,14 @@ impl Host {
                     let Op::GpuUpload { into, prepared, .. } = op else {
                         unreachable!("a GpuUpload run")
                     };
-                    buffers.push(prepared.raw.clone());
-                    gpu_holds.push((prepared.output.clone(), prepared.scratch_hold()));
                     let dest = find(seen, into);
                     if let Some(i) = dest {
+                        // Retained only where the op records: a
+                        // destination the host had no memory for
+                        // dispatches and copies nothing, so its raw
+                        // upload and scratch arena hold nothing back.
+                        buffers.push(prepared.raw.clone());
+                        gpu_holds.push((prepared.output.clone(), prepared.scratch_hold()));
                         move_to(seen, i, D3D12_RESOURCE_STATE_COPY_DEST, barriers);
                         if !arenas.iter().any(|a| a.as_raw() == prepared.output.as_raw()) {
                             arenas.push(&prepared.output);
@@ -8988,12 +9020,15 @@ impl Host {
         let mut shows = Vec::new();
         let mut buffers = Vec::new();
         let mut gpu_holds: Vec<(ID3D12Resource, std::sync::Arc<crate::detile_gpu::Scratch<ID3D12Resource>>)> = Vec::new();
-        // (`CLANCY_MIPS_PARTITION`: phases within each group; with
-        // the bounded drain off there is one group, so the whole
-        // drain partitions. `CLANCY_MIPS_DRAIN` +
-        // `CLANCY_DRAIN_BUDGET_MS`: recording stops at a group
-        // boundary past the budget, the first group always records,
-        // and what was not reached goes back to the queue's front.)
+        // (The selected groups record as flattened batches, so a
+        // GPU-upload run and, under `CLANCY_MIPS_PARTITION`, the
+        // phases cross handle boundaries: without a budget every
+        // selected group is one batch; with `CLANCY_MIPS_DRAIN` +
+        // `CLANCY_DRAIN_BUDGET_MS` the budget is checked once a
+        // chunk of up to MIPS_BUDGET_CHUNK_GROUPS groups, the first
+        // chunk always records, `tex_age` still counts each group,
+        // and the groups past the budget go back to the queue's
+        // front whole.)
         let partitioned = crate::perf_flags::mips_partition();
         let budget = if crate::perf_flags::mips_drain() {
             crate::perf_flags::drain_budget()
@@ -9011,19 +9046,24 @@ impl Host {
         let sent = unsafe {
             (|| -> windows::core::Result<()> {
                 let mut barriers = Vec::new();
-                while let Some(group) = groups.pop_front() {
+                while !groups.is_empty() {
                     if recorded > 0
                         && let Some(began) = began
                         && began.elapsed() >= budget
                     {
-                        remaining.push(group);
                         remaining.extend(groups.drain(..));
                         break;
                     }
-                    crate::mips::tex_age_group(&group);
-                    let ops: Vec<Op> = group.into_iter().map(|q| q.op).collect();
+                    let take = mip_chunk_len(groups.len(), began.is_some());
+                    let chunk: Vec<Vec<crate::mips::QueuedOp>> =
+                        groups.drain(..take).collect();
+                    for group in &chunk {
+                        crate::mips::tex_age_group(group);
+                    }
+                    recorded += chunk.len();
+                    let ops: Vec<Op> =
+                        flatten_mip_groups(chunk).into_iter().map(|q| q.op).collect();
                     let ops = if partitioned { partition_mips_ops(ops) } else { ops };
-                    recorded += 1;
                     for step in mip_steps(&ops, |op| matches!(op, Op::GpuUpload { .. })) {
                         let at = match step {
                             MipStep::GpuRun(run) => {
@@ -17872,7 +17912,11 @@ impl Host {
                         windows::core::GUID::from_u128(0x4f78_1c83_9b0a_4d62_a3f1_28e9_6c0d_5a11);
                     b.SetPrivateDataInterface(&CVV_HEAP_KEY, heap)?;
                 }
-                b.Map(0, None, Some(&mut data))
+                // Write-only: the CPU writes this buffer and must not
+                // read it back over the bus, so the read range is the
+                // empty one (a null range says the whole buffer may
+                // be read, which lets the driver sync it as such).
+                b.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }), Some(&mut data))
             })
         };
         match made {
@@ -20293,7 +20337,10 @@ mod fault_address_tests {
 
 #[cfg(test)]
 mod mip_steps_tests {
-    use super::{MipOpKey, MipStep, mip_steps, partition_order, partition_safe};
+    use super::{
+        MipOpKey, MipStep, flatten_mip_groups, mip_chunk_len, mip_steps, partition_order,
+        partition_safe,
+    };
 
     fn steps(gpu: &[bool]) -> Vec<MipStep> {
         mip_steps(gpu, |g| *g).collect()
@@ -20305,6 +20352,27 @@ mod mip_steps_tests {
         // and still fell into the single-op match's unreachable!().
         assert_eq!(steps(&[true]), vec![MipStep::GpuRun(0..1)]);
         assert_eq!(steps(&[true, true, true]), vec![MipStep::GpuRun(0..3)]);
+    }
+
+    #[test]
+    fn two_handles_gpu_uploads_flatten_into_one_run() {
+        // One GpuUpload per handle, consecutive across the boundary:
+        // recorded group by group this was two runs (three barrier
+        // calls each); flattened it is the one run it always was
+        // with the bounded drain off.
+        let ops = flatten_mip_groups(vec![vec![true], vec![true]]);
+        assert_eq!(steps(&ops), vec![MipStep::GpuRun(0..2)]);
+        let ops = flatten_mip_groups(vec![vec![true, true], vec![false], vec![true]]);
+        assert_eq!(
+            steps(&ops),
+            vec![MipStep::GpuRun(0..2), MipStep::Single(2), MipStep::GpuRun(3..4)]
+        );
+        // No budget: every selected group is the one batch. With a
+        // budget: at most 16 groups between two checks.
+        assert_eq!(mip_chunk_len(40, false), 40);
+        assert_eq!(mip_chunk_len(40, true), 16);
+        assert_eq!(mip_chunk_len(3, true), 3);
+        assert_eq!(mip_chunk_len(0, true), 0);
     }
 
     #[test]

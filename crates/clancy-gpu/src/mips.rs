@@ -2085,7 +2085,8 @@ struct DetileGateBatch {
 /// every field that decides the detiled bytes -- level, rows, row
 /// bytes, the footprint's pitch/size/format, the mip's size and padded
 /// size, element bytes, block, samples, dimension, swizzle, the layout
-/// block and thickness, and the tail place including `z`. Leaving any
+/// block and thickness, and the tail place including `z` and whether
+/// there is a tail at all (a tail at 0,0,0 is not no tail). Leaving any
 /// out counted two different detiles as a repetition (the gate
 /// overestimated a cache; as a real cache key it would serve the wrong
 /// texture), so the list is whole on purpose.
@@ -2100,7 +2101,7 @@ fn detile_gate_key(
 ) -> [u8; 32] {
     use clancy_formats::texture::Dimension;
     let mut h = blake3::Hasher::new();
-    h.update(b"bigbig detile gate v2\0");
+    h.update(b"bigbig detile gate v3\0");
     h.update(&(source.len() as u64).to_le_bytes());
     h.update(source);
     let d = &layout.desc;
@@ -2132,6 +2133,7 @@ fn detile_gate_key(
         u64::from(layout.block[1]),
         u64::from(layout.block[2]),
         u64::from(layout.thick),
+        u64::from(m.tail.is_some()),
         m.tail.map_or(0, |t| u64::from(t.offset)),
         m.tail.map_or(0, |t| u64::from(t.x)),
         m.tail.map_or(0, |t| u64::from(t.y)),
@@ -3880,6 +3882,16 @@ mod read_pool_tests {
         assert_ne!(
             detile_gate_key(&layout, &tail, &f, 0, 64, 256, b"piece"),
             detile_gate_key(&layout, &tail_z, &f, 0, 64, 256, b"piece")
+        );
+        // No tail and a tail at the origin detile differently and
+        // must not share a key (their offset/x/y/z all read 0).
+        let mut no_tail = m;
+        no_tail.tail = None;
+        let mut tail_origin = m;
+        tail_origin.tail = Some(Tail { offset: 0, x: 0, y: 0, z: 0 });
+        assert_ne!(
+            detile_gate_key(&layout, &no_tail, &f, 0, 64, 256, b"piece"),
+            detile_gate_key(&layout, &tail_origin, &f, 0, 64, 256, b"piece")
         );
         let mut format = f;
         format.Footprint.Format.0 = 28;
