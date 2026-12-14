@@ -622,19 +622,23 @@ pub(crate) fn detile_batch_small() -> bool {
     env_flag(&ON, "CLANCY_DETILE_BATCH_SMALL", "perf: small GPU detile mips in an aggregated lot (CLANCY_DETILE_BATCH_SMALL)", false)
 }
 
-/// Mip uploads on the copy queue (`CLANCY_MIPS_COPY_QUEUE=1`, opt-in,
-/// V3 Sprint 1): FAIL-CLOSED in this sprint. The flag only counts, per
-/// drain chunk, the uploads the pure partition
-/// (`crate::host::copy_queue_eligible`) would let move to the copy
-/// queue; recording stays on the graphics list exactly as before.
-/// Routing waits on a fence-order proof against the collected
-/// pre-sends (`CLANCY_OPT_SUBMIT_COALESCE`) and a debug-layer run,
-/// neither available while the game is open. Runtime-only in the
-/// warm manifest.
+/// Mip uploads on the copy queue (`CLANCY_MIPS_COPY_QUEUE=1`, opt-in):
+/// a drain's uploads whose texture no other op of the drain touches
+/// (`crate::host::copy_queue_candidates`, the whole-drain form of
+/// the per-chunk count) route to the copy queue in three phases --
+/// graphics to COMMON, copies, graphics COMMON to rest -- where
+/// their aggregate footprint reaches the byte gate
+/// (`crate::host::MIPS_COPY_MIN_BYTES`). Below the gate, and under
+/// `CLANCY_MIPS_PARTITION`, they record on the graphics list exactly
+/// as before; the eligible counts are kept either way. The
+/// collected pre-sends (`CLANCY_OPT_SUBMIT_COALESCE`) are flushed
+/// explicitly before the graphics-to-copy signal and collecting
+/// resumes after it. Off: the graphics list, exactly as before.
+/// Runtime-only in the warm manifest.
 #[inline]
 pub(crate) fn mips_copy_queue() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_flag(&ON, "CLANCY_MIPS_COPY_QUEUE", "perf: mip uploads counted for the copy queue, count only (CLANCY_MIPS_COPY_QUEUE)", false)
+    env_flag(&ON, "CLANCY_MIPS_COPY_QUEUE", "perf: mip uploads on the copy queue over the byte gate (CLANCY_MIPS_COPY_QUEUE)", false)
 }
 
 /// Mip read buffers from a pool of reused blocks (`crate::mips`
