@@ -570,6 +570,10 @@ fn io_error(dir: &Path, e: &std::io::Error) -> HRESULT {
 impl Update {
     /// Applies the update as one new version of the container.
     fn submit(&self) -> HRESULT {
+        // Timed from before the lock: lock wait plus commit is the stall
+        // the title thread feels on an autosave (Research Pack claim:
+        // 15-19 ms). One log line per committed save below.
+        let started = std::time::Instant::now();
         let _saves = saves_lock();
         let current = match current(&self.dir) {
             Ok(v) => v,
@@ -627,6 +631,13 @@ impl Update {
         if let Some(old) = &current {
             let _ = std::fs::remove_dir_all(&old.dir);
         }
+        tracing::info!(
+            container = %self.name,
+            blobs = blobs.len(),
+            written,
+            ms = started.elapsed().as_secs_f64() * 1000.0,
+            "game save: committed"
+        );
         S_OK
     }
 }
