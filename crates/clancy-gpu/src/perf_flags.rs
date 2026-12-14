@@ -56,6 +56,7 @@ pub(crate) const FLAGS: &[&str] = &[
     "CLANCY_BLOB_FSYNC",
     "CLANCY_THIN_DEMAND",
     "CLANCY_INDIRECT_PARTS",
+    "CLANCY_COPY_SLAB",
 ];
 
 #[inline]
@@ -65,6 +66,17 @@ pub(crate) fn env_flag(cell: &OnceLock<bool>, var: &str, label: &str, default: b
         tracing::info!(on, "perf: {label} ({var})");
         on
     })
+}
+
+/// Owned host copies placed together in 16 MiB heaps (`crate::ownedslab`)
+/// rather than each committed on its own (`CLANCY_COPY_SLAB`, on by default,
+/// `=0` commits each). The heaps keep room for copies to come, so off can
+/// leave more of a small card's memory free; a switch to try where the card
+/// runs short. Ported from Clancy 1.8.6 (270aaa6).
+#[inline]
+pub(crate) fn copy_slab() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_flag(&ON, "CLANCY_COPY_SLAB", "owned host copies placed together in shared heaps", true)
 }
 
 /// An indirect dispatch the host runs in parts goes in as many parts of
