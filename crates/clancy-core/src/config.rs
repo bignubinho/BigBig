@@ -8,6 +8,14 @@ use anyhow::{Context, Result};
 
 use crate::policy::ensure_outside_repo;
 
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct StoreConfig {
+    /// Store IDs reported as owned offline (`[store] owned = [...]` in
+    /// `clancy.toml`, overridden by `CLANCY_OWNED`). Empty by default:
+    /// no durable is owned, as before.
+    pub owned: Vec<String>,
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct Config {
     /// The user's dump of the title (`CLANCY_GAME_DIR`).
@@ -19,14 +27,27 @@ pub struct Config {
     /// (`CLANCY_DATA_DIR`). Never inside the cache, which may be deleted at
     /// any time.
     pub data_dir: PathBuf,
+    /// Offline store settings (`[store]` in `clancy.toml`, overridden by
+    /// `CLANCY_OWNED`).
+    pub store: StoreConfig,
 }
 
 impl Config {
-    /// Loads configuration from the environment.
+    /// Loads configuration from `clancy.toml` (when present) and the environment.
     pub fn load() -> Result<Self> {
         let cache_dir = env_path("CLANCY_CACHE_DIR").map_or_else(|| default_dir("cache"), Ok)?;
         let data_dir = env_path("CLANCY_DATA_DIR").map_or_else(|| default_dir("data"), Ok)?;
-        Ok(Config { game_dir: env_path("CLANCY_GAME_DIR"), cache_dir, data_dir })
+        let from_file = match find_config_toml(&data_dir) {
+            Some(path) => {
+                let text = std::fs::read_to_string(&path)
+                    .with_context(|| format!("reading {}", path.display()))?;
+                parse_store_toml(&text).with_context(|| format!("parsing {}", path.display()))?
+            }
+            None => StoreConfig::default(),
+        };
+        let owned_env = std::env::var_os("CLANCY_OWNED").map(|v| v.to_string_lossy().into_owned());
+        let store = StoreConfig { owned: resolve_owned(from_file.owned, owned_env.as_deref()) };
+        Ok(Config { game_dir: env_path("CLANCY_GAME_DIR"), cache_dir, data_dir, store })
     }
 
     /// Returns `<cache>/<sub>`, creating it, after checking that it is outside the source tree.
@@ -45,6 +66,208 @@ fn subdir(root: &Path, sub: &str) -> Result<PathBuf> {
     ensure_outside_repo(&dir)?;
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     Ok(dir)
+}
+
+/// Parses a comma-separated list of store IDs (e.g. from `CLANCY_OWNED`):
+/// spaces and surrounding quotes go, empties are dropped.
+pub fn parse_owned_list(value: &str) -> Vec<String> {
+    unquoted(value).split(',').map(unquoted).filter(|s| !s.is_empty()).map(str::to_owned).collect()
+}
+
+/// Resolves `store.owned`: `CLANCY_OWNED` overrides `clancy.toml` when set
+/// (set empty means nothing owned, whatever the file says).
+pub fn resolve_owned(from_file: Vec<String>, env: Option<&str>) -> Vec<String> {
+    match env {
+        Some(value) => parse_owned_list(value),
+        None => from_file,
+    }
+}
+
+/// Searches standard locations for an optional `clancy.toml`: beside the
+/// launcher (the parent of `bin`), beside the executable, beside and inside
+/// the data folder, then the working folder.
+fn find_config_toml(data_dir: &Path) -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(exe_dir) = exe.parent()
+    {
+        if exe_dir.file_name().is_some_and(|n| n.eq_ignore_ascii_case("bin"))
+            && let Some(root) = exe_dir.parent()
+        {
+            candidates.push(root.join("clancy.toml"));
+        }
+        candidates.push(exe_dir.join("clancy.toml"));
+    }
+    if let Some(parent) = data_dir.parent() {
+        candidates.push(parent.join("clancy.toml"));
+    }
+    candidates.push(data_dir.join("clancy.toml"));
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("clancy.toml"));
+    }
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+/// Parses `[store]` (`owned = [...]`) from a `clancy.toml` document: the
+/// table form, `store.owned = [...]` and `store = { owned = [...] }`, the
+/// array on one line or many, single or double quotes, `#` comments.
+/// Everything else in the file is ignored; a missing `[store]` or `owned`
+/// is an empty list. Only a malformed `owned` is an error.
+pub fn parse_store_toml(text: &str) -> Result<StoreConfig> {
+    let text = text.trim_start_matches('\u{feff}');
+    let mut table = String::new();
+    let mut rest = text;
+    loop {
+        rest = rest.trim_start();
+        if rest.is_empty() {
+            return Ok(StoreConfig::default());
+        }
+        if let Some(after) = rest.strip_prefix('#') {
+            rest = after.split_once('\n').map_or("", |(_, tail)| tail);
+            continue;
+        }
+        if rest.starts_with('[') && !rest.starts_with("[[") {
+            let Some(close) = rest.find(']') else { anyhow::bail!("expected closing `]` in table header") };
+            table = rest[1..close].trim().trim_matches('"').trim_matches('\'').to_owned();
+            rest = rest[close + 1..].split_once('\n').map_or("", |(_, tail)| tail);
+            continue;
+        }
+        // One `key = value` statement; the value may span lines inside
+        // brackets or braces, and a `#` outside quotes ends it.
+        let (statement, tail) = split_statement(rest);
+        rest = tail;
+        let Some((key, value)) = statement.split_once('=') else { continue };
+        let key = key.trim().trim_matches('"').trim_matches('\'');
+        let dotted = if table.is_empty() { key.to_owned() } else { format!("{table}.{key}") };
+        if dotted == "store.owned" {
+            return Ok(StoreConfig { owned: parse_owned_array(value)? });
+        }
+        if dotted == "store" {
+            let inner = value.trim().strip_prefix('{').and_then(|v| v.strip_suffix('}')).unwrap_or("");
+            for part in inner.split(',') {
+                if let Some((k, v)) = part.split_once('=')
+                    && k.trim().trim_matches('"').trim_matches('\'') == "owned"
+                {
+                    return Ok(StoreConfig { owned: parse_owned_array(v)? });
+                }
+            }
+            return Ok(StoreConfig::default());
+        }
+    }
+}
+
+/// The first statement of `text` and what follows it: up to the newline that
+/// is outside quotes, brackets and braces, a `#` comment outside quotes
+/// dropped.
+fn split_statement(text: &str) -> (String, &str) {
+    let mut out = String::new();
+    let mut quote: Option<char> = None;
+    let mut depth = 0i32;
+    for (i, c) in text.char_indices() {
+        match quote {
+            Some(q) => {
+                out.push(c);
+                if c == q {
+                    quote = None;
+                }
+            }
+            None => match c {
+                '"' | '\'' => {
+                    quote = Some(c);
+                    out.push(c);
+                }
+                '[' | '{' => {
+                    depth += 1;
+                    out.push(c);
+                }
+                ']' | '}' => {
+                    depth -= 1;
+                    out.push(c);
+                }
+                '#' => {
+                    // A comment: dropped to its newline; inside brackets the
+                    // statement goes on after it, outside it ends there.
+                    let tail = text[i..].split_once('\n').map_or("", |(_, t)| t);
+                    if depth <= 0 {
+                        return (out, tail);
+                    }
+                    return split_statement_continue(out, tail, depth);
+                }
+                '\n' if depth <= 0 => return (out, &text[i + 1..]),
+                _ => out.push(c),
+            },
+        }
+    }
+    (out, "")
+}
+
+/// [`split_statement`] after a comment inside brackets: the same scan with
+/// the depth the comment interrupted (quotes cannot be open at a comment).
+fn split_statement_continue(mut out: String, text: &str, mut depth: i32) -> (String, &str) {
+    let mut quote: Option<char> = None;
+    for (i, c) in text.char_indices() {
+        match quote {
+            Some(q) => {
+                out.push(c);
+                if c == q {
+                    quote = None;
+                }
+            }
+            None => match c {
+                '"' | '\'' => {
+                    quote = Some(c);
+                    out.push(c);
+                }
+                '[' | '{' => {
+                    depth += 1;
+                    out.push(c);
+                }
+                ']' | '}' => {
+                    depth -= 1;
+                    out.push(c);
+                }
+                '#' => {
+                    let tail = text[i..].split_once('\n').map_or("", |(_, t)| t);
+                    if depth <= 0 {
+                        return (out, tail);
+                    }
+                    return split_statement_continue(out, tail, depth);
+                }
+                '\n' if depth <= 0 => return (out, &text[i + 1..]),
+                _ => out.push(c),
+            },
+        }
+    }
+    (out, "")
+}
+
+/// An `owned` array's quoted IDs, in order, empties dropped.
+fn parse_owned_array(value: &str) -> Result<Vec<String>> {
+    let value = value.trim();
+    let inner = value
+        .strip_prefix('[')
+        .and_then(|v| v.strip_suffix(']'))
+        .ok_or_else(|| anyhow::anyhow!("store.owned must be an array of quoted store IDs"))?;
+    let mut owned = Vec::new();
+    let mut rest = inner;
+    loop {
+        rest = rest.trim_start().trim_start_matches(',').trim_start();
+        if rest.is_empty() {
+            return Ok(owned);
+        }
+        let quote = rest.chars().next().unwrap_or(' ');
+        if quote != '"' && quote != '\'' {
+            anyhow::bail!("store.owned must be an array of quoted store IDs");
+        }
+        let Some(end) = rest[1..].find(quote) else {
+            anyhow::bail!("store.owned has an unterminated quoted store ID");
+        };
+        let id = rest[1..1 + end].trim();
+        if !id.is_empty() {
+            owned.push(id.to_owned());
+        }
+        rest = &rest[end + 2..];
+    }
 }
 
 /// What asked for a pipelines folder other than `<cache>/pipelines`.
@@ -280,4 +503,38 @@ mod tests {
         assert!(cache_dir_at(&inside).is_err());
         assert!(!inside.exists());
     }
+
+    #[test]
+    fn store_toml_defaults_to_nothing_owned() {
+        assert_eq!(parse_store_toml("").unwrap(), StoreConfig::default());
+        assert_eq!(parse_store_toml("[other]\nowned = [\"9AAA\"]\n").unwrap(), StoreConfig::default());
+        assert_eq!(parse_store_toml("[store]\n").unwrap(), StoreConfig::default());
+        assert_eq!(parse_store_toml("[store]\nowned = []\n").unwrap(), StoreConfig::default());
+    }
+
+    #[test]
+    fn store_toml_reads_table_multiline_dotted_and_inline_forms() {
+        let table = parse_store_toml(
+            "\u{feff}[store]\nowned = [\n  \"9NBLGGH4R2V6\", # dlc 1\n  '9P1234567890',\n]\n",
+        )
+        .unwrap();
+        assert_eq!(table.owned, vec!["9NBLGGH4R2V6", "9P1234567890"]);
+        let dotted = parse_store_toml("store.owned = [\"9AAA\", \"9BBB\"]\n").unwrap();
+        assert_eq!(dotted.owned, vec!["9AAA", "9BBB"]);
+        let inline = parse_store_toml("store = { owned = [\"9CCC\"] }\n").unwrap();
+        assert_eq!(inline.owned, vec!["9CCC"]);
+        assert!(parse_store_toml("[store]\nowned = 9AAA\n").is_err());
+    }
+
+    #[test]
+    fn clancy_owned_env_parses_and_overrides_toml() {
+        assert_eq!(parse_owned_list(" 9NBLGGH4R2V6 , 9P1234567890 , "), vec!["9NBLGGH4R2V6", "9P1234567890"]);
+        assert_eq!(parse_owned_list("\"9AAA,9BBB\""), vec!["9AAA", "9BBB"]);
+        assert!(parse_owned_list("").is_empty());
+        let from_file = vec!["9FROM_FILE".to_owned()];
+        assert_eq!(resolve_owned(from_file.clone(), None), vec!["9FROM_FILE"]);
+        assert_eq!(resolve_owned(from_file.clone(), Some("9FROM_ENV1, 9FROM_ENV2")), vec!["9FROM_ENV1", "9FROM_ENV2"]);
+        assert!(resolve_owned(from_file, Some("")).is_empty());
+    }
+
 }

@@ -7,6 +7,32 @@ use crate::paths::{GAME_EXE, Layer};
 use crate::settings::Settings;
 use crate::system::{self, RES_SIZES};
 
+/// Known offline store durable IDs offered as direct toggles in the launcher
+/// (the same IDs the upstream Clancy 1.8.6 launcher uses).
+pub const STORE_ID_ULTIMATE_EDITION: &str = "9PN4LLBR8RCH";
+pub const STORE_ID_VICE_CITY_PACK: &str = "9PLVSSH8849X";
+
+/// The `CLANCY_OWNED` value for the Jogo e Mod store switches: the fixed
+/// pack IDs whose switch is on, then the extra IDs typed in, comma
+/// separated, trimmed, empties and duplicates dropped. `None` when nothing
+/// is on or typed (the default), so the variable stays absent and the game
+/// behaves exactly as before the switches existed.
+pub fn owned_env(s: &Settings) -> Option<String> {
+    let mut owned: Vec<String> = Vec::new();
+    if s.on("store_ultimate") {
+        owned.push(STORE_ID_ULTIMATE_EDITION.to_owned());
+    }
+    if s.on("store_vice_city") {
+        owned.push(STORE_ID_VICE_CITY_PACK.to_owned());
+    }
+    for id in s.get("store_owned").split(',').map(str::trim).filter(|id| !id.is_empty()) {
+        if !owned.iter().any(|existing| existing == id) {
+            owned.push(id.to_owned());
+        }
+    }
+    (!owned.is_empty()).then(|| owned.join(","))
+}
+
 pub fn has_fsr(layer: Option<&Layer>) -> bool {
     layer.is_some_and(|l| l.bin.join("fsr").join("amd_fidelityfx_loader_dx12.dll").is_file())
 }
@@ -807,6 +833,11 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
     if !s.on("mods") {
         set(&mut e, "CLANCY_NO_MODS", "1".into());
     }
+    // The Jogo e Mod store switches (off by default): content the player
+    // owns, declared offline; absent when nothing is chosen.
+    if let Some(owned) = owned_env(s) {
+        set(&mut e, "CLANCY_OWNED", owned);
+    }
     // The extra variables last, so they replace earlier ones; a piece
     // that is not CLANCY_NAME=value is said, not silently dropped (the
     // V2.0 bug: space-separated extras parsed as one garbage variable
@@ -1288,6 +1319,42 @@ mod tests {
         let s = Settings::parse("pipelines_all = on\r\n");
         let e = environment(&s, &layer_in(&d, false, false), true, "20260101-000000");
         assert!(!e.iter().any(|(n, _)| n == "CLANCY_PIPELINES_ALL"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn store_owned_combines_toggles_and_extra_ids_without_duplicates() {
+        // Nothing on, nothing typed: no CLANCY_OWNED at all (the default).
+        let mut s = Settings::default();
+        assert_eq!(owned_env(&s), None);
+        s.set("store_owned", "  , ,");
+        assert_eq!(owned_env(&s), None);
+        // Ultimate Edition alone, then Vice City Pack alone.
+        s.set("store_owned", "");
+        s.set("store_ultimate", "on");
+        assert_eq!(owned_env(&s).as_deref(), Some(STORE_ID_ULTIMATE_EDITION));
+        s.set("store_ultimate", "off");
+        s.set("store_vice_city", "on");
+        assert_eq!(owned_env(&s).as_deref(), Some(STORE_ID_VICE_CITY_PACK));
+        // Both, plus extras with spaces and duplicates of everything.
+        s.set("store_ultimate", "on");
+        s.set(
+            "store_owned",
+            " 9PN4LLBR8RCH , 9NBLGGH4R2V6 , 9PLVSSH8849X , 9NBLGGH4R2V6 , 9P1234567890 , ",
+        );
+        assert_eq!(
+            owned_env(&s).as_deref(),
+            Some("9PN4LLBR8RCH,9PLVSSH8849X,9NBLGGH4R2V6,9P1234567890")
+        );
+        // Extras alone, switches off.
+        s.set("store_ultimate", "off");
+        s.set("store_vice_city", "off");
+        s.set("store_owned", " 9NBLGGH4R2V6 , 9P1234567890 , ");
+        assert_eq!(owned_env(&s).as_deref(), Some("9NBLGGH4R2V6,9P1234567890"));
+        // And the environment carries it (extra variables may still override).
+        let d = scratch("owned");
+        let e = environment(&s, &layer_in(&d, false, false), true, "20260101-000000");
+        assert!(e.iter().any(|(n, v)| n == "CLANCY_OWNED" && v == "9NBLGGH4R2V6,9P1234567890"));
         let _ = std::fs::remove_dir_all(&d);
     }
 

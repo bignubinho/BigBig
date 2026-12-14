@@ -2639,7 +2639,25 @@ impl App {
 
     /// The mods `clancy.exe` loads from its mods folders, each with its switch (a mod turned off
     /// is renamed to `.off`), the switch for all of them, and the folder.
+    /// The store content switches (Jogo e Mod): Ultimate Edition, Vice City
+    /// Pack and additional Store IDs, all off/empty by default. They only
+    /// declare offline what the player owns (`CLANCY_OWNED` at PLAY).
+    fn store_cards(&mut self, ui: &mut egui::Ui) {
+        head(ui, self.t("grp_store"), true);
+        self.toggle_card(ui, "store_ultimate", "store_ultimate", "store_ultimate_note", true);
+        self.toggle_card(ui, "store_vice_city", "store_vice_city", "store_vice_city_note", true);
+        let mut owned = self.s.get("store_owned").to_owned();
+        let (title, note, hint) = (self.t("store_owned_title"), self.t("store_owned_note"), self.t("store_owned_hint"));
+        let mut focused = false;
+        card(ui, title, note, true, |ui| {
+            let edit = egui::TextEdit::singleline(&mut owned).hint_text(hint).font(body()).margin(vec2(10.0, 6.0));
+            focused = ui.add_sized(vec2(ui.available_width(), 36.0), edit).has_focus();
+        });
+        self.s.set("store_owned", if focused { owned.as_str() } else { owned.trim() });
+    }
+
     fn page_mods(&mut self, ui: &mut egui::Ui) {
+        self.store_cards(ui);
         let Some(layer) = self.root.layer.clone() else {
             banner(ui, self.t("m_no_layer"), true);
             return;
@@ -2722,7 +2740,7 @@ impl App {
     /// installed: it can always be turned off.
     fn optiscaler_cards(&mut self, ui: &mut egui::Ui, layer: &paths::Layer, st: &optiscaler::State) {
         use optiscaler::Part;
-        head(ui, self.t("grp_fg_tools"), true);
+        head(ui, self.t("grp_fg_tools"), false);
         let busy = self.task.is_some();
         let (on_word, off_word) = (self.t("on"), self.t("off"));
         let installed = st.manifest.optiscaler.is_some();
