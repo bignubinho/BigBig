@@ -11,6 +11,22 @@ Base: Clancy oficial v1.8.3, fork lado a lado, oficial intacto como rollback.
 Hardware de medição: RX 9070 16 GB + Ryzen 5 5600 + 32 GB DDR4-3200,
 2560×1440. Meta: tudo no full, 35 fps nativos, sem gráfico feio.
 
+## V2.27 — candidata V3 (ainda não é V3.0): 4 sprints integradas, tudo opt-in OFF
+- Streaming: `CLANCY_KEPT_LRU2=1` (kept mips em 2 segmentos), `CLANCY_DETILE_BATCH_SMALL=1`
+  (mips pequenos em lote na GPU) e `CLANCY_MIPS_COPY_QUEUE=1` (uploads de mip
+  elegíveis na copy queue em 3 fases, gate 1 MiB, fail-closed; com
+  `CLANCY_MIPS_PARTITION` ligado so conta). Default OFF, runtime-only.
+- Promote bindings: `CLANCY_PROMOTE_BINDINGS=1` declara candidatos CBV/SRV
+  constantes, orçamento 64 DWORD e parâmetros root descriptor; DXIL ainda lê
+  pelo heap (instrumento, sem ganho declarado). Default OFF.
+- Shader RDNA4: bit `INTERVAL_SCAN=32768` Wave64 (`CLANCY_SHADER_OPT=43263`)
+  e `CLANCY_F16_NATIVE=report|1`, default OFF, cone estrito preservado.
+- Pacing/launcher: `CLANCY_WAITABLE_SWAPCHAIN=1` opt-in OFF, perfis de
+  configuração no launcher (11 idiomas), comparador A/B de metrics e
+  empacotamento por whitelist.
+- Sem ganho de fps declarado sem A/B na mesma rota sem Frame Generation e sem
+  o teste dirigindo. Não é V3.0 ainda.
+
 ## V2.26 — nitidez opt-in, early maior e paridade Clancy 1.8.6
 - Textura: `CLANCY_MIP_BIAS` opt-in (default OFF; `auto`, `auto-soft` ou número)
   ajusta LOD bias de samplers dinâmicos com FSR, preservando comparison,

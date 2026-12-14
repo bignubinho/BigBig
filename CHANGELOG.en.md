@@ -12,6 +12,22 @@ rollback. Measurement hardware: RX 9070 16 GB + Ryzen 5 5600 + 32 GB
 DDR4-3200, 2560×1440. Goal: everything on full, 35 native fps, no ugly
 picture.
 
+## V2.27 — V3 candidate (not V3.0 yet): 4 sprints integrated, all opt-in OFF
+- Streaming: `CLANCY_KEPT_LRU2=1` (two-segment kept mips), `CLANCY_DETILE_BATCH_SMALL=1`
+  (small mips batched on the GPU) and `CLANCY_MIPS_COPY_QUEUE=1` (eligible mip
+  uploads on the copy queue in 3 phases, 1 MiB gate, fail-closed; with
+  `CLANCY_MIPS_PARTITION` on it only counts). Default OFF, runtime-only.
+- Promote bindings: `CLANCY_PROMOTE_BINDINGS=1` declares constant CBV/SRV
+  candidates, 64-DWORD budget and root-descriptor parameters; DXIL still
+  reads through the heap (instrumentation, no gain claimed). Default OFF.
+- RDNA4 shader: Wave64 `INTERVAL_SCAN=32768` bit (`CLANCY_SHADER_OPT=43263`)
+  and `CLANCY_F16_NATIVE=report|1`, default OFF, strict cone preserved.
+- Pacing/launcher: opt-in `CLANCY_WAITABLE_SWAPCHAIN=1` OFF, launcher
+  configuration profiles (11 languages), metrics A/B comparator and
+  whitelist packaging.
+- No fps gain claimed without a same-route A/B without Frame Generation and
+  the driving test. Not V3.0 yet.
+
 ## V2.26 — opt-in sharpness, larger early cap and Clancy 1.8.6 parity
 - Texture: opt-in `CLANCY_MIP_BIAS` (default OFF; `auto`, `auto-soft` or a
   number) adjusts dynamic sampler LOD bias under FSR, preserving comparison,
