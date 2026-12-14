@@ -4047,12 +4047,18 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
             // CLANCY_ANISOTROPY floor, same as console/static samplers.
             desc.MaxAnisotropy =
                 crate::pipeline::samplers::host_anisotropy(desc.Filter.0 as u32, desc.MaxAnisotropy);
+            // CLANCY_MIP_BIAS (opt-in, off by default): the LOD bias offset
+            // on the sampler the title made; comparison, reduction, flat
+            // LOD range and point samplers are kept as they came.
+            let desc = crate::mip_bias::adjust(desc);
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
             Some((None, 0))
         }
         View::ConsoleSampler(words) => {
-            let desc = crate::sampler::console(words);
+            // CLANCY_MIP_BIAS, as above; the incoming bias already sums the
+            // title's secondary (word 12) while CLANCY_SECONDARY_BIAS is on.
+            let desc = crate::mip_bias::adjust_console(words);
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
             Some((None, 0))

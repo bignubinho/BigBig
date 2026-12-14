@@ -197,6 +197,21 @@ pub fn ask_scale(scale: f64) {
 /// its request is the byte at `request`.
 pub fn reset_hooked(request: usize) {
     RESET_REQUEST.store(request, Relaxed);
+    // The first samplers can precede the first reset and dispatch, so
+    // CLANCY_MIP_BIAS gets the asked scale provisionally (the vodka's
+    // reset-hook callsite, but not its DLSS-only filter: FSR is the path
+    // that answers on AMD, and DittoSR with it). `resetting` and
+    // `dispatch` replace it with the taken and the measured scale.
+    crate::mip_bias::set_scale(mip_scale(asked_for()));
+}
+
+/// The render/display ratio `CLANCY_MIP_BIAS` (`crate::mip_bias`) reads
+/// for what is asked or taken: the scale in the low bits, while an
+/// upscaler other than the title's own answers; `None` with the title's
+/// own, unwanted, or known not to answer in this run.
+fn mip_scale(asked: u64) -> Option<f32> {
+    (wanted() && NOT_USED.get().is_none() && upscaler_of(asked) != OWN)
+        .then(|| f32::from_bits(asked as u32))
 }
 
 /// The begin of the render thread's frames is hooked
@@ -314,6 +329,9 @@ pub(crate) fn on() -> bool {
 pub fn resetting() {
     crate::slotfree::frame_reset();
     let asked = asked_for();
+    // CLANCY_MIP_BIAS: the taken scale from here on, or nothing while the
+    // title's own upscaler answers (`mip_scale`).
+    crate::mip_bias::set_scale(mip_scale(asked));
     let was = TAKEN.swap(asked, Relaxed);
     if was != asked {
         tracing::info!(
@@ -1942,6 +1960,12 @@ pub unsafe extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u
     }
     for (i, v) in render.iter().chain(&upscale).enumerate() {
         SIZES[i].store(*v, Relaxed);
+    }
+    // CLANCY_MIP_BIAS: the measured ratio, whichever upscaler this
+    // dispatch answers for (FSR and DittoSR through the FidelityFX path,
+    // DLSS through NGX), replacing the reset's asked scale.
+    if render[0] > 0 && upscale[0] > 0 {
+        crate::mip_bias::set_scale(Some(render[0] as f32 / upscale[0] as f32));
     }
     {
         let mut j = JITTER.lock().unwrap_or_else(|e| e.into_inner());

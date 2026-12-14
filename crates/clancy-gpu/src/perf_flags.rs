@@ -13,6 +13,7 @@ use std::sync::OnceLock;
 pub(crate) const FLAGS: &[&str] = &[
     "CLANCY_RECORD_PRIORITY",
     "CLANCY_SECONDARY_BIAS",
+    "CLANCY_MIP_BIAS",
     "CLANCY_ANISOTROPY",
     "CLANCY_FAST_HEAP_TABLES",
     "CLANCY_OPT_COPY_BATCH",
@@ -42,6 +43,7 @@ pub(crate) const FLAGS: &[&str] = &[
     "CLANCY_EARLY_TEXTURES",
     "CLANCY_EARLY_AT_CREATION",
     "CLANCY_EARLY_THREADS",
+    "CLANCY_EARLY_MOST",
     "CLANCY_MIPS_READ_POOL",
     "CLANCY_MIPS_PARTITION",
     "CLANCY_MIPS_DRAIN",
@@ -497,6 +499,35 @@ fn parse_early_threads(raw: Option<&str>) -> u64 {
         .map_or(2, |n| n.clamp(1, 8))
 }
 
+/// `CLANCY_EARLY_MOST=<512..8192>`: how many host textures made early may
+/// wait undrained before the makers hold back (`crate::mips`), for an A/B
+/// without recompiling. Unset is 4096 with [`early_at_creation`] on --
+/// queueing from creation fills the old 2048 cap in a burst and the rest
+/// falls back to the drain (held back 1024 times in the 14/12/2026
+/// session) -- and the 2048 of before without it; a value outside the
+/// range is clamped, junk reads as unset. Inert without
+/// [`early_textures`]; rollback is `CLANCY_EARLY_MOST=2048`. A higher cap
+/// makes placed textures further ahead of the drain, so it can trade a
+/// creation hitch for placed-heap/VRAM pressure earlier in a burst.
+/// Runtime-only in the warm manifest, like the rest of the early family:
+/// where bytes wait, never a description.
+pub(crate) fn early_most() -> u64 {
+    static N: OnceLock<u64> = OnceLock::new();
+    *N.get_or_init(|| {
+        let n = parse_early_most(
+            std::env::var("CLANCY_EARLY_MOST").ok().as_deref(),
+            early_at_creation(),
+        );
+        tracing::info!(n, "perf: early textures undrained cap (CLANCY_EARLY_MOST)");
+        n
+    })
+}
+
+fn parse_early_most(raw: Option<&str>, at_creation: bool) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .map_or(if at_creation { 4096 } else { 2048 }, |n| n.clamp(512, 8192))
+}
+
 /// Partitioned mip-handle drain recording (`CLANCY_MIPS_PARTITION=1`,
 /// opt-in): `Host::mips_send` records a drain's queued ops grouped
 /// by kind -- GPU uploads, uploads, card copies, shows -- stable
@@ -734,6 +765,19 @@ fn parse_drain_budget_ms(value: Option<&str>) -> std::time::Duration {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn early_most_defaults_by_at_creation_and_clamps() {
+        assert_eq!(super::parse_early_most(None, false), 2048);
+        assert_eq!(super::parse_early_most(None, true), 4096);
+        assert_eq!(super::parse_early_most(Some("junk"), false), 2048);
+        assert_eq!(super::parse_early_most(Some("junk"), true), 4096);
+        assert_eq!(super::parse_early_most(Some(" 2048 "), true), 2048);
+        assert_eq!(super::parse_early_most(Some("512"), false), 512);
+        assert_eq!(super::parse_early_most(Some("8192"), false), 8192);
+        assert_eq!(super::parse_early_most(Some("0"), true), 512);
+        assert_eq!(super::parse_early_most(Some("65536"), false), 8192);
+    }
+
     #[test]
     fn early_threads_defaults_to_two_and_clamps() {
         assert_eq!(super::parse_early_threads(None), 2);
