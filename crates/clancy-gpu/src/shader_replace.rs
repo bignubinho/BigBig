@@ -823,7 +823,11 @@ fn bindings(c: &Container) -> Result<Vec<Binding>, String> {
 /// `b0 space0`, root views at `b/t/u<root parameter> space1` (SRVs and UAVs
 /// are raw views or, the layer's own, root descriptors), immediate samplers
 /// at `s<n> space0`. A structure binds only at a host structure's slot
-/// (`t<SLOT_RTAS + k>`), and nothing else does.
+/// (`t<SLOT_RTAS + k>`), and nothing else does. Promoted candidates
+/// (`clancy_shader::emit::PromotedCandidate`) declare nothing here: a
+/// replacement binding in their space is undeclared and refused, and
+/// applying a replacement clears the candidates, so the root signature
+/// it runs under is the legacy one.
 fn declared(host: &HostShader, b: &Binding, register: u32) -> bool {
     let root = |slots: &[u8]| b.space == ROOT_CBV_SPACE && u8::try_from(register).is_ok_and(|r| slots.contains(&r));
     match b.kind {
@@ -856,7 +860,32 @@ fn interface(host: &HostShader) -> String {
         slots(&structures),
         slots(&host.root_uavs),
         host.static_samplers.len() as i64 - 1,
-    )
+    ) + &promoted_text(host)
+}
+
+/// The promoted candidates a translation declares, for the log: empty
+/// when it declares none, else `; promoted t<register> space2 = table
+/// <slot> entry <entry>` each. The shader does not read them yet
+/// (`clancy_shader::emit::PromotedCandidate`); they are named so a
+/// refused replacement's log says the whole interface.
+fn promoted_text(host: &HostShader) -> String {
+    use clancy_shader::emit::PromotedKind;
+    host.promoted_candidates
+        .iter()
+        .map(|c| {
+            let kind = match c.kind {
+                PromotedKind::Cbv => "b",
+                PromotedKind::Srv => "t",
+            };
+            format!(
+                "; promoted {kind}{} space{} = table {} entry {}",
+                c.register,
+                clancy_shader::emit::PROMOTE_SPACE,
+                c.table_slot,
+                c.entry
+            )
+        })
+        .collect()
 }
 
 /// The declared structure views, for the log: `t<slot>=<root parameter>/<dword>`, and
@@ -1067,6 +1096,10 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     // shown an unsigned twin for it (`crate::halves`).
     host.half_views.clear();
     host.half_accesses = 0;
+    // (nor the translation's promoted candidates: the replacement's
+    // code was not written to the promoted registers, and a binding in
+    // that space is refused by `declared` as undeclared)
+    host.promoted_candidates.clear();
     // And it takes every entry of its tables as a view's slot alone: none
     // is named by its bytes' place for it
     // (`clancy_shader::emit::BYTES_IN_HEAP`).
@@ -1166,6 +1199,7 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
         lds_meetings: [0; 2],
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
+        promoted_candidates: Vec::new(),
     };
     for p in &native.layout {
         match p.root {

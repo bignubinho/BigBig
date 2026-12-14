@@ -216,6 +216,153 @@ mod promote_bindings_parse_tests {
     }
 }
 
+
+/// The register space a promoted binding declares in
+/// ([`promote_bindings`]): its own, past the user data and samplers (0)
+/// and the root views (1), whose high slots are ours (`SLOT_STRIDES` and
+/// kin). A promoted `b<n>`/`t<n>` here can collide with nothing the
+/// legacy ABI declares.
+pub const PROMOTE_SPACE: u32 = 2;
+
+/// The most promoted candidates one stage declares
+/// ([`select_promoted_candidates`]): a conservative per-stage cap, so a
+/// whole pipeline (two stages at most in one root signature) asks for at
+/// most 16 DWORDs of root descriptors, and the host's budget decision
+/// (`clancy_gpu::pipeline::promote`) admits only what fits under the
+/// 64-DWORD limit less its margin, the rest staying on the legacy ABI.
+/// The cap is set from the budget, not from a measured legacy cost: it
+/// must be revisited with that count before the shader reads a promoted
+/// descriptor, because a dropped candidate is only harmless while the
+/// translation still reads through the heap (below).
+pub const PROMOTE_CANDIDATES_PER_STAGE: usize = 4;
+
+/// The furthest table entry a promoted candidate may name, as the table
+/// lists bound theirs: a candidate past it is refused, not resolved.
+pub const PROMOTE_ENTRY_MOST: u32 = 1 << 14;
+
+/// The kind of a promoted binding: a root descriptor D3D12 has. A table's
+/// constant view is read as raw bytes today
+/// (`lower::Lower::table_constants`), so it promotes as a raw SRV, not a
+/// CBV: the load form a later step gives it is the one it already has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PromotedKind {
+    Cbv,
+    Srv,
+}
+
+/// One table entry a translation declares for promotion
+/// ([`promote_bindings`]): the title root parameter of its table, the
+/// fixed entry in it, and the register in [`PROMOTE_SPACE`] it will
+/// declare at. The register is fixed at translation time, in stable
+/// (table, entry) order, so the step that makes the shader read the root
+/// descriptor is local to the read site. In this step the DXIL still
+/// reads through the table's list and the view heap: the declaration
+/// lets the host emit and bind the root descriptor the budget admits,
+/// unused by the shader, and a candidate the budget drops changes
+/// nothing. Nothing here is a claim the promotion is active.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PromotedCandidate {
+    pub table_slot: u8,
+    pub entry: u32,
+    pub kind: PromotedKind,
+    pub register: u32,
+}
+
+/// The promoted candidates of one stage, from the fixed constant-view
+/// places its lowering read (`lower::Lower::note_constants`: a descriptor
+/// loaded from a fixed place in a table, no dynamic offset, no waterfall
+/// lane of its own, the used-resource entry naming it a constant view;
+/// a computed, chosen or per-lane entry never reaches this list).
+/// Fail-closed on top of that: the place must start a descriptor (its
+/// dword a multiple of 8), lie before [`PROMOTE_ENTRY_MOST`], not be a
+/// place the shader takes as a view's slot alone
+/// ([`HostShader::slot_views`], every entry of its table included) and
+/// not move halves ([`HostShader::half_views`]). At most
+/// [`PROMOTE_CANDIDATES_PER_STAGE`], in (table, entry) order, registers
+/// assigned in that order. The flag off declares nothing: the legacy
+/// translation, byte for byte.
+pub(crate) fn select_promoted_candidates(
+    enabled: bool,
+    places: &std::collections::BTreeSet<(u8, u32)>,
+    slot_views: &[(u8, u32)],
+    half_views: &[(u8, u32)],
+) -> Vec<PromotedCandidate> {
+    if !enabled {
+        return Vec::new();
+    }
+    places
+        .iter()
+        .filter(|&&(slot, dword)| {
+            dword % 8 == 0
+                && dword / 8 < PROMOTE_ENTRY_MOST
+                && !slot_views.contains(&(slot, EVERY_ENTRY))
+                && !slot_views.contains(&(slot, dword / 8))
+                && !half_views.contains(&(slot, dword))
+        })
+        .take(PROMOTE_CANDIDATES_PER_STAGE)
+        .enumerate()
+        .map(|(register, &(table_slot, dword))| PromotedCandidate {
+            table_slot,
+            entry: dword / 8,
+            kind: PromotedKind::Srv,
+            register: register as u32,
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod promote_candidates_tests {
+    use super::{
+        EVERY_ENTRY, PROMOTE_CANDIDATES_PER_STAGE, PROMOTE_ENTRY_MOST, PromotedCandidate,
+        PromotedKind, select_promoted_candidates as select,
+    };
+    use std::collections::BTreeSet;
+
+    fn places(list: &[(u8, u32)]) -> BTreeSet<(u8, u32)> {
+        list.iter().copied().collect()
+    }
+
+    #[test]
+    fn constant_places_promote_within_the_stage_cap() {
+        // Six fixed constant places, out of order: the first cap of them
+        // in (table, entry) order, registers in that order.
+        let found = select(true, &places(&[(5, 16), (2, 8), (2, 0), (9, 0), (9, 8), (9, 16)]), &[], &[]);
+        assert_eq!(found.len(), PROMOTE_CANDIDATES_PER_STAGE);
+        assert_eq!(
+            found,
+            vec![
+                PromotedCandidate { table_slot: 2, entry: 0, kind: PromotedKind::Srv, register: 0 },
+                PromotedCandidate { table_slot: 2, entry: 1, kind: PromotedKind::Srv, register: 1 },
+                PromotedCandidate { table_slot: 5, entry: 2, kind: PromotedKind::Srv, register: 2 },
+                PromotedCandidate { table_slot: 9, entry: 0, kind: PromotedKind::Srv, register: 3 },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_dynamic_or_slot_place_does_not_promote() {
+        // Every entry of table 2 taken as a slot alone (a computed entry
+        // there), entry 1 of table 3 likewise, halves at table 4, a place
+        // inside a descriptor at table 5, a far entry at table 6: only
+        // the plain fixed place at table 7 promotes.
+        let found = select(
+            true,
+            &places(&[(2, 0), (3, 8), (4, 0), (5, 4), (6, PROMOTE_ENTRY_MOST * 8), (7, 0)]),
+            &[(2, EVERY_ENTRY), (3, 1)],
+            &[(4, 0)],
+        );
+        assert_eq!(
+            found,
+            vec![PromotedCandidate { table_slot: 7, entry: 0, kind: PromotedKind::Srv, register: 0 }]
+        );
+    }
+
+    #[test]
+    fn the_flag_off_declares_nothing() {
+        assert!(select(false, &places(&[(2, 0), (3, 8)]), &[], &[]).is_empty());
+    }
+}
+
 /// Whether a lane stopped by the iteration limit ([`loop_limit`]) says so:
 /// with the `diagnostics` feature and `CLANCY_LOOP_REPORT` set (not `0`),
 /// the back edge that stops it stores the program's hash and the loop
@@ -453,6 +600,15 @@ pub struct HostShader {
     /// lie in place of a view ([`BYTES_IN_HEAP`]): the program makes only
     /// raw handles of it, which take the dword either way, or none.
     pub slot_views: Vec<(u8, u32)>,
+    /// Promoted-binding candidates ([`PromotedCandidate`],
+    /// [`promote_bindings`]): the fixed constant-view table entries this
+    /// translation declares for a root descriptor in [`PROMOTE_SPACE`].
+    /// Empty with the flag off, and for a program with no eligible
+    /// place. The DXIL still reads those entries through the table's
+    /// list and the view heap in this step; the host emits and binds
+    /// the root descriptors its budget decision admits, unused by the
+    /// shader, so a dropped candidate is the legacy ABI whole.
+    pub promoted_candidates: Vec<PromotedCandidate>,
 }
 
 /// The entry of [`HostShader::slot_views`] that stands for every entry of
@@ -602,6 +758,7 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
         half_accesses: 0,
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
+        promoted_candidates: Vec::new(),
         lds_meetings: [0; 2],
     })
 }
@@ -1601,6 +1758,7 @@ fn emit_program(
         lds_meetings: l.lds_meetings,
         constant_reads: l.constant_reads,
         slot_views: l.slot_views,
+        promoted_candidates: l.promoted_candidates,
     };
     Ok((shader, wave_size))
 }

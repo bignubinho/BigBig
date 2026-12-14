@@ -80,6 +80,8 @@ pub(crate) struct Lowered {
     pub constant_reads: Vec<(u8, u32, u32, u32)>,
     /// See [`super::HostShader::slot_views`].
     pub slot_views: Vec<(u8, u32)>,
+    /// See [`super::HostShader::promoted_candidates`].
+    pub promoted_candidates: Vec<super::PromotedCandidate>,
     /// See [`super::HostShader::lds_meetings`].
     pub lds_meetings: [u32; 2],
     pub user_data: Vec<UserData>,
@@ -627,6 +629,14 @@ struct Lower<'a> {
     /// entry of a table ([`super::EVERY_ENTRY`]) where one was made at a
     /// place the code does not fix. ([`super::HostShader::slot_views`].)
     slot_entries: std::collections::BTreeSet<(u8, u32)>,
+    /// Fixed constant-view table places read, for promoted candidates
+    /// ([`super::select_promoted_candidates`]): noted in
+    /// [`Self::note_constants`] only where the descriptor load is fixed
+    /// in the code (no dynamic offset, by [`Self::table_place`]), is no
+    /// waterfall lane's own entry, and the used-resource entry names a
+    /// constant view. A computed, chosen or per-lane entry is never
+    /// noted, so it can never promote.
+    promote_places: std::collections::BTreeSet<(u8, u32)>,
     /// [`Self::places_read_as_halves`], found before the code is lowered.
     halves_only: std::collections::BTreeSet<(u8, u32)>,
     samplers: Vec<[u32; 4]>,
@@ -3696,6 +3706,7 @@ impl<'a> Lower<'a> {
             half_accesses: 0,
             constant_reads: BTreeMap::new(),
             slot_entries: Default::default(),
+            promote_places: Default::default(),
             halves_only: Default::default(),
             samplers: Vec::new(),
             descriptors: &fixed.descriptors,
@@ -4588,6 +4599,19 @@ impl<'a> Lower<'a> {
             let _zone = clancy_tracy::zone!("shader: write DXIL");
             self.s.finish()
         };
+        let half_views: Vec<(u8, u32)> =
+            std::mem::take(&mut self.half_views).into_iter().collect();
+        let slot_views: Vec<(u8, u32)> =
+            std::mem::take(&mut self.slot_entries).into_iter().collect();
+        // Declared only with the flag on; off, this is empty and the
+        // translation is the legacy one byte for byte
+        // ([`super::select_promoted_candidates`]).
+        let promoted_candidates = super::select_promoted_candidates(
+            super::promote_bindings(),
+            &self.promote_places,
+            &slot_views,
+            &half_views,
+        );
         Ok(Lowered {
             f16_sites: std::mem::take(&mut self.f16_sites),
             #[cfg(all(test, windows))]
@@ -4599,11 +4623,12 @@ impl<'a> Lower<'a> {
             root_cbvs,
             root_srvs,
             root_uavs,
-            half_views: std::mem::take(&mut self.half_views).into_iter().collect(),
+            half_views,
             half_accesses: self.half_accesses,
             lds_meetings: self.lds_counts,
             constant_reads: self.constant_reads.iter().map(|(&(slot, dword), &(end, computed))| (slot, dword, end, computed)).collect(),
-            slot_views: std::mem::take(&mut self.slot_entries).into_iter().collect(),
+            slot_views,
+            promoted_candidates,
             dxil,
             user_data,
             samplers: self.samplers,
@@ -10823,6 +10848,17 @@ impl<'a> Lower<'a> {
         match end {
             Some(end) => e.0 = e.0.max(end),
             None => e.1 += 1,
+        }
+        // A promoted candidate's place ([`Self::promote_places`]): the
+        // same fixed load, no waterfall lane's own entry (its entry is
+        // each lane's, not fixed), and the used-resource entry naming
+        // the place a constant view; anything else stays through the
+        // heap, fail-closed.
+        if let Source::Loaded { load, .. } = src
+            && !self.x.res.waterfall.loads.contains(load)
+            && self.used_kind(src).is_some_and(|u| u.kind == ResourceType::Cbv)
+        {
+            self.promote_places.insert(place);
         }
     }
 

@@ -572,6 +572,32 @@ fn stage_cost(t: &clancy_shader::emit::HostShader) -> super::promote::StageCost 
     }
 }
 
+
+/// The root parameter of one promoted binding (`super::promote`): a root
+/// descriptor of its kind at the register the translation fixed, in the
+/// promoted space, data volatile as the legacy root views are (the
+/// address changes with the table the title sets), visible to its stage
+/// alone.
+fn promoted_param(
+    candidate: super::promote::Candidate,
+    visibility: D3D12_SHADER_VISIBILITY,
+) -> D3D12_ROOT_PARAMETER1 {
+    D3D12_ROOT_PARAMETER1 {
+        ParameterType: match candidate.kind {
+            super::promote::CandidateKind::Cbv => D3D12_ROOT_PARAMETER_TYPE_CBV,
+            super::promote::CandidateKind::Srv => D3D12_ROOT_PARAMETER_TYPE_SRV,
+        },
+        Anonymous: D3D12_ROOT_PARAMETER1_0 {
+            Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                ShaderRegister: candidate.register,
+                RegisterSpace: super::promote::PROMOTE_SPACE,
+                Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+            },
+        },
+        ShaderVisibility: visibility,
+    }
+}
+
 impl Stage {
     pub(crate) fn translated(&self) -> &Translated {
         if self.quad { self.shader.quad_translated() } else { self.shader.translated() }
@@ -926,9 +952,12 @@ impl HostPipeline {
         // The 64-DWORD root-signature budget (`super::promote`), counted
         // before anything is serialized: a promoted binding that does not
         // fit falls back to the legacy ABI of this pipeline, never to no
-        // pipeline. No translation declares promoted candidates yet, so
-        // the decision is the legacy ABI with the flag on or off; the
-        // count is the instrumentation the promotion cap is set from.
+        // pipeline. The candidates are what each stage's translation
+        // declares (`HostShader::promoted_candidates`, empty with the
+        // flag off); the admitted ones are emitted below, after the
+        // stage's legacy parameters, and bound at the draw, unused by
+        // the shader in this step (`super::promote`). The count is the
+        // instrumentation the promotion cap is set from.
         let legacy_dwords = super::promote::pipeline_dwords(
             &stages
                 .iter()
@@ -936,16 +965,28 @@ impl HostPipeline {
                 .map(|t| stage_cost(&t.host))
                 .collect::<Vec<_>>(),
         );
+        let candidates: Vec<super::promote::Candidate> = stages
+            .iter()
+            .enumerate()
+            .filter_map(|(stage, &(s, _, quad))| {
+                translation(s, quad)
+                    .map(|t| super::promote::candidates_of(stage as u8, &t.host.promoted_candidates))
+            })
+            .flatten()
+            .collect();
         let decision = super::promote::decide(
             clancy_shader::emit::promote_bindings(),
             legacy_dwords,
-            &[],
+            &candidates,
         );
         if clancy_shader::emit::promote_bindings() {
             tracing::trace!(
                 legacy_dwords,
                 budget = super::promote::ROOT_SIGNATURE_DWORD_BUDGET,
+                candidates = candidates.len(),
                 promoted = decision.promoted.len(),
+                dropped = decision.dropped,
+                total_dwords = decision.total_dwords,
                 legacy = decision.legacy,
                 ?shaders,
                 "promote bindings: pipeline budget"
@@ -968,7 +1009,7 @@ impl HostPipeline {
         let mut bound = Vec::new();
         // Where the driver keeps the static samplers (`super::samplers`).
         let mut places = Vec::new();
-        for &(shader, visibility, quad) in &stages {
+        for (stage_index, &(shader, visibility, quad)) in stages.iter().enumerate() {
             let translated = translation(shader, quad)?;
             let t = &translated.host;
             let mut stage = Stage {
@@ -1075,6 +1116,24 @@ impl HostPipeline {
                         ShaderVisibility: visibility,
                     });
                 }
+            }
+            // The promoted bindings the budget admitted for this stage
+            // (`super::promote`), after its legacy parameters so the
+            // legacy layout is untouched where nothing promotes: a
+            // root descriptor at the register the translation fixed, in
+            // the promoted space, visible to this stage alone. The
+            // draw binds each at its parameter (`Stage::promoted`).
+            for candidate in decision
+                .promoted
+                .iter()
+                .filter(|c| usize::from(c.stage) == stage_index)
+            {
+                let param = params.len() as u32;
+                params.push(promoted_param(*candidate, visibility));
+                stage.promoted.push(super::promote::PromotedBinding {
+                    candidate: *candidate,
+                    param,
+                });
             }
             places.extend(super::samplers::places(&host.device, &t.static_samplers));
             for (n, s) in t.static_samplers.iter().enumerate() {
@@ -1758,6 +1817,7 @@ mod cache_tests {
             lds_meetings: [0, 0],
             constant_reads: Vec::new(),
             slot_views: Vec::new(),
+            promoted_candidates: Vec::new(),
         };
         // 1 root CBV (2) + 1 root SRV (2) + the table lists (1)
         // + 1 tabled root UAV (1) + the fault notes root UAV (2).
@@ -1767,6 +1827,34 @@ mod cache_tests {
         let decision = super::super::promote::decide(false, stage_cost(&t).dwords(), &[]);
         assert!(decision.legacy && decision.promoted.is_empty());
         assert_eq!(decision.total_dwords, 8);
+    }
+
+
+    #[test]
+    fn a_promoted_param_is_a_root_descriptor_in_the_promoted_space() {
+        let candidate = super::super::promote::Candidate {
+            stage: 1,
+            table_slot: 2,
+            entry: 3,
+            kind: super::super::promote::CandidateKind::Srv,
+            register: 1,
+        };
+        let param = promoted_param(candidate, D3D12_SHADER_VISIBILITY_PIXEL);
+        assert_eq!(param.ParameterType, D3D12_ROOT_PARAMETER_TYPE_SRV);
+        assert_eq!(param.ShaderVisibility, D3D12_SHADER_VISIBILITY_PIXEL);
+        // SAFETY: the parameter was just made as a root descriptor.
+        let descriptor = unsafe { param.Anonymous.Descriptor };
+        assert_eq!(descriptor.ShaderRegister, 1);
+        assert_eq!(descriptor.RegisterSpace, clancy_shader::emit::PROMOTE_SPACE);
+        assert_eq!(descriptor.Flags, D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE);
+        let cbv = promoted_param(
+            super::super::promote::Candidate {
+                kind: super::super::promote::CandidateKind::Cbv,
+                ..candidate
+            },
+            D3D12_SHADER_VISIBILITY_VERTEX,
+        );
+        assert_eq!(cbv.ParameterType, D3D12_ROOT_PARAMETER_TYPE_CBV);
     }
 
     #[test]

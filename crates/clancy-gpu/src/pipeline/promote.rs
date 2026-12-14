@@ -5,16 +5,25 @@
 //!
 //! What is here: the 64-DWORD root-signature budget counted before
 //! anything is serialized, the deterministic decision of what promotes
-//! under it, and the binding a stage carries to the draw
+//! under it, the root parameters `super::host` emits for what the
+//! decision admits, and the binding a stage carries to the draw
 //! (`crate::draw` resolves its host address there, zeros when it cannot).
-//! What is not here yet: a translation declaring candidates. The shader
-//! side (reading the root descriptor in place of the heap handle, the
-//! register it declares, the candidate list in `HostShader` with its
-//! cache encoding) is the next step; until it lands the decision over
-//! every pipeline is the legacy ABI, flag on or off, and no root
-//! signature changes a byte. That is deliberate: the budget, the
-//! fallback and the resolver are the pieces a wrong shader-side step
-//! would otherwise have to invent under pressure.
+//! A translation now declares candidates
+//! (`clancy_shader::emit::PromotedCandidate`: fixed constant-view table
+//! entries, capped per stage, registers fixed in
+//! [`PROMOTE_SPACE`]), and with the flag on the admitted ones are
+//! emitted and bound. What is not here yet: the shader reading the root
+//! descriptor in place of the heap handle. The DXIL still reads through
+//! the table's list and the view heap, so the emitted descriptors are
+//! unused, and a candidate the budget drops is the legacy ABI whole --
+//! partial promotion is safe precisely, and only, while that holds.
+//! The step that makes the shader read a promoted descriptor must
+//! first close the gap between the per-pipeline decision and the
+//! per-shader translation (a cap the measured legacy cost proves fits,
+//! or a legacy variant to fall back to), and settle what a read past
+//! the view's end and a misaligned constant address do there, where
+//! the heap form and the resolver's zeros differ. Until then nothing
+//! here claims the promotion is active, let alone faster.
 //!
 //! Rules the decision keeps, whatever declares the candidates:
 //!
@@ -50,17 +59,14 @@ pub(crate) const PROMOTE_MARGIN_DWORDS: u32 = 4;
 /// them is promoted, which no candidate list can promise yet.
 pub(crate) const PROMOTED_DESCRIPTOR_DWORDS: u32 = 2;
 
-/// The register space a promoted binding declares in: its own, past the
-/// user data and samplers (0) and the root views (1), whose high slots
-/// are ours (`SLOT_STRIDES` and kin). A promoted `b<n>`/`t<n>` here can
-/// collide with nothing the legacy ABI declares.
-#[allow(dead_code)] // declared by the shader side, the next step
-pub(crate) const PROMOTE_SPACE: u32 = 2;
+/// The register space a promoted binding declares in
+/// (`clancy_shader::emit::PROMOTE_SPACE`).
+pub(crate) const PROMOTE_SPACE: u32 = clancy_shader::emit::PROMOTE_SPACE;
 
-/// The furthest table entry a candidate may name, as the table lists
-/// bound theirs (`crate::draw`'s `LIST_MOST`): a candidate past it is
+/// The furthest table entry a candidate may name
+/// (`clancy_shader::emit::PROMOTE_ENTRY_MOST`): a candidate past it is
 /// refused, not resolved.
-pub(crate) const PROMOTE_ENTRY_MOST: u32 = 1 << 14;
+pub(crate) const PROMOTE_ENTRY_MOST: u32 = clancy_shader::emit::PROMOTE_ENTRY_MOST;
 
 /// The kind of a promoted binding: a root descriptor D3D12 has.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -104,6 +110,30 @@ pub(crate) struct Candidate {
     pub(crate) entry: u32,
     pub(crate) kind: CandidateKind,
     pub(crate) register: u32,
+}
+
+/// The candidates one stage's translation declares, as [`Candidate`]s
+/// of stage `stage` in the pipeline: the mapping is the whole of it,
+/// the declaration (eligibility, cap, registers) is the translator's
+/// (`clancy_shader::emit::select_promoted_candidates`).
+pub(crate) fn candidates_of(
+    stage: u8,
+    declared: &[clancy_shader::emit::PromotedCandidate],
+) -> Vec<Candidate> {
+    use clancy_shader::emit::PromotedKind;
+    declared
+        .iter()
+        .map(|c| Candidate {
+            stage,
+            table_slot: c.table_slot,
+            entry: c.entry,
+            kind: match c.kind {
+                PromotedKind::Cbv => CandidateKind::Cbv,
+                PromotedKind::Srv => CandidateKind::Srv,
+            },
+            register: c.register,
+        })
+        .collect()
 }
 
 /// A candidate the budget admitted, with the root parameter the host
@@ -286,6 +316,31 @@ mod tests {
         assert_eq!(forward, shuffled);
         assert_eq!(forward.promoted, vec![b]);
         assert_eq!(forward.dropped, 2);
+    }
+
+
+    #[test]
+    fn declared_candidates_decide_within_the_budget() {
+        use clancy_shader::emit::{PromotedCandidate, PromotedKind};
+        let declared = [
+            PromotedCandidate { table_slot: 2, entry: 0, kind: PromotedKind::Srv, register: 0 },
+            PromotedCandidate { table_slot: 5, entry: 3, kind: PromotedKind::Srv, register: 1 },
+        ];
+        let candidates = candidates_of(1, &declared);
+        assert_eq!(candidates, vec![candidate(1, 2, 0, 0), candidate(1, 5, 3, 1)]);
+        // Legacy 56: both constant candidates promote, to the cap.
+        let decision = decide(true, 56, &candidates);
+        assert_eq!(decision.promoted, candidates);
+        assert_eq!(decision.total_dwords, 60);
+        assert_eq!(decision.dropped, 0);
+        // Legacy 58: one promotes, the other stays on the legacy ABI.
+        let decision = decide(true, 58, &candidates);
+        assert_eq!(decision.promoted.len(), 1);
+        assert_eq!(decision.dropped, 1);
+        // The flag off: the legacy ABI whole, whatever was declared.
+        let decision = decide(false, 56, &candidates);
+        assert!(decision.legacy && decision.promoted.is_empty());
+        assert_eq!(decision.total_dwords, 56);
     }
 
     #[test]
