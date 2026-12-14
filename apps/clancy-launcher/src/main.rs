@@ -17,6 +17,7 @@ mod options;
 mod paths;
 mod play;
 mod preflight;
+mod profiles;
 mod services;
 mod settings;
 mod system;

@@ -1,0 +1,219 @@
+# BIGBIG release zip, with an explicit whitelist.
+#
+# The zip used to be assembled by hand in a deploy script outside the repo:
+# the whitelist was implicit (whatever had been copied into staging) and
+# nothing checked the final entries, so a stray launcher.ini, data\ or
+# .bak in staging would have shipped. This script is that packaging, in
+# the repo, fail-closed:
+#
+#   powershell -File tools\bigbig-package.ps1 -ExeDir target\staging-vXXX
+#   powershell -File tools\bigbig-package.ps1 -VerifyOnly target\BIGBIG-V2.26.zip
+#   powershell -File tools\bigbig-package.ps1 -SelfTest
+#
+# -ExeDir holds the two built executables (BIGBIG.exe, bin\BigBig.exe);
+# docs and version come from the repo (BIGBIG_VERSION + git describe, no
+# version typed by hand). The zip and its .sha256 land in -OutDir
+# (default: <repo>\target). Deploying (copying into the install folder)
+# stays a separate step, with the game closed and a backup, as before.
+#
+# Note: the launcher's updater installs only the two exes + VERSION,
+# BIGBIG_VERSION, LICENSE, NOTICE from the zip; README*/CHANGELOG*/
+# LEIA-ME.txt serve a fresh install. That is known, not a bug.
+[CmdletBinding()]
+param(
+    [string]$ExeDir,
+    [string]$RepoDir = '',
+    [string]$OutDir,
+    [string]$Note = '',
+    [string]$VerifyOnly,
+    [switch]$SelfTest,
+    [switch]$Force
+)
+$ErrorActionPreference = 'Stop'
+if (-not $RepoDir) {
+    $RepoDir = if ($PSScriptRoot) { Split-Path -Parent $PSScriptRoot } else { (Get-Location).Path }
+}
+
+# The whole whitelist: exact paths inside the zip, nothing else ships.
+$script:Whitelist = @(
+    'BIGBIG.exe',
+    'bin/BigBig.exe',
+    'VERSION',
+    'BIGBIG_VERSION',
+    'LICENSE',
+    'NOTICE',
+    'README.md',
+    'README.en.md',
+    'README.pt-BR.md',
+    'CHANGELOG.md',
+    'CHANGELOG.en.md',
+    'LEIA-ME.txt'
+)
+
+# Refused even if a future whitelist edit names one by mistake: the
+# player's own files, caches, logs, backups and game files never ship.
+function Test-Forbidden([string]$rel) {
+    $p = $rel -replace '\\', '/'
+    $name = Split-Path -Leaf $p
+    if ($name -like 'launcher.ini*') { return $true }
+    if ($name -eq 'controls.ini') { return $true }
+    if ($name -like '*.bak*') { return $true }
+    if ($name -like '*.old') { return $true }
+    if ($name -like 'RTX*') { return $true }
+    if ($name -eq 'donors-cache.txt') { return $true }
+    if ($name -like 'game_scarlett*') { return $true }
+    if ($name -like '*.dll') { return $true }  # no DLL is whitelisted
+    foreach ($dir in @('data/', 'cache/', 'logs/', 'backups/')) {
+        if ($p -eq $dir.TrimEnd('/') -or $p.StartsWith($dir)) { return $true }
+    }
+    return $false
+}
+
+function Assert-WhitelistSane {
+    foreach ($entry in $script:Whitelist) {
+        if (Test-Forbidden $entry) { throw "whitelist names a forbidden entry: $entry" }
+    }
+    $dupes = $script:Whitelist | Group-Object | Where-Object { $_.Count -gt 1 }
+    if ($dupes) { throw "whitelist has duplicates: $($dupes.Name -join ', ')" }
+}
+
+# A staging folder holds exactly the whitelist, each file non-empty.
+function Test-Staging([string]$stage) {
+    $found = @()
+    foreach ($file in Get-ChildItem $stage -Recurse -File) {
+        $rel = $file.FullName.Substring((Resolve-Path $stage).Path.Length + 1) -replace '\\', '/'
+        $found += $rel
+        if (Test-Forbidden $rel) { throw "forbidden file in staging: $rel" }
+        if ($file.Length -le 0) { throw "empty file in staging: $rel" }
+    }
+    $extra = @($found | Where-Object { $script:Whitelist -notcontains $_ })
+    $missing = @($script:Whitelist | Where-Object { $found -notcontains $_ })
+    if ($extra -or $missing) {
+        throw "staging is not the whitelist. extra: [$($extra -join ', ')] missing: [$($missing -join ', ')]"
+    }
+}
+
+# A zip holds exactly the whitelist (folder entries aside), non-empty.
+function Test-Zip([string]$zip) {
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $archive = [IO.Compression.ZipFile]::OpenRead((Resolve-Path $zip).Path)
+    try {
+        $found = @()
+        foreach ($entry in $archive.Entries) {
+            $rel = $entry.FullName -replace '\\', '/'
+            if ($rel.EndsWith('/')) { continue }
+            $found += $rel
+            if (Test-Forbidden $rel) { throw "forbidden entry in zip: $rel" }
+            if ($entry.Length -le 0) { throw "empty entry in zip: $rel" }
+        }
+    } finally {
+        $archive.Dispose()
+    }
+    $extra = @($found | Where-Object { $script:Whitelist -notcontains $_ })
+    $missing = @($script:Whitelist | Where-Object { $found -notcontains $_ })
+    if ($extra -or $missing) {
+        throw "zip is not the whitelist. extra: [$($extra -join ', ')] missing: [$($missing -join ', ')]"
+    }
+    return $found
+}
+
+function Invoke-SelfTest {
+    $root = Join-Path ([IO.Path]::GetTempPath()) ("bigbig-package-test-" + [guid]::NewGuid().ToString('N'))
+    try {
+        $stage = Join-Path $root 'stage'
+        New-Item -ItemType Directory -Force (Join-Path $stage 'bin') | Out-Null
+        foreach ($entry in $script:Whitelist) {
+            $path = Join-Path $stage ($entry -replace '/', '\')
+            Set-Content -Encoding ascii $path "fake $entry"
+        }
+        Test-Staging $stage
+        $zip = Join-Path $root 'ok.zip'
+        Compress-Archive -Path "$stage\*" -DestinationPath $zip
+        [void](Test-Zip $zip)
+        Write-Output 'selftest: valid staging and zip pass'
+
+        Set-Content -Encoding ascii (Join-Path $stage 'launcher.ini') 'extra = secret'
+        $refused = $false
+        try { Test-Staging $stage } catch { $refused = $true }
+        if (-not $refused) { throw 'selftest: staging with launcher.ini was not refused' }
+        $badZip = Join-Path $root 'bad.zip'
+        Compress-Archive -Path "$stage\*" -DestinationPath $badZip
+        $refused = $false
+        try { [void](Test-Zip $badZip) } catch { $refused = $true }
+        if (-not $refused) { throw 'selftest: zip with launcher.ini was not refused' }
+        Write-Output 'selftest: launcher.ini refused in staging and in zip'
+
+        Remove-Item (Join-Path $stage 'launcher.ini') -Force
+        Remove-Item (Join-Path $stage 'NOTICE') -Force
+        $refused = $false
+        try { Test-Staging $stage } catch { $refused = $true }
+        if (-not $refused) { throw 'selftest: staging missing NOTICE was not refused' }
+        Write-Output 'selftest: missing whitelist file refused'
+        Write-Output 'selftest: PASS'
+    } finally {
+        if ($root.StartsWith([IO.Path]::GetTempPath()) -and (Test-Path $root)) {
+            Remove-Item $root -Recurse -Force
+        }
+    }
+}
+
+Assert-WhitelistSane
+
+if ($SelfTest) {
+    Invoke-SelfTest
+    exit 0
+}
+
+if ($VerifyOnly) {
+    $entries = Test-Zip $VerifyOnly
+    Write-Output "verify: $VerifyOnly holds exactly the $($entries.Count) whitelist entries"
+    $entries | ForEach-Object { Write-Output "  $_" }
+    exit 0
+}
+
+if (-not $ExeDir) { throw 'give -ExeDir (the folder with BIGBIG.exe and bin\BigBig.exe), -VerifyOnly <zip>, or -SelfTest' }
+if (-not $OutDir) { $OutDir = Join-Path $RepoDir 'target' }
+
+$version = (Get-Content (Join-Path $RepoDir 'BIGBIG_VERSION') -Raw).Trim().Split()[0]
+if (-not $version) { throw 'BIGBIG_VERSION is empty' }
+$describe = ''
+try { $describe = (git -C $RepoDir describe --tags --long 2>$null).Trim() } catch { $describe = '' }
+
+$stage = Join-Path $OutDir ("release-" + $version)
+if (Test-Path $stage) {
+    # Only ever recreate our own staging name under the output folder.
+    if ((Split-Path -Leaf $stage) -notlike 'release-*') { throw "refusing to clear $stage" }
+    Remove-Item $stage -Recurse -Force
+}
+New-Item -ItemType Directory -Force (Join-Path $stage 'bin') | Out-Null
+Copy-Item (Join-Path $ExeDir 'BIGBIG.exe') (Join-Path $stage 'BIGBIG.exe')
+Copy-Item (Join-Path $ExeDir 'bin\BigBig.exe') (Join-Path $stage 'bin\BigBig.exe')
+if ($describe) { "$version ($describe)" | Set-Content -Encoding ascii (Join-Path $stage 'VERSION') }
+else { $version | Set-Content -Encoding ascii (Join-Path $stage 'VERSION') }
+$version | Set-Content -Encoding ascii (Join-Path $stage 'BIGBIG_VERSION')
+foreach ($doc in @('LICENSE', 'NOTICE', 'README.md', 'README.en.md', 'README.pt-BR.md', 'CHANGELOG.md', 'CHANGELOG.en.md')) {
+    Copy-Item (Join-Path $RepoDir $doc) (Join-Path $stage $doc)
+}
+$leia = @(
+    "BIGBIG $version - Projeto de BigNubinho",
+    'Fork do Clancy (creditos em NOTICE, GPL-3.0). Sem arquivos do jogo.',
+    'Abra BIGBIG.exe, aponte para sua copia do jogo e jogue.',
+    'Atualizacoes: botao Atualizacoes ao lado do idioma (github.com/bignubinho/BigBig).',
+    'Apoie: https://livepix.gg/bignubinho'
+)
+if ($Note) { $leia += $Note }
+$leia | Set-Content -Encoding utf8 (Join-Path $stage 'LEIA-ME.txt')
+
+Test-Staging $stage
+
+$zip = Join-Path $OutDir ("BIGBIG-" + $version + '.zip')
+if ((Test-Path $zip) -and -not $Force) { throw "$zip already exists; -Force replaces it" }
+if (Test-Path $zip) { Remove-Item $zip -Force }
+Compress-Archive -Path "$stage\*" -DestinationPath $zip
+$entries = Test-Zip $zip
+$hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+$again = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+if ($hash -ne $again) { throw 'zip changed while hashing it' }
+"$hash  $(Split-Path -Leaf $zip)" | Set-Content -Encoding ascii "$zip.sha256"
+Write-Output "packaged: $zip ($($entries.Count) whitelist entries)"
+Write-Output "zip_sha256=$hash"

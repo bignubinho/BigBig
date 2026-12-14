@@ -67,6 +67,7 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("memory_check", "on"),
     ("close_on_play", "on"),
     ("last_tab", "game"),
+    ("profile", ""),
     ("nv_heap", "ask"),
     ("nv_heap_crash", "0"),
     ("saves_import", "ask"),
@@ -84,12 +85,39 @@ pub const RESET_KEEPS: &[&str] = &[
     "cache_dir",
     "extra",
     "last_tab",
+    "profile",
     "nv_heap",
     "nv_heap_crash",
     "saves_import",
     "crash_seen",
     "prompts_version",
     "cache_old_seen",
+];
+
+/// The keys a configuration profile (`crate::profiles`) carries: the
+/// choices of the pages and `extra`, where the BIGBIG flags live. Every
+/// other key is in [`PROFILE_NEVER`]; the test below holds every
+/// [`DEFAULTS`] key in exactly one of the two, so a key added later
+/// breaks the suite until it is classified instead of leaking into (or
+/// silently missing from) every profile.
+pub const PROFILE_KEYS: &[&str] = &[
+    "console", "language", "skip_intro", "window_mode", "monitor", "resolution", "screen_size",
+    "frame_rate", "vsync", "even_pacing", "hdr", "exposure", "upscaler", "fsr_version",
+    "sharpening", "frame_generation", "fg_backend", "texture_detail", "stream_budget",
+    "texture_upgrades", "crowd_density", "traffic_density", "input", "mouse_sens", "invert_y",
+    "prompts", "ds_triggers", "sdl_pads", "first_person", "perf_panel", "audio_lock",
+    "weather_fix", "rt_omm", "quality_ultra", "metrics", "pipeline_wait", "priority", "mmcss",
+    "mods", "store_ultimate", "store_vice_city", "extra", "save_backup", "memory_check",
+    "close_on_play",
+];
+
+/// The keys a profile never carries: folders, the launcher's language,
+/// hidden markers and a typed store id. Applying a profile must not move
+/// the install, and a profile file is meant to be shareable.
+pub const PROFILE_NEVER: &[&str] = &[
+    "ui_language", "game_dir", "prompts_version", "cache_dir", "cache_old_seen", "store_owned",
+    "reco_version", "driver_dismissed", "shaders_seen", "rebar_seen", "last_tab", "profile",
+    "nv_heap", "nv_heap_crash", "saves_import", "crash_seen",
 ];
 
 /// Keys whose value is a choice of the pages, written lower-case by the
@@ -288,5 +316,20 @@ mod tests {
         assert_eq!(s.get("extra"), "CLANCY_FILLED_LEVELS=1;CLANCY_POOL_NATIVE=1");
         assert_eq!(s.get("stream_budget"), "default");
         assert_eq!(s.get("texture_upgrades"), "default");
+    }
+
+    #[test]
+    fn every_key_is_classified_for_profiles() {
+        for (key, _) in DEFAULTS {
+            let in_profile = PROFILE_KEYS.contains(key);
+            let never = PROFILE_NEVER.contains(key);
+            assert!(in_profile ^ never, "{key} must be in exactly one of PROFILE_KEYS/PROFILE_NEVER");
+        }
+        assert!(PROFILE_KEYS.contains(&"extra"), "the BIGBIG flags live in extra");
+        for key in ["game_dir", "cache_dir", "ui_language", "last_tab", "profile"] {
+            assert!(PROFILE_NEVER.contains(&key), "{key} must never ride a profile");
+        }
+        // Reset keeps the active profile's name with the choices it names.
+        assert!(RESET_KEEPS.contains(&"profile"));
     }
 }

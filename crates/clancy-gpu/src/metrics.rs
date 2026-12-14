@@ -21,7 +21,11 @@
 //!   with its free MB;
 //! - `page_faults`: the process's page faults since the last line (soft
 //!   ones included: first touches of fresh memory, write-watch and guard
-//!   faults), the last column.
+//!   faults);
+//! - `waitable_wait_ms`: how long this present waited on the waitable
+//!   swap chain's frame-latency object (`CLANCY_WAITABLE_SWAPCHAIN`),
+//!   0 where it is off, the last column. So an A/B can tell "waited
+//!   less" from "worked less" (`tools/metrics-ab`).
 
 use std::io::Write;
 use std::sync::{Mutex, OnceLock};
@@ -88,7 +92,7 @@ fn out() -> Option<&'static Mutex<Out>> {
         let mut file = std::io::BufWriter::new(std::fs::File::create(&path).ok()?);
         writeln!(
             file,
-            "frame,time_ms,frame_ms,draws,ram_commit_mb,ram_working_set_mb,vram_used_mb,vram_budget_mb,shared_used_mb,ab{},page_faults",
+            "frame,time_ms,frame_ms,draws,ram_commit_mb,ram_working_set_mb,vram_used_mb,vram_budget_mb,shared_used_mb,ab{},page_faults,waitable_wait_ms",
             pool_columns()
         )
         .ok()?;
@@ -141,9 +145,10 @@ pub(crate) fn presented(frame: u64) {
     o.faults = faults;
     let _ = writeln!(
         o.file,
-        "{frame},{now:.3},{dt:.3},{draws},{},{},{used},{budget},{shared},{ab}{pools},{faulted}",
+        "{frame},{now:.3},{dt:.3},{draws},{},{},{used},{budget},{shared},{ab}{pools},{faulted},{:.3}",
         mb(c.PagefileUsage as u64),
         mb(c.WorkingSetSize as u64),
+        crate::host::waitable_last_wait_us() as f64 / 1000.0,
     );
     // Whole lines on disk now and then: a run is often ended by force.
     if o.lines.is_multiple_of(60) {

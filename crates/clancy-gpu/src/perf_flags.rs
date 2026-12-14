@@ -62,6 +62,8 @@ pub(crate) const FLAGS: &[&str] = &[
     "CLANCY_THIN_DEMAND",
     "CLANCY_INDIRECT_PARTS",
     "CLANCY_COPY_SLAB",
+    "CLANCY_WAITABLE_SWAPCHAIN",
+    "CLANCY_WAITABLE_LATENCY",
 ];
 
 #[inline]
@@ -837,6 +839,54 @@ fn parse_drain_budget_ms(value: Option<&str>) -> std::time::Duration {
         })
 }
 
+/// A waitable swap chain (`CLANCY_WAITABLE_SWAPCHAIN=1`, opt-in, OFF by
+/// default): the swap chain is made with
+/// `DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT` and our present
+/// waits on its frame-latency object before taking the next back buffer,
+/// so the DXGI queue's depth is bounded by
+/// [`waitable_latency`] instead of by however many presents pile up.
+/// Only where no frame-generation proxy owns the swap chain (Streamline,
+/// XeSS, FSR: they pace their own presents; `crate::host` gates it).
+/// Not yet measured: it stays off until an A/B on the same route, no
+/// frame generation, shows a gain (see `tools/metrics-ab`); rollback is
+/// taking it out of the launcher's `extra`. Runtime-only in the warm
+/// manifest, so toggling it does not cool the manifest.
+#[inline]
+pub(crate) fn waitable_swapchain() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_flag(&ON, "CLANCY_WAITABLE_SWAPCHAIN", "waitable swap chain (frame-latency wait before the present's copy)", false)
+}
+
+/// How many frames may queue in the waitable swap chain
+/// (`CLANCY_WAITABLE_LATENCY=<1..4>`, default 1, only with
+/// [`waitable_swapchain`]): `IDXGISwapChain2::SetMaximumFrameLatency`.
+/// 1 is the conservative start; with 3 buffers and frame generation the
+/// best depth may differ, which is what an A/B would show.
+pub(crate) fn waitable_latency() -> u32 {
+    static LATENCY: OnceLock<u32> = OnceLock::new();
+    *LATENCY.get_or_init(|| {
+        let text = std::env::var("CLANCY_WAITABLE_LATENCY").ok();
+        let latency = parse_waitable_latency(text.as_deref());
+        if let Some(v) = text.as_deref().filter(|v| !v.trim().is_empty())
+            && v.trim() != "1"
+            && latency == 1
+        {
+            tracing::warn!(value = v, "CLANCY_WAITABLE_LATENCY is not 1 to 4; 1 is used");
+        }
+        tracing::info!(latency, "perf: waitable swap chain maximum frame latency (CLANCY_WAITABLE_LATENCY)");
+        latency
+    })
+}
+
+/// `CLANCY_WAITABLE_LATENCY`'s value: 1 to 4, else the default 1 (a typo
+/// never deepens the queue).
+fn parse_waitable_latency(text: Option<&str>) -> u32 {
+    text.map(str::trim)
+        .and_then(|v| v.parse::<u32>().ok())
+        .filter(|n| (1..=4).contains(n))
+        .unwrap_or(1)
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -922,6 +972,17 @@ mod tests {
         }
         for v in ["0", "0 ", "off", "OFF", "false", "no", "\t0\r\n"] {
             assert!(!flag_in("CLANCY_TEST", Some(OsStr::new(v)), true), "{v:?}");
+        }
+    }
+
+    #[test]
+    fn waitable_latency_reads_1_to_4_or_the_default() {
+        assert_eq!(super::parse_waitable_latency(None), 1);
+        assert_eq!(super::parse_waitable_latency(Some("1")), 1);
+        assert_eq!(super::parse_waitable_latency(Some(" 3 ")), 3);
+        assert_eq!(super::parse_waitable_latency(Some("4")), 4);
+        for bad in ["", "0", "5", "-1", "on", "garbage"] {
+            assert_eq!(super::parse_waitable_latency(Some(bad)), 1, "{bad:?}");
         }
     }
 }

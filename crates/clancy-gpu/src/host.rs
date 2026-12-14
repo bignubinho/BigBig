@@ -15398,10 +15398,133 @@ fn buffers() -> u32 {
 static TEARING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static OVERSIZED_SWAPCHAIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Whether the waitable swap chain is asked for and may be made
+/// (`CLANCY_WAITABLE_SWAPCHAIN=1`, opt-in, off by default;
+/// `crate::perf_flags::waitable_swapchain`): only where no
+/// frame-generation proxy owns the swap chain. Streamline, XeSS and FSR
+/// pace their own presents, and a proxy that rejected the flag would
+/// take the whole creation down with it, so under any of them the flag
+/// is not even requested. The three gates are start-of-run state, so
+/// the creation and every resize name the same flags.
+fn waitable_asked() -> bool {
+    crate::perf_flags::waitable_swapchain()
+        && !crate::slfg::ready()
+        && !crate::xefg::on()
+        && !crate::fsrfg::proxy_asked()
+}
+
 /// The swap chain's flags, at its making and at every resize (which must
 /// name them again).
 fn swap_chain_flags() -> DXGI_SWAP_CHAIN_FLAG {
-    if TEARING.load(Ordering::Relaxed) { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING } else { DXGI_SWAP_CHAIN_FLAG(0) }
+    swap_chain_flags_of(TEARING.load(Ordering::Relaxed), waitable_asked())
+}
+
+/// [`swap_chain_flags`]'s bits, of the two choices alone (testable).
+fn swap_chain_flags_of(tearing: bool, waitable: bool) -> DXGI_SWAP_CHAIN_FLAG {
+    let mut flags = 0;
+    if tearing {
+        flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0;
+    }
+    if waitable {
+        flags |= DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0;
+    }
+    DXGI_SWAP_CHAIN_FLAG(flags)
+}
+
+/// The last present's wait on the frame-latency object, in microseconds
+/// (0 where the waitable swap chain is off): the metrics CSV's
+/// `waitable_wait_ms` column (`crate::metrics`), so an A/B can tell
+/// "waited less" from "worked less".
+static WAITABLE_LAST_WAIT_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn waitable_last_wait_us() -> u64 {
+    WAITABLE_LAST_WAIT_US.load(Ordering::Relaxed)
+}
+
+/// The waitable swap chain's frame-latency object
+/// (`IDXGISwapChain2::GetFrameLatencyWaitableObject`), held by the
+/// presenter and closed with it. Waited on at the start of our present,
+/// before the next back buffer is taken, so the DXGI queue holds at
+/// most `CLANCY_WAITABLE_LATENCY` frames.
+struct Waitable {
+    handle: HANDLE,
+    waits: u64,
+    wait_us: u64,
+    max_us: u64,
+    timeouts: u64,
+    /// A wait timed out (or failed): no more waits this run, said once.
+    /// A minimized or occluded window may never signal, and a present
+    /// must never be held forever (`INFINITE` is never used).
+    off: bool,
+}
+
+impl Waitable {
+    /// How long one wait may hold a present. Long past any frame the
+    /// title shows (a hitch or a load), short enough that the one
+    /// timeout that turns the wait off is a stall, not a freeze.
+    const TIMEOUT_MS: u32 = 500;
+
+    fn wait(&mut self) {
+        if self.off {
+            WAITABLE_LAST_WAIT_US.store(0, Ordering::Relaxed);
+            return;
+        }
+        let started = std::time::Instant::now();
+        // SAFETY: our own frame-latency object, closed only with us.
+        let status = unsafe { WaitForSingleObject(self.handle, Self::TIMEOUT_MS) };
+        let us = started.elapsed().as_micros() as u64;
+        WAITABLE_LAST_WAIT_US.store(us, Ordering::Relaxed);
+        self.waits += 1;
+        self.wait_us += us;
+        self.max_us = self.max_us.max(us);
+        if status != windows::Win32::Foundation::WAIT_OBJECT_0 {
+            self.timeouts += 1;
+            self.off = true;
+            tracing::warn!(
+                status = status.0,
+                waits = self.waits,
+                "waitable swap chain: the frame-latency wait timed out or failed; no more waits this run (the flag stays on the swap chain)"
+            );
+            return;
+        }
+        if self.waits.is_multiple_of(600) {
+            tracing::info!(
+                waits = self.waits,
+                wait_ms_mean = self.wait_us as f64 / self.waits as f64 / 1000.0,
+                wait_ms_max = self.max_us as f64 / 1000.0,
+                timeouts = self.timeouts,
+                "waitable swap chain: frame-latency waits so far"
+            );
+        }
+    }
+}
+
+impl Drop for Waitable {
+    fn drop(&mut self) {
+        // SAFETY: our own handle, closed once, here.
+        let _ = unsafe { windows::Win32::Foundation::CloseHandle(self.handle) };
+    }
+}
+
+#[cfg(test)]
+mod waitable_tests {
+    use super::*;
+
+    #[test]
+    fn swap_chain_flags_carry_tearing_and_waitable_independently() {
+        assert_eq!(swap_chain_flags_of(false, false).0, 0);
+        assert_eq!(swap_chain_flags_of(true, false), DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING);
+        assert_eq!(
+            swap_chain_flags_of(false, true),
+            DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT
+        );
+        let both = swap_chain_flags_of(true, true).0;
+        assert_eq!(both & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0, DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0);
+        assert_eq!(
+            both & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0,
+            DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0
+        );
+    }
 }
 
 /// V-Sync (`CLANCY_VSYNC`, the menu's `vsync`): each present waits for the screen's refresh
@@ -15439,6 +15562,10 @@ struct Presenter {
     ahead: Vec<(HostList, u64)>,
     hwnd: HWND,
     meter: Meter,
+    /// The frame-latency object to wait on, where the waitable swap
+    /// chain was asked for and made (`CLANCY_WAITABLE_SWAPCHAIN`);
+    /// `None` is the default and every frame-generation proxy.
+    waitable: Option<Waitable>,
 }
 
 /// The profiler's plots (`clancy_tracy`), at each present: the frame's
@@ -16926,6 +17053,14 @@ impl Host {
             p.meter.frame(p.hwnd);
             return Some(false);
         }
+        // The waitable swap chain (`CLANCY_WAITABLE_SWAPCHAIN`, off by
+        // default): wait for a frame to leave the DXGI queue before
+        // taking the next back buffer. Only our own present reaches
+        // here: frame generation's presents returned above, and no
+        // proxy swap chain carries a waitable object at all.
+        if let Some(waitable) = &mut p.waitable {
+            waitable.wait();
+        }
         // SAFETY: our swap chain, list and a live source texture.
         unsafe {
             let index = p.swap_chain.GetCurrentBackBufferIndex();
@@ -17276,6 +17411,36 @@ impl Host {
                 }
                 _ => {}
             }
+            // The waitable swap chain's object, where asked for and no
+            // proxy owns the chain ([`waitable_asked`]): the maximum
+            // latency is set and the object taken to wait on. Any
+            // failure leaves the chain as it is, unwaited, and says so:
+            // the flag stays on it (a resize must name it again), only
+            // the wait is given up.
+            let waitable = if waitable_asked() {
+                match swap_chain.cast::<IDXGISwapChain2>() {
+                    Ok(chain) => {
+                        let latency = crate::perf_flags::waitable_latency();
+                        if let Err(e) = chain.SetMaximumFrameLatency(latency) {
+                            tracing::warn!(error = %e, latency, "waitable swap chain: maximum frame latency not set");
+                        }
+                        let handle = chain.GetFrameLatencyWaitableObject();
+                        if handle.0.is_null() {
+                            tracing::warn!("waitable swap chain: no frame-latency object; presents are not waited on");
+                            None
+                        } else {
+                            tracing::info!(latency, "waitable swap chain: presents wait on the frame-latency object (CLANCY_WAITABLE_SWAPCHAIN)");
+                            Some(Waitable { handle, waits: 0, wait_us: 0, max_us: 0, timeouts: 0, off: false })
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "waitable swap chain: no IDXGISwapChain2; presents are not waited on");
+                        None
+                    }
+                }
+            } else {
+                None
+            };
             let copy = self.new_list()?;
             copy.close();
             tracing::info!(
@@ -17284,6 +17449,7 @@ impl Host {
                 format = format.0,
                 tearing = TEARING.load(Ordering::Relaxed),
                 buffers = buffers(),
+                waitable = waitable.is_some(),
                 "swap chain: presenting to a window"
             );
             self.log_video_memory("right after the swap chain is made");
@@ -17296,6 +17462,7 @@ impl Host {
                 ahead: Vec::new(),
                 hwnd,
                 meter: Meter::new(),
+                waitable,
             })
         }
     }
