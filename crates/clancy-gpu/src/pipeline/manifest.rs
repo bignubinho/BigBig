@@ -159,6 +159,15 @@ const RUNTIME_ONLY: &[&str] = &[
     "CLANCY_DEFER_CACHED_COMPUTE",
     "CLANCY_ONE_QUEUE",
     "CLANCY_EVEN_PACING",
+    // Swap-chain presentation (V3 Sprint 4): buffer count, tearing and
+    // the opt-in waitable swap chain change how presents queue, never a
+    // pipeline's description, so an A/B of them keeps the manifest.
+    // CLANCY_SWAP_BUFFERS/CLANCY_NO_TEARING were missing here, so
+    // toggling either cooled it for nothing.
+    "CLANCY_SWAP_BUFFERS",
+    "CLANCY_NO_TEARING",
+    "CLANCY_WAITABLE_SWAPCHAIN",
+    "CLANCY_WAITABLE_LATENCY",
     // The perf_flags optimizations (default-on and opt-in alike): upload,
     // copy, mirror, list and residency paths, not descriptions. Not
     // CLANCY_SECONDARY_BIAS or CLANCY_ANISOTROPY: they sum into a sampler
