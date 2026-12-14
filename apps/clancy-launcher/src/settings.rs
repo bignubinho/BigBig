@@ -47,6 +47,7 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("audio_lock", "auto"),
     ("weather_fix", "off"),
     ("cache_dir", ""),
+    ("cache_old_seen", "0"),
     ("rt_omm", "on"),
     ("quality_ultra", "off"),
     ("metrics", "off"),
@@ -88,6 +89,7 @@ pub const RESET_KEEPS: &[&str] = &[
     "saves_import",
     "crash_seen",
     "prompts_version",
+    "cache_old_seen",
 ];
 
 /// Keys whose value is a choice of the pages, written lower-case by the

@@ -94,3 +94,8 @@ Thumbs.db
 /.claude/
 *.previous.log
 /backups/
+# RTX MFG runtime files and the donors cache (deploy folder droppings)
+RTX40MFG-UI*.ini
+RTXMFG-*.log
+RTXMFG-Universal.status.json
+donors-cache.txt

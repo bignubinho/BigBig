@@ -18,7 +18,7 @@ use crate::settings::Settings;
 use crate::system::{self, Hardware, RES_SIZES};
 use crate::texts::{Lang, fmt, text};
 use crate::services::Progress;
-use crate::{deps, donors, mods, optiscaler, options, play, preflight, services, update};
+use crate::{cachesize, deps, donors, mods, optiscaler, options, play, preflight, services, update};
 
 mod ui_colors {
     use eframe::egui::Color32;
@@ -280,6 +280,13 @@ enum Then {
     NvHeap(bool),
     /// The shader cache's folder emptied.
     ClearCache(PathBuf),
+    /// The pipeline folders of other drivers or cards removed (the cache folder, and the
+    /// folders the measurement named; `cachesize::remove_old` revalidates each path).
+    RemoveOld(PathBuf, Vec<PathBuf>),
+    /// Removing them declined at this size (MiB): not offered again before they grow 2 GB more.
+    DeclineOld(u64),
+    /// The driver's own shader caches emptied (AMD DxcCache/DxCache, NVIDIA DXCache).
+    ClearDriver(Vec<PathBuf>),
     /// The shader cache's contents moved to the folder just chosen.
     MoveCache(PathBuf, PathBuf),
     Reset,
@@ -306,6 +313,15 @@ enum BgMsg {
     Cleared,
     /// A measurement preflight written and compared with its baseline (Suporte/Apoio).
     Preflight(Result<preflight::Report, String>),
+}
+
+/// A shader-cache cleanup off the window's thread (Suporte/Apoio): deleting gigabytes of
+/// small files must not freeze the window.
+enum CleanMsg {
+    /// Old pipeline folders removed: MiB they held, and how many stayed (refused or in use).
+    OldRemoved(u64, usize),
+    /// The driver's caches emptied: how many folders were refused or kept entries in use.
+    DriverCleared(usize),
 }
 
 /// A question or a note, shown in the launcher's own window. Not Windows' message box:
@@ -382,6 +398,12 @@ pub struct App {
     /// fails -- the section then simply says nobody to show yet.
     donors: Vec<donors::Donor>,
     donors_rx: Option<Receiver<Vec<donors::Donor>>>,
+    /// The shader caches' sizes (Suporte/Apoio), and the threads measuring and cleaning them.
+    cache_sizes: Option<cachesize::Sizes>,
+    cache_sizes_rx: Option<Receiver<cachesize::Sizes>>,
+    cache_clean_rx: Option<Receiver<CleanMsg>>,
+    /// Removing the old pipeline folders was offered this session.
+    old_offered: bool,
 }
 
 /// The Game options page's state: F10's catalogue (asked of `clancy.exe` once a language) and
@@ -471,6 +493,10 @@ impl App {
             preflight_latest,
             donors: Vec::new(),
             donors_rx: Some(donors_rx),
+            cache_sizes: None,
+            cache_sizes_rx: None,
+            cache_clean_rx: None,
+            old_offered: false,
             root,
         };
         app.take_f10_changes();
@@ -673,6 +699,32 @@ impl App {
                         let _ = tx.send(BgMsg::Cleared);
                     });
                     self.bg_rx = Some(rx);
+                }
+            }
+            Then::RemoveOld(cache, dirs) => {
+                if let Some(info) = paths::game_running_info() {
+                    self.say(format!("{} {}", self.t("m_close_game"), info.describe()), Kind::Warning);
+                } else if self.cache_clean_rx.is_none() {
+                    let freed = self.cache_sizes.as_ref().map_or(0, |z| z.old_mb);
+                    let (tx, rx) = channel();
+                    std::thread::spawn(move || {
+                        let stayed = cachesize::remove_old(&cache, &dirs);
+                        let _ = tx.send(CleanMsg::OldRemoved(freed, stayed));
+                    });
+                    self.cache_clean_rx = Some(rx);
+                }
+            }
+            Then::DeclineOld(mb) => self.s.set("cache_old_seen", mb.to_string()),
+            Then::ClearDriver(dirs) => {
+                if let Some(info) = paths::game_running_info() {
+                    self.say(format!("{} {}", self.t("m_close_game"), info.describe()), Kind::Warning);
+                } else if self.cache_clean_rx.is_none() {
+                    let (tx, rx) = channel();
+                    std::thread::spawn(move || {
+                        let stayed = cachesize::clear_driver(&dirs);
+                        let _ = tx.send(CleanMsg::DriverCleared(stayed));
+                    });
+                    self.cache_clean_rx = Some(rx);
                 }
             }
             Then::MoveCache(from, to) => {
@@ -1324,6 +1376,68 @@ impl App {
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
+        // The shader caches' sizes, measured once on a thread of their own (again after a
+        // cleanup); with old pipeline folders past 3 GB, their removal is offered once a
+        // session, and again only after 2 GB more when declined (`cache_old_seen`).
+        if self.cache_sizes.is_none()
+            && self.cache_sizes_rx.is_none()
+            && self.cache_clean_rx.is_none()
+            && let Some(layer) = &self.root.layer
+        {
+            let cache = paths::cache_dir(&layer.home, self.s.get("cache_dir"));
+            let (tx, rx) = channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(cachesize::measure(&cache));
+            });
+            self.cache_sizes_rx = Some(rx);
+        }
+        if let Some(rx) = &self.cache_sizes_rx
+            && let Ok(sizes) = rx.try_recv()
+        {
+            self.cache_sizes_rx = None;
+            let seen = self.s.get("cache_old_seen").parse::<u64>().unwrap_or(0);
+            if !self.old_offered
+                && sizes.old_mb >= 3072
+                && sizes.old_mb >= seen.saturating_add(2048)
+                && paths::game_running_info().is_none()
+            {
+                self.old_offered = true;
+                let text = fmt(
+                    self.t("m_cache_old_offer"),
+                    &[&cachesize::gb(sizes.old_mb, self.lang.decimal_comma())],
+                );
+                let cache = self
+                    .root
+                    .layer
+                    .as_ref()
+                    .map(|l| paths::cache_dir(&l.home, self.s.get("cache_dir")));
+                if let Some(cache) = cache {
+                    self.ask_or(text, Kind::Question, Then::RemoveOld(cache, sizes.old.clone()), Then::DeclineOld(sizes.old_mb));
+                }
+            }
+            self.cache_sizes = Some(sizes);
+            ctx.request_repaint();
+        }
+        if let Some(rx) = &self.cache_clean_rx
+            && let Ok(msg) = rx.try_recv()
+        {
+            self.cache_clean_rx = None;
+            self.cache_mb = None;
+            self.cache_sizes = None;
+            match msg {
+                CleanMsg::OldRemoved(freed, 0) => {
+                    let text = fmt(
+                        self.t("m_cache_old_removed"),
+                        &[&cachesize::gb(freed, self.lang.decimal_comma())],
+                    );
+                    self.say(text, Kind::Info);
+                }
+                CleanMsg::OldRemoved(_, _) => self.say(self.t("m_cache_in_use").to_owned(), Kind::Warning),
+                CleanMsg::DriverCleared(0) => self.say(self.t("m_driver_cleared").to_owned(), Kind::Info),
+                CleanMsg::DriverCleared(_) => self.say(self.t("m_cache_in_use").to_owned(), Kind::Warning),
+            }
+            ctx.request_repaint();
+        }
         if let Some(rx) = &self.donors_rx
             && let Ok(list) = rx.try_recv()
         {
@@ -1337,7 +1451,10 @@ impl App {
             match msg {
                 BgMsg::Zip(true) => {}
                 BgMsg::Zip(false) => self.say(self.t("m_no_zip"), Kind::Warning),
-                BgMsg::Cleared => self.cache_mb = None,
+                BgMsg::Cleared => {
+                    self.cache_mb = None;
+                    self.cache_sizes = None;
+                }
                 BgMsg::Preflight(Ok(report)) => {
                     self.preflight_latest = true;
                     let mut text = fmt(self.t("m_preflight_done"), &[&report.path.display().to_string()]);
@@ -1412,6 +1529,7 @@ impl App {
             match (task.map(|t| t.work), result) {
                 (Some(Work::Prepare), Ok(lines)) => {
                     self.cache_mb = None;
+                    self.cache_sizes = None;
                     let made = lines.first().map_or("0", String::as_str);
                     // Nothing listed yet (no earlier start): said as
                     // such, not as "0 pipelines ready".
@@ -1423,6 +1541,7 @@ impl App {
                 }
                 (Some(Work::Prepare), Err(e)) if e == play::PREPARE_CANCELLED => {
                     self.cache_mb = None;
+                    self.cache_sizes = None;
                     self.say(self.t("m_prepare_cancelled").to_owned(), Kind::Info);
                 }
                 (Some(Work::Prepare), Err(e)) => {
@@ -1433,10 +1552,12 @@ impl App {
                 }
                 (Some(Work::MoveCache(_, to)), Ok(_)) => {
                     self.cache_mb = None;
+                    self.cache_sizes = None;
                     self.say(fmt(self.t("m_cache_moved"), &[&to.display().to_string()]), Kind::Info);
                 }
                 (Some(Work::MoveCache(..)), Err(e)) => {
                     self.cache_mb = None;
+                    self.cache_sizes = None;
                     self.say(fmt(self.t("m_cache_move_bad"), &[&e]), Kind::Warning);
                 }
                 (Some(Work::OptiScaler(part, _)), result) => {
@@ -1490,7 +1611,7 @@ impl App {
             self.running = (Some(std::time::Instant::now()), paths::game_processes_of(&layer.exe));
         }
         ctx.request_repaint_after(std::time::Duration::from_secs(poll));
-        if self.task.is_some() || self.hw_rx.is_some() || self.folder_rx.is_some() || self.tdr.1.is_some() || self.upd_rx.is_some() || self.donors_rx.is_some() || self.bg_rx.is_some() {
+        if self.task.is_some() || self.hw_rx.is_some() || self.folder_rx.is_some() || self.tdr.1.is_some() || self.upd_rx.is_some() || self.donors_rx.is_some() || self.bg_rx.is_some() || self.cache_sizes_rx.is_some() || self.cache_clean_rx.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
         }
     }
@@ -3041,6 +3162,7 @@ impl App {
             self.s.set("cache_dir", to.display().to_string().trim_end_matches('\\'));
         }
         self.cache_mb = None;
+        self.cache_sizes = None;
         let mb = paths::folder_mb(&from);
         if from != to && mb > 0 {
             let ask = fmt(self.t("m_cache_move"), &[&mb.to_string(), &to.display().to_string()]);
@@ -3393,7 +3515,7 @@ impl App {
         ui.add_space(8.0);
     }
     fn page_tools(&mut self, ui: &mut egui::Ui) {
-        let keys = ["b_open", "b_zip", "b_clear", "b_reset", "b_check", "b_import", "b_tdr_raise", "b_tdr_reset", "b_notes", "upd_check", "b_preflight", "b_preflight_busy", "b_preflight_base"];
+        let keys = ["b_open", "b_zip", "b_clear", "b_clear_old", "b_reset", "b_check", "b_import", "b_tdr_raise", "b_tdr_reset", "b_notes", "upd_check", "b_preflight", "b_preflight_busy", "b_preflight_base"];
         let bw = keys.iter().map(|k| ui.fonts_mut(|f| f.layout_no_wrap(self.t(k).to_owned(), body(), c::TEXT).size().x) + 36.0).fold(120.0, f32::max);
         let layer = self.root.layer.clone();
         self.support_section(ui);
@@ -3448,11 +3570,53 @@ impl App {
                 act = "import";
             }
         });
-        card(ui, self.t("t_cache"), self.t("t_cache_note"), true, |ui| {
-            if button(ui, self.t("b_clear"), false, bw, 32.0).clicked() {
-                act = "cache";
+        // The shader caches, separated: this version's, the old drivers'/cards' pipeline
+        // folders (only those go with "Delete old"), and the driver's own caches.
+        head(ui, self.t("grp_cache"), false);
+        let comma = self.lang.decimal_comma();
+        let sizes = self.cache_sizes.clone();
+        let cleaning = self.cache_clean_rx.is_some();
+        let note = match &sizes {
+            None => self.t("cache_measuring").to_owned(),
+            Some(z) => fmt(
+                self.t("t_cache_sizes"),
+                &[
+                    &cachesize::gb(z.total_mb, comma),
+                    &cachesize::gb(z.total_mb.saturating_sub(z.old_mb), comma),
+                    &cachesize::gb(z.old_mb, comma),
+                ],
+            ),
+        };
+        card(ui, self.t("t_cache"), &format!("{note}. {}", self.t("t_cache_note")), true, |ui| {
+            ui.add_enabled_ui(!cleaning, |ui| {
+                if button(ui, self.t("b_clear"), false, bw, 32.0).clicked() {
+                    act = "cache";
+                }
+            });
+            let old = !cleaning && sizes.as_ref().is_some_and(|z| !z.old.is_empty());
+            if ui.add_enabled_ui(old, |ui| button(ui, self.t("b_clear_old"), false, bw, 32.0)).inner.clicked() {
+                act = "cache_old";
             }
         });
+        if let Some(z) = &sizes
+            && !z.drivers.is_empty()
+        {
+            // Those under 100 MB are not named (they are emptied with the others).
+            let big: Vec<_> = z.drivers.iter().filter(|(_, _, mb)| *mb >= 100).collect();
+            let shown = if big.is_empty() { z.drivers.iter().collect() } else { big };
+            let list = shown
+                .iter()
+                .map(|(name, _, mb)| format!("{name} {} GB", cachesize::gb(*mb, comma)))
+                .collect::<Vec<_>>()
+                .join(" \u{b7} ");
+            card(ui, self.t("t_driver_cache"), &format!("{list}. {}", self.t("t_driver_cache_note")), true, |ui| {
+                ui.add_enabled_ui(!cleaning, |ui| {
+                    if button(ui, self.t("b_clear"), false, bw, 32.0).clicked() {
+                        act = "driver_cache";
+                    }
+                });
+            });
+        }
         self.cache_folder_card(ui, bw);
         self.tdr_card(ui, bw);
         head(ui, self.t("grp_launcher"), false);
@@ -3483,7 +3647,7 @@ impl App {
                 act = "updnotes";
             }
         });
-        if matches!(act, "logs" | "saves" | "import" | "zip" | "cache" | "preflight" | "preflight_base") && layer.is_none() {
+        if matches!(act, "logs" | "saves" | "import" | "zip" | "cache" | "cache_old" | "driver_cache" | "preflight" | "preflight_base") && layer.is_none() {
             self.say(self.t("m_no_layer"), Kind::Warning);
             return;
         }
@@ -3534,6 +3698,35 @@ impl App {
                         let dir = paths::cache_dir(&l.home, self.s.get("cache_dir"));
                         let ask = fmt(self.t("m_clear"), &[&paths::folder_mb(&dir).to_string()]);
                         self.ask(ask, Kind::Question, Then::ClearCache(dir));
+                    }
+                }
+            }
+            "cache_old" => {
+                if let (Some(l), Some(z)) = (layer, &self.cache_sizes) {
+                    if let Some(info) = paths::game_running_info() {
+                        self.say(format!("{} {}", self.t("m_close_game"), info.describe()), Kind::Warning);
+                    } else {
+                        let cache = paths::cache_dir(&l.home, self.s.get("cache_dir"));
+                        let ask = fmt(
+                            self.t("m_cache_old_ask"),
+                            &[&cachesize::gb(z.old_mb, self.lang.decimal_comma())],
+                        );
+                        self.ask(ask, Kind::Question, Then::RemoveOld(cache, z.old.clone()));
+                    }
+                }
+            }
+            "driver_cache" => {
+                if let Some(z) = &self.cache_sizes {
+                    if let Some(info) = paths::game_running_info() {
+                        self.say(format!("{} {}", self.t("m_close_game"), info.describe()), Kind::Warning);
+                    } else {
+                        let total: u64 = z.drivers.iter().map(|(_, _, mb)| mb).sum();
+                        let ask = fmt(
+                            self.t("m_driver_ask"),
+                            &[&cachesize::gb(total, self.lang.decimal_comma())],
+                        );
+                        let dirs = z.drivers.iter().map(|(_, d, _)| d.clone()).collect();
+                        self.ask(ask, Kind::Question, Then::ClearDriver(dirs));
                     }
                 }
             }

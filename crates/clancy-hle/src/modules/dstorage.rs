@@ -2218,7 +2218,6 @@ mod queue_tests {
     }
 
     #[test]
-    #[test]
     fn dstorage_priority_is_normal_only_when_asked() {
         assert!(super::dstorage_priority_normal(Some("normal")));
         assert!(super::dstorage_priority_normal(Some(" Normal ")));
