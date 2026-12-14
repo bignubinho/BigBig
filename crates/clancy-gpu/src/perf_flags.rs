@@ -37,6 +37,7 @@ pub(crate) const FLAGS: &[&str] = &[
     "CLANCY_MIPS_READ_POOL",
     "CLANCY_PREP_TIMES",
     "CLANCY_DRAIN_CAP_MB",
+    "CLANCY_DETILE_STATS",
 ];
 
 #[inline]
@@ -378,6 +379,19 @@ pub(crate) fn mips_read_pool() -> bool {
 pub(crate) fn prep_times() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_flag(&ON, "CLANCY_PREP_TIMES", "perf: preparing/drain instrumentation (CLANCY_PREP_TIMES)", false)
+}
+
+/// GPU detile refusal counters (`CLANCY_DETILE_STATS=1`, opt-in):
+/// `crate::detile_gpu` counts, by reason, the mips it declines (small,
+/// XOR, tail, no scratch, ...) and says the totals in the log every
+/// 1,000 attempts, so widening its eligibility is measured instead of
+/// guessed. Only counted while `CLANCY_GPU_DETILE` is on. Off: one
+/// OnceLock load per attempt. Runtime-only in the warm manifest, like
+/// `CLANCY_PREP_TIMES`: toggling it does not cool the manifest.
+#[inline]
+pub(crate) fn detile_stats() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_flag(&ON, "CLANCY_DETILE_STATS", "perf: GPU detile refusal counters (CLANCY_DETILE_STATS)", false)
 }
 
 /// The drain's byte budget a submission (`CLANCY_DRAIN_CAP_MB=<n>`,

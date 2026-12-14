@@ -177,6 +177,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "CLANCY_SESSION_WATCH",
     "CLANCY_PREP_TIMES",
     "CLANCY_DRAIN_CAP_MB",
+    "CLANCY_DETILE_STATS",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["CLANCY_PRELOAD_", "CLANCY_LOG_"];

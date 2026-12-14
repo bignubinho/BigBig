@@ -187,25 +187,69 @@ impl Prepared {
 // SAFETY: D3D12 resources are free-threaded; the source mapping is copied before publication.
 unsafe impl Send for Prepared {}
 
+/// One GPU detile attempt, for the refusal counters: declined attempts
+/// are counted by reason, prepared ones as prepared, and the totals are
+/// said in the log every 1,000 attempts (`CLANCY_DETILE_STATS`, and
+/// only while GPU detile is on: with it off every mip would count as
+/// refused and say nothing). Off, one OnceLock load.
 pub(crate) fn prepare(
+    layout: &Layout,
+    mip: u32,
+    source: &[u8],
+    footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    output_bytes: u64,
+) -> Option<Prepared> {
+    if !enabled() {
+        return None;
+    }
+    let bytes = source.len() as u64;
+    match prepare_on(layout, mip, source, footprint, output_bytes) {
+        Ok(prepared) => {
+            note(None, bytes);
+            Some(prepared)
+        }
+        Err(reason) => {
+            note(Some(reason), bytes);
+            None
+        }
+    }
+}
+
+/// [`prepare`] with GPU detile on: the same declines, in the same
+/// order, each with its reason for the counters. Every refusal falls
+/// back to the CPU detile in the caller, as before.
+fn prepare_on(
     layout: &Layout,
     mip: u32,
     source: &[u8],
     mut footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
     output_bytes: u64,
-) -> Option<Prepared> {
-    if !enabled() || !supports(layout, mip) || pass().is_none() || source.len() > u32::MAX as usize {
-        return None;
+) -> Result<Prepared, Refusal> {
+    if let Some(reason) = refusal(layout, mip) {
+        return Err(reason);
     }
-    let host = crate::host::host()?;
-    let params = parameters(layout, mip, footprint.Footprint.RowPitch)?;
+    if pass().is_none() {
+        return Err(Refusal::NoPass);
+    }
+    if source.len() > u32::MAX as usize {
+        return Err(Refusal::SourceTooBig);
+    }
+    let host = crate::host::host().ok_or(Refusal::NoHost)?;
+    let params = parameters(layout, mip, footprint.Footprint.RowPitch).ok_or(Refusal::Params)?;
     let (output, output_at, scratch) =
-        output_buffer(output_bytes, |size| host.uav_buffer(Pool::Streamed, size))?;
-    let (raw, raw_at, data) = crate::texevents::upload_memory(source.len() as u64)?;
+        output_buffer(output_bytes, |size| host.uav_buffer(Pool::Streamed, size)).ok_or(
+            if output_bytes == 0 || output_bytes > SCRATCH_BYTES {
+                Refusal::OutputTooBig
+            } else {
+                Refusal::NoScratch
+            },
+        )?;
+    let (raw, raw_at, data) =
+        crate::texevents::upload_memory(source.len() as u64).ok_or(Refusal::NoUpload)?;
     // SAFETY: upload_memory maps at least source.len() writable bytes at data.
     unsafe { std::ptr::copy_nonoverlapping(source.as_ptr(), data, source.len()) };
     footprint.Offset = output_at;
-    Some(Prepared {
+    Ok(Prepared {
         raw,
         raw_at,
         output,
@@ -289,25 +333,199 @@ unsafe fn record_with(pass: &Pass, list: &ID3D12GraphicsCommandList, prepared: &
     }
 }
 
+/// Why a mip stayed on the CPU detile (`CLANCY_DETILE_STATS` counts
+/// these): the layout reasons of [`refusal`], then the attempt's own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Refusal {
+    MissingMip,
+    Not2d,
+    Depth,
+    Thick,
+    Samples,
+    Block,
+    ElementBytes,
+    Linear,
+    Xor,
+    NotAddressable,
+    Tail,
+    Small,
+    SmallPitch,
+    NoPass,
+    SourceTooBig,
+    NoHost,
+    Params,
+    OutputTooBig,
+    NoScratch,
+    NoUpload,
+}
+
+impl Refusal {
+    const ALL: [Refusal; 20] = [
+        Refusal::MissingMip,
+        Refusal::Not2d,
+        Refusal::Depth,
+        Refusal::Thick,
+        Refusal::Samples,
+        Refusal::Block,
+        Refusal::ElementBytes,
+        Refusal::Linear,
+        Refusal::Xor,
+        Refusal::NotAddressable,
+        Refusal::Tail,
+        Refusal::Small,
+        Refusal::SmallPitch,
+        Refusal::NoPass,
+        Refusal::SourceTooBig,
+        Refusal::NoHost,
+        Refusal::Params,
+        Refusal::OutputTooBig,
+        Refusal::NoScratch,
+        Refusal::NoUpload,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Refusal::MissingMip => "missing-mip",
+            Refusal::Not2d => "not-2d",
+            Refusal::Depth => "depth",
+            Refusal::Thick => "thick",
+            Refusal::Samples => "samples",
+            Refusal::Block => "block",
+            Refusal::ElementBytes => "element-bytes",
+            Refusal::Linear => "linear",
+            Refusal::Xor => "xor",
+            Refusal::NotAddressable => "not-addressable",
+            Refusal::Tail => "tail",
+            Refusal::Small => "small",
+            Refusal::SmallPitch => "small-pitch",
+            Refusal::NoPass => "no-pass",
+            Refusal::SourceTooBig => "source-too-big",
+            Refusal::NoHost => "no-host",
+            Refusal::Params => "params",
+            Refusal::OutputTooBig => "output-too-big",
+            Refusal::NoScratch => "no-scratch",
+            Refusal::NoUpload => "no-upload",
+        }
+    }
+}
+
+/// The refusal counters: attempts, prepared, and per reason a count
+/// and the source bytes declined for it (a reason with many small
+/// mips and one with few large ones ask for different widenings).
+struct Stats {
+    attempts: AtomicU64,
+    prepared: AtomicU64,
+    counts: [AtomicU64; Refusal::ALL.len()],
+    bytes: [AtomicU64; Refusal::ALL.len()],
+}
+
+static STATS: Stats = Stats {
+    attempts: AtomicU64::new(0),
+    prepared: AtomicU64::new(0),
+    counts: [const { AtomicU64::new(0) }; Refusal::ALL.len()],
+    bytes: [const { AtomicU64::new(0) }; Refusal::ALL.len()],
+};
+
+/// Counts one attempt (`None`: prepared) and, every 1,000 attempts,
+/// says the running totals. No-op without `CLANCY_DETILE_STATS`.
+fn note(reason: Option<Refusal>, bytes: u64) {
+    if !crate::perf_flags::detile_stats() {
+        return;
+    }
+    match reason {
+        None => {
+            STATS.prepared.fetch_add(1, Ordering::Relaxed);
+        }
+        Some(reason) => {
+            let at = reason as usize;
+            STATS.counts[at].fetch_add(1, Ordering::Relaxed);
+            STATS.bytes[at].fetch_add(bytes, Ordering::Relaxed);
+        }
+    }
+    let attempts = STATS.attempts.fetch_add(1, Ordering::Relaxed) + 1;
+    if attempts.is_multiple_of(1_000) {
+        let counts: Vec<u64> = STATS
+            .counts
+            .iter()
+            .map(|c| c.load(Ordering::Relaxed))
+            .collect();
+        let bytes: Vec<u64> = STATS
+            .bytes
+            .iter()
+            .map(|c| c.load(Ordering::Relaxed))
+            .collect();
+        tracing::info!(
+            "{}",
+            summary(
+                attempts,
+                STATS.prepared.load(Ordering::Relaxed),
+                &counts,
+                &bytes,
+            )
+        );
+    }
+}
+
+/// The counters' log line: attempts, prepared, refused, then each
+/// reason that refused anything, with its count and declined MiB.
+fn summary(attempts: u64, prepared: u64, counts: &[u64], bytes: &[u64]) -> String {
+    let mut line = format!(
+        "gpu detile (CLANCY_DETILE_STATS): attempts {attempts}, prepared {prepared}, refused {}",
+        attempts.saturating_sub(prepared)
+    );
+    for (reason, (&count, &bytes)) in Refusal::ALL.iter().zip(counts.iter().zip(bytes)) {
+        if count > 0 {
+            line.push_str(&format!(
+                "; {} {count} ({:.2} MiB)",
+                reason.label(),
+                bytes as f64 / (1024.0 * 1024.0)
+            ));
+        }
+    }
+    line
+}
+
 /// Only layouts whose addresses the format library can calculate are eligible.
 /// The caller retains the CPU detile path for every other layout.
 pub(crate) fn supports(layout: &Layout, mip: u32) -> bool {
+    refusal(layout, mip).is_none()
+}
+
+/// Why `supports` declines a mip, in its checks' order; none when the
+/// mip is eligible. The same conditions, named for the counters.
+fn refusal(layout: &Layout, mip: u32) -> Option<Refusal> {
     let d = &layout.desc;
     let Some(m) = layout.mips.get(mip as usize) else {
-        return false;
+        return Some(Refusal::MissingMip);
     };
-    d.dimension == Dimension::Tex2d
-        && d.depth == 1
-        && !layout.thick
-        && d.samples == 1
-        && d.block == 4
-        && matches!(d.element_bytes, 8 | 16)
-        && d.swizzle != Swizzle::LINEAR
-        && !d.swizzle.xor()
-        && layout.addressable()
-        && m.tail.is_none()
-        && u64::from(m.width) * u64::from(m.height) * u64::from(d.element_bytes) >= 64 * 1024
-        && u64::from(m.pitch) * u64::from(m.rows) * u64::from(d.element_bytes) >= 64 * 1024
+    let reason = if d.dimension != Dimension::Tex2d {
+        Refusal::Not2d
+    } else if d.depth != 1 {
+        Refusal::Depth
+    } else if layout.thick {
+        Refusal::Thick
+    } else if d.samples != 1 {
+        Refusal::Samples
+    } else if d.block != 4 {
+        Refusal::Block
+    } else if !matches!(d.element_bytes, 8 | 16) {
+        Refusal::ElementBytes
+    } else if d.swizzle == Swizzle::LINEAR {
+        Refusal::Linear
+    } else if d.swizzle.xor() {
+        Refusal::Xor
+    } else if !layout.addressable() {
+        Refusal::NotAddressable
+    } else if m.tail.is_some() {
+        Refusal::Tail
+    } else if u64::from(m.width) * u64::from(m.height) * u64::from(d.element_bytes) < 64 * 1024 {
+        Refusal::Small
+    } else if u64::from(m.pitch) * u64::from(m.rows) * u64::from(d.element_bytes) < 64 * 1024 {
+        Refusal::SmallPitch
+    } else {
+        return None;
+    };
+    Some(reason)
 }
 
 #[cfg(test)]
@@ -395,6 +613,59 @@ mod tests {
                 mip
             ));
         }
+    }
+
+    #[test]
+    fn refusals_name_the_reason_supports_declines() {
+        use Dimension::{Tex2d, Tex3d};
+        // Eligible: no reason.
+        assert_eq!(
+            refusal(&layout(Swizzle::SW_64KB_S, Tex2d, 512, 512, 1), 0),
+            None
+        );
+        for (swizzle, dimension, width, depth, mip, reason) in [
+            (Swizzle::SW_64KB_S_X, Tex2d, 512, 1, 0, Refusal::Xor),
+            (Swizzle::LINEAR, Tex2d, 512, 1, 0, Refusal::Linear),
+            (Swizzle::SW_64KB_S, Tex3d, 512, 8, 0, Refusal::Not2d),
+            (Swizzle::SW_64KB_S, Tex2d, 64, 1, 0, Refusal::Small),
+        ] {
+            assert_eq!(
+                refusal(&layout(swizzle, dimension, width, width, depth), mip),
+                Some(reason),
+                "{reason:?}"
+            );
+        }
+        // A mip the layout does not have.
+        assert_eq!(
+            refusal(&layout(Swizzle::SW_64KB_S, Tex2d, 512, 512, 1), 9),
+            Some(Refusal::MissingMip)
+        );
+        // Every reason is listed once, in discriminant order (the
+        // counters index by it), with its own label.
+        for (i, reason) in Refusal::ALL.iter().enumerate() {
+            assert_eq!(*reason as usize, i);
+        }
+        let labels: std::collections::HashSet<_> = Refusal::ALL.iter().map(|r| r.label()).collect();
+        assert_eq!(labels.len(), Refusal::ALL.len());
+    }
+
+    #[test]
+    fn the_summary_says_attempts_prepared_and_each_reason() {
+        let mut counts = [0u64; Refusal::ALL.len()];
+        let mut bytes = [0u64; Refusal::ALL.len()];
+        counts[Refusal::Small as usize] = 30;
+        bytes[Refusal::Small as usize] = 3 * 1024 * 1024;
+        counts[Refusal::NoScratch as usize] = 2;
+        bytes[Refusal::NoScratch as usize] = 512 * 1024;
+        assert_eq!(
+            summary(1000, 968, &counts, &bytes),
+            "gpu detile (CLANCY_DETILE_STATS): attempts 1000, prepared 968, \
+             refused 32; small 30 (3.00 MiB); no-scratch 2 (0.50 MiB)"
+        );
+        assert_eq!(
+            summary(0, 0, &[0; Refusal::ALL.len()], &[0; Refusal::ALL.len()]),
+            "gpu detile (CLANCY_DETILE_STATS): attempts 0, prepared 0, refused 0"
+        );
     }
 
     #[test]
