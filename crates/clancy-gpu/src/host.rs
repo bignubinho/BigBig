@@ -7618,6 +7618,39 @@ fn hand_back(back: &[Declared]) {
     }
 }
 
+/// How [`Host::mips_send`] records its queued ops, in queue order: a
+/// maximal run of consecutive GPU uploads as one batched step (three
+/// barrier calls for the run), every other op on its own. A GPU upload
+/// is never a `Single` step: recording one there was the V2.15 panic
+/// (the run was scheduled and the op still fell into the single-op
+/// match's `unreachable!`). Pure, so the segmentation is unit-tested
+/// without a device.
+#[derive(Debug, PartialEq, Eq)]
+enum MipStep {
+    GpuRun(std::ops::Range<usize>),
+    Single(usize),
+}
+
+fn mip_steps<'a, T>(
+    ops: &'a [T],
+    is_gpu: impl Fn(&T) -> bool + 'a,
+) -> impl Iterator<Item = MipStep> + 'a {
+    let mut at = 0;
+    std::iter::from_fn(move || {
+        let start = at;
+        let op = ops.get(at)?;
+        at += 1;
+        if is_gpu(op) {
+            while at < ops.len() && is_gpu(&ops[at]) {
+                at += 1;
+            }
+            Some(MipStep::GpuRun(start..at))
+        } else {
+            Some(MipStep::Single(start))
+        }
+    })
+}
+
 impl Host {
     /// Whether the host runs mesh shaders at shader model 6.6 (translated
     /// mesh shaders need both); logged once.
@@ -8756,14 +8789,9 @@ impl Host {
         let sent = unsafe {
             (|| -> windows::core::Result<()> {
                 let mut barriers = Vec::new();
-                let mut gpu_run: Option<usize> = None;
-                for at in 0..=ops.len() {
-                    let gpu = at < ops.len() && matches!(ops[at], Op::GpuUpload { .. });
-                    if gpu && gpu_run.is_none() {
-                        gpu_run = Some(at);
-                    }
-                    if !gpu {
-                        if let Some(start) = gpu_run.take() {
+                for step in mip_steps(&ops, |op| matches!(op, Op::GpuUpload { .. })) {
+                    let at = match step {
+                        MipStep::GpuRun(run) => {
                             // SAFETY: the list is open and buffers/gpu_holds
                             // retain the run's resources through submission.
                             gpu_batch(
@@ -8772,13 +8800,12 @@ impl Host {
                                 &mut barriers,
                                 &mut buffers,
                                 &mut gpu_holds,
-                                &ops[start..at],
+                                &ops[run],
                             );
+                            continue;
                         }
-                    }
-                    if at == ops.len() {
-                        break;
-                    }
+                        MipStep::Single(at) => at,
+                    };
                     match &ops[at] {
                         Op::Upload { into, buffer, copies } => {
                             buffers.push(buffer.clone());
@@ -19877,5 +19904,41 @@ mod fault_address_tests {
         assert!(fault_in(raw, source).ends_with("below its source)"));
         let va = sign_extended_fault(raw).unwrap_or(raw);
         assert_eq!(fault_in(va, source), " (fault at source +0x40000)");
+    }
+}
+
+#[cfg(test)]
+mod mip_steps_tests {
+    use super::{MipStep, mip_steps};
+
+    fn steps(gpu: &[bool]) -> Vec<MipStep> {
+        mip_steps(gpu, |g| *g).collect()
+    }
+
+    #[test]
+    fn gpu_uploads_are_batched_never_recorded_one_by_one() {
+        // The V2.15 panic: the first GpuUpload was scheduled into a run
+        // and still fell into the single-op match's unreachable!().
+        assert_eq!(steps(&[true]), vec![MipStep::GpuRun(0..1)]);
+        assert_eq!(steps(&[true, true, true]), vec![MipStep::GpuRun(0..3)]);
+    }
+
+    #[test]
+    fn runs_keep_queue_order_around_single_ops() {
+        assert_eq!(
+            steps(&[false, true, true, false, true, false]),
+            vec![
+                MipStep::Single(0),
+                MipStep::GpuRun(1..3),
+                MipStep::Single(3),
+                MipStep::GpuRun(4..5),
+                MipStep::Single(5),
+            ]
+        );
+        assert_eq!(steps(&[]), vec![]);
+        assert_eq!(
+            steps(&[false, false]),
+            vec![MipStep::Single(0), MipStep::Single(1)]
+        );
     }
 }
