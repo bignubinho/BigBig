@@ -11,6 +11,26 @@ Base: Clancy oficial v1.8.3, fork lado a lado, oficial intacto como rollback.
 Hardware de medição: RX 9070 16 GB + Ryzen 5 5600 + 32 GB DDR4-3200,
 2560×1440. Meta: tudo no full, 35 fps nativos, sem gráfico feio.
 
+## V2.28 — candidata V3 (ainda não é V3.0): promote lê root descriptor, launcher e metrics-ab
+- Promote bindings: com `CLANCY_PROMOTE_BINDINGS=1`, o emit passa a ler
+  candidatos constantes de leitura fixa pelo root descriptor SRV
+  `space2`, decisão tudo-ou-nada no orçamento de 64 DWORD, variante
+  legada quando o conjunto não cabe e cache de tradução isolada
+  (`promote_read=1`). Default OFF; flag desligada mantém a tradução
+  legada. Prova hardware/debug e A/B ainda decidem adoção.
+- Launcher: barra simples em 3 textos × 11 idiomas não some mais no
+  unescape (ex.: `C:\Jogos`); pasta chamada `X.ini` não aparece mais
+  como perfil de configuração.
+- Comparador `metrics-ab`: NaN/inf não envenena mediana/JSON, draws
+  inválido não quebra, `trim_frames` exato, fases `--ab` validadas e
+  dropped por fase.
+- Testes já verdes na integração isolada `v30-int`: gpu 840, hle 500,
+  launcher 112, net 7, shader 221 + suítes menores, metrics-ab 11/11,
+  0 falhas.
+- Sem ganho de fps declarado sem A/B na mesma rota sem Frame
+  Generation e sem o teste do Diego dirigindo com textura de
+  carros/terreno/humanos corrigida. Não é V3.0 ainda.
+
 ## V2.27 — candidata V3 (ainda não é V3.0): 4 sprints integradas, tudo opt-in OFF
 - Streaming: `CLANCY_KEPT_LRU2=1` (kept mips em 2 segmentos), `CLANCY_DETILE_BATCH_SMALL=1`
   (mips pequenos em lote na GPU) e `CLANCY_MIPS_COPY_QUEUE=1` (uploads de mip

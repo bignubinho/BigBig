@@ -12,6 +12,27 @@ rollback. Measurement hardware: RX 9070 16 GB + Ryzen 5 5600 + 32 GB
 DDR4-3200, 2560×1440. Goal: everything on full, 35 native fps, no ugly
 picture.
 
+## V2.28 — V3 candidate (not V3.0 yet): promote reads the root descriptor, launcher and metrics-ab
+- Promote bindings: with `CLANCY_PROMOTE_BINDINGS=1`, emit now reads
+  fixed-read constant candidates through the `space2` root SRV
+  descriptor, all-or-nothing decision within the 64-DWORD budget,
+  legacy variant when the set does not fit, and an isolated
+  translation cache (`promote_read=1`). Default OFF; with the flag
+  off the legacy translation is unchanged. Hardware/debug proof and
+  the A/B still decide adoption.
+- Launcher: a single backslash in 3 texts × 11 languages no longer
+  vanishes in unescape (e.g. `C:\Jogos`); a folder named `X.ini`
+  no longer shows up as a configuration profile.
+- `metrics-ab` comparator: NaN/inf no longer poisons median/JSON,
+  invalid draws do not break it, exact `trim_frames`, validated
+  `--ab` phases and per-phase dropped counts.
+- Tests already green on the isolated `v30-int` integration: gpu
+  840, hle 500, launcher 112, net 7, shader 221 + smaller suites,
+  metrics-ab 11/11, 0 failures.
+- No fps gain claimed without a same-route A/B without Frame
+  Generation and Diego's driving test with car/terrain/pedestrian
+  textures fixed. Not V3.0 yet.
+
 ## V2.27 — V3 candidate (not V3.0 yet): 4 sprints integrated, all opt-in OFF
 - Streaming: `CLANCY_KEPT_LRU2=1` (two-segment kept mips), `CLANCY_DETILE_BATCH_SMALL=1`
   (small mips batched on the GPU) and `CLANCY_MIPS_COPY_QUEUE=1` (eligible mip
