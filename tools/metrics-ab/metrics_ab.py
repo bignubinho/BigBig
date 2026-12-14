@@ -51,9 +51,12 @@ def _num(row, key):
     if value is None or value == "":
         return None
     try:
-        return float(value)
+        number = float(value)
     except ValueError:
         return None
+    # NaN/inf (a frame time the GPU timer could not measure) must not
+    # poison the medians or the JSON: it reads as no number.
+    return number if math.isfinite(number) else None
 
 
 def read_rows(path):
@@ -74,9 +77,12 @@ def groups(path, trim_seconds=5.0, trim_frames=0, min_draws=500, by_ab=False, ab
     a filter took out, so a comparison never hides what it threw away.
     """
     rows = read_rows(path)
+    if by_ab and rows and "ab" not in rows[0]:
+        raise ValueError(f"{path}: --ab needs the `ab` phase column, which this csv has not")
     stem = Path(path).stem
     kept = []
     dropped = 0
+    dropped_by_phase = {}
     first_time = _num(rows[0], "time_ms") if rows else 0.0
     phase = None
     phase_since = None
@@ -92,12 +98,14 @@ def groups(path, trim_seconds=5.0, trim_frames=0, min_draws=500, by_ab=False, ab
             index == 0  # frame_ms counts from the process's start
             or frame_ms is None
             or frame_ms <= 0
-            or index <= trim_frames
+            or index < trim_frames
             or (first_time is not None and time_ms - first_time < trim_seconds * 1000.0)
             or draws < min_draws
             or (by_ab and phase_since is not None and time_ms - phase_since < ab_trim_seconds * 1000.0)
         ):
             dropped += 1
+            if by_ab:
+                dropped_by_phase[ab] = dropped_by_phase.get(ab, 0) + 1
             continue
         kept.append(row)
     if not by_ab:
@@ -105,8 +113,12 @@ def groups(path, trim_seconds=5.0, trim_frames=0, min_draws=500, by_ab=False, ab
     by_phase = {}
     for row in kept:
         by_phase.setdefault(row.get("ab", "?"), []).append(row)
-    return [(f"{stem} ab={phase}", by_phase[phase], dropped if i == 0 else 0)
-            for i, phase in enumerate(sorted(by_phase, key=lambda p: (len(p), p)))]
+    # A phase the filters emptied stays in the list (its summarize then
+    # refuses, naming it) instead of vanishing into a one-sided compare,
+    # and each phase carries its own dropped count.
+    phases = sorted(set(by_phase) | set(dropped_by_phase), key=lambda p: (len(p or ""), p or ""))
+    return [(f"{stem} ab={phase}", by_phase.get(phase, []), dropped_by_phase.get(phase, 0))
+            for phase in phases]
 
 
 def summarize(label, rows, dropped=0):
@@ -122,7 +134,7 @@ def summarize(label, rows, dropped=0):
     total_ms = sum(frame_ms)
     worst = max(1, math.ceil(len(frame_ms) * 0.01))
     worst_mean = statistics.fmean(frame_ms[-worst:])
-    draws = [_num(r, "draws") for r in rows]
+    draws = [v for v in (_num(r, "draws") for r in rows) if v is not None]
     result = {
         "label": label,
         "frames": len(rows),
@@ -134,7 +146,7 @@ def summarize(label, rows, dropped=0):
         "frame_ms_p99": round(percentile(frame_ms, 99), 3),
         "low1_fps": round(1000.0 / worst_mean, 2),
         "frame_ms_max": round(frame_ms[-1], 3),
-        "draws_median": round(statistics.median(draws), 1),
+        "draws_median": round(statistics.median(draws), 1) if draws else 0.0,
     }
     for key, out in (("vram_used_mb", "vram_peak_mb"), ("ram_working_set_mb", "ram_peak_mb")):
         values = [v for v in (_num(r, key) for r in rows) if v]
