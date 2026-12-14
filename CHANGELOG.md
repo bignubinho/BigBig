@@ -11,6 +11,19 @@ Base: Clancy oficial v1.8.3, fork lado a lado, oficial intacto como rollback.
 Hardware de medição: RX 9070 16 GB + Ryzen 5 5600 + 32 GB DDR4-3200,
 2560×1440. Meta: tudo no full, 35 fps nativos, sem gráfico feio.
 
+## V2.15 ? detile tail, early textures e switches funcionais
+- Detile GPU endere?a mip tail 2D n?o-XOR (era 73% das recusas, 7,1 GiB na
+  CPU) e scratch wide 4?8 arenas; barriers do mips_send em lote (3 chamadas
+  por sequ?ncia em vez de 3?4 por mip).
+- Early textures: teto 512?2048 e 2 threads, contra hitch de sending textures.
+- Switches Ultimate Edition / Vice City Pack + Store IDs adicionais funcionais
+  em JOGO E MOD, padr?o desligado; densidade e LivePix em SUPORTE/APOIO com
+  Top apoiadores via branch donors (secrets s? no environment do GitHub).
+- Repo agora em github.com/bignubinho/BigBig: update, donors e links
+  atualizados. Updater com rollback seguro e SHA-256 obrigat?rio; Enter n?o
+  dispara JOGAR com foco em campo; 26 chaves traduzidas nos 9 idiomas.
+- N?o ? V3: textura ainda precisa provar no teste dirigindo.
+
 ## V2.14 — launcher profissional clean
 - Abas INÍCIO, GRÁFICO, CONTROLES, JOGO E MOD, SUPORTE/APOIO.
 - Grafite neutro, neon rosa/laranja/azul discreto, sem glow e sem cópia de

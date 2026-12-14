@@ -12,6 +12,19 @@ rollback. Measurement hardware: RX 9070 16 GB + Ryzen 5 5600 + 32 GB
 DDR4-3200, 2560×1440. Goal: everything on full, 35 native fps, no ugly
 picture.
 
+## V2.15 ? detile tail, early textures and working switches
+- GPU detile addresses 2D non-XOR tail mips (was 73% of refusals, 7.1 GiB on
+  CPU) and wide scratch 4?8 arenas; mips_send barriers batched (3 calls per
+  run instead of 3?4 per mip).
+- Early textures: cap 512?2048 and 2 threads, against sending-textures hitch.
+- Ultimate Edition / Vice City Pack switches + extra Store IDs working in
+  GAME AND MODS, off by default; density and LivePix in SUPPORT with Top
+  supporters via the donors branch (secrets only in the GitHub environment).
+- Repo now at github.com/bignubinho/BigBig: update, donors and links updated.
+  Updater with safe rollback and mandatory SHA-256; Enter no longer starts
+  the game while a field is focused; 26 keys translated in 9 languages.
+- Not V3 yet: texture still has to prove itself in the driving test.
+
 ## V2.14 — clean professional launcher
 - Tabs INÍCIO, GRÁFICO, CONTROLES, JOGO E MOD, SUPORTE/APOIO
   (Home, Graphics, Controls, Game & Mods, Support).
