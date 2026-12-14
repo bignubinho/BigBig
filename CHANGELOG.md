@@ -11,6 +11,22 @@ Base: Clancy oficial v1.8.3, fork lado a lado, oficial intacto como rollback.
 Hardware de medição: RX 9070 16 GB + Ryzen 5 5600 + 32 GB DDR4-3200,
 2560×1440. Meta: tudo no full, 35 fps nativos, sem gráfico feio.
 
+## V2.17 \u2014 top 3 apoiadores, GUARDS no shader e autosave instrumentado
+- Top 3 apoiadores na doca acima de \u201cAjude o projeto\u201d, com trof\u00e9u
+  ouro/prata/bronze, nome e valor; lista em SUPORTE/APOIO em cards de p\u00f3dio
+  com trof\u00e9u, borda de medalha e mensagem. Lista real da branch donors,
+  nenhum nome inventado; no tamanho m\u00ednimo o bloco \u00e9 omitido sem sobrepor.
+- Novo passe GUARDS (2048) no CLANCY_SHADER_OPT (ALL 255\u21922303): select
+  guardado lido s\u00f3 de um lado da guarda d\u00e1 o bra\u00e7o certo atrav\u00e9s de ALU
+  compartilhada. A/B: CLANCY_SHADER_OPT=255 \u00d7 2303, medindo na segunda
+  rodada de cada lado.
+- Instrumenta\u00e7\u00e3o de autosave: tempo do submit (incl. espera do lock) e uma
+  linha `game save: committed` com container/blobs/written/ms por save, para
+  cruzar com long frames. Sem mudan\u00e7a de comportamento.
+- Aten\u00e7\u00e3o: a primeira abertura \u00e9 prewarm frio (edi\u00e7\u00e3o no otimizador de
+  shader esfria cache/manifesto uma vez) \u2014 n\u00e3o \u00e9 rodada de medi\u00e7\u00e3o.
+- N\u00e3o \u00e9 V3: textura ainda precisa provar no teste dirigindo.
+
 ## V2.16 — INT_RANGE no shader e panic do mips_send corrigido
 - Novo passe INT_RANGE (128) no CLANCY_SHADER_OPT (ALL 127→255): remove
   clamps/máscaras unsigned de endereço redundantes e colapsa cadeias de cast

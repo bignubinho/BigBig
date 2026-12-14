@@ -12,6 +12,23 @@ rollback. Measurement hardware: RX 9070 16 GB + Ryzen 5 5600 + 32 GB
 DDR4-3200, 2560×1440. Goal: everything on full, 35 native fps, no ugly
 picture.
 
+## V2.17 \u2014 top 3 supporters, shader GUARDS and autosave instrumentation
+- Top 3 supporters in the dock above \u201cSupport the project\u201d, with gold,
+  silver and bronze trophies, name and amount; the SUPPORT list is now podium
+  cards with trophy, medal border and message. Real list from the donors
+  branch, no invented names; at minimum size the block is omitted without
+  overlapping.
+- New GUARDS pass (2048) in CLANCY_SHADER_OPT (ALL 255\u21922303): a guarded
+  select read only on one side of the guard yields the right arm through
+  shared ALU. A/B: CLANCY_SHADER_OPT=255 vs 2303, measured on the second run
+  of each side.
+- Autosave instrumentation: submit time (including lock wait) and one
+  `game save: committed` line with container/blobs/written/ms per save, to
+  cross-check against long frames. No behaviour change.
+- Note: the first launch is a cold prewarm (the shader optimiser edit cools
+  the cache/manifest once) \u2014 it is not a measurement run.
+- Not V3 yet: texture still has to prove itself in the driving test.
+
 ## V2.16 — shader INT_RANGE and mips_send panic fixed
 - New INT_RANGE pass (128) in CLANCY_SHADER_OPT (ALL 127→255): removes
   redundant unsigned address clamps/masks and collapses integer cast chains,
