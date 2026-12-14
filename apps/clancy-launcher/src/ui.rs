@@ -1,8 +1,9 @@
-//! The window: the header (name, version, status, language), the pages on the left (Game,
-//! Display, Quality, Controls, Options, Advanced, Mods, Tools), the footer (close on play,
-//! PLAY), and the work behind them (the downloads, the installs) on
-//! threads of their own so that the window is never held. No upstream update check: BIGBIG
-//! is a private fork and updates by its own deploy, never over this folder.
+//! The BIGBIG window: a neon start rail over five areas of its own (Largada, Imagem,
+//! Pilotagem, Oficina, Laboratorio), a permanent command dock with PLAY always visible,
+//! and the work behind them (the downloads, the installs) on threads of their own so
+//! that the window is never held. The eight functional pages underneath keep their ids,
+//! shortcuts and settings; only their grouping and presentation are reorganised. No
+//! upstream update check: BIGBIG is a private fork and updates by its own deploy.
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -90,7 +91,8 @@ fn icon(points: f32) -> FontId {
     FontId::new(pt(points), FontFamily::Name("icons".into()))
 }
 
-/// The pages: id, text key, glyph.
+/// The eight functional pages underneath the areas: id, text key, glyph. Their ids are
+/// what `last_tab` stores and Ctrl+1..8 reaches, so they never change with the layout.
 const PAGES: [(&str, &str, char); 8] = [
     ("game", "tab_game", '\u{E7FC}'),
     ("display", "tab_display", '\u{E7F4}'),
@@ -101,6 +103,28 @@ const PAGES: [(&str, &str, char); 8] = [
     ("mods", "tab_mods", '\u{EA86}'),
     ("tools", "tab_tools", '\u{E90F}'),
 ];
+
+/// BIGBIG's own areas on the start rail: id, label key, description key and the first
+/// functional page each one opens. Imagem joins Display+Quality, Pilotagem joins
+/// Controls+Options and Oficina joins Mods+Tools; Laboratorio is Advanced behind a gate.
+const AREAS: [(&str, &str, &str, usize); 5] = [
+    ("largada", "area_start", "area_start_desc", 0),
+    ("imagem", "area_image", "area_image_desc", 1),
+    ("pilotagem", "area_drive", "area_drive_desc", 3),
+    ("oficina", "area_workshop", "area_workshop_desc", 6),
+    ("laboratorio", "area_lab", "area_lab_desc", 5),
+];
+
+/// Which area a functional page belongs to.
+fn area_of(page: usize) -> usize {
+    match page {
+        0 => 0,
+        1 | 2 => 1,
+        3 | 4 => 2,
+        6 | 7 => 3,
+        _ => 4,
+    }
+}
 
 /// The system fonts the launcher draws with (Segoe UI and Segoe's icons), egui's own
 /// where one is missing; with `cjk`, Windows' Chinese fonts (Microsoft YaHei, JhengHei) behind
@@ -280,6 +304,8 @@ pub struct App {
     hw: Option<Hardware>,
     hw_rx: Option<Receiver<Hardware>>,
     page: usize,
+    /// The Laboratorio gate: Advanced stays hidden until Diego opens it, every run.
+    lab_open: bool,
     frames: u32,
     task: Option<Task>,
     cache_mb: Option<u64>,
@@ -349,6 +375,7 @@ impl App {
             hw: None,
             hw_rx: Some(rx),
             page,
+            lab_open: false,
             frames: 0,
             task: None,
             cache_mb: None,
@@ -1211,10 +1238,10 @@ impl App {
                     }
                 }
                 if i.key_pressed(egui::Key::PageDown) {
-                    self.page = (self.page + 1) % PAGES.len();
+                    self.page = AREAS[(area_of(self.page) + 1) % AREAS.len()].3;
                 }
                 if i.key_pressed(egui::Key::PageUp) {
-                    self.page = (self.page + PAGES.len() - 1) % PAGES.len();
+                    self.page = AREAS[(area_of(self.page) + AREAS.len() - 1) % AREAS.len()].3;
                 }
             } else if i.key_pressed(egui::Key::Enter) && !i.modifiers.any() {
                 play = true;
@@ -1229,15 +1256,16 @@ impl App {
 /// Diego's footer signature, kept exact and discreet in the bottom-left corner.
 const FOOTER_PHRASE: &str = "O BigNubinho \u{e9} pika";
 
-/// Header and footer heights: 72 at the usual window size, 64 at the minimum
-/// so every nav row stays on screen.
+/// Header and start-rail heights: roomy at the usual window size, tighter at the
+/// minimum so the content and the command dock keep their space.
 fn chrome_sizes(window_height: f32) -> (f32, f32) {
-    if window_height >= 640.0 { (72.0, 72.0) } else { (64.0, 64.0) }
+    if window_height >= 640.0 { (64.0, 62.0) } else { (58.0, 54.0) }
 }
 
-/// One nav row's pitch inside a nav panel `height` tall (eight rows plus padding).
-fn nav_pitch(height: f32) -> f32 {
-    ((height - 24.0) / 8.0).clamp(44.0, 48.0)
+/// The command dock's width: full summary and PLAY at the usual size, narrower at
+/// the minimum window so the controls keep a usable column.
+fn dock_width(window_width: f32) -> f32 {
+    if window_width >= 860.0 { 196.0 } else { 176.0 }
 }
 
 fn paint_text(ui: &egui::Ui, pos: egui::Pos2, anchor: Align2, s: &str, font: FontId, color: Color32) -> Rect {
@@ -1338,34 +1366,37 @@ fn gradient_fill(p: &egui::Painter, rect: Rect, radius: f32) {
     p.add(egui::Shape::mesh(mesh));
 }
 
-/// A section heading: plain text over a short neon underline.
+/// A section heading inside an area: a small neon node, the title and a hairline
+/// running to the edge, like a marker on the start rail.
 fn head(ui: &mut egui::Ui, s: &str, first: bool) {
     if !first {
-        ui.add_space(14.0);
+        ui.add_space(18.0);
     }
-    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
-    paint_text(ui, pos2(r.left(), r.top() + 11.0), Align2::LEFT_CENTER, s, semi(17.0), c::TEXT);
-    neon_hline(ui.painter(), r.left(), r.left() + 42.0, r.bottom() - 1.0, 2.0);
-    ui.add_space(12.0);
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
+    ui.painter().circle_filled(pos2(r.left() + 5.0, r.center().y), 4.0, c::NEON_ORANGE);
+    let title = paint_text(ui, pos2(r.left() + 18.0, r.center().y), Align2::LEFT_CENTER, s, semi(16.0), c::TEXT);
+    neon_hline(ui.painter(), title.right() + 14.0, r.right(), r.center().y, 1.0);
+    ui.add_space(8.0);
 }
 
-/// A card: a dark frame with a thin blue-neon border, the title and note
-/// stacked on the left and the control on the right, centred.
+/// One control row in the box: no card shell, just a node, the title and note on the
+/// left, the control on the right and a divider below. Rows stack into one panel
+/// instead of a pile of coloured boxes.
 fn card(ui: &mut egui::Ui, title: &str, note: &str, enabled: bool, control: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::new()
-        .fill(c::CARD)
-        .stroke(Stroke::new(1.0, c::BORDER))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(egui::Margin::symmetric(18, 14))
+        .fill(Color32::TRANSPARENT)
+        .inner_margin(egui::Margin { left: 18, right: 2, top: 10, bottom: 12 })
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
+            let top = ui.min_rect().top();
+            ui.painter().circle_filled(pos2(ui.min_rect().left() - 13.0, top + 11.0), 3.5, if enabled { c::NEON_ORANGE } else { c::DIM });
             egui::Sides::new().shrink_left().spacing(24.0).show(
                 ui,
                 |ui| {
                     let size = if title.chars().count() > 52 { 12.5 } else { 13.5 };
                     ui.add(egui::Label::new(RichText::new(title).font(semi(size)).color(if enabled { c::TEXT } else { c::DIM })).wrap());
                     if !note.is_empty() {
-                        ui.add_space(4.0);
+                        ui.add_space(3.0);
                         ui.add(egui::Label::new(RichText::new(note).font(desc()).color(if enabled { c::SUB } else { c::DIM })).wrap());
                     }
                 },
@@ -1374,7 +1405,8 @@ fn card(ui: &mut egui::Ui, title: &str, note: &str, enabled: bool, control: impl
                 },
             );
         });
-    ui.add_space(10.0);
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
+    ui.painter().line_segment([pos2(r.left(), r.center().y), pos2(r.right(), r.center().y)], Stroke::new(1.0, c::BORDER));
 }
 
 /// The switch pill itself (44 x 24, round knob), shared by `toggle` and the
@@ -1402,6 +1434,63 @@ fn switch_pill(p: &egui::Painter, sw: Rect, on: bool, hover: bool, down: bool, e
     };
     let cx = if on { sw.right() - 12.0 } else { sw.left() + 12.0 };
     p.circle_filled(pos2(cx, sw.center().y), 9.0, knob);
+}
+
+/// Where a value sits on a slider, 0..1 (pure, so the mapping is testable).
+fn slider_fraction(value: f32, min: f32, max: f32) -> f32 {
+    if max <= min { 0.0 } else { ((value - min) / (max - min)).clamp(0.0, 1.0) }
+}
+
+/// BIGBIG's own slider: a neon-gradient rail with ticks and a ringed knob. Drag,
+/// click or focus it and use the arrow keys; the value snaps to `step`.
+fn neon_slider(ui: &mut egui::Ui, value: &mut f32, min: f32, max: f32, step: f32, width: f32) -> egui::Response {
+    let enabled = ui.is_enabled();
+    let (rect, mut resp) = ui.allocate_exact_size(vec2(width, 36.0), Sense::click_and_drag());
+    let rail = Rect::from_min_size(pos2(rect.left() + 10.0, rect.center().y - 3.0), vec2((rect.width() - 20.0).max(40.0), 6.0));
+    let snap = |v: f32| {
+        let v = v.clamp(min, max);
+        if step > 0.0 { ((v - min) / step).round() * step + min } else { v }.clamp(min, max)
+    };
+    let before = *value;
+    if enabled && (resp.dragged() || resp.clicked())
+        && let Some(pos) = resp.interact_pointer_pos()
+    {
+        *value = snap(min + slider_fraction(pos.x, rail.left(), rail.right()) * (max - min));
+    }
+    if enabled && resp.has_focus() {
+        let delta = ui.input(|i| {
+            let mut d = 0.0;
+            if i.key_pressed(egui::Key::ArrowRight) || i.key_pressed(egui::Key::ArrowUp) { d += step; }
+            if i.key_pressed(egui::Key::ArrowLeft) || i.key_pressed(egui::Key::ArrowDown) { d -= step; }
+            d
+        });
+        if delta != 0.0 {
+            *value = snap(*value + delta);
+        }
+    }
+    if *value != before {
+        resp.mark_changed();
+    }
+    let p = ui.painter();
+    if enabled {
+        neon_hline(p, rail.left(), rail.right(), rail.center().y, 5.0);
+    } else {
+        p.rect_filled(rail, CornerRadius::same(3), c::FIELD_OFF);
+    }
+    for i in 0..=8 {
+        let x = rail.left() + rail.width() * i as f32 / 8.0;
+        p.line_segment([pos2(x, rail.bottom() + 5.0), pos2(x, rail.bottom() + 10.0)], Stroke::new(1.0, c::BORDER));
+    }
+    let kx = rail.left() + rail.width() * slider_fraction(*value, min, max);
+    if enabled && (resp.hovered() || resp.has_focus()) {
+        neon_glow(p, Rect::from_center_size(pos2(kx, rail.center().y), vec2(22.0, 22.0)), 11, c::NEON_PINK);
+    }
+    p.circle_filled(pos2(kx, rail.center().y), 9.0, if enabled { c::WHITE } else { c::DIM });
+    p.circle_stroke(pos2(kx, rail.center().y), 9.0, Stroke::new(2.5, if enabled { c::NEON_PINK } else { c::BORDER }));
+    if resp.has_focus() {
+        p.rect_stroke(rect.shrink(1.0), CornerRadius::same(8), Stroke::new(1.5, c::FOCUS), StrokeKind::Inside);
+    }
+    resp
 }
 
 /// An on/off switch (44 x 24) with "On"/"Off" beside it; true when it changed.
@@ -1559,9 +1648,36 @@ impl App {
         changed
     }
 
+    /// A discrete choice as one of BIGBIG's sliders: the same values and labels a
+    /// picker would offer, in rail order, with the chosen label beside the knob.
+    fn slider_card(&mut self, ui: &mut egui::Ui, key: &str, title: &str, note: &str, enabled: bool) -> bool {
+        let (mut values, mut labels) = self.choices(key);
+        if key == "stream_budget" {
+            // Rail order is ascending MB with Automatic first, whatever the picker order was.
+            let mut pairs: Vec<(String, String)> = values.into_iter().zip(labels).collect();
+            pairs.sort_by_key(|(v, _)| v.parse::<u32>().unwrap_or(0));
+            (values, labels) = pairs.into_iter().unzip();
+        }
+        if values.is_empty() {
+            return false;
+        }
+        let cur = self.s.get(key).to_owned();
+        let mut index = values.iter().position(|v| *v == cur).unwrap_or(0) as f32;
+        let shown = labels.get(index as usize).cloned().unwrap_or_default();
+        card(ui, self.t(title), if note.is_empty() { "" } else { self.t(note) }, enabled, |ui| {
+            ui.label(RichText::new(shown).font(strong()).color(c::TEXT));
+            neon_slider(ui, &mut index, 0.0, (values.len() - 1) as f32, 1.0, 210.0);
+        });
+        let picked = (index.round() as usize).min(values.len() - 1);
+        let changed = values[picked] != cur;
+        if changed || !values.contains(&cur) {
+            self.s.set(key, values[picked].clone());
+        }
+        changed
+    }
+
     fn header(&mut self, ui: &mut egui::Ui) {
-        // The mark, the name and version on the left, the status pill and
-        // the language on the right, a neon hairline below.
+        // The mark, the name and version on the left, the language on the right, a neon hairline below.
         let rect = ui.max_rect();
         neon_hline(ui.painter(), rect.left(), rect.right(), rect.bottom() - 0.5, 1.0);
         let mark = Rect::from_min_size(pos2(rect.left() + 24.0, rect.center().y - 15.0), vec2(30.0, 30.0));
@@ -1573,7 +1689,7 @@ impl App {
         let brand = paint_text(ui, pos2(lx, rect.center().y - 21.0), Align2::LEFT_TOP, "BIGBIG", semi(21.0), c::TEXT);
         let sub = format!("{}  \u{b7}  {}", self.root.display_version, self.t("subtitle"));
         paint_text(ui, pos2(lx, brand.bottom() + 2.0), Align2::LEFT_TOP, &sub, small(), c::DIM);
-        // The language, then the status pill to its left.
+        // The language; readiness lives in the command dock.
         let mut lang_value = self.lang.code().to_owned();
         let langs: Vec<String> = Lang::ALL.iter().map(|l| l.code().to_owned()).collect();
         let names: Vec<String> = Lang::ALL.iter().map(|l| l.name().to_owned()).collect();
@@ -1592,99 +1708,118 @@ impl App {
             }
             self.lang_arg = None;
         }
+    }
+
+    fn route_nav(&mut self, ui: &mut egui::Ui) {
+        // The start rail: one neon line, five nodes of BIGBIG's own areas. The
+        // functional page underneath stays in the same area when it changes.
+        let rect = ui.max_rect();
+        neon_hline(ui.painter(), rect.left(), rect.right(), rect.bottom() - 0.5, 1.0);
+        let area = area_of(self.page);
+        let left = rect.left() + 32.0;
+        let right = rect.right() - 32.0;
+        let step = (right - left) / AREAS.len() as f32;
+        neon_hline(ui.painter(), left + step / 2.0, right - step / 2.0, rect.top() + 17.0, 2.0);
+        for (n, (_, label, _, first)) in AREAS.iter().enumerate() {
+            let cx = left + step * (n as f32 + 0.5);
+            let item = Rect::from_center_size(pos2(cx, rect.center().y), vec2(step - 10.0, rect.height() - 8.0));
+            let resp = ui.interact(item, ui.scope_id().with(("area", n)), Sense::click())
+                .on_hover_text(fmt(self.t("nav_tip"), &[&format!("Ctrl+{}", first + 1)]));
+            if resp.clicked() {
+                self.page = *first;
+            }
+            let sel = area == n;
+            let p = ui.painter();
+            if sel {
+                neon_glow(p, item, 10, c::NEON_PINK);
+                p.rect_filled(item, CornerRadius::same(10), c::NAV_SEL);
+                p.rect_stroke(item, CornerRadius::same(10), Stroke::new(1.0, c::NEON_PINK), StrokeKind::Inside);
+            } else if resp.hovered() {
+                p.rect_filled(item, CornerRadius::same(10), c::NAV_HOVER);
+            }
+            if resp.has_focus() {
+                p.rect_stroke(item.shrink(1.0), CornerRadius::same(10), Stroke::new(1.5, c::FOCUS), StrokeKind::Inside);
+            }
+            let node = pos2(cx, rect.top() + 17.0);
+            p.circle_filled(node, if sel { 7.0 } else { 5.0 }, if sel { c::NEON_PINK } else { c::FIELD });
+            p.circle_stroke(node, if sel { 7.0 } else { 5.0 }, Stroke::new(2.0, if sel { c::NEON_ORANGE } else { c::NEON_BLUE }));
+            paint_text(ui, pos2(cx, rect.bottom() - 15.0), Align2::CENTER_CENTER, self.t(label), if sel { semi(13.5) } else { FontId::new(13.5, FontFamily::Proportional) }, if sel || resp.hovered() { c::TEXT } else { c::SUB });
+        }
+    }
+
+    fn command_dock(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        // The permanent command dock: readiness, a live summary, close-on-play,
+        // Diego's phrase and PLAY, visible from every area and never scrolled away.
+        let rect = ui.max_rect();
+        neon_vline(ui.painter(), rect.left() + 0.5, rect.top(), rect.bottom(), 1.0);
+        let x = rect.left() + 20.0;
+        let w = rect.width() - 40.0;
+        let mut y = rect.top() + 22.0;
+        paint_text(ui, pos2(x, y), Align2::LEFT_CENTER, self.t("dock"), semi(11.0), c::NEON_BLUE);
+        y += 30.0;
         let ok = self.ok();
         let label = if ok { self.t("ready") } else { self.t("missing") };
-        let w = ui.fonts_mut(|f| f.layout_no_wrap(label.to_owned(), strong(), c::TEXT).size().x) + 44.0;
-        let pill = Rect::from_min_size(pos2(lang_rect.left() - 12.0 - w, rect.center().y - 18.0), vec2(w, 36.0));
-        let resp = ui.interact(pill, ui.scope_id().with("pill"), if ok { Sense::hover() } else { Sense::click() });
+        let pill = Rect::from_min_size(pos2(x, y - 18.0), vec2(w, 38.0));
+        let resp = ui.interact(pill, ui.scope_id().with("dock_ready"), if ok { Sense::hover() } else { Sense::click() });
         let p = ui.painter();
-        p.rect_filled(pill, CornerRadius::same(18), if !ok && resp.hovered() { c::ELEVATED } else { c::CARD });
-        p.rect_stroke(pill, CornerRadius::same(18), Stroke::new(1.0, if !ok && resp.hovered() { c::BORDER_STRONG } else { c::BORDER }), StrokeKind::Inside);
+        p.rect_filled(pill, CornerRadius::same(10), if !ok && resp.hovered() { c::ELEVATED } else { c::CARD });
+        p.rect_stroke(pill, CornerRadius::same(10), Stroke::new(1.0, if ok { c::BORDER } else { c::BAD }), StrokeKind::Inside);
         let dot = if ok { c::GOOD } else { c::BAD };
-        p.circle_filled(pos2(pill.left() + 18.0, pill.center().y), 7.0, alpha(dot, 42));
-        p.circle_filled(pos2(pill.left() + 18.0, pill.center().y), 4.0, dot);
-        paint_text(ui, pos2(pill.left() + 28.0, pill.center().y), Align2::LEFT_CENTER, label, strong(), c::TEXT);
+        p.circle_filled(pos2(x + 16.0, y), 7.0, alpha(dot, 42));
+        p.circle_filled(pos2(x + 16.0, y), 4.0, dot);
+        paint_text(ui, pos2(x + 30.0, y), Align2::LEFT_CENTER, label, strong(), c::TEXT);
         if resp.has_focus() {
-            p.rect_stroke(pill.shrink(2.0), CornerRadius::same(16), Stroke::new(1.5, c::FOCUS), StrokeKind::Inside);
+            p.rect_stroke(pill.shrink(2.0), CornerRadius::same(8), Stroke::new(1.5, c::FOCUS), StrokeKind::Inside);
         }
         if !ok && resp.on_hover_text(self.t("missing_tip")).clicked() {
             self.page = 0;
         }
-    }
-
-    fn nav(&mut self, ui: &mut egui::Ui) {
-        // Plain rows: icon, label and the Ctrl shortcut as text; the chosen
-        // page glows pink on violet, hover steps blue, focus rings orange.
-        let rect = ui.max_rect();
-        let pitch = nav_pitch(rect.height());
-        let top = rect.top() + 12.0;
-        neon_vline(ui.painter(), rect.right() - 0.5, rect.top(), rect.bottom(), 1.0);
-        for (n, (_, key, glyph)) in PAGES.iter().enumerate() {
-            let item = Rect::from_min_size(pos2(rect.left() + 12.0, top + pitch * n as f32), vec2(rect.width() - 24.0, 40.0));
-            let resp = ui.interact(item, ui.scope_id().with(("nav", n)), Sense::click()).on_hover_text(fmt(self.t("nav_tip"), &[&format!("Ctrl+{}", n + 1)]));
-            if resp.clicked() {
-                self.page = n;
-            }
-            let sel = self.page == n;
-            let p = ui.painter();
-            if sel {
-                neon_glow(p, item, 8, c::NEON_PINK);
-                p.rect_filled(item, CornerRadius::same(8), c::NAV_SEL);
-                p.rect_stroke(item, CornerRadius::same(8), Stroke::new(1.0, c::NEON_PINK), StrokeKind::Inside);
-            } else if resp.hovered() {
-                p.rect_filled(item, CornerRadius::same(8), c::NAV_HOVER);
-                p.rect_stroke(item, CornerRadius::same(8), Stroke::new(1.0, alpha(c::NEON_BLUE, 130)), StrokeKind::Inside);
-            }
-            if resp.has_focus() {
-                p.rect_stroke(item.shrink(1.0), CornerRadius::same(8), Stroke::new(1.5, c::FOCUS), StrokeKind::Inside);
-            }
-            paint_text(
-                ui,
-                pos2(item.left() + 18.0, item.center().y),
-                Align2::CENTER_CENTER,
-                &glyph.to_string(),
-                icon(12.0),
-                if sel { c::NEON_PINK } else if resp.hovered() { c::NEON_BLUE } else { c::SUB },
-            );
-            let label_font = if sel { semi(13.5) } else { FontId::new(13.5, FontFamily::Proportional) };
-            paint_text(
-                ui,
-                pos2(item.left() + 38.0, item.center().y),
-                Align2::LEFT_CENTER,
-                self.t(key),
-                label_font,
-                if sel || resp.hovered() { c::TEXT } else { c::SUB },
-            );
-            paint_text(
-                ui,
-                pos2(item.right() - 12.0, item.center().y),
-                Align2::RIGHT_CENTER,
-                &format!("Ctrl+{}", n + 1),
-                FontId::new(10.5, FontFamily::Proportional),
-                c::DIM,
-            );
+        y += 52.0;
+        let summary = [
+            (self.t("console"), self.label_of("console", self.s.get("console"))),
+            (self.t("upscaler"), self.label_of("upscaler", self.s.get("upscaler"))),
+            (self.t("framegen"), self.label_of("frame_generation", self.s.get("frame_generation"))),
+            (self.t("texture"), self.label_of("texture_detail", self.s.get("texture_detail"))),
+        ];
+        for (name, value) in summary {
+            paint_text(ui, pos2(x, y), Align2::LEFT_CENTER, name, desc(), c::DIM);
+            paint_text(ui, pos2(x + w, y), Align2::RIGHT_CENTER, &value, strong(), c::TEXT);
+            y += 24.0;
+            ui.painter().line_segment([pos2(x, y), pos2(x + w, y)], Stroke::new(1.0, c::BORDER));
+            y += 14.0;
         }
-    }
-
-    fn footer(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, _nav_w: f32) {
-        let rect = ui.max_rect();
-        neon_hline(ui.painter(), rect.left(), rect.right(), rect.top() + 0.5, 1.0);
+        // Close-on-play, stacked so its long label never collides with PLAY.
+        let mut close = self.s.on("close_on_play");
+        let cap = self.t("close_on_play");
+        let tr = Rect::from_min_size(pos2(x, y), vec2(w, 52.0));
+        let resp = ui.interact(tr, ui.scope_id().with("close_on_play"), Sense::click());
+        if resp.clicked() {
+            close = !close;
+        }
+        let sw = Rect::from_min_size(pos2(x, y + 2.0), vec2(44.0, 24.0));
+        switch_pill(ui.painter(), sw, close, resp.hovered(), resp.is_pointer_button_down_on(), true);
+        paint_text(ui, pos2(sw.right() + 10.0, y + 14.0), Align2::LEFT_CENTER, if close { self.t("on") } else { self.t("off") }, body(), c::TEXT);
+        paint_text(ui, pos2(x, y + 42.0), Align2::LEFT_CENTER, cap, small(), c::DIM);
+        if resp.has_focus() {
+            ui.painter().rect_stroke(tr.shrink(1.0), CornerRadius::same(8), Stroke::new(1.5, c::FOCUS), StrokeKind::Inside);
+        }
+        self.s.set("close_on_play", if close { "on" } else { "off" });
+        // Phrase and Enter hint above PLAY, discreet and always in the dock.
+        paint_text(ui, pos2(x, rect.bottom() - 104.0), Align2::LEFT_CENTER, FOOTER_PHRASE, small(), c::DIM);
+        paint_text(ui, pos2(x + w, rect.bottom() - 82.0), Align2::RIGHT_CENTER, "Enter", small(), c::DIM);
         // While this folder's game runs, PLAY ends it instead (after a question).
         let ending = !self.running.1.is_empty();
         let play_label = if ending { self.t("end_game") } else { self.t("play") };
-        let tw = ui.fonts_mut(|f| f.layout_no_wrap(play_label.to_owned(), semi(16.0), c::TEXT).size().x);
-        let play_w = (tw + 72.0).max(208.0);
-        let play_rect = Rect::from_min_size(pos2(rect.right() - 24.0 - play_w, rect.center().y - 24.0), vec2(play_w, 48.0));
+        let tw = ui.fonts_mut(|f| f.layout_no_wrap(play_label.to_owned(), semi(17.0), c::TEXT).size().x);
+        let play_rect = Rect::from_min_size(pos2(x, rect.bottom() - 72.0), vec2(w, 52.0));
         let enabled = self.root.layer.is_some() && self.task.is_none();
         let mut clicked = false;
         ui.scope_builder(egui::UiBuilder::new().max_rect(play_rect), |ui| {
             ui.add_enabled_ui(enabled, |ui| {
-                let (r, resp) = ui.allocate_exact_size(vec2(play_w, 48.0), Sense::click());
+                let (r, resp) = ui.allocate_exact_size(play_rect.size(), Sense::click());
                 let on = ui.is_enabled();
                 let down = resp.is_pointer_button_down_on();
                 if on && !ending {
-                    // PLAY: the neon gradient with a soft pink halo; hover
-                    // lightens it, a press darkens it, the label stays white.
                     neon_glow(ui.painter(), r, 10, c::NEON_PINK);
                     gradient_fill(ui.painter(), r, 10.0);
                     ui.painter().rect_stroke(r, CornerRadius::same(10), Stroke::new(1.0, alpha(c::NEON_PINK, 170)), StrokeKind::Inside);
@@ -1694,15 +1829,7 @@ impl App {
                         ui.painter().rect_filled(r, CornerRadius::same(10), Color32::from_white_alpha(22));
                     }
                 } else {
-                    let fill = if !on {
-                        c::OFF
-                    } else if down {
-                        c::FIELD_DOWN
-                    } else if resp.hovered() {
-                        c::FIELD_HOVER
-                    } else {
-                        c::FIELD
-                    };
+                    let fill = if !on { c::OFF } else if down { c::FIELD_DOWN } else if resp.hovered() { c::FIELD_HOVER } else { c::FIELD };
                     ui.painter().rect_filled(r, CornerRadius::same(10), fill);
                     if ending && on {
                         ui.painter().rect_stroke(r, CornerRadius::same(10), Stroke::new(1.0, c::BAD), StrokeKind::Inside);
@@ -1715,51 +1842,74 @@ impl App {
                 let cy = r.center().y;
                 let color = if !on { c::DIM } else if ending { c::BAD } else { c::WHITE };
                 if ending {
-                    // A stop square in place of the play triangle.
                     ui.painter().rect_filled(Rect::from_center_size(pos2(left + 7.0, cy), vec2(12.0, 12.0)), CornerRadius::same(2), color);
                 } else {
                     ui.painter().add(egui::Shape::convex_polygon(vec![pos2(left, cy - 7.0), pos2(left + 14.0, cy), pos2(left, cy + 7.0)], color, Stroke::NONE));
                 }
-                paint_text(ui, pos2(left + 24.0, cy), Align2::LEFT_CENTER, play_label, semi(16.0), color);
+                paint_text(ui, pos2(left + 24.0, cy), Align2::LEFT_CENTER, play_label, semi(17.0), color);
                 clicked = resp.on_hover_text(self.t(if ending { "end_game_tip" } else { "play_tip" })).clicked();
             });
         });
-        // The Enter hint left of PLAY, as plain text.
-        let kw = ui.fonts_mut(|f| f.layout_no_wrap("Enter".to_owned(), small(), c::SUB).size().x);
-        let key = Rect::from_min_size(pos2(play_rect.left() - 16.0 - kw, rect.center().y - 11.0), vec2(kw, 22.0));
-        let mut close = self.s.on("close_on_play");
-        let cap = self.t("close_on_play");
-        // The toggle sits right after the phrase, so the usual window keeps
-        // phrase, toggle, Enter hint and JOGAR on one row.
-        let phrase_w = ui.fonts_mut(|f| f.layout_no_wrap(FOOTER_PHRASE.to_owned(), small(), c::TEXT).size().x);
-        let toggle_x = rect.left() + 24.0 + phrase_w + 40.0;
-        let cap_w = ui.fonts_mut(|f| f.layout_no_wrap(cap.to_owned(), body(), c::TEXT).size().x);
-        let collides = toggle_x + 44.0 + 12.0 + cap_w + 16.0 > key.left();
-        if !collides {
-            paint_text(ui, key.center(), Align2::CENTER_CENTER, "Enter", small(), c::DIM);
-        }
-        let tx = if collides { rect.left() + 24.0 } else { toggle_x };
-        // Diego's signature, discreet at the bottom-left; when the window is
-        // narrow it takes the row above the close-on-play toggle instead.
-        let phrase_y = if collides { rect.center().y - 16.0 } else { rect.center().y };
-        paint_text(ui, pos2(rect.left() + 24.0, phrase_y), Align2::LEFT_CENTER, FOOTER_PHRASE, small(), c::DIM);
-        let toggle_y = if collides { rect.center().y + 16.0 } else { rect.center().y };
-        let tr = Rect::from_min_size(pos2(tx, toggle_y - 15.0), vec2(44.0 + 12.0 + cap_w, 30.0));
-        let resp = ui.interact(tr, ui.scope_id().with("close_on_play"), Sense::click());
-        if resp.clicked() {
-            close = !close;
-        }
-        let sw = Rect::from_min_size(pos2(tr.left(), tr.center().y - 12.0), vec2(44.0, 24.0));
-        switch_pill(ui.painter(), sw, close, resp.hovered(), resp.is_pointer_button_down_on(), true);
-        paint_text(ui, pos2(sw.right() + 12.0, tr.center().y), Align2::LEFT_CENTER, cap, body(), c::TEXT);
-        if resp.has_focus() {
-            ui.painter().rect_stroke(tr.shrink(1.0), CornerRadius::same(8), Stroke::new(1.5, c::FOCUS), StrokeKind::Inside);
-        }
-        self.s.set("close_on_play", if close { "on" } else { "off" });
         if clicked && ending {
             self.ask(self.t("m_end_game"), Kind::Question, Then::EndOnly(self.running.1.clone()));
         } else if clicked {
             self.play(ctx, 0);
+        }
+    }
+
+    fn area_hero(&mut self, ui: &mut egui::Ui) {
+        let area = area_of(self.page);
+        let (_, label, desc_key, _) = AREAS[area];
+        ui.label(RichText::new(self.t(label)).font(semi(26.0)).color(c::TEXT));
+        ui.add_space(2.0);
+        ui.add(egui::Label::new(RichText::new(self.t(desc_key)).font(desc()).color(c::SUB)).wrap());
+        ui.add_space(10.0);
+        let chips: Vec<String> = match area {
+            0 => vec![self.label_of("console", self.s.get("console")), self.label_of("resolution", self.s.get("resolution"))],
+            1 => vec![self.label_of("upscaler", self.s.get("upscaler")), self.label_of("frame_generation", self.s.get("frame_generation")), self.label_of("texture_detail", self.s.get("texture_detail"))],
+            2 => vec![self.label_of("input", self.s.get("input")), self.label_of("prompts", self.s.get("prompts"))],
+            3 => vec![if self.s.on("mods") { self.t("mods_load").to_owned() } else { self.t("off").to_owned() }, self.t("t_logs").to_owned(), self.t("t_cache").to_owned()],
+            _ => vec![self.t("extra_title").to_owned(), self.label_of("pipeline_wait", self.s.get("pipeline_wait"))],
+        };
+        ui.horizontal_wrapped(|ui| {
+            for chip in chips {
+                egui::Frame::new().fill(c::CARD).stroke(Stroke::new(1.0, c::NEON_BLUE)).corner_radius(CornerRadius::same(14)).inner_margin(egui::Margin::symmetric(12, 5)).show(ui, |ui| {
+                    ui.label(RichText::new(chip).font(strong()).color(c::TEXT));
+                });
+            }
+        });
+        ui.add_space(14.0);
+    }
+
+    fn area_content(&mut self, ui: &mut egui::Ui) {
+        self.area_hero(ui);
+        match area_of(self.page) {
+            0 => self.page_game(ui),
+            1 => {
+                self.page_display(ui);
+                ui.add_space(18.0);
+                self.page_quality(ui);
+            }
+            2 => {
+                self.page_controls(ui);
+                ui.add_space(18.0);
+                self.page_options(ui);
+            }
+            3 => {
+                self.page_mods(ui);
+                ui.add_space(18.0);
+                self.page_tools(ui);
+            }
+            _ => {
+                let mut open = self.lab_open;
+                card(ui, self.t("lab_open"), self.t("lab_closed_note"), true, |ui| {
+                    if toggle(ui, &mut open, self.t("on"), self.t("off")) {}
+                });
+                self.lab_open = open;
+                if self.lab_open {
+                    self.page_advanced(ui);
+                }
+            }
         }
     }
 
@@ -2005,18 +2155,21 @@ impl App {
         // The cap: any whole number of frames a second, typed, dragged or stepped one by one.
         let mut rate = play::frame_rate(self.s.get("frame_rate"));
         card(ui, self.t("rate"), self.t("rate_note"), true, |ui| {
-            if button(ui, "+", false, 32.0, 32.0).clicked() {
-                rate += 1;
-            }
-            ui.add_sized(vec2(90.0, 32.0), egui::DragValue::new(&mut rate).range(play::RATE_RANGE).speed(0.25).suffix(" FPS"));
-            if button(ui, "\u{2212}", false, 32.0, 32.0).clicked() {
-                rate -= 1;
-            }
-            for (v, label) in [(60, "60"), (30, "30")] {
-                if chip_button(ui, label, rate == v, 44.0, 32.0).clicked() {
-                    rate = v;
-                }
-            }
+            ui.vertical(|ui| {
+                ui.horizontal(|ui| {
+                    let mut slider = rate as f32;
+                    neon_slider(ui, &mut slider, *play::RATE_RANGE.start() as f32, *play::RATE_RANGE.end() as f32, 1.0, 190.0);
+                    rate = slider.round() as u32;
+                    ui.add_sized(vec2(82.0, 32.0), egui::DragValue::new(&mut rate).range(play::RATE_RANGE).speed(0.25).suffix(" FPS"));
+                });
+                ui.horizontal(|ui| {
+                    for v in [30, 40, 60, 120, 240] {
+                        if chip_button(ui, &v.to_string(), rate == v, 42.0, 32.0).clicked() {
+                            rate = v;
+                        }
+                    }
+                });
+            });
         });
         let rate = rate.clamp(*play::RATE_RANGE.start(), *play::RATE_RANGE.end());
         self.s.set("frame_rate", rate.to_string());
@@ -2031,8 +2184,10 @@ impl App {
             if lang.decimal_comma() {
                 shown = shown.replace('.', ",");
             }
-            ui.label(RichText::new(shown).font(body()));
-            let r = ui.add_sized(vec2(194.0, 32.0), egui::Slider::new(&mut tenths, -20..=20).show_value(false).handle_shape(egui::style::HandleShape::Circle).trailing_fill(true));
+            ui.label(RichText::new(shown).font(strong()).color(c::TEXT));
+            let mut slider = tenths as f32;
+            let r = neon_slider(ui, &mut slider, -20.0, 20.0, 1.0, 210.0);
+            tenths = slider.round() as i32;
             if r.double_clicked() {
                 tenths = 0;
             }
@@ -2070,7 +2225,7 @@ impl App {
         let chosen = self.s.get("upscaler").to_owned();
         let upscaled = if chosen.starts_with("dlss ") { dlss || fsr } else { chosen.starts_with("fsr ") && fsr };
         self.picker_card(ui, "fsr_version", "fsr_version", "fsr_version_note", uses_fsr);
-        self.picker_card(ui, "sharpening", "sharpening", "sharpening_note", upscaled);
+        self.slider_card(ui, "sharpening", "sharpening", "sharpening_note", upscaled);
         self.picker_card(ui, "frame_generation", "framegen", "framegen_note", upscaled);
         // DLSS frame generation's backend: Streamline only on an NVIDIA card with it fetched and
         // DLSS's frames asked for; otherwise the picker is off and Clancy's own is used.
@@ -2091,8 +2246,8 @@ impl App {
         }
         head(ui, self.t("grp_memory"), false);
         self.picker_card(ui, "texture_detail", "texture", "texture_note", true);
-        self.picker_card(ui, "stream_budget", "budget", "budget_note", true);
-        self.picker_card(ui, "texture_upgrades", "upgrades", "upgrades_note", true);
+        self.slider_card(ui, "stream_budget", "budget", "budget_note", true);
+        self.slider_card(ui, "texture_upgrades", "upgrades", "upgrades_note", true);
         head(ui, self.t("grp_ultra"), false);
         let was_ultra = self.s.on("quality_ultra");
         self.toggle_card(ui, "quality_ultra", "ultra", "ultra_note", true);
@@ -2110,7 +2265,7 @@ impl App {
         self.picker_card(ui, "input", "input", "input_note", true);
         self.toggle_card(ui, "first_person", "first_person", "first_person_note", true);
         head(ui, self.t("grp_mouse"), false);
-        self.picker_card(ui, "mouse_sens", "sens", "", true);
+        self.slider_card(ui, "mouse_sens", "sens", "", true);
         self.toggle_card(ui, "invert_y", "invert", "invert_note", true);
         head(ui, self.t("grp_pad"), false);
         // Under SDL the DualSense's trigger effects and light bar are not sent: the switch is off there.
@@ -2255,7 +2410,7 @@ impl App {
         head(ui, self.t("grp_rt"), false);
         self.toggle_card(ui, "rt_omm", "rt_omm", "rt_omm_note", true);
         head(ui, self.t("grp_pipelines"), false);
-        self.picker_card(ui, "pipeline_wait", "wait", "wait_note", true);
+        self.slider_card(ui, "pipeline_wait", "wait", "wait_note", true);
         head(ui, self.t("grp_cpu"), false);
         self.toggle_card(ui, "priority", "prio", "prio_note", true);
         self.toggle_card(ui, "mmcss", "mmcss", "mmcss_note", true);
@@ -2633,35 +2788,22 @@ impl eframe::App for App {
         self.first_frames(&ctx);
         self.poll(&ctx);
         let enter = self.keys(&ctx);
-        let nav_w = {
-            let widest = PAGES.iter().map(|p| ctx.fonts_mut(|f| f.layout_no_wrap(self.t(p.1).to_owned(), semi(13.5), c::TEXT).size().x)).fold(0.0, f32::max);
-            // Margins, icon, the label, then its Ctrl shortcut as text.
-            (120.0 + widest).clamp(216.0, 248.0)
-        };
-        let (header_h, footer_h) = chrome_sizes(ctx.content_rect().height());
+        let (header_h, route_h) = chrome_sizes(ctx.content_rect().height());
+        let dock_w = dock_width(ctx.content_rect().width());
         egui::Panel::top("header").exact_size(header_h).frame(egui::Frame::new().fill(c::BASE)).show(ui, |ui| self.header(ui));
-        egui::Panel::bottom("footer").exact_size(footer_h).frame(egui::Frame::new().fill(c::BASE)).show(ui, |ui| self.footer(ui, &ctx, nav_w));
-        egui::Panel::left("nav").exact_size(nav_w).resizable(false).frame(egui::Frame::new().fill(c::SIDE)).show(ui, |ui| self.nav(ui));
+        egui::Panel::top("route").exact_size(route_h).frame(egui::Frame::new().fill(c::SIDE)).show(ui, |ui| self.route_nav(ui));
+        egui::Panel::right("dock").exact_size(dock_w).resizable(false).frame(egui::Frame::new().fill(c::SIDE)).show(ui, |ui| self.command_dock(ui, &ctx));
         egui::CentralPanel::default().frame(egui::Frame::new().fill(c::PAGE)).show(ui, |ui| {
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                egui::Frame::new().inner_margin(egui::Margin { left: 32, right: 32, top: 24, bottom: 24 }).show(ui, |ui| {
-                    ui.set_width((ui.available_width()).max(360.0));
-                    match self.page {
-                        0 => self.page_game(ui),
-                        1 => self.page_display(ui),
-                        2 => self.page_quality(ui),
-                        3 => self.page_controls(ui),
-                        4 => self.page_options(ui),
-                        5 => self.page_advanced(ui),
-                        6 => self.page_mods(ui),
-                        _ => self.page_tools(ui),
-                    }
+                egui::Frame::new().inner_margin(egui::Margin { left: 32, right: 28, top: 22, bottom: 24 }).show(ui, |ui| {
+                    ui.set_width((ui.available_width()).max(320.0));
+                    self.area_content(ui);
                 });
             });
         });
         self.s.set("last_tab", PAGES[self.page].0);
-        // The mods folders read again when the Mods page is next shown.
-        if PAGES[self.page].0 != "mods" {
+        // The mods folders read again when Oficina is next shown.
+        if area_of(self.page) != 3 {
             self.mods_view = None;
         }
         if enter && self.root.layer.is_some() {
@@ -2750,22 +2892,30 @@ mod ui_tests {
     }
 
     #[test]
-    fn chrome_fits_all_nav_rows_at_default_and_minimum() {
-        // 940x720 default and 760x540 minimum (main.rs): the eight nav rows
-        // plus their padding stay inside the panel between header and footer.
-        for (window, panel) in [(720.0, 576.0), (540.0, 412.0)] {
-            let (header, footer) = chrome_sizes(window);
-            assert_eq!(window - header - footer, panel);
-            assert!(12.0 + nav_pitch(panel) * 8.0 <= panel);
-        }
-        assert_eq!(chrome_sizes(720.0), (72.0, 72.0));
-        assert_eq!(chrome_sizes(540.0), (64.0, 64.0));
+    fn chrome_and_dock_fit_default_and_minimum() {
+        assert_eq!(chrome_sizes(720.0), (64.0, 62.0));
+        assert_eq!(chrome_sizes(540.0), (58.0, 54.0));
+        assert_eq!(dock_width(940.0), 196.0);
+        assert_eq!(dock_width(760.0), 176.0);
+        assert!(760.0 - dock_width(760.0) >= 560.0);
     }
 
     #[test]
-    fn nav_rows_are_tall_at_the_default_size() {
-        assert_eq!(nav_pitch(576.0), 48.0);
-        assert!(nav_pitch(380.0) >= 44.0);
+    fn areas_group_every_functional_page_once() {
+        let grouped: Vec<usize> = (0..PAGES.len()).map(area_of).collect();
+        assert_eq!(grouped, vec![0, 1, 1, 2, 2, 4, 3, 3]);
+        assert_eq!(AREAS.len(), 5);
+        for (_, _, _, first) in AREAS {
+            assert!(first < PAGES.len());
+        }
+    }
+
+    #[test]
+    fn slider_fraction_clamps_to_the_rail() {
+        assert_eq!(slider_fraction(15.0, 15.0, 240.0), 0.0);
+        assert_eq!(slider_fraction(240.0, 15.0, 240.0), 1.0);
+        assert_eq!(slider_fraction(999.0, 15.0, 240.0), 1.0);
+        assert!((slider_fraction(127.5, 15.0, 240.0) - 0.5).abs() < 0.001);
     }
 
     #[test]

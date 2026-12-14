@@ -2,6 +2,16 @@
 # In a text, \n is a new line and \\ a backslash; {0}, {1}... are filled in by the launcher.
 # A key missing here shows in English.
 agility_missing = faltando (obrigatório)
+area_drive = Pilotagem
+area_drive_desc = Controles e opções do jogo (F10) no mesmo box.
+area_image = Imagem
+area_image_desc = Tela e qualidade no mesmo box, sem trocar de aba.
+area_lab = Laboratório
+area_lab_desc = Avançado escondido até você abrir. Abrir não muda nenhuma configuração.
+area_start = Largada
+area_start_desc = Prontidão, pasta do jogo e estado da camada antes de sair.
+area_workshop = Oficina
+area_workshop_desc = Mods, suporte, logs, saves e cache, com diagnóstico antes de apagar.
 audio_lock = Manter o áudio do jogo na memória
 audio_lock_note = Para som que picota ou engasga em sessões longas; reserva até 1 GB de RAM para ele. Automático: ligado com 24 GB de RAM ou mais
 b_check = Procurar agora
@@ -33,6 +43,7 @@ close_on_play = Fechar esta janela quando o jogo abrir
 console = Console
 console_note = Series S: menos memória, ajustes menores
 dlss_missing = ausente: Baixar, ou as opções de FSR
+dock = DOCA
 donate = Me pague um café
 donate_tip = Apoie o BIGBIG com um PIX (abre a página da LivePix)
 drv_old = Driver da placa desatualizado
@@ -93,6 +104,8 @@ input = Entrada
 input_note = Automático: mouse e teclado até um controle ser usado
 invert = Inverter o eixo vertical
 invert_note = Mover o mouse para cima olha para baixo
+lab_closed_note = Painel de performance, métricas, pipelines, CPU e texto extra ficam aqui dentro.
+lab_open = Abrir o laboratório
 lang_tip = Idioma desta janela
 live_note = Estes vão para os ajustes do jogo: no jogo, o F10 ainda os muda; o F9 mostra o painel de desempenho.
 m_agility = bin\\D3D12 não tem o D3D12Core.dll: nenhum dispositivo pode ser criado. Abrir mesmo assim?

@@ -2,6 +2,16 @@
 # In a text, \n is a new line and \\ a backslash; {0}, {1}... are filled in by the launcher.
 # A key missing here shows in English.
 agility_missing = missing (required)
+area_drive = Driving
+area_drive_desc = Controls and game options (F10) in one bay.
+area_image = Image
+area_image_desc = Display and quality in one bay, without switching tabs.
+area_lab = Laboratory
+area_lab_desc = Advanced settings stay hidden until you open them. Opening changes nothing.
+area_start = Start
+area_start_desc = Readiness, game folder and layer status before you go.
+area_workshop = Workshop
+area_workshop_desc = Mods, support, logs, saves and cache, with diagnosis before deleting.
 audio_lock = Keep the game's audio in memory
 audio_lock_note = For sound that crackles or stutters in long sessions; keeps up to 1 GB of RAM for it. Automatic: on with 24 GB of RAM or more
 b_check = Check now
@@ -33,6 +43,7 @@ close_on_play = Close this window when the game starts
 console = Console
 console_note = Series S: less memory, lower settings
 dlss_missing = not there: Get it, or the FSR choices
+dock = DOCK
 donate = Buy me a coffee
 donate_tip = Support BIGBIG with a PIX donation (opens the LivePix page; PIX needs a Brazilian bank account)
 drv_old = Graphics driver out of date
@@ -93,6 +104,8 @@ input = Input
 input_note = Automatic: mouse and keyboard until a pad is used
 invert = Invert the vertical axis
 invert_note = Moving the mouse up looks down
+lab_closed_note = Performance panel, metrics, pipelines, CPU and extra text live in here.
+lab_open = Open the laboratory
 lang_tip = Language of this window
 live_note = These are written into the game's settings: F10 in the game still changes them; F9 shows the performance panel.
 m_agility = bin\\D3D12 has no D3D12Core.dll: no device can be made. Start anyway?
