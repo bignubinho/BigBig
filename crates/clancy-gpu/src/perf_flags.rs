@@ -46,6 +46,7 @@ pub(crate) const FLAGS: &[&str] = &[
     "CLANCY_TEX_AGE",
     "CLANCY_DRAIN_DEADLINE",
     "CLANCY_DETILE_CACHE",
+    "CLANCY_BLOB_FSYNC",
 ];
 
 #[inline]
@@ -481,6 +482,23 @@ pub(crate) fn tex_age() -> bool {
 pub(crate) fn detile_cache() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_flag(&ON, "CLANCY_DETILE_CACHE", "perf: detile cache gate counters, count only (CLANCY_DETILE_CACHE)", false)
+}
+
+/// Pipeline blob durability (`CLANCY_BLOB_FSYNC=1`, opt-in): the
+/// blob writer `sync_data`s an entry's temporary file before
+/// renaming it over its name (`crate::pipeline::blobs`), as the
+/// warm manifest and the created list already do, so a power loss
+/// cannot publish a short entry under a whole name. Without it a
+/// short entry is still caught on read (header length and hash),
+/// recompiled and replaced; what the flag buys is not paying that
+/// recompile after a crash, at a sync per entry on the writer
+/// thread, inside the write time the blobs already count. Off:
+/// the write as before. Runtime-only in the warm manifest:
+/// toggling it does not cool the manifest it protects.
+#[inline]
+pub(crate) fn blob_fsync() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_flag(&ON, "CLANCY_BLOB_FSYNC", "perf: sync_data pipeline blobs before rename (CLANCY_BLOB_FSYNC)", false)
 }
 
 /// The drain's byte budget a submission (`CLANCY_DRAIN_CAP_MB=<n>`,

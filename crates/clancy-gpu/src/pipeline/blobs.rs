@@ -1099,6 +1099,21 @@ fn send(job: Job) -> bool {
         .is_some_and(|sender| sender.lock().unwrap_or_else(|e| e.into_inner()).send(job).is_ok())
 }
 
+/// One entry's bytes in its temporary file: header, then blob,
+/// synced before the rename with `CLANCY_BLOB_FSYNC`
+/// ([`crate::perf_flags::blob_fsync`]), as the warm manifest's
+/// whole-file write already syncs.
+fn write_entry_file(tmp: &Path, blob: &[u8], sync: bool) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut file = std::fs::File::create(tmp)?;
+    file.write_all(&header(blob))?;
+    file.write_all(blob)?;
+    if sync {
+        file.sync_data()?;
+    }
+    Ok(())
+}
+
 /// Writes the entry named `name` (the writer's thread): to a temporary
 /// name beside it, renamed over it when whole.
 fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) {
@@ -1112,12 +1127,7 @@ fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) {
     let written = path
         .parent()
         .map_or(Ok(()), std::fs::create_dir_all)
-        .and_then(|()| {
-            use std::io::Write;
-            let mut file = std::fs::File::create(&tmp)?;
-            file.write_all(&header(blob))?;
-            file.write_all(blob)
-        })
+        .and_then(|()| write_entry_file(&tmp, blob, crate::perf_flags::blob_fsync()))
         .and_then(|()| std::fs::rename(&tmp, &path));
     COUNTS.write.add(began.elapsed());
     match written {

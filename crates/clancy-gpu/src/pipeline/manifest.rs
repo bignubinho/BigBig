@@ -187,6 +187,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "CLANCY_TEX_AGE",
     "CLANCY_DRAIN_DEADLINE",
     "CLANCY_DETILE_CACHE",
+    "CLANCY_BLOB_FSYNC",
     // Population density (title getters, no pipeline) and the zlib
     // decoded-result store (where bytes wait, not a description).
     "CLANCY_CROWD_DENSITY",

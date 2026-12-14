@@ -519,3 +519,29 @@ fn in_play_splits_creations_from_their_blob_and_compiled() {
     driver.assert_calls(&[Call::Accepted(BLOB_A)]);
     assert_eq!(in_play_counts(), (from_blob, compiled));
 }
+
+/// `CLANCY_BLOB_FSYNC`'s write, both ways: the temporary file holds
+/// header and blob whole, synced or not, and `write` renames it
+/// over the entry's name leaving no temporary behind.
+#[test]
+fn entry_file_written_whole_with_and_without_sync() {
+    for sync in [false, true] {
+        let scratch = Scratch::new();
+        let tmp = scratch.0.join("entry.tmp");
+        write_entry_file(&tmp, BLOB_A, sync).unwrap();
+        let bytes = fs::read(&tmp).unwrap();
+        assert_eq!(&bytes[..HEADER], &header(BLOB_A), "sync {sync}");
+        assert_eq!(&bytes[HEADER..], BLOB_A, "sync {sync}");
+    }
+    let scratch = Scratch::new();
+    write(&scratch.0, PSO, BLOB_A, false);
+    let path = path_of(&scratch.0, PSO);
+    assert!(path.is_file());
+    assert!(
+        !path
+            .with_extension(format!("{}.tmp", std::process::id()))
+            .exists()
+    );
+    let bytes = fs::read(&path).unwrap();
+    assert_eq!(&bytes[HEADER..], BLOB_A);
+}
