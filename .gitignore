@@ -85,3 +85,12 @@ Thumbs.db
 # The launcher's own settings (a player's game folder)
 /launcher/launcher.ini
 !crates/clancy-gpu/src/rt_omm_bake/bake.dxil
+
+# BIGBIG local deploy / personal files (never publish)
+*.bak-*
+/launcher.ini
+/controls.ini
+/TUNING-BIGBIG.txt
+/.claude/
+*.previous.log
+/backups/

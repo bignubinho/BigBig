@@ -14,5 +14,5 @@ same release keeps its version.
 `BIGBIG_VERSION` at the repo root holds the version of the *next* deploy
 (or of a pending correction redeploy). The deploy script reads it, stamps it
 into the build (`BIGBIG_DISPLAY_VERSION` and `CLANCY_RELEASE_VERSION`) and
-`D:\canct\BigBig\VERSION`, then bumps the minor in the file and commits the
+the deploy folder's `VERSION` file, then bumps the minor in the file and commits the
 bump.

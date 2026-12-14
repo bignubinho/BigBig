@@ -1,3 +1,20 @@
+# BIGBIG ? guia em portugu?s
+
+**O BIGBIG ? um fork pessoal do [Clancy](https://github.com/ka1qux/clancy-larp)
+(base v1.8.3), otimizado para um PC s?: AMD Radeon RX 9070 16 GB + Ryzen 5 5600.**
+Todo o m?rito da camada de compatibilidade ? do Clancy e da cadeia de
+projetos atr?s dele ? origem completa em [NOTICE](NOTICE) e licen?a
+GPL-3.0-or-later em [LICENSE](LICENSE). O que o BIGBIG muda: launcher
+original neon, streaming de textura e ritmo de quadro, densidade
+populacional e backports seletivos, medidos nesse hardware.
+
+> **Este reposit?rio n?o cont?m arquivos do jogo.** Voc? precisa da sua
+> pr?pria c?pia. Sem afilia??o com a desenvolvedora ou a editora do jogo.
+
+---
+
+## Base: Clancy (guia upstream)
+
 # Clancy - guia em português
 
 **Clancy roda o jogo de Xbox Series no Windows**, usando a **sua própria cópia**

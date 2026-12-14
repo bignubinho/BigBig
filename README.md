@@ -1,3 +1,24 @@
+# BIGBIG
+
+**BIGBIG is a personal fork of [Clancy](https://github.com/ka1qux/clancy-larp)
+(base v1.8.3), tuned for one PC: AMD Radeon RX 9070 16 GB + Ryzen 5 5600.**
+All credit for the compatibility layer goes to Clancy and the chain of
+projects behind it ? see [NOTICE](NOTICE) for the full origin and
+[LICENSE](LICENSE) (GPL-3.0-or-later). BIGBIG changes are the launcher
+(original neon UI), texture-streaming and frame-pacing work, population
+density controls and selective backports, measured on that hardware.
+Other hardware may behave differently; nothing here is tuned for it.
+
+> **This repository contains no game files, code or assets.** You need your
+> own copy of the game. The project is not affiliated with or endorsed by
+> the game's developer or publisher.
+
+> Guia em portugu?s: [README.pt-BR.md](README.pt-BR.md)
+
+---
+
+## Base: Clancy (upstream README)
+
 # Clancy
 
 **A compatibility layer that runs an Xbox Series title natively on Windows,

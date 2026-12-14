@@ -7,6 +7,11 @@ use std::path::{Path, PathBuf};
 /// The upstream Clancy repo this fork is based on (credit only: BIGBIG
 /// donations and issues do not go there).
 pub const REPO_URL: &str = "https://github.com/ka1qux/clancy-larp";
+
+/// LivePix support page for BIGBIG. Empty until the maintainer publishes
+/// one: while empty, no donate button is shown anywhere in the launcher.
+/// Never put a Pix key here; this is only the public page URL.
+pub const DONATE_URL: &str = "";
 pub const AGILITY_PAGE: &str = "https://www.nuget.org/packages/Microsoft.Direct3D.D3D12/1.620.2";
 pub const FSR_PAGE: &str = "https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/tree/main/Kits/FidelityFX/signedbin";
 pub const DLSS_PAGE: &str = "https://github.com/NVIDIA/DLSS";
