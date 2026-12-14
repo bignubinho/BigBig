@@ -55,6 +55,7 @@ pub(crate) const FLAGS: &[&str] = &[
     "CLANCY_DETILE_CACHE",
     "CLANCY_BLOB_FSYNC",
     "CLANCY_THIN_DEMAND",
+    "CLANCY_INDIRECT_PARTS",
 ];
 
 #[inline]
@@ -64,6 +65,20 @@ pub(crate) fn env_flag(cell: &OnceLock<bool>, var: &str, label: &str, default: b
         tracing::info!(on, "perf: {label} ({var})");
         on
     })
+}
+
+/// An indirect dispatch the host runs in parts goes in as many parts of
+/// 65,535 groups in x as the output size needs, up to eight (524,280
+/// groups), in place of two (131,070) (`CLANCY_INDIRECT_PARTS`, on by
+/// default, `=0` for two; `crate::indirect` `parts`). The title's final gather of indirect light asks 8 groups
+/// for each 16x16 tile of its render size: 115,200 at 2560x1440, 154,800
+/// at 3440x1440, 259,200 at 3840x2160. Past two parts the clamp ran 65,535
+/// of them, and the tiles past those kept what they showed before.
+/// Ported from Clancy 1.8.6 (fdd6c9d, refined by a0f12ef).
+#[inline]
+pub(crate) fn indirect_parts() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_flag(&ON, "CLANCY_INDIRECT_PARTS", "an indirect dispatch in parts: as many as the output size needs, up to eight", true)
 }
 
 /// The title's threads that record command lists run at least at the

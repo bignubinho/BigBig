@@ -17,5 +17,9 @@ pub mod switch;
 pub use config::Config;
 pub use policy::{PolicyError, ensure_outside_repo};
 
+/// The title's output size this run, where the settings file or the launch names one (set by
+/// the runner before the GPU starts; unset where the title keeps its own).
+pub static OUTPUT_SIZE: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
+
 /// Native ultrawide output selected and verified by the runner before GPU startup.
 pub static NATIVE_OUTPUT: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();

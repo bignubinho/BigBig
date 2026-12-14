@@ -237,6 +237,7 @@ pub fn run(
     // The settings file before the hooks that read it.
     clancy_hle::settings::load(clancy_hle::runtime::title().settings_file());
     if let Some(res) = clancy_hle::settings::requested_resolution() {
+        let _ = clancy_core::OUTPUT_SIZE.set(res);
         let series_s = matches!(console, Console::SeriesS);
         // Wider than 16:9 (21:9, 32:9): the title's mode and its HUD set up for
         // that output (`ultrawide_output`); a 16:9 size only resizes the UI pool,

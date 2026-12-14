@@ -178,6 +178,9 @@ const RUNTIME_ONLY: &[&str] = &[
     "CLANCY_BUFOBJ_MAPPED",
     "CLANCY_PACK_COPIES",
     "CLANCY_SPARE_TRIM",
+    // Clancy 1.8.6 parity (fdd6c9d/a0f12ef): how many parts an indirect
+    // dispatch runs in, never a pipeline's description.
+    "CLANCY_INDIRECT_PARTS",
     "CLANCY_RESIDENCY_PRIORITY",
     "CLANCY_STREAM_LOAN",
     "CLANCY_STREAM_LOAN_PAST_ROOM",
