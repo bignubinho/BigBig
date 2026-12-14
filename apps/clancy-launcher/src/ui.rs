@@ -1375,6 +1375,31 @@ fn dock_width(window_width: f32) -> f32 {
     if window_width >= 900.0 { 232.0 } else if window_width >= 820.0 { 212.0 } else { 196.0 }
 }
 
+/// The update button's left edge in a header `window_width` wide: language
+/// (150) and update (148) pinned right with their gaps and margin.
+fn header_update_left(window_width: f32) -> f32 {
+    window_width - 24.0 - 150.0 - 10.0 - 148.0
+}
+
+/// `text` cut with an ellipsis until it measures at most `max_width` in
+/// `font`, so a long translation can never paint over its neighbour (the
+/// header subtitle reached the update button at the 760 minimum).
+fn fit_label(ui: &egui::Ui, text: &str, font: FontId, max_width: f32) -> String {
+    let width = |s: &str| ui.fonts_mut(|f| f.layout_no_wrap(s.to_owned(), font.clone(), c::TEXT).size().x);
+    if width(text) <= max_width {
+        return text.to_owned();
+    }
+    let mut cut: Vec<char> = text.chars().collect();
+    while cut.len() > 4 {
+        cut.pop();
+        let candidate: String = cut.iter().collect::<String>().trim_end().to_owned() + "…";
+        if width(&candidate) <= max_width {
+            return candidate;
+        }
+    }
+    "…".to_owned()
+}
+
 fn paint_text(ui: &egui::Ui, pos: egui::Pos2, anchor: Align2, s: &str, font: FontId, color: Color32) -> Rect {
     ui.painter().text(pos, anchor, s, font, color)
 }
@@ -1746,10 +1771,11 @@ impl App {
         let lx = mark.right() + 12.0;
         let brand = paint_text(ui, pos2(lx, rect.center().y - 21.0), Align2::LEFT_TOP, "BIGBIG", semi(21.0), c::TEXT);
         let sub = format!("{}  \u{b7}  {}", self.root.display_version, self.t("subtitle"));
+        let sub = fit_label(ui, &sub, small(), header_update_left(rect.width()) - lx - 12.0);
         paint_text(ui, pos2(lx, brand.bottom() + 2.0), Align2::LEFT_TOP, &sub, small(), c::DIM);
         // Verificar/atualizar, beside the language: quiet while up to date,
         // filled pink with the new version when the check on open found one.
-        let upd_rect = Rect::from_min_size(pos2(rect.right() - 24.0 - 150.0 - 10.0 - 148.0, rect.center().y - 18.0), vec2(148.0, 36.0));
+        let upd_rect = Rect::from_min_size(pos2(rect.left() + header_update_left(rect.width()), rect.center().y - 18.0), vec2(148.0, 36.0));
         let upd_label = if self.upd_busy {
             self.t("upd_checking").to_owned()
         } else if let Some(rel) = &self.upd {
@@ -1771,6 +1797,7 @@ impl App {
             };
             p.rect_filled(upd_rect, CornerRadius::same(8), fill);
             p.rect_stroke(upd_rect, CornerRadius::same(8), Stroke::new(1.0, if self.upd.is_some() { c::ACCENT } else { c::BORDER }), StrokeKind::Inside);
+            let upd_label = fit_label(ui, &upd_label, semi(12.5), upd_rect.width() - 16.0);
             paint_text(ui, upd_rect.center(), Align2::CENTER_CENTER, &upd_label, semi(12.5), if self.upd.is_some() { c::WHITE } else { c::SUB });
         }
         if upd_resp.clicked() {
@@ -1804,10 +1831,20 @@ impl App {
         let rect = ui.max_rect();
         neon_hline(ui.painter(), rect.left(), rect.right(), rect.bottom() - 0.5, 1.0);
         let area = area_of(self.page);
+        // Measured first: a language with long area names shrinks the tab
+        // font instead of running the last tab off the bar at 760 wide.
+        let labels: Vec<String> = AREAS.iter().map(|(_, label, _, _)| self.t(label).to_uppercase()).collect();
+        let mut nav_size = 12.5;
+        let total = |size: f32| {
+            labels.iter().map(|t| ui.fonts_mut(|f| f.layout_no_wrap(t.clone(), semi(size), c::TEXT).size().x) + 28.0 + 6.0).sum::<f32>() - 6.0
+        };
+        while nav_size > 10.5 && 24.0 + total(nav_size) > rect.width() - 12.0 {
+            nav_size -= 0.5;
+        }
         let mut x = rect.left() + 24.0;
-        for (n, (_, label, _, first)) in AREAS.iter().enumerate() {
-            let text = self.t(label).to_uppercase();
-            let text_w = ui.fonts_mut(|f| f.layout_no_wrap(text.clone(), semi(12.5), c::TEXT).size().x);
+        for (n, (_, _, _, first)) in AREAS.iter().enumerate() {
+            let text = labels[n].clone();
+            let text_w = ui.fonts_mut(|f| f.layout_no_wrap(text.clone(), semi(nav_size), c::TEXT).size().x);
             let w = text_w + 28.0;
             let item = Rect::from_min_size(pos2(x, rect.top() + 7.0), vec2(w, rect.height() - 14.0));
             let resp = ui.interact(item, ui.scope_id().with(("area", n)), Sense::click())
@@ -1829,7 +1866,7 @@ impl App {
             if resp.has_focus() {
                 p.rect_stroke(item.shrink(1.0), CornerRadius::same(8), Stroke::new(1.5, c::FOCUS), StrokeKind::Inside);
             }
-            paint_text(ui, item.center(), Align2::CENTER_CENTER, &text, semi(12.5), if sel { c::TEXT } else if resp.hovered() { c::SUB } else { c::DIM });
+            paint_text(ui, item.center(), Align2::CENTER_CENTER, &text, semi(nav_size), if sel { c::TEXT } else if resp.hovered() { c::SUB } else { c::DIM });
             x += w + 6.0;
         }
     }
@@ -2116,9 +2153,9 @@ impl App {
             ui.add_space(4.0);
             ui.label(RichText::new(self.t("browse_desc")).font(desc()).color(c::SUB));
             ui.add_space(10.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let bw = ui.fonts_mut(|f| f.layout_no_wrap(self.t("browse").to_owned(), body(), c::TEXT).size().x) + 36.0;
-                ui.add_sized(vec2(ui.available_width() - bw - 10.0, 36.0), egui::TextEdit::singleline(&mut dir).font(body()).align(Align2::LEFT_CENTER).margin(vec2(10.0, 6.0)));
+                ui.add_sized(vec2((ui.available_width() - bw - 10.0).max(200.0), 36.0), egui::TextEdit::singleline(&mut dir).font(body()).align(Align2::LEFT_CENTER).margin(vec2(10.0, 6.0)));
                 browse = button(ui, self.t("browse"), false, bw, 36.0).clicked();
             });
         });
@@ -2362,9 +2399,17 @@ impl App {
 
     fn page_quality(&mut self, ui: &mut egui::Ui) {
         let fsr = play::has_fsr(self.root.layer.as_ref());
-        ui.horizontal(|ui| {
-            ui.add_space(0.0);
+        // Title left, presets right; in the minimum window's column they
+        // stack instead of painting over each other.
+        let narrow = ui.available_width() < 560.0;
+        if narrow {
             ui.label(RichText::new(self.t("grp_aa")).font(semi(17.0)).color(c::TEXT));
+            ui.add_space(6.0);
+        }
+        ui.horizontal_wrapped(|ui| {
+            if !narrow {
+                ui.label(RichText::new(self.t("grp_aa")).font(semi(17.0)).color(c::TEXT));
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 for (key, value, label) in [("pre_fps", "fsr performance", "v_fsr_performance"), ("pre_balanced", "fsr quality", "v_fsr_quality"), ("pre_best", "fsr native", "v_fsr_native")] {
                     let sel = self.s.get("upscaler") == value && self.s.get("fsr_version") == "newest" && self.s.get("sharpening") == "default";
@@ -2603,8 +2648,8 @@ impl App {
             ui.label(RichText::new(self.t("cache_folder")).font(title_font()));
             ui.add(egui::Label::new(RichText::new(self.t("cache_folder_note")).font(desc()).color(c::SUB)).wrap());
             ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                let field = ui.available_width() - 2.0 * bw - 20.0;
+            ui.horizontal_wrapped(|ui| {
+                let field = (ui.available_width() - 2.0 * bw - 20.0).max(180.0);
                 let edit = ui.add_sized(vec2(field, 36.0), egui::TextEdit::singleline(&mut dir).font(body()).align(Align2::LEFT_CENTER).margin(vec2(10.0, 6.0)));
                 browse = button(ui, self.t("browse"), false, bw, 36.0).clicked();
                 default = button(ui, self.t("b_default"), false, bw, 36.0).clicked();
@@ -3126,6 +3171,36 @@ mod ui_tests {
         // slider block ~290) plus margins, even at the minimum window.
         assert!(760.0 - dock_width(760.0) - 60.0 >= 480.0);
         assert!(940.0 - dock_width(940.0) - 60.0 >= 620.0);
+    }
+
+    #[test]
+    fn header_leaves_room_for_the_subtitle_at_both_sizes() {
+        // Brand text starts at 66; the subtitle gets everything up to the
+        // update button, less a gap. At the minimum that is 350 px, which
+        // the long subtitles overflow -- fit_label cuts them there instead
+        // of painting under the button.
+        assert_eq!(header_update_left(760.0), 428.0);
+        assert_eq!(header_update_left(940.0), 608.0);
+        assert!(header_update_left(760.0) - 66.0 - 12.0 >= 320.0);
+        // Update (148) + gap (10) + language (150) + margin (24) end flush.
+        assert_eq!(header_update_left(760.0) + 148.0 + 10.0 + 150.0 + 24.0, 760.0);
+    }
+
+    #[test]
+    fn dock_compact_rows_end_above_the_pinned_phrase() {
+        // Minimum window: content height 540-58-44 = 438, compact dock.
+        // Title/pill/summary/close-on-play end at 288; the phrase is pinned
+        // at height-142 = 296, LivePix at -126 and PLAY at -72.
+        let height = 540.0 - 58.0 - 44.0;
+        let rows_end = 16.0 + 28.0 + 44.0 + 4.0 * (24.0 + 7.0) + 76.0;
+        assert!(rows_end < height - 142.0, "rows {rows_end} vs phrase {}", height - 142.0);
+        assert!(height - 126.0 + 46.0 <= height - 72.0, "LivePix above PLAY, no overlap");
+        assert!(height - 72.0 + 52.0 <= height, "PLAY inside the dock");
+        // Usual window: 720-64-48 = 608, full dock, worst case every
+        // summary row stacked (44+14 each).
+        let height = 720.0 - 64.0 - 48.0;
+        let rows_end = 22.0 + 30.0 + 52.0 + 4.0 * (44.0 + 14.0) + 76.0;
+        assert!(rows_end < height - 142.0, "rows {rows_end} vs phrase {}", height - 142.0);
     }
 
     #[test]
