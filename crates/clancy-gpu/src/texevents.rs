@@ -6160,7 +6160,10 @@ mod arena_tests {
 
 #[cfg(test)]
 mod drain_cap_tests {
-    use super::{drain_cap_allows, drain_order, partition_snapshot, take_snapshot};
+    use super::{
+        DRAIN_REFILL_SLACK_FRAMES, age_bucket, drain_cap_allows, drain_order, drain_order_by,
+        partition_snapshot, take_snapshot, upload_deadline,
+    };
 
     #[test]
     fn drain_cap_allows_first_and_stops_at_the_budget() {
