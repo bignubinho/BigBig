@@ -47,6 +47,9 @@ pub(crate) const FLAGS: &[&str] = &[
     "CLANCY_MIPS_READ_POOL",
     "CLANCY_MIPS_PARTITION",
     "CLANCY_MIPS_DRAIN",
+    "CLANCY_KEPT_LRU2",
+    "CLANCY_DETILE_BATCH_SMALL",
+    "CLANCY_MIPS_COPY_QUEUE",
     "CLANCY_PREP_TIMES",
     "CLANCY_DRAIN_CAP_MB",
     "CLANCY_DRAIN_PRIO",
@@ -586,6 +589,50 @@ pub(crate) fn mips_partition() -> bool {
 pub(crate) fn mips_drain() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_flag(&ON, "CLANCY_MIPS_DRAIN", "perf: mip drain under the drain cap/budget/deadline (CLANCY_MIPS_DRAIN)", false)
+}
+
+/// Two-segment kept-mip eviction (`CLANCY_KEPT_LRU2=1`, opt-in, V3
+/// Sprint 1): a kept texture with proven reuse (a kept hit) or a long
+/// shown spell enters the protected segment and is dropped only after
+/// the probation segment, or once protected passes three quarters of
+/// the kept limit (`crate::mips` Store). "Visible" is a proxy (reuse +
+/// shown frames), not frustum visibility. Off: the plain
+/// least-recently-kept order, exactly as before. Runtime-only in the
+/// warm manifest: toggling it for an A/B does not cool the manifest.
+#[inline]
+pub(crate) fn kept_lru2() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_flag(&ON, "CLANCY_KEPT_LRU2", "perf: kept mip textures in two LRU segments (CLANCY_KEPT_LRU2)", false)
+}
+
+/// Small-mip GPU detile in an aggregated lot (`CLANCY_DETILE_BATCH_SMALL=1`,
+/// opt-in, V3 Sprint 1; inert without [`gpu_detile`]): pieces refused
+/// only by the small floor detile on the GPU with the floor lifted,
+/// but only when one `detile` call's such pieces form a lot of at
+/// least four pieces and at least the current floor in aggregate
+/// (`crate::mips::detile`, `crate::detile_gpu::prepare_batch_small`).
+/// Every other refusal, and any failed preparation, falls back to the
+/// CPU detile piece by piece as before. Off: the floor as before.
+/// Runtime-only in the warm manifest.
+#[inline]
+pub(crate) fn detile_batch_small() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_flag(&ON, "CLANCY_DETILE_BATCH_SMALL", "perf: small GPU detile mips in an aggregated lot (CLANCY_DETILE_BATCH_SMALL)", false)
+}
+
+/// Mip uploads on the copy queue (`CLANCY_MIPS_COPY_QUEUE=1`, opt-in,
+/// V3 Sprint 1): FAIL-CLOSED in this sprint. The flag only counts, per
+/// drain chunk, the uploads the pure partition
+/// (`crate::host::copy_queue_eligible`) would let move to the copy
+/// queue; recording stays on the graphics list exactly as before.
+/// Routing waits on a fence-order proof against the collected
+/// pre-sends (`CLANCY_OPT_SUBMIT_COALESCE`) and a debug-layer run,
+/// neither available while the game is open. Runtime-only in the
+/// warm manifest.
+#[inline]
+pub(crate) fn mips_copy_queue() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_flag(&ON, "CLANCY_MIPS_COPY_QUEUE", "perf: mip uploads counted for the copy queue, count only (CLANCY_MIPS_COPY_QUEUE)", false)
 }
 
 /// Mip read buffers from a pool of reused blocks (`crate::mips`
