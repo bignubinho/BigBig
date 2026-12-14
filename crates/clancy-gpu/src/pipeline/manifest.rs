@@ -198,6 +198,16 @@ const RUNTIME_ONLY: &[&str] = &[
     // counters run, never a pipeline's host description.
     "CLANCY_FAST_BCPACK",
     "CLANCY_DS_STATS",
+    // V2.21: DirectStorage staging/store sizes and the two equality
+    // checks change where bytes wait and whether they are compared,
+    // never a pipeline's host description; in the identity, toggling
+    // one for an A/B threw the warm manifest away.
+    "CLANCY_DSTORAGE_CACHE_CHECK",
+    "CLANCY_DSTORAGE_STAGING_MB",
+    "CLANCY_DSTORAGE_SIDE_BY_SIDE",
+    "CLANCY_DSTORAGE_FILE_READS",
+    "CLANCY_DSTORAGE_CACHE_GB",
+    "CLANCY_KEPT_CHECK",
     // Launcher runtime knobs (Neon audit H6): pacing, input, post and
     // store answers reach no pipeline description, so changing mouse
     // sensitivity, FPS cap or exposure must not throw the warm manifest

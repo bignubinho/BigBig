@@ -39,12 +39,19 @@ use std::sync::{Condvar, Mutex, OnceLock, RwLock};
 
 use super::{BCPACK, MEMORY_SOURCE, Request, ZLIB};
 
-/// `CLANCY_DSTORAGE_CACHE_CHECK=1`, diagnostics builds: a hit is decoded
-/// as well and the two compared.
+/// `CLANCY_DSTORAGE_CACHE_CHECK=1` (off by default, release builds too:
+/// the equality gate for a faster decoder must run where the game runs,
+/// or `checked`/`different` prove nothing): a hit is decoded as well and
+/// the two compared. The cost is only paid with the flag on.
 pub(crate) fn check() -> bool {
     static CHECK: OnceLock<bool> = OnceLock::new();
-    cfg!(feature = "diagnostics")
-        && *CHECK.get_or_init(|| std::env::var_os("CLANCY_DSTORAGE_CACHE_CHECK").is_some_and(|v| v == "1"))
+    *CHECK.get_or_init(|| {
+        let on = std::env::var_os("CLANCY_DSTORAGE_CACHE_CHECK").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("dstorage store: CLANCY_DSTORAGE_CACHE_CHECK=1, hits are decoded again and compared");
+        }
+        on
+    })
 }
 
 const MAGIC: &[u8; 16] = b"clancy dstorage\0";
