@@ -2751,20 +2751,46 @@ pub(crate) fn resolve_host_float_bits(raw_bits: u32) -> u32 {
     raw_bits & 0b111
 }
 
-/// Fast float math (`CLANCY_FAST_FP=1`, default off): LLVM `fast` flags
-/// on f32 arithmetic in the bitcode writer, graphics shaders only
-/// (never compute; `Shader::finish` decides), as the vodka-rdna 1.4.0
-/// line enables by default on Navi 48. Decoupled from
-/// [`host_float_bits`]: it neither enables nor is enabled by
-/// `CLANCY_HOST_FLOAT`, so the two A/B independently. It is in
-/// `LATER_SWITCHES`, so shader caches key on it when set.
+/// Fast float math (`CLANCY_FAST_FP=1`, `true`, `on` or `graphics`,
+/// default off): LLVM `fast` flags on f32 arithmetic in the bitcode
+/// writer, graphics shaders only (never compute; `Shader::finish`
+/// decides, whatever the value: `graphics` names that same scope),
+/// as the vodka-rdna 1.4.0 line enables by default on Navi 48.
+/// Decoupled from [`host_float_bits`]: it neither enables nor is
+/// enabled by `CLANCY_HOST_FLOAT`, so the two A/B independently. It
+/// is in `LATER_SWITCHES`, so shader caches key on it when set.
 pub fn fast_fp() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("CLANCY_FAST_FP").is_ok_and(|v| {
-            matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on")
-        })
-    })
+    *ON.get_or_init(|| std::env::var("CLANCY_FAST_FP").is_ok_and(|v| parse_fast_fp(&v)))
+}
+
+/// `CLANCY_FAST_FP`'s value: the legacy on values, plus `graphics`
+/// for the scope the switch has always had. Anything else is off;
+/// compute is excluded by the caller, not here.
+fn parse_fast_fp(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "on" | "graphics"
+    )
+}
+
+#[cfg(test)]
+mod fast_fp_parse_tests {
+    use super::parse_fast_fp as parse;
+
+    #[test]
+    fn graphics_and_legacy_on_values() {
+        for on in ["1", "true", "on", "graphics", " Graphics ", "GRAPHICS", "TRUE"] {
+            assert!(parse(on), "{on}");
+        }
+    }
+
+    #[test]
+    fn off_and_junk_values() {
+        for off in ["", "0", "false", "off", "compute", "all", "graphics,compute"] {
+            assert!(!parse(off), "{off}");
+        }
+    }
 }
 
 /// Bitmask of enabled host float fast-paths (bit 0: FMax/FMin, bit 1: legacy_mul,

@@ -965,7 +965,12 @@ impl Module {
 
     /// The widening conversion consumes only the low half of its operand.
 
-    fn widened_half_source(&self, bits: V) -> Option<V> {
+    fn widened_half_source(&self, bits: V, strict: bool) -> Option<V> {
+        // Strict cone (position/clip/depth): the f16 round trip is not
+        // folded away under fast math, as in the bitcode writer.
+        if strict {
+            return None;
+        }
         let bits = self.and_mask(bits, 0xffff).unwrap_or(bits);
         if let Some(&Op::Bin(Bin::LShr, packed, shift)) = self.op_of(bits)
             && self.int_value(shift) == Some(16)
@@ -1147,11 +1152,14 @@ impl Module {
     /// (`CLANCY_HEAP_FIRST_LANE`); that read stays even when its operand
     /// is uniform, because the scalarisation itself is the point on
     /// AMD's compiler. See [`Module::first_lane_kept`].
+    /// `strict`: `i` is in the strict float cone
+    /// ([`Module::strict_fp_insts`]); its f16 round trip stays.
     fn fold_idiom(
         &mut self,
         i: u32,
         uniform: &[bool],
         keep_first_lane: bool,
+        strict: bool,
         changed: &mut bool,
     ) -> Option<V> {
         if let Some((opcode, width, offset, value)) = self.bitfield_extract(i) {
@@ -1174,9 +1182,10 @@ impl Module {
         }
         let v = V::Inst(i);
         if self.fast_fp
+            && !strict
             && let Some(bits) = self.unary_arg(v, "dx.op.legacyF16ToF32", 131)
         {
-            return self.widened_half_source(bits);
+            return self.widened_half_source(bits, strict);
         }
         if let Some(bits) = self.unary_arg(v, "dx.op.unaryBits.i32", 31) {
             if let Some((32, bits)) = self.int_k(bits) {
@@ -2317,6 +2326,9 @@ impl Module {
         let regions = (passes & DOM_LOADS != 0).then(|| self.memory_regions(&tree, effects));
         let mut uniform = (passes & IDIOMS != 0).then(|| vec![false; self.insts.len()]);
         let first_lane_kept = (passes & IDIOMS != 0).then(|| self.first_lane_kept(&index_kinds));
+        // The strict float cone, only where an IDIOMS fold could
+        // otherwise fold it away under fast math (see `fold_idiom`).
+        let strict = (passes & IDIOMS != 0 && self.fast_fp).then(|| self.strict_fp_insts());
         let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
         let mut changed = false;
         // Joins of one value: until none is left (one gone can leave
@@ -2507,7 +2519,12 @@ impl Module {
                     let keep = first_lane_kept
                         .as_ref()
                         .is_some_and(|kept| kept[i as usize]);
-                    if let Some(v) = self.fold_idiom(i, uniform, keep, &mut changed) {
+                    let strict_i = strict
+                        .as_ref()
+                        .is_some_and(|s| s.get(i as usize).copied().unwrap_or(false));
+                    if let Some(v) =
+                        self.fold_idiom(i, uniform, keep, strict_i, &mut changed)
+                    {
                         repl[i as usize] = Some(v);
                         changed = true;
                         continue;
@@ -2675,12 +2692,16 @@ impl Module {
         let mut def_block = vec![usize::MAX; self.insts.len()];
         let mut def_pos = vec![usize::MAX; self.insts.len()];
         for (b, blk) in self.blocks.iter().enumerate() {
+            // Phis are defined before the whole body: position 0, with
+            // body positions shifted by one, so a phi base is before
+            // even a load at body[0].
             for &p in &blk.phis {
                 def_block[p as usize] = b;
+                def_pos[p as usize] = 0;
             }
             for (pos, &id) in blk.body.iter().enumerate() {
                 def_block[id as usize] = b;
-                def_pos[id as usize] = pos;
+                def_pos[id as usize] = pos + 1;
             }
         }
         let is_before = |v: V, b: usize, pos: usize| -> bool {
@@ -2688,7 +2709,7 @@ impl Module {
                 return true;
             };
             (id as usize) < def_block.len()
-                && (def_block[id as usize] != b || def_pos[id as usize] < pos)
+                && (def_block[id as usize] != b || def_pos[id as usize] < pos + 1)
         };
 
         #[derive(Clone)]
@@ -2786,8 +2807,8 @@ impl Module {
                     let mut j = i + 1;
                     while j < cands.len() && cur_end - run_start < 16 {
                         if let Some(new_end) = cands[j].off.checked_add(4 * cands[j].width)
-                            && cands[j].off >= cur_end
-                            && cands[j].off <= cur_end + 4
+                            && (cands[j].off == cur_end
+                                || cands[j].off == cur_end.saturating_add(4))
                             && new_end - run_start <= 16
                         {
                             cur_end = new_end;
@@ -2958,12 +2979,19 @@ impl Module {
         if let V::Inst(id) = v {
             match &self.insts[id as usize].op {
                 Op::Bin(Bin::Add, a, b) => {
-                    if let Some((32, k)) = self.int_k(*b) {
-                        return Some((Some(*a), k as u32));
+                    // Extract the constant only with a no-wrap proof:
+                    // a wrapped `base + k` is not `k` past `base`, so
+                    // without the proof the whole sum is the base and
+                    // the offset is 0 (loads then share no key).
+                    if self.add_cannot_wrap(*a, *b, 32, 8) {
+                        if let Some((32, k)) = self.int_k(*b) {
+                            return Some((Some(*a), k as u32));
+                        }
+                        if let Some((32, k)) = self.int_k(*a) {
+                            return Some((Some(*b), k as u32));
+                        }
                     }
-                    if let Some((32, k)) = self.int_k(*a) {
-                        return Some((Some(*b), k as u32));
-                    }
+                    return Some((Some(v), 0));
                 }
                 Op::Bin(Bin::Or, a, b) => {
                     let (base, k) = if let Some((32, k)) = self.int_k(*b) {
@@ -6460,6 +6488,52 @@ mod tests {
     }
 
     #[test]
+    fn idioms_f16_strict_position_preserved_colour_folds() {
+        // Row 1 is the strict row (the SV_Position cone in
+        // `Shader::finish`); row 0 is colour. Under fast_fp + IDIOMS
+        // the colour f16 round trip folds, the position one stays.
+        let mut m = Module::default();
+        m.set_fast_fp(true, (vec![1], Vec::new()));
+        let b = m.new_block();
+        let (i32t, i8t, f32t) = (m.int(32), m.int(8), m.float());
+        let void = m.void();
+        let floats = m.global("f", f32t, 3);
+        let colour = m.load(b, floats);
+        let position = m.load(b, floats);
+        let colour_half = dx_call(&mut m, b, "legacyF32ToF16", i32t, 130, &[colour]);
+        let colour_wide = dx_call(&mut m, b, "legacyF16ToF32", f32t, 131, &[colour_half]);
+        let position_half = dx_call(&mut m, b, "legacyF32ToF16", i32t, 130, &[position]);
+        let position_wide =
+            dx_call(&mut m, b, "legacyF16ToF32", f32t, 131, &[position_half]);
+        let store_ty = m.func_ty(void, vec![i32t, i32t, i32t, i8t, f32t]);
+        m.ptr(store_ty);
+        let store = m.function(
+            "dx.op.storeOutput.f32",
+            store_ty,
+            Some(Attr::NoUnwind),
+            false,
+        );
+        let (op, row0, row1, zero, col) = (m.i32(5), m.i32(0), m.i32(1), m.i32(0), m.i8(0));
+        m.call(b, store, vec![op, row0, zero, col, colour_wide]);
+        m.call(b, store, vec![op, row1, zero, col, position_wide]);
+        m.terminate(b, Term::Ret);
+        m.optimise(FOLD | DEAD | INT_RANGE | IDIOMS);
+        assert_eq!(
+            calls_named(&m, "dx.op.legacyF16ToF32"),
+            vec![position_wide],
+            "only the strict position widening stays"
+        );
+        let stored: Vec<(i64, V)> = calls_named(&m, "dx.op.storeOutput.f32")
+            .into_iter()
+            .map(|v| {
+                let args = m.call_args(v, "dx.op.storeOutput.f32").unwrap();
+                (m.int_value(args[1]).unwrap(), args[4])
+            })
+            .collect();
+        assert_eq!(stored, vec![(0, colour), (1, position_wide)]);
+    }
+
+    #[test]
     fn idioms_uniform_lane_reads_fold_but_heap_first_lane_stays() {
         let mut m = Module::default();
         let b = m.new_block();
@@ -6695,6 +6769,11 @@ mod tests {
             y,
             ..
         } = diamond();
+        // Bounded bases: WIDE extracts an Add offset only with a
+        // no-wrap proof, so mask x/y into a range that cannot wrap.
+        let bound = m.i32(0xffff);
+        let x = m.bin(b, Bin::And, x, bound);
+        let y = m.bin(b, Bin::And, y, bound);
         let i1t = m.int(1);
         let i8t = m.int(8);
         let i32t = m.int(32);
@@ -6792,6 +6871,193 @@ mod tests {
             })
             .collect();
         assert_eq!(lanes, vec![3, 0, 2, 1, 0, 0, 0, 2]);
+    }
+
+    /// The raw SRV load side of the WIDE tests below: handle and load
+    /// declared in the entry block, as in
+    /// `wide_contiguous_raw_srv_loads_coalesce_unless_separated_by_write`.
+    #[derive(Clone, Copy)]
+    struct WideLoad {
+        handle: V,
+        load: V,
+        op_load: V,
+        undef: V,
+        mask1: V,
+        align4: V,
+    }
+
+    fn wide_kit() -> (Kit, WideLoad) {
+        let mut k = kit();
+        let (i1t, i8t, i32t, f32t) = (k.m.int(1), k.m.int(8), k.m.int(32), k.m.float());
+        let bind_ty = k.m.named_struct("dx.types.ResBind", vec![i32t, i32t, i32t, i8t]);
+        let props_ty = k.m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+        let ret_ty =
+            k.m.named_struct("dx.types.ResRet.f32", vec![f32t, f32t, f32t, f32t, i32t]);
+        let create_ty = k.m.func_ty(i32t, vec![i32t, bind_ty, i32t, i1t]);
+        let create = k.m.function(
+            "dx.op.createHandleFromBinding",
+            create_ty,
+            Some(Attr::ReadNone),
+            false,
+        );
+        let ann_ty = k.m.func_ty(i32t, vec![i32t, i32t, props_ty]);
+        let annotate =
+            k.m.function("dx.op.annotateHandle", ann_ty, Some(Attr::ReadNone), false);
+        let load_ty = k.m.func_ty(ret_ty, vec![i32t, i32t, i32t, i32t, i8t, i32t]);
+        let load =
+            k.m.function("dx.op.rawBufferLoad.f32", load_ty, Some(Attr::ReadOnly), false);
+        let zero = k.m.i32(0);
+        let srv_kind = k.m.i8(0);
+        let bind = k.m.aggregate(bind_ty, &[zero, zero, zero, srv_kind]);
+        let eleven = k.m.i32(11);
+        let props = k.m.aggregate(props_ty, &[eleven, zero]);
+        let op_create = k.m.i32(217);
+        let op_ann = k.m.i32(216);
+        let op_load = k.m.i32(139);
+        let undef = k.m.undef(i32t);
+        let mask1 = k.m.i8(1);
+        let align4 = k.m.i32(4);
+        let non_unif = k.m.bool(false);
+        let raw_h = k.m.call(k.b, create, vec![op_create, bind, zero, non_unif]);
+        let handle = k.m.call(k.b, annotate, vec![op_ann, raw_h, props]);
+        (
+            k,
+            WideLoad {
+                handle,
+                load,
+                op_load,
+                undef,
+                mask1,
+                align4,
+            },
+        )
+    }
+
+    fn wide_raw_load(m: &mut Module, b: usize, wl: WideLoad, addr: V) -> V {
+        m.call(
+            b,
+            wl.load,
+            vec![wl.op_load, wl.handle, addr, wl.undef, wl.mask1, wl.align4],
+        )
+    }
+
+    /// `(address, mask)` of every raw SRV load left in the module.
+    fn wide_masks(m: &Module) -> Vec<(V, u64)> {
+        m.blocks
+            .iter()
+            .flat_map(|blk| blk.body.iter().copied())
+            .filter_map(|id| match &m.insts[id as usize].op {
+                Op::Call(f, args)
+                    if m.funcs[*f as usize].name == "dx.op.rawBufferLoad.f32" =>
+                {
+                    Some((args[2], m.int_k(args[4]).unwrap().1))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn wide_use(m: &mut Module, b: usize, loaded: V) -> V {
+        let e = m.extract(b, loaded, 0);
+        let i32t = m.int(32);
+        m.cast(b, Cast::Bitcast, e, i32t)
+    }
+
+    #[test]
+    fn wide_misaligned_offset_does_not_coalesce() {
+        // Offsets 0 and 6: the second is neither contiguous (4) nor a
+        // one-dword gap (8), so no wide load covers both.
+        let (Kit { mut m, b, writes, .. }, wl) = wide_kit();
+        let a0 = m.i32(0);
+        let a6 = m.i32(6);
+        let l0 = wide_raw_load(&mut m, b, wl, a0);
+        let l6 = wide_raw_load(&mut m, b, wl, a6);
+        let v0 = wide_use(&mut m, b, l0);
+        let v6 = wide_use(&mut m, b, l6);
+        m.call(b, writes, vec![v0, v6]);
+        m.terminate(b, Term::Ret);
+        m.optimise(WIDE | DEAD);
+        assert_eq!(wide_masks(&m), vec![(a0, 1), (a6, 1)]);
+    }
+
+    #[test]
+    fn wide_add_offset_needs_no_wrap_proof() {
+        // Unknown base: `x + 4` may wrap, so its offset is not
+        // extracted and the two loads share no coalescing key.
+        let (Kit { mut m, b, reads, writes }, wl) = wide_kit();
+        let one = m.i32(1);
+        let x = m.call(b, reads, vec![one, one]);
+        let four = m.i32(4);
+        let x4 = m.bin(b, Bin::Add, x, four);
+        assert_eq!(m.raw_addr_base_offset(x4), Some((Some(x4), 0)));
+        let l0 = wide_raw_load(&mut m, b, wl, x);
+        let l4 = wide_raw_load(&mut m, b, wl, x4);
+        let v0 = wide_use(&mut m, b, l0);
+        let v4 = wide_use(&mut m, b, l4);
+        m.call(b, writes, vec![v0, v4]);
+        m.terminate(b, Term::Ret);
+        m.optimise(WIDE | DEAD);
+        assert_eq!(wide_masks(&m), vec![(x, 1), (x4, 1)]);
+
+        // Bounded base: the range proves `base + 4` cannot wrap, the
+        // offset is extracted and the loads coalesce to mask 3.
+        let (Kit { mut m, b, reads, writes }, wl) = wide_kit();
+        let one = m.i32(1);
+        let x = m.call(b, reads, vec![one, one]);
+        let bound = m.i32(0xffff);
+        let base = m.bin(b, Bin::And, x, bound);
+        let four = m.i32(4);
+        let base4 = m.bin(b, Bin::Add, base, four);
+        assert_eq!(m.raw_addr_base_offset(base4), Some((Some(base), 4)));
+        let l0 = wide_raw_load(&mut m, b, wl, base);
+        let l4 = wide_raw_load(&mut m, b, wl, base4);
+        let v0 = wide_use(&mut m, b, l0);
+        let v4 = wide_use(&mut m, b, l4);
+        m.call(b, writes, vec![v0, v4]);
+        m.terminate(b, Term::Ret);
+        m.optimise(WIDE | DEAD);
+        assert_eq!(wide_masks(&m), vec![(base, 3)]);
+    }
+
+    #[test]
+    fn wide_phi_base_loads_at_body_start_coalesce() {
+        // The base is a phi of the join block and the first load is
+        // body[0]: a phi is defined before the body, so the pair
+        // still coalesces to one mask-3 load.
+        let (Kit { mut m, b, reads, writes }, wl) = wide_kit();
+        let one = m.i32(1);
+        let x = m.call(b, reads, vec![one, one]);
+        let zero = m.i32(0);
+        let c = m.cmp(b, pred::IULT, x, one);
+        let (then, other, join) = (m.new_block(), m.new_block(), m.new_block());
+        m.terminate(b, Term::CondBr(c, then, other));
+        m.terminate(then, Term::Br(join));
+        m.terminate(other, Term::Br(join));
+        let i32t = m.int(32);
+        let base = m.phi(join, i32t);
+        let c64 = m.i32(64);
+        m.set_phi(base, vec![(zero, then), (c64, other)]);
+        let l0 = wide_raw_load(&mut m, join, wl, base);
+        let four = m.i32(4);
+        let base4 = m.bin(join, Bin::Add, base, four);
+        let l4 = wide_raw_load(&mut m, join, wl, base4);
+        let V::Inst(l0_id) = l0 else { unreachable!() };
+        assert_eq!(m.blocks[join].body[0], l0_id, "first load at body[0]");
+        let v0 = wide_use(&mut m, join, l0);
+        let v4 = wide_use(&mut m, join, l4);
+        m.call(join, writes, vec![v0, v4]);
+        m.terminate(join, Term::Ret);
+        m.optimise(WIDE | DEAD);
+        assert_eq!(wide_masks(&m), vec![(base, 3)]);
+        let lanes: Vec<_> = m.blocks[join]
+            .body
+            .iter()
+            .filter_map(|&id| match m.insts[id as usize].op {
+                Op::Extract(V::Inst(_), lane) => Some(lane),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(lanes, vec![0, 1]);
     }
 
     #[test]

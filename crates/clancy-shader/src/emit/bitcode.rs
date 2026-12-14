@@ -326,7 +326,7 @@ impl Module {
     /// `fsub -0.0, x` (reassociation would lose the sign of zero): no LLVM
     /// `fast` flags on them, nor on anything they are computed from. A
     /// value shared between colour and position stays strict in both uses.
-    fn strict_fp_insts(&self) -> Vec<bool> {
+    pub(super) fn strict_fp_insts(&self) -> Vec<bool> {
         let mut strict = vec![false; self.insts.len()];
         let mut work: Vec<V> = Vec::new();
         for (i, inst) in self.insts.iter().enumerate() {
