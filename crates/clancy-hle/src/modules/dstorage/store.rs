@@ -105,6 +105,17 @@ static OVER_CAP: AtomicU64 = AtomicU64::new(0);
 static CHECKED: AtomicU64 = AtomicU64::new(0);
 static DIFFERENT: AtomicU64 = AtomicU64::new(0);
 static ENTRIES: AtomicU64 = AtomicU64::new(0);
+// The zlib-only share of the above (CLANCY_ZLIB_STORE), counted apart so a
+// play.log can prove or refute the store's gain: the general counters mix
+// BCPack in and only reach the diagnostics report, never a release log.
+// Swapped to zero by each periodic line below.
+static ZLIB_HITS: AtomicU64 = AtomicU64::new(0);
+static ZLIB_HIT_BYTES: AtomicU64 = AtomicU64::new(0);
+static ZLIB_MISSES: AtomicU64 = AtomicU64::new(0);
+static ZLIB_STORED: AtomicU64 = AtomicU64::new(0);
+static ZLIB_STORED_BYTES: AtomicU64 = AtomicU64::new(0);
+static ZLIB_CALLS: AtomicU64 = AtomicU64::new(0);
+static ZLIB_LAST_REPORT: AtomicU64 = AtomicU64::new(0);
 static DATA_END: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Default)]
@@ -502,6 +513,10 @@ fn append_entry(
     };
     STORED.fetch_add(1, Relaxed);
     STORED_BYTES.fetch_add(u64::from(loc.len), Relaxed);
+    if key_zlib_only(&entry.key) {
+        ZLIB_STORED.fetch_add(1, Relaxed);
+        ZLIB_STORED_BYTES.fetch_add(u64::from(loc.len), Relaxed);
+    }
     ENTRIES.store(entries as u64, Relaxed);
     DATA_END.store(files.data_end, Relaxed);
     Ok(WriteOutcome::Stored)
@@ -634,7 +649,8 @@ pub(crate) struct Wanted<'a> {
 /// a zlib hit reads more bytes than the source it saves. On, repeated
 /// zlib requests (the same file range inflated again every read) are
 /// served decoded instead, trading store reads for inflate CPU; the
-/// A/B is preparing/P95 and the store hit counters in the log.
+/// A/B is preparing/P95 and the periodic `dstorage zlib store:` line in
+/// the log (hits/misses/hit rate/bytes, counted apart from BCPack).
 fn zlib_store() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -645,6 +661,51 @@ fn zlib_store() -> bool {
         }
         on
     })
+}
+
+/// Whether a key is a zlib-only request (zlib set, no BCPack): the key's
+/// last word is the request's decoding bits (`Key::of`).
+fn key_zlib_only(key: &Key) -> bool {
+    let decoding = u64::from(u32::from_le_bytes(key.0[44..48].try_into().unwrap_or_default()));
+    decoding & ZLIB != 0 && decoding & BCPACK == 0
+}
+
+/// One periodic line of the zlib-only counters (pure, so it is testable):
+/// hits and misses since the last line, the hit rate, the decoded bytes
+/// served from the store instead of inflated again, and what was stored.
+fn zlib_report_line(hits: u64, misses: u64, hit_bytes: u64, stored: u64, stored_bytes: u64) -> String {
+    let rate = if hits + misses > 0 { 100.0 * hits as f64 / (hits + misses) as f64 } else { 0.0 };
+    format!(
+        "dstorage zlib store: hits {hits}, misses {misses}, hit rate {rate:.1}%, served {:.1} MB decoded, stored {stored} ({:.1} MB)",
+        hit_bytes as f64 / 1e6,
+        stored_bytes as f64 / 1e6,
+    )
+}
+
+/// The zlib-only counters as an info line at most every 30 s (the first
+/// after 512 zlib lookups), so a normal release play.log carries the
+/// evidence the V2.11 log lacked. Cost off the hot path: one relaxed
+/// increment per zlib lookup, a clock read every 512th.
+fn maybe_zlib_report() {
+    if ZLIB_CALLS.fetch_add(1, Relaxed) % 512 != 511 {
+        return;
+    }
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let last = ZLIB_LAST_REPORT.load(Relaxed);
+    if now.saturating_sub(last) < 30 && last != 0 {
+        return;
+    }
+    if ZLIB_LAST_REPORT.compare_exchange(last, now, Relaxed, Relaxed).is_err() {
+        return;
+    }
+    let (hits, misses) = (ZLIB_HITS.swap(0, Relaxed), ZLIB_MISSES.swap(0, Relaxed));
+    if hits + misses == 0 {
+        return;
+    }
+    tracing::info!(
+        "{}",
+        zlib_report_line(hits, misses, ZLIB_HIT_BYTES.swap(0, Relaxed), ZLIB_STORED.swap(0, Relaxed), ZLIB_STORED_BYTES.swap(0, Relaxed))
+    );
 }
 
 /// The store's interest in a request: a BCPack request (with or without
@@ -766,14 +827,24 @@ impl Wanted<'_> {
     }
 
     fn get_from(&self, store: &Store) -> Option<Stored> {
+        let zlib_only = key_zlib_only(&self.key);
         let Some(loc) = store.index.read().unwrap_or_else(|e| e.into_inner()).get(&self.key).copied() else {
             MISSES.fetch_add(1, Relaxed);
+            if zlib_only {
+                ZLIB_MISSES.fetch_add(1, Relaxed);
+                maybe_zlib_report();
+            }
             return None;
         };
         match self.read(store, loc) {
             Ok(stored) => {
                 HITS.fetch_add(1, Relaxed);
                 HIT_BYTES.fetch_add(u64::from(loc.len), Relaxed);
+                if zlib_only {
+                    ZLIB_HITS.fetch_add(1, Relaxed);
+                    ZLIB_HIT_BYTES.fetch_add(u64::from(loc.len), Relaxed);
+                    maybe_zlib_report();
+                }
                 Some(stored)
             }
             Err(Unread::NoReader) => {
@@ -900,7 +971,7 @@ pub(crate) fn report() {
         "dstorage store ({state}): BCPack requests served {} ({:.1} MB), not found {}, bad entries {}, \
          not looked up: memory source {}, store not read yet {}, file not known {}; stored {} ({:.1} MB), \
          already stored {}, not stored: writer's queue full {}, over the cap {}; in the store {} entries, \
-         {:.2} GB; checked {}, different {}",
+         {:.2} GB; checked {}, different {}; zlib-only since the last periodic line: hits {}, misses {}",
         take(&HITS),
         mb(take(&HIT_BYTES)),
         take(&MISSES),
@@ -917,6 +988,8 @@ pub(crate) fn report() {
         DATA_END.load(Relaxed) as f64 / 1e9,
         take(&CHECKED),
         take(&DIFFERENT),
+        ZLIB_HITS.load(Relaxed),
+        ZLIB_MISSES.load(Relaxed),
     );
 }
 
@@ -925,6 +998,36 @@ mod tests {
     use super::*;
 
     const GB: u64 = 1 << 30;
+
+    #[test]
+    fn zlib_only_keys_are_told_apart_from_bcpack() {
+        let file = fake_file("G:\\data\\stream.rpf");
+        let req = |options: u64| Request {
+            options,
+            destination: std::ptr::null_mut(),
+            _page_offset: 0,
+            destination_size: 20,
+            source: std::ptr::null(),
+            offset: 0,
+            source_size: 10,
+            intermediate_size: 20,
+            tag: 0,
+            name: std::ptr::null(),
+        };
+        assert!(key_zlib_only(&Key::of(&file, &req(ZLIB))));
+        assert!(!key_zlib_only(&Key::of(&file, &req(BCPACK))));
+        assert!(!key_zlib_only(&Key::of(&file, &req(ZLIB | BCPACK))));
+        assert!(!key_zlib_only(&Key::of(&file, &req(0))));
+    }
+
+    #[test]
+    fn the_zlib_report_line_reads_as_evidence() {
+        assert_eq!(
+            zlib_report_line(940, 60, 12_500_000, 55, 3_000_000),
+            "dstorage zlib store: hits 940, misses 60, hit rate 94.0%, served 12.5 MB decoded, stored 55 (3.0 MB)"
+        );
+        assert!(zlib_report_line(0, 0, 0, 0, 0).contains("hit rate 0.0%"));
+    }
 
     #[test]
     fn the_store_leaves_its_drive_keep_free() {
