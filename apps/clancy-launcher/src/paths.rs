@@ -8,10 +8,9 @@ use std::path::{Path, PathBuf};
 /// donations and issues do not go there).
 pub const REPO_URL: &str = "https://github.com/ka1qux/clancy-larp";
 
-/// LivePix support page for BIGBIG. Empty until the maintainer publishes
-/// one: while empty, no donate button is shown anywhere in the launcher.
-/// Never put a Pix key here; this is only the public page URL.
-pub const DONATE_URL: &str = "";
+/// LivePix support page for BIGBIG, shown as the dock's support button
+/// above PLAY. Never put a Pix key here; this is only the public page URL.
+pub const DONATE_URL: &str = "https://livepix.gg/bignubinho";
 pub const AGILITY_PAGE: &str = "https://www.nuget.org/packages/Microsoft.Direct3D.D3D12/1.620.2";
 pub const FSR_PAGE: &str = "https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/tree/main/Kits/FidelityFX/signedbin";
 pub const DLSS_PAGE: &str = "https://github.com/NVIDIA/DLSS";

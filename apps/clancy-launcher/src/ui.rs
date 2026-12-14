@@ -1790,10 +1790,10 @@ impl App {
             if compact {
                 let short = value.split(" (").next().unwrap_or(&value);
                 paint_text(ui, pos2(x, y), Align2::LEFT_CENTER, name, small(), c::DIM);
-                paint_text(ui, pos2(x, y + 16.0), Align2::LEFT_CENTER, short, strong(), c::TEXT);
-                y += 27.0;
+                paint_text(ui, pos2(x, y + 15.0), Align2::LEFT_CENTER, short, strong(), c::TEXT);
+                y += 24.0;
                 ui.painter().line_segment([pos2(x, y), pos2(x + w, y)], Stroke::new(1.0, c::BORDER));
-                y += 9.0;
+                y += 7.0;
                 continue;
             }
             // Measured, never painted blind: when name and value do not share
@@ -1832,9 +1832,53 @@ impl App {
             ui.painter().rect_stroke(tr.shrink(1.0), CornerRadius::same(8), Stroke::new(1.5, c::FOCUS), StrokeKind::Inside);
         }
         self.s.set("close_on_play", if close { "on" } else { "off" });
-        // Phrase and Enter hint above PLAY, discreet and always in the dock.
-        paint_text(ui, pos2(x, rect.bottom() - 104.0), Align2::LEFT_CENTER, FOOTER_PHRASE, small(), c::DIM);
-        paint_text(ui, pos2(x + w, rect.bottom() - 82.0), Align2::RIGHT_CENTER, "Enter", small(), c::DIM);
+        // Phrase and Enter hint above the support button, discreet and
+        // always in the dock.
+        paint_text(ui, pos2(x, rect.bottom() - 142.0), Align2::LEFT_CENTER, FOOTER_PHRASE, small(), c::DIM);
+        paint_text(ui, pos2(x + w, rect.bottom() - 142.0), Align2::RIGHT_CENTER, "Enter", small(), c::DIM);
+        // LivePix support, pinned right above PLAY: a loud neon-orange
+        // button with the Pix diamond, so helping the project is one click
+        // from every area. Opens the public page in the browser.
+        if !paths::DONATE_URL.is_empty() {
+            let donate_rect = Rect::from_min_size(pos2(x, rect.bottom() - 126.0), vec2(w, 46.0));
+            let resp = ui.interact(donate_rect, ui.scope_id().with("donate_livepix"), Sense::click());
+            let p = ui.painter();
+            neon_glow(p, donate_rect, 10, c::NEON_ORANGE);
+            let fill = if resp.is_pointer_button_down_on() {
+                c::ACCENT_DOWN
+            } else if resp.hovered() {
+                c::ELEVATED
+            } else {
+                c::CARD
+            };
+            p.rect_filled(donate_rect, CornerRadius::same(10), fill);
+            p.rect_stroke(donate_rect, CornerRadius::same(10), Stroke::new(2.0, c::NEON_ORANGE), StrokeKind::Inside);
+            let cx = donate_rect.left() + 23.0;
+            let cy = donate_rect.center().y;
+            p.add(egui::Shape::convex_polygon(
+                vec![pos2(cx, cy - 11.0), pos2(cx + 11.0, cy), pos2(cx, cy + 11.0), pos2(cx - 11.0, cy)],
+                c::NEON_ORANGE,
+                Stroke::NONE,
+            ));
+            p.circle_filled(pos2(cx, cy), 3.5, fill);
+            // Measured and shrunk to fit, so a long translation can never
+            // run off the dock at the minimum window.
+            let label = self.t("donate");
+            let mut size = 15.0;
+            while size > 11.5
+                && ui.fonts_mut(|f| f.layout_no_wrap(label.to_owned(), semi(size), c::TEXT).size().x) > w - 52.0
+            {
+                size -= 1.0;
+            }
+            paint_text(ui, pos2(cx + 20.0, cy - 9.0), Align2::LEFT_CENTER, label, semi(size), c::TEXT);
+            paint_text(ui, pos2(cx + 20.0, cy + 11.0), Align2::LEFT_CENTER, "LivePix", semi(11.0), c::NEON_ORANGE);
+            if resp.has_focus() {
+                p.rect_stroke(donate_rect.expand(2.0), CornerRadius::same(12), Stroke::new(1.5, c::FOCUS), StrokeKind::Inside);
+            }
+            if resp.on_hover_text(self.t("donate_tip")).clicked() {
+                paths::open(paths::DONATE_URL);
+            }
+        }
         // While this folder's game runs, PLAY ends it instead (after a question).
         let ending = !self.running.1.is_empty();
         let play_label = if ending { self.t("end_game") } else { self.t("play") };
@@ -2922,6 +2966,7 @@ mod ui_tests {
     #[test]
     fn footer_phrase_is_exact() {
         assert_eq!(FOOTER_PHRASE, "O BigNubinho \u{e9} pika");
+        assert_eq!(paths::DONATE_URL, "https://livepix.gg/bignubinho");
     }
 
     #[test]
