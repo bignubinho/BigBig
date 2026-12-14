@@ -12,6 +12,36 @@ rollback. Measurement hardware: RX 9070 16 GB + Ryzen 5 5600 + 32 GB
 DDR4-3200, 2560×1440. Goal: everything on full, 35 native fps, no ugly
 picture.
 
+## V2.20 \u2014 fast BCPack, demand priority and a DirectStorage counter
+- Three new flags, **off by default** and runtime-only in the manifest
+  (toggling cools neither cache, manifest nor store). No in-game gain
+  claimed: nothing has been measured driving yet, the A/B decides.
+  - `CLANCY_FAST_BCPACK=1`: BCPack decoder from the `fast-bcpack` 0.2.0
+    crate (MIT OR Apache-2.0, credited in NOTICE; audited: no build.rs,
+    no runtime dependency) in clancy-hle only, with scalar fallback and
+    `old_bc7` preserved. `bcpack.rs`, the store and its keys are
+    untouched: the texture cache does not empty. Synthetic bench on the
+    Ryzen 5 5600: byte equality across formats/sizes and 3.72\u00d7 aggregate
+    at 4 MiB (BC7 3.40\u00d7). Equality on real payloads is the in-game gate
+    `CLANCY_FAST_BCPACK=1` + `CLANCY_DSTORAGE_CACHE_CHECK=1` with
+    `different = 0`. Bench finding: the scalar decoder refuses about
+    1 in 11 synthetic streams the fast one accepts; where both decode,
+    the bytes always matched.
+  - `CLANCY_THIN_DEMAND=1`: enables the thin-list demand machinery that
+    already existed but was unreachable from the extra-variables field,
+    with an 8-bypass anti-starvation bound and seniority-preserving
+    handoff. No priority raise, no waking title workers.
+  - `CLANCY_DS_STATS=1`: DirectStorage saturation counter, counting only
+    (full queue blocking the title, staging peak, HoL bypasses, running
+    vs workers). No new worker without a number.
+  - How to test, one factor at a time on the same route, second run of
+    each side: baseline \u2192 THIN_DEMAND only \u2192 FAST_BCPACK only (read
+    Unpack/miss) \u2192 DS_STATS just to read saturation. Rollback: remove
+    the flag from the extra-variables field, no new build.
+- Tests: launcher 85, clancy-gpu 783 and clancy-hle 497 green; ignored
+  BCPack bench green (equality + speed gates).
+- Not V3 yet: texture still has to prove itself in the driving test.
+
 ## V2.19 — deadline texture queue, measurement pre-flight and optional Spotify
 - Four new flags, **off by default** and runtime-only in the manifest
   (toggling cools neither cache nor manifest). No gain claimed: nothing

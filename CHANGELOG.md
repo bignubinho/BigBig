@@ -11,6 +11,36 @@ Base: Clancy oficial v1.8.3, fork lado a lado, oficial intacto como rollback.
 Hardware de medição: RX 9070 16 GB + Ryzen 5 5600 + 32 GB DDR4-3200,
 2560×1440. Meta: tudo no full, 35 fps nativos, sem gráfico feio.
 
+## V2.20 \u2014 BCPack r\u00e1pido, prioridade demand e contador DirectStorage
+- Tr\u00eas flags novas, **desligadas por padr\u00e3o** e runtime-only no manifesto
+  (alternar n\u00e3o esfria cache/manifesto/store). Sem ganho declarado no jogo:
+  nada foi medido dirigindo ainda, o A/B decide.
+  - `CLANCY_FAST_BCPACK=1`: decoder BCPack da crate `fast-bcpack` 0.2.0
+    (MIT OR Apache-2.0, cr\u00e9dito no NOTICE; auditada: sem build.rs, sem
+    depend\u00eancia runtime) s\u00f3 no clancy-hle, com fallback escalar e
+    `old_bc7` preservado. `bcpack.rs`, store e chaves intocados: o cache
+    de textura n\u00e3o esvazia. Bench sint\u00e9tico no Ryzen 5 5600: igualdade
+    byte a byte em todos os formatos/tamanhos e 3,72\u00d7 agregado em 4 MiB
+    (BC7 3,40\u00d7). Igualdade em payload real \u00e9 o gate em jogo
+    `CLANCY_FAST_BCPACK=1` + `CLANCY_DSTORAGE_CACHE_CHECK=1` com
+    `different = 0`. Achado do bench: o decoder escalar recusa cerca de
+    1 em 11 streams sint\u00e9ticos que o r\u00e1pido aceita; onde ambos
+    decodificam, os bytes bateram sempre.
+  - `CLANCY_THIN_DEMAND=1`: liga a maquinaria demand das thin lists que
+    j\u00e1 existia mas estava inalcan\u00e7\u00e1vel pelo campo de vari\u00e1veis extras,
+    com bound anti-starvation de 8 bypasses e handoff preservando
+    senioridade. Sem subir prioridade nem acordar worker do t\u00edtulo.
+  - `CLANCY_DS_STATS=1`: contador de satura\u00e7\u00e3o do DirectStorage s\u00f3
+    contando (fila cheia bloqueando o t\u00edtulo, pico de staging, bypasses
+    HoL, running vs workers). Nenhum worker novo sem n\u00famero.
+  - Como testar, um fator por vez na mesma rota, segunda rodada de cada
+    lado: baseline \u2192 s\u00f3 THIN_DEMAND \u2192 s\u00f3 FAST_BCPACK (ler Unpack/miss)
+    \u2192 DS_STATS s\u00f3 para ler satura\u00e7\u00e3o. Rollback: tirar a flag do campo
+    de vari\u00e1veis extras, sem build novo.
+- Testes: launcher 85, clancy-gpu 783 e clancy-hle 497 verdes; bench
+  BCPack ignorado verde (igualdade + gates de velocidade).
+- N\u00e3o \u00e9 V3: textura ainda precisa provar no teste dirigindo.
+
 ## V2.19 — fila de textura com prazo, pré-voo de medição e Spotify opcional
 - Quatro flags novas, **desligadas por padrão** e runtime-only no manifesto
   (alternar não esfria cache/manifesto). Sem ganho declarado: nada foi
