@@ -11,6 +11,37 @@ Base: Clancy oficial v1.8.3, fork lado a lado, oficial intacto como rollback.
 Hardware de medição: RX 9070 16 GB + Ryzen 5 5600 + 32 GB DDR4-3200,
 2560×1440. Meta: tudo no full, 35 fps nativos, sem gráfico feio.
 
+## V2.19 — fila de textura com prazo, pré-voo de medição e Spotify opcional
+- Quatro flags novas, **desligadas por padrão** e runtime-only no manifesto
+  (alternar não esfria cache/manifesto). Sem ganho declarado: nada foi
+  medido dirigindo ainda, o A/B decide.
+  - `CLANCY_DRAIN_DEADLINE=1`: fila de uploads por prazo (EDF) — primeira
+    cópia (placeholder na tela) antes de refill, que ganha folga de 16
+    frames; FIFO de leitura e head garantido mantidos, só sob cap/budget.
+    Substitui o PRIO no A/B.
+  - `CLANCY_TEX_AGE=1`: idade do placeholder em release (buckets primeira
+    cópia/refill e o deferido mais velho), para medir a cauda.
+  - `CLANCY_DETILE_CACHE=1`: gate só-contando do cache de detile
+    (repetições por hash fonte+geometria, custo de CPU small/tail e do
+    hash); sem cache em disco ainda — só constrói se o gate provar.
+  - `CLANCY_BLOB_FSYNC=1`: `sync_data` antes do rename do blob de pipeline
+    (durabilidade pós-queda; custo na thread writer já contado).
+  - Como testar, um fator por vez na mesma rota, segunda rodada de cada
+    lado: baseline → só TEX_AGE → trocar PRIO por DRAIN_DEADLINE; gate
+    de detile em sessão separada. Rollback: tirar a flag do campo de
+    variáveis extras, sem build novo.
+- Launcher: pré-voo de medição em SUPORTE/APOIO (1 clique gera snapshot de
+  flags/config/hash/driver/pagefile/manifesto, baseline e diff, sem mudar
+  settings) e card Spotify opcional em JOGO E MOD (detecta loader
+  ViceHook/VISE, mod on/off, ini e fonte desktop; desabilitado com motivo
+  quando falta algo, sem instalador embutido, sem botão morto). Textos nos
+  11 idiomas.
+- Correções do primeiro cargo: lifetime do diff do pré-voo e imports dos
+  testes do texevents.
+- Testes: launcher 85 e clancy-gpu 780 verdes; builds release dos dois
+  executáveis conferidos.
+- Não é V3: textura ainda precisa provar no teste dirigindo.
+
 ## V2.18 \u2014 detile GPU em lote atr\u00e1s de flag e launcher auditado
 - Duas flags novas de detile GPU, **desligadas por padr\u00e3o** e runtime-only
   no manifesto (alternar n\u00e3o esfria cache/manifesto). Sem ganho declarado:

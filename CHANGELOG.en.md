@@ -12,6 +12,35 @@ rollback. Measurement hardware: RX 9070 16 GB + Ryzen 5 5600 + 32 GB
 DDR4-3200, 2560×1440. Goal: everything on full, 35 native fps, no ugly
 picture.
 
+## V2.19 — deadline texture queue, measurement pre-flight and optional Spotify
+- Four new flags, **off by default** and runtime-only in the manifest
+  (toggling cools neither cache nor manifest). No gain claimed: nothing
+  has been measured driving yet, the A/B decides.
+  - `CLANCY_DRAIN_DEADLINE=1`: deadline (EDF) upload queue — first copy
+    (the placeholder on screen) before refills, which get 16 frames of
+    slack; reading FIFO and the guaranteed head are kept, only under
+    cap/budget. It replaces PRIO in the A/B.
+  - `CLANCY_TEX_AGE=1`: placeholder age in release (first-copy/refill
+    buckets and the oldest deferred), to measure the tail.
+  - `CLANCY_DETILE_CACHE=1`: count-only gate for a detile cache
+    (repetitions by source+geometry hash, small/tail CPU cost and hash
+    cost); no disk cache yet — it only gets built if the gate proves it.
+  - `CLANCY_BLOB_FSYNC=1`: `sync_data` before the pipeline blob rename
+    (post-crash durability; cost on the writer thread already counted).
+  - How to test, one factor at a time on the same route, second run of
+    each side: baseline → TEX_AGE only → swap PRIO for DRAIN_DEADLINE;
+    detile gate in a separate session. Rollback: remove the flag from the
+    extra-variables field, no new build.
+- Launcher: measurement pre-flight in SUPPORT (one click snapshots
+  flags/config/hash/driver/pagefile/manifest, baseline and diff, changing
+  no settings) and an optional Spotify card in GAME & MOD (detects the
+  ViceHook/VISE loader, mod on/off, ini and desktop source; disabled with
+  a reason when something is missing, no bundled installer, no dead
+  button). Wording in all 11 languages.
+- First-cargo fixes: pre-flight diff lifetime and texevents test imports.
+- Tests: launcher 85 and clancy-gpu 780 green; both release builds checked.
+- Not V3 yet: texture still has to prove itself in the driving test.
+
 ## V2.18 \u2014 batched GPU detile behind flags and an audited launcher
 - Two new GPU detile flags, **off by default** and runtime-only in the
   manifest (toggling cools neither cache nor manifest). No gain claimed:
