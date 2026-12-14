@@ -571,13 +571,24 @@ pub fn set_ini_values(path: &Path, values: &Values) -> std::io::Result<()> {
     if values.is_empty() {
         return Ok(());
     }
-    let old = std::fs::read_to_string(path).ok();
+    // Read as the F10 side reads it (UTF-16 by BOM too); a file that is
+    // there but cannot be read is left as it is, never replaced by only
+    // the launcher's keys.
+    let old = match std::fs::read(path) {
+        Ok(b) => Some(crate::options::decode(&b)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
     let mut lines: Vec<String> = old.as_deref().map(|t| t.lines().map(str::to_owned).collect()).unwrap_or_default();
     for (k, v) in values {
         let line = format!("{k} = {v}");
+        // Split on '=' instead of slicing at the key's byte length: a
+        // line whose key carries a multi-byte character (`Configuracao`
+        // with a cedilla) used to slice inside it and panic on PLAY.
         let at = lines.iter().rposition(|l| {
-            let t = l.trim_start();
-            t.len() >= k.len() && t[..k.len()].eq_ignore_ascii_case(k) && t[k.len()..].trim_start().starts_with('=')
+            l.trim_start()
+                .split_once('=')
+                .is_some_and(|(key, _)| key.trim().eq_ignore_ascii_case(k))
         });
         match at {
             Some(i) => lines[i] = line,
@@ -1249,6 +1260,19 @@ mod tests {
         set_ini_values(&p, &vec![("resolution", "2560x1440".into()), ("hdr", "1".into())]).unwrap();
         let t = std::fs::read_to_string(&p).unwrap();
         assert_eq!(t, "keep = 1\r\nResolution = a\r\nresolution = 2560x1440\r\nhdr = 1\r\n");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn ini_values_keep_a_line_whose_key_carries_a_multi_byte_character() {
+        // Slicing at the key's byte length used to land inside the
+        // cedilla and panic; the line is kept and the key still set.
+        let d = scratch("ini-accent");
+        let p = d.join("settings.ini");
+        std::fs::write(&p, "Configura\u{e7}\u{e3}o = x\nframe_rate = 60\n").unwrap();
+        set_ini_values(&p, &vec![("frame_rate", "120".into())]).unwrap();
+        let t = std::fs::read_to_string(&p).unwrap();
+        assert_eq!(t, "Configura\u{e7}\u{e3}o = x\r\nframe_rate = 120\r\n");
         let _ = std::fs::remove_dir_all(&d);
     }
 

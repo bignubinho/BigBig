@@ -2142,7 +2142,10 @@ impl App {
         let play_label = if ending { self.t("end_game") } else { self.t("play") };
         let tw = ui.fonts_mut(|f| f.layout_no_wrap(play_label.to_owned(), semi(17.0), c::TEXT).size().x);
         let play_rect = Rect::from_min_size(pos2(x, rect.bottom() - 72.0), vec2(w, 52.0));
-        let enabled = self.root.layer.is_some() && self.task.is_none();
+        // Never during an update install: PLAY (with close-on-play) would
+        // kill the swap midway and leave a mixed install. The Enter path
+        // already refuses while `upd_busy`; the click must too.
+        let enabled = self.root.layer.is_some() && self.task.is_none() && !self.upd_installing;
         let mut clicked = false;
         ui.scope_builder(egui::UiBuilder::new().max_rect(play_rect), |ui| {
             ui.add_enabled_ui(enabled, |ui| {
