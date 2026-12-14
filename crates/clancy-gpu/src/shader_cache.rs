@@ -18,14 +18,23 @@
 //!   settings ([`build`]): any edit to them translates everything again.
 //!
 //! The entry is our own encoding of [`HostShader`]: a field added to it
-//! must be added to `encode` and `decode` too, and [`FORMAT`] raised.
+//! must be added to `encode` and `decode` too, and [`FORMAT`] raised --
+//! unless, as with the promoted candidates
+//! (`clancy_shader::emit::PromotedCandidate`), the field is a trailing
+//! section written only when non-empty: every value that encoded before
+//! encodes byte for byte as it did (so an entry with no candidates, the
+//! flag-off translation included, keeps its bytes, its digest and its
+//! key), an old entry decodes with the field empty, and a non-empty one
+//! is only ever written under a key that already differs (the switch is
+//! in the host settings when set). A reader too old for the section
+//! refuses the entry and translates again, which is the safe side.
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use clancy_pipeline::{Cache, Converter};
-use clancy_shader::emit::{HostShader, StaticSampler, UserData};
+use clancy_shader::emit::{HostShader, PromotedCandidate, PromotedKind, StaticSampler, UserData};
 use clancy_shader::resource::RootIndexedView;
 use clancy_shader::{HwStage, RootType};
 
@@ -411,6 +420,24 @@ fn encode(s: &HostShader) -> Vec<u8> {
         word(&mut out, u32::from(slot));
         word(&mut out, entry);
     }
+    // The promoted candidates, as a trailing section only when there
+    // are any (the module notes): empty is the legacy encoding whole.
+    if !s.promoted_candidates.is_empty() {
+        word(&mut out, s.promoted_candidates.len() as u32);
+        for c in &s.promoted_candidates {
+            for value in [
+                u32::from(c.table_slot),
+                c.entry,
+                match c.kind {
+                    PromotedKind::Cbv => 0,
+                    PromotedKind::Srv => 1,
+                },
+                c.register,
+            ] {
+                word(&mut out, value);
+            }
+        }
+    }
     out
 }
 
@@ -496,6 +523,29 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
     for _ in 0..n {
         slot_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
     }
+    // The trailing promoted candidates, where the entry has them (the
+    // module notes); an entry that ends at the slot views is a legacy
+    // one and declares none. Anything else trailing is refused whole.
+    let mut promoted_candidates = Vec::new();
+    if !r.0.is_empty() {
+        let n = r.word()? as usize;
+        if n == 0 || n > 64 {
+            return None;
+        }
+        promoted_candidates.reserve(n);
+        for _ in 0..n {
+            promoted_candidates.push(PromotedCandidate {
+                table_slot: u8::try_from(r.word()?).ok()?,
+                entry: r.word().filter(|&e| e < clancy_shader::emit::PROMOTE_ENTRY_MOST)?,
+                kind: match r.word()? {
+                    0 => PromotedKind::Cbv,
+                    1 => PromotedKind::Srv,
+                    _ => return None,
+                },
+                register: r.word().filter(|&n| n < 64)?,
+            });
+        }
+    }
     r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
@@ -511,6 +561,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         lds_meetings,
         constant_reads,
         slot_views,
+        promoted_candidates,
     })
 }
 
@@ -588,6 +639,7 @@ fn scoped_rules_invalidation_preserves_unaffected_cache_entries() {
             lds_meetings: [0, 0],
             constant_reads: Vec::new(),
             slot_views: Vec::new(),
+            promoted_candidates: Vec::new(),
         }
     };
 
@@ -703,6 +755,56 @@ mod tests {
         // No run yet, or a damaged manifest.
         assert_eq!(base_for(&Manifest::default(), "", ""), None);
         assert_eq!(base_for(&Manifest::parse("format 1\nsources s1\nbogus line\n"), "s1", "sig-amd"), None);
+    }
+
+
+    #[test]
+    fn promoted_candidates_round_trip_and_empty_is_the_legacy_encoding() {
+        use super::{decode, encode};
+        use clancy_shader::emit::{HostShader, PromotedCandidate, PromotedKind};
+        let stub = |promoted_candidates: Vec<PromotedCandidate>| HostShader {
+            stage: clancy_shader::HwStage::Cs,
+            dxil: vec![0x44, 0x58, 0x42, 0x43],
+            user_data: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0, 0],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+            promoted_candidates,
+        };
+        // No candidates: the legacy encoding, and it decodes back whole.
+        let empty = stub(Vec::new());
+        let legacy = encode(&empty);
+        assert_eq!(decode(&legacy), Some(empty.clone()));
+        // Candidates: a trailing section after the legacy bytes, which
+        // a legacy entry (the same bytes cut there) decodes as none.
+        let declared = stub(vec![
+            PromotedCandidate { table_slot: 2, entry: 0, kind: PromotedKind::Srv, register: 0 },
+            PromotedCandidate { table_slot: 5, entry: 3, kind: PromotedKind::Cbv, register: 0 },
+        ]);
+        let bytes = encode(&declared);
+        assert!(bytes.len() > legacy.len() && bytes.starts_with(&legacy));
+        assert_eq!(decode(&bytes), Some(declared));
+        assert_eq!(decode(&bytes[..legacy.len()]), Some(empty));
+        // Trailing junk, and a candidate past the entry bound, refuse
+        // the entry whole: it is translated again, never half-read.
+        let mut junk = bytes.clone();
+        junk.extend([1, 2]);
+        assert_eq!(decode(&junk), None);
+        let far = stub(vec![PromotedCandidate {
+            table_slot: 2,
+            entry: clancy_shader::emit::PROMOTE_ENTRY_MOST,
+            kind: PromotedKind::Srv,
+            register: 0,
+        }]);
+        assert_eq!(decode(&encode(&far)), None);
     }
 
     #[test]
