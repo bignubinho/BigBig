@@ -307,12 +307,12 @@ pub fn diff(baseline: &Snapshot, actual: &Snapshot) -> Vec<String> {
     let manifest_unasked = [baseline, actual]
         .iter()
         .any(|s| s.get("manifest.shader_key").is_some_and(|v| v.starts_with("not queried")));
-    let map = |s: &Snapshot| -> BTreeMap<&str, String> {
+    let map = |s: &Snapshot| -> BTreeMap<String, String> {
         s.lines
             .iter()
             .filter(|(k, _)| !VOLATILE.contains(&k.as_str()))
             .filter(|(k, _)| !(manifest_unasked && k.starts_with("manifest.")))
-            .map(|(k, v)| (k.as_str(), normalized(v)))
+            .map(|(k, v)| (k.clone(), normalized(v)))
             .collect()
     };
     let (before, now) = (map(baseline), map(actual));
