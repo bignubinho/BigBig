@@ -1,5 +1,7 @@
 # BIGBIG — logs resumidos
 
+**Português (Brasil)** · [English](BIGBIG-LOGS.en.md)
+
 Números de sessões reais de teste dirigindo, resumidos sem dado pessoal.
 Não são A/B de laboratório: cena, rota e configuração mudam entre sessões,
 e cada tabela diz a ressalva. Frame Generation ligado não conta como fps

@@ -1,5 +1,7 @@
 # BIGBIG automatic update
 
+[Português (Brasil)](bigbig-update.pt-BR.md) · **English**
+
 Status: **implemented** (`apps/clancy-launcher/src/update.rs`). The upstream
 Clancy update check stays disabled on purpose: BIGBIG never downloads or
 installs Clancy over itself. Credit to upstream is a read-only link.

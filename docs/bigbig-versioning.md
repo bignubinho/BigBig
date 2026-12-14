@@ -1,5 +1,7 @@
 # BIGBIG versioning
 
+[Português (Brasil)](bigbig-versioning.pt-BR.md) · **English**
+
 Visible version (launcher subtitle, F9 panels, window caption, `--version`):
 `V<major>.<minor>`, e.g. `V2.1`. The deployed `VERSION` file may append the
 git describe after it (`V2.1 (v1.8.3-29-gee09c07)`) only for traceability to

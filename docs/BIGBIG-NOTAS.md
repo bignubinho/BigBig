@@ -1,5 +1,7 @@
 # BIGBIG — notas de melhoria
 
+**Português (Brasil)** · [English](BIGBIG-NOTAS.en.md)
+
 Decisões, achados e o porquê de cada peça. Medição sempre no mesmo PC
 (RX 9070 16 GB + Ryzen 5 5600 + 32 GB DDR4-3200, 2560×1440) e, quando dá,
 na mesma rota de carro. Critério de aceite: peça que ganha menos de 0,5 ms

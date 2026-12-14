@@ -1,5 +1,7 @@
 # BIGBIG — changelog
 
+**Português (Brasil)** · [English](CHANGELOG.en.md)
+
 Versionamento próprio: deploy comum sobe o minor (V2.1, V2.2, ...); mudança
 grande sobe o major. **V3 só quando a textura de carros, terreno e humanos
 estiver corrigida no teste dirigindo**, sem perder fps. Regra completa em

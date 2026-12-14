@@ -1,5 +1,7 @@
 # BIGBIG
 
+**Português (Brasil)** · [English](README.en.md)
+
 **Projeto de BigNubinho.** Fork pessoal do [Clancy](https://github.com/ka1qux/clancy-larp)
 (base v1.8.3), feito e medido em um PC só: **AMD Radeon RX 9070 16 GB +
 Ryzen 5 5600 + 32 GB DDR4-3200**, Windows 11, 2560×1440.
@@ -110,7 +112,8 @@ Licença: [GPL-3.0-or-later](LICENSE), a mesma da base.
 - [docs/BIGBIG-NOTAS.md](docs/BIGBIG-NOTAS.md) — notas de melhoria e decisões
 - [docs/BIGBIG-LOGS.md](docs/BIGBIG-LOGS.md) — logs resumidos e medições
 - [docs/bigbig-update.md](docs/bigbig-update.md) — como o update próprio funciona
-- [docs/bigbig-versioning.md](docs/bigbig-versioning.md) — regra de versionamento
+- [docs/bigbig-versioning.pt-BR.md](docs/bigbig-versioning.pt-BR.md) — regra de versionamento
+- [docs/DOCS.pt-BR.md](docs/DOCS.pt-BR.md) - índice da documentação (pt-BR e inglês)
 
 A documentação técnica herdada da base (controles, variáveis de ambiente,
 cache de shaders etc.) continua em `docs/`, com os créditos de origem.
