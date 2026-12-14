@@ -220,6 +220,24 @@ mod tests {
     }
 
     #[test]
+    fn every_escape_in_the_files_is_a_new_line_or_a_backslash() {
+        // `unescape` drops the backslash of anything else, so a lone
+        // `C:\Games` in a file would show as `C:Games`: the files must
+        // write `C:\\Games`, and this holds every line to it.
+        for lang in Lang::ALL {
+            let mut chars = file(lang).chars().peekable();
+            while let Some(c) = chars.next() {
+                if c == '\\' {
+                    let next = chars.next();
+                    assert!(matches!(next, Some('n') | Some('\\')), "{}: escape \\{next:?}", lang.code());
+                }
+            }
+        }
+        assert!(text(Lang::En, "m_choices_not_saved").contains("C:\\"), "the example path keeps its backslash");
+        assert!(text(Lang::Pt, "m_profile_bad_name").contains("\\"), "the refused characters list the backslash");
+    }
+
+    #[test]
     fn a_language_is_found_by_its_code_and_windows_ids() {
         assert_eq!(Lang::from_code("pt-BR"), Some(Lang::Pt));
         assert_eq!(Lang::from_code("zh-TW"), Some(Lang::ZhTw));

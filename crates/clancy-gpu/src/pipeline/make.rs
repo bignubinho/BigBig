@@ -4015,6 +4015,8 @@ mod tests {
             container: Default::default(),
             translated: OnceLock::new(),
             quad: OnceLock::new(),
+            legacy: OnceLock::new(),
+            legacy_quad: OnceLock::new(),
         });
         Arc::new(Pending::new(vec![shader], None))
     }
@@ -4027,6 +4029,8 @@ mod tests {
             container: Default::default(),
             translated: OnceLock::new(),
             quad: OnceLock::new(),
+            legacy: OnceLock::new(),
+            legacy_quad: OnceLock::new(),
         })
     }
 

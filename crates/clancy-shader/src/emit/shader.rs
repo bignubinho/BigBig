@@ -358,6 +358,13 @@ pub(crate) struct Shader {
     pub root_srvs: Vec<(u8, V)>,
     /// Root UAVs (raw buffers) read or written, likewise.
     pub root_uavs: Vec<(u8, V)>,
+    /// Promoted root CBVs read, by register in
+    /// [`super::PROMOTE_SPACE`], with their handles
+    /// ([`Shader::promoted_cbv_handle`]).
+    pub promoted_cbvs: Vec<(u32, V)>,
+    /// Promoted root SRVs (raw buffers) read, likewise
+    /// ([`Shader::promoted_srv_handle`]).
+    pub promoted_srvs: Vec<(u32, V)>,
     pub flags: u64,
     /// Every UAV heap handle is rasterizer ordered (`by_hash::ORDERED_VIEWS`).
     pub ordered_views: bool,
@@ -451,6 +458,8 @@ impl Shader {
             root_cbvs: Vec::new(),
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
+            promoted_cbvs: Vec::new(),
+            promoted_srvs: Vec::new(),
             flags: 0,
             ordered_views: false,
             coherent_views: false,
@@ -645,6 +654,63 @@ impl Shader {
         let h = self.annotate(block, h, 11, 0);
         self.flags |= flags::RAW_BUFFERS;
         self.root_srvs.push((slot, h));
+        h
+    }
+
+    /// The handle of the promoted root SRV (a raw buffer)
+    /// `t<register>` in [`super::PROMOTE_SPACE`]
+    /// (`super::PromotedCandidate`), made in the entry block: the
+    /// constants of a fixed table entry read through its root
+    /// descriptor instead of the table's list and the view heap.
+    pub fn promoted_srv_handle(&mut self, register: u32) -> V {
+        if let Some(&(_, h)) = self.promoted_srvs.iter().find(|r| r.0 == register) {
+            return h;
+        }
+        let r = self.m.i32(register);
+        let bind = [r, r, self.m.i32(super::PROMOTE_SPACE), self.m.i8(0)];
+        let bind = self.m.aggregate(self.t.bind, &bind);
+        let f = self.m.bool(false);
+        let block = self.entry;
+        let h = self.op(
+            block,
+            "createHandleFromBinding",
+            Attr::ReadNone,
+            self.t.handle,
+            217,
+            &[bind, r, f],
+        );
+        let h = self.annotate(block, h, 11, 0);
+        self.flags |= flags::RAW_BUFFERS;
+        self.promoted_srvs.push((register, h));
+        h
+    }
+
+    /// The handle of the promoted root CBV `b<register>` in
+    /// [`super::PROMOTE_SPACE`], made in the entry block. No candidate
+    /// is read in this form yet (a constant view promotes as the raw
+    /// SRV it is already read as, `super::PromotedKind`); the handle
+    /// and its binding exist so the CBV form is declared the same way
+    /// when its load form is designed, and nothing reads one today.
+    #[allow(dead_code)] // declared for the CBV form, not read yet (above)
+    pub fn promoted_cbv_handle(&mut self, register: u32) -> V {
+        if let Some(&(_, h)) = self.promoted_cbvs.iter().find(|r| r.0 == register) {
+            return h;
+        }
+        let r = self.m.i32(register);
+        let bind = [r, r, self.m.i32(super::PROMOTE_SPACE), self.m.i8(2)];
+        let bind = self.m.aggregate(self.t.bind, &bind);
+        let f = self.m.bool(false);
+        let block = self.entry;
+        let h = self.op(
+            block,
+            "createHandleFromBinding",
+            Attr::ReadNone,
+            self.t.handle,
+            217,
+            &[bind, r, f],
+        );
+        let h = self.annotate(block, h, 13, 65536);
+        self.promoted_cbvs.push((register, h));
         h
     }
 
@@ -958,6 +1024,8 @@ impl Shader {
             || !self.root_cbvs.is_empty()
             || !self.root_srvs.is_empty()
             || !self.root_uavs.is_empty()
+            || !self.promoted_cbvs.is_empty()
+            || !self.promoted_srvs.is_empty()
         {
             let empty = self.m.md_str("");
             let mut cbvs = None;
@@ -1008,11 +1076,30 @@ impl Shader {
                     dxil_kind: 13,
                 });
             }
+            for (register, _) in self.promoted_cbvs.clone() {
+                let ops = vec![
+                    Some(i32c(&mut self, cbv_list.len() as u32)),
+                    Some(self.m.md_value(u)),
+                    Some(empty),
+                    Some(i32c(&mut self, super::PROMOTE_SPACE)),
+                    Some(i32c(&mut self, register)),
+                    Some(i32c(&mut self, 1)),
+                    Some(i32c(&mut self, 65536)),
+                    None,
+                ];
+                cbv_list.push(Some(self.m.md_node(ops)));
+                bindings.push(Binding {
+                    kind: 2,
+                    space: super::PROMOTE_SPACE,
+                    register,
+                    dxil_kind: 13,
+                });
+            }
             if !cbv_list.is_empty() {
                 cbvs = Some(self.m.md_node(cbv_list));
             }
             let mut srvs = None;
-            if !self.root_srvs.is_empty() {
+            if !self.root_srvs.is_empty() || !self.promoted_srvs.is_empty() {
                 let ty = self
                     .m
                     .named_struct("struct.ByteAddressBuffer", vec![self.t.i32]);
@@ -1048,6 +1135,26 @@ impl Shader {
                         space: ROOT_CBV_SPACE,
                         register: u32::from(slot),
                         dxil_kind: shape,
+                    });
+                }
+                for (register, _) in self.promoted_srvs.clone() {
+                    let ops = vec![
+                        Some(i32c(&mut self, list.len() as u32)),
+                        Some(self.m.md_value(u)),
+                        Some(empty),
+                        Some(i32c(&mut self, super::PROMOTE_SPACE)),
+                        Some(i32c(&mut self, register)),
+                        Some(i32c(&mut self, 1)),
+                        Some(i32c(&mut self, 11)),
+                        Some(i32c(&mut self, 0)),
+                        None,
+                    ];
+                    list.push(Some(self.m.md_node(ops)));
+                    bindings.push(Binding {
+                        kind: 4,
+                        space: super::PROMOTE_SPACE,
+                        register,
+                        dxil_kind: 11,
                     });
                 }
                 srvs = Some(self.m.md_node(list));

@@ -3870,8 +3870,9 @@ impl State {
                 crate::nullviews::root_made(stage.shader.stage, &stage.shader.hash);
             }
             // Promoted table bindings (`crate::pipeline::promote`): a
-            // fixed buffer entry of a view table as a root descriptor.
-            // None resolved is zeros, as an unset root view: never the
+            // fixed buffer entry of a view table as a root descriptor,
+            // which the DXIL reads in place of the heap handle. None
+            // resolved is zeros, as an unset root view: never the
             // address the slot last held. Empty on the legacy ABI.
             for binding in &stage.promoted {
                 let gpu = self.promoted_va(list, compute, binding);
@@ -4037,15 +4038,23 @@ impl State {
     }
 
     /// The host address a promoted table binding is bound at
-    /// (`crate::pipeline::promote`): the view at the fixed entry of the
-    /// table the title set for `binding`'s root parameter, resolved to
-    /// the host copy of its bytes by the same paths a root view takes
-    /// ([`root_view`] for a constant buffer, [`State::root_srv`] for a
-    /// raw buffer), refresh and list lifetime included. `None`, for
-    /// zeros: no table set, no view recorded there, a view that is no
-    /// buffer of the binding's kind (a texture, a sampler, an unordered
-    /// access view: promotion never names those), an empty range, no
-    /// host copy, or an address the root descriptor cannot start at.
+    /// (`crate::pipeline::promote`): the view at the fixed entry of
+    /// the table the title set for `binding`'s root parameter. A
+    /// constant view resolves through [`table_constants`], the very
+    /// path the heap form reads its bytes by (fed heap in place,
+    /// card copy, piece, scratch fill), so the root descriptor names
+    /// the same bytes at the same alignment the legacy raw view
+    /// would -- resolving it as a plain root view instead would read
+    /// zeros where the legacy form scratch-fills title memory no
+    /// host copy backs. A buffer SRV resolves as a root SRV
+    /// ([`State::root_srv`]). `None`, for zeros: no table set, no
+    /// view recorded there, a view that is no buffer of the
+    /// binding's kind (a texture, a sampler, an unordered access
+    /// view: promotion never names those), a null or empty constant
+    /// view (the legacy form reads zeros there too), no bound view
+    /// heap to resolve constants through, or an address the root
+    /// descriptor cannot start at (16 bytes for a raw SRV, 256 for
+    /// a CBV): fail-closed, never a shifted read.
     fn promoted_va(
         &mut self,
         list: &HostList,
@@ -4061,11 +4070,37 @@ impl State {
         let handle = table.checked_add(u64::from(candidate.entry) * 32)?;
         let view = crate::descriptor::view(handle)?;
         match (candidate.kind, view) {
-            (CandidateKind::Cbv, View::Constant(address, size)) => {
-                root_view(list, &mut self.memo, address, u64::from(size))
-            }
-            (CandidateKind::Srv, View::Constant(address, size)) => {
-                self.root_srv(list, address, u64::from(size), false)
+            (kind, View::Constant(address, size)) => {
+                if address == 0 || size == 0 {
+                    return None;
+                }
+                let heap = self
+                    .heaps
+                    .iter()
+                    .filter(|&&h| h != 0)
+                    .map(|&h| crate::descriptor::heap(h as This))
+                    .find(|h| !h.samplers())?;
+                let host = heap.host()?;
+                let gpu = match table_constants(list, host, &mut self.memo, address, size)? {
+                    Constants::InHeap(units) => {
+                        let (buffer, _, _) = crate::heapfeed::card_buffer()?;
+                        // SAFETY: a live buffer, kept by the list.
+                        let base = unsafe { buffer.GetGPUVirtualAddress() };
+                        list.keep(&buffer);
+                        base.checked_add(u64::from(units) * 16)?
+                    }
+                    Constants::At(buffer, offset) => {
+                        // SAFETY: a live buffer, kept by the list.
+                        let base = unsafe { buffer.GetGPUVirtualAddress() };
+                        list.keep(&buffer);
+                        base.checked_add(offset)?
+                    }
+                };
+                let align = match kind {
+                    CandidateKind::Cbv => 256,
+                    CandidateKind::Srv => 16,
+                };
+                gpu.is_multiple_of(align).then_some(gpu)
             }
             (CandidateKind::Srv, view @ (View::Shader(..) | View::Placed(false, ..))) => {
                 let (address, len) = crate::descriptor::host::buffer_range(&view)?;

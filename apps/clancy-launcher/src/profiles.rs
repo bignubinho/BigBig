@@ -54,7 +54,7 @@ pub fn list(ini: &Path) -> Vec<String> {
                 .filter_map(|e| {
                     let path = e.path();
                     let stem = path.file_stem()?.to_str()?.to_owned();
-                    (path.extension().is_some_and(|x| x.eq_ignore_ascii_case("ini")) && valid_name(&stem)).then_some(stem)
+                    (path.is_file() && path.extension().is_some_and(|x| x.eq_ignore_ascii_case("ini")) && valid_name(&stem)).then_some(stem)
                 })
                 .collect()
         })
@@ -201,6 +201,15 @@ mod tests {
         assert_eq!(current.get("upscaler"), "fsr quality");
         assert_eq!(current.get("console"), "series-x");
         assert_eq!(current.get("game_dir"), "D:\\mine", "a hand-edited profile moved the game folder");
+        let _ = std::fs::remove_dir_all(ini.parent().unwrap());
+    }
+
+    #[test]
+    fn a_folder_named_like_a_profile_is_not_listed() {
+        let ini = scratch("folder");
+        std::fs::create_dir_all(dir(&ini).join("pasta.ini")).unwrap();
+        save(&ini, &Settings::default(), "FPS").unwrap();
+        assert_eq!(list(&ini), vec!["FPS".to_owned()], "a folder is not a profile chip");
         let _ = std::fs::remove_dir_all(ini.parent().unwrap());
     }
 

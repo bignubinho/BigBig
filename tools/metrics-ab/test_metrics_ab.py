@@ -84,6 +84,42 @@ class MetricsAbTests(unittest.TestCase):
             self.assertIn("no verdict", text)
             self.assertIn("WARNING", text)
 
+    def test_trim_frames_drops_exactly_that_many(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = self.write(folder, "metrics-a.csv", csv_text([(10, 1000, 0)] * 10))
+            side = metrics_ab.compare([path], trim_seconds=0, trim_frames=3)[0][0]
+            self.assertEqual((side["frames"], side["dropped"]), (7, 3))
+
+    def test_non_finite_and_invalid_numbers_do_not_poison(self):
+        with tempfile.TemporaryDirectory() as folder:
+            rows = [(10, 1000, 0)] * 5 + [("NaN", 1000, 0), (10, "NaN", 0), ("inf", 1000, 0)] + [(10, 1000, 0)] * 5
+            path = self.write(folder, "metrics-a.csv", csv_text(rows))
+            side = metrics_ab.compare([path], trim_seconds=0)[0][0]
+            self.assertEqual(side["frame_ms_median"], 10.0)
+            self.assertEqual(side["draws_median"], 1000.0)
+            json.dumps(side)  # no NaN leaking into the JSON
+            bad = self.write(folder, "metrics-b.csv", csv_text([(10, "x", 0)] * 10))
+            side = metrics_ab.compare([bad], trim_seconds=0, min_draws=0)[0][0]
+            self.assertEqual(side["draws_median"], 0.0)
+
+    def test_ab_without_the_column_or_with_an_empty_phase_is_refused(self):
+        with tempfile.TemporaryDirectory() as folder:
+            no_ab = self.write(folder, "metrics-a.csv",
+                               "frame,time_ms,frame_ms,draws\n" + "".join(f"{i},{i * 1000},10,1000\n" for i in range(10)))
+            with self.assertRaisesRegex(ValueError, "ab"):
+                metrics_ab.compare([no_ab], trim_seconds=0, by_ab=True)
+            rows = [(10, 1000, 0)] * 200 + [(20, 100, 1)] * 200  # phase 1 off screen throughout
+            gone = self.write(folder, "metrics-ab.csv", csv_text(rows))
+            with self.assertRaisesRegex(ValueError, "ab=1"):
+                metrics_ab.compare([gone], trim_seconds=0, by_ab=True)
+
+    def test_ab_dropped_counts_are_per_phase(self):
+        with tempfile.TemporaryDirectory() as folder:
+            rows = [(10, 1000, 0)] * 200 + [(20, 1000, 1)] * 200
+            path = self.write(folder, "metrics-ab.csv", csv_text(rows))
+            summaries = metrics_ab.compare([path], trim_seconds=0, by_ab=True)[0]
+            self.assertEqual([(s["frames"], s["dropped"]) for s in summaries], [(100, 100), (100, 100)])
+
     def test_cli_writes_json(self):
         with tempfile.TemporaryDirectory() as folder:
             a = self.write(folder, "metrics-a.csv", csv_text([(10, 1000, 0)] * 50))

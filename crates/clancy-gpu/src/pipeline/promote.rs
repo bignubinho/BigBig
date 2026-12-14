@@ -7,40 +7,34 @@
 //! anything is serialized, the deterministic decision of what promotes
 //! under it, the root parameters `super::host` emits for what the
 //! decision admits, and the binding a stage carries to the draw
-//! (`crate::draw` resolves its host address there, zeros when it cannot).
-//! A translation now declares candidates
+//! (`crate::draw` resolves its host address there through the legacy
+//! constant path, zeros when it cannot). A translation declares the
+//! candidates its DXIL reads through root descriptors
 //! (`clancy_shader::emit::PromotedCandidate`: fixed constant-view table
-//! entries, capped per stage, registers fixed in
-//! [`PROMOTE_SPACE`]), and with the flag on the admitted ones are
-//! emitted and bound. What is not here yet: the shader reading the root
-//! descriptor in place of the heap handle. The DXIL still reads through
-//! the table's list and the view heap, so the emitted descriptors are
-//! unused, and a candidate the budget drops is the legacy ABI whole --
-//! partial promotion is safe precisely, and only, while that holds.
-//! The step that makes the shader read a promoted descriptor must
-//! first close the gap between the per-pipeline decision and the
-//! per-shader translation (a cap the measured legacy cost proves fits,
-//! or a legacy variant to fall back to), and settle what a read past
-//! the view's end and a misaligned constant address do there, where
-//! the heap form and the resolver's zeros differ. Until then nothing
-//! here claims the promotion is active, let alone faster.
+//! entries with fixed-offset reads only, capped per stage, registers
+//! fixed in [`PROMOTE_SPACE`]), so the decision is all-or-nothing: a
+//! dropped candidate would leave a promoted DXIL reading a root
+//! parameter the signature does not declare.
 //!
 //! Rules the decision keeps, whatever declares the candidates:
 //!
 //! * The flag off promotes nothing: the legacy ABI, byte for byte, so
 //!   caches, the warm manifest and an A/B stay clean.
-//! * A candidate that does not fit the budget falls back to the legacy
-//!   ABI of that pipeline, never to no pipeline: serialization refusing
-//!   an over-budget root signature is the failure this counting exists
-//!   to move earlier and make partial.
-//! * Promotion is partial and deterministic: candidates in a stable
-//!   order (stage, table, entry), each admitted while the total stays
-//!   under the budget less a margin, so the ABI is a pure function of
-//!   the pipeline, not of creation order or global state.
+//! * Every candidate of the pipeline fits under the budget less a
+//!   margin, or none promotes and the pipeline runs the legacy
+//!   variant of its stages (`super::host`, translated with promotion
+//!   off): never no pipeline for a budget refusal, and never a
+//!   partial ABI under a promoted DXIL.
+//! * The decision is deterministic: candidates in a stable order
+//!   (stage, table, entry), duplicates and a taken register refused
+//!   whole, so the ABI is a pure function of the pipeline, not of
+//!   creation order or global state.
 //! * Only a buffer CBV or SRV at a fixed entry is a candidate. A
 //!   texture has no root descriptor in D3D12, a sampler is static or
 //!   heap, and a promoted UAV would lose the size bound its one-view
-//!   table imposes on the shader's writes.
+//!   table imposes on the shader's writes. Today only the raw SRV
+//!   form of a constant view is read promoted; the CBV kind is
+//!   declared and bound the same way when its load form exists.
 
 /// The D3D12 root-signature size limit, in DWORDs: root constants cost
 /// their count, a root descriptor 2, a descriptor table 1, a static
@@ -197,43 +191,41 @@ pub(crate) struct Decision {
 }
 
 /// Decides what promotes in a pipeline whose legacy root signature
-/// costs `legacy_dwords`: the flag off, nothing; the flag on, the
-/// candidates in stable order while each fits under the budget less
-/// [`PROMOTE_MARGIN_DWORDS`]. A legacy cost already at or over that cap
-/// promotes nothing and is no error here: the legacy ABI is what the
-/// pipeline had, and an over-budget legacy signature is refused where
-/// it always was, at serialization, with the count now logged first.
+/// costs `legacy_dwords`: the flag off, nothing; the flag on, every
+/// candidate or none. The DXIL reads each declared candidate through
+/// its root descriptor, so admitting a subset would strand the rest;
+/// a pipeline that does not fit whole runs its stages' legacy variant
+/// (`super::host`), which is what `legacy` with candidates dropped
+/// asks for. A legacy cost already at or over the cap promotes
+/// nothing and is no error here: an over-budget legacy signature is
+/// refused where it always was, at serialization, with the count now
+/// logged first.
 pub(crate) fn decide(enabled: bool, legacy_dwords: u32, candidates: &[Candidate]) -> Decision {
     let mut ordered: Vec<Candidate> = candidates.to_vec();
     ordered.sort_unstable();
     ordered.dedup();
+    let refuse = |dropped: usize| Decision {
+        promoted: Vec::new(),
+        dropped,
+        total_dwords: legacy_dwords,
+        legacy: true,
+    };
     if !enabled {
-        return Decision {
-            promoted: Vec::new(),
-            dropped: ordered.len(),
-            total_dwords: legacy_dwords,
-            legacy: true,
-        };
+        return refuse(ordered.len());
     }
     let cap = ROOT_SIGNATURE_DWORD_BUDGET - PROMOTE_MARGIN_DWORDS;
-    let mut promoted: Vec<Candidate> = Vec::new();
-    let mut dropped = 0usize;
-    let mut total = legacy_dwords;
-    for candidate in ordered {
-        let register_taken = promoted.iter().any(|p: &Candidate| {
-            p.stage == candidate.stage && p.kind == candidate.kind && p.register == candidate.register
+    let total = legacy_dwords
+        .saturating_add(PROMOTED_DESCRIPTOR_DWORDS.saturating_mul(ordered.len() as u32));
+    let valid = ordered.iter().all(|c| c.entry < PROMOTE_ENTRY_MOST)
+        && ordered.iter().enumerate().all(|(i, c)| {
+            !ordered[..i]
+                .iter()
+                .any(|p| p.stage == c.stage && p.kind == c.kind && p.register == c.register)
         });
-        if candidate.entry >= PROMOTE_ENTRY_MOST
-            || register_taken
-            || total.saturating_add(PROMOTED_DESCRIPTOR_DWORDS) > cap
-        {
-            dropped += 1;
-            continue;
-        }
-        total += PROMOTED_DESCRIPTOR_DWORDS;
-        promoted.push(candidate);
+    if !valid || total > cap {
+        return refuse(ordered.len());
     }
-    Decision { legacy: promoted.is_empty(), promoted, dropped, total_dwords: total }
+    Decision { legacy: ordered.is_empty(), promoted: ordered, dropped: 0, total_dwords: total }
 }
 
 #[cfg(test)]
@@ -286,14 +278,20 @@ mod tests {
 
     #[test]
     fn promotion_stops_at_the_budget_less_the_margin() {
-        // Legacy 56: two promotions reach the cap of 60, a third is
-        // refused and the pipeline keeps the rest of its legacy ABI.
+        // Legacy 54: three promotions reach the cap of 60 exactly.
+        // Legacy 56: the same three do not fit whole, so none
+        // promotes and the pipeline runs its legacy variant -- never
+        // a subset under a DXIL that reads every candidate.
         let candidates = [candidate(0, 1, 0, 0), candidate(0, 1, 1, 1), candidate(0, 1, 2, 2)];
-        let decision = decide(true, 56, &candidates);
-        assert_eq!(decision.promoted.len(), 2);
-        assert_eq!(decision.dropped, 1);
+        let decision = decide(true, 54, &candidates);
+        assert_eq!(decision.promoted.len(), 3);
+        assert_eq!(decision.dropped, 0);
         assert_eq!(decision.total_dwords, 60);
         assert!(!decision.legacy);
+        let decision = decide(true, 56, &candidates);
+        assert!(decision.legacy && decision.promoted.is_empty());
+        assert_eq!(decision.dropped, 3);
+        assert_eq!(decision.total_dwords, 56);
         // Legacy at the cap, and legacy over the whole budget: nothing
         // promotes, nothing errors, the legacy ABI stands.
         for legacy in [60, 64, 65, 200] {
@@ -305,17 +303,21 @@ mod tests {
     }
 
     #[test]
-    fn promotion_is_partial_and_deterministic() {
+    fn promotion_is_all_or_nothing_and_deterministic() {
         // Given out of order and duplicated, the admitted set is the
-        // stable order's first fits, the same however they arrived.
+        // stable order's whole set, the same however they arrived;
+        // one dword short of fitting whole, nothing promotes.
         let a = candidate(0, 2, 5, 0);
         let b = candidate(0, 1, 9, 1);
         let c = candidate(1, 1, 0, 0);
-        let forward = decide(true, 58, &[a, b, c]);
-        let shuffled = decide(true, 58, &[c, a, b, a]);
+        let forward = decide(true, 54, &[a, b, c]);
+        let shuffled = decide(true, 54, &[c, a, b, a]);
         assert_eq!(forward, shuffled);
-        assert_eq!(forward.promoted, vec![b]);
-        assert_eq!(forward.dropped, 2);
+        assert_eq!(forward.promoted, vec![b, a, c]);
+        assert_eq!(forward.dropped, 0);
+        let short = decide(true, 55, &[a, b, c]);
+        assert!(short.legacy && short.promoted.is_empty());
+        assert_eq!(short.dropped, 3);
     }
 
 
@@ -333,10 +335,11 @@ mod tests {
         assert_eq!(decision.promoted, candidates);
         assert_eq!(decision.total_dwords, 60);
         assert_eq!(decision.dropped, 0);
-        // Legacy 58: one promotes, the other stays on the legacy ABI.
+        // Legacy 58: both together pass the cap, so neither
+        // promotes and the legacy variant runs.
         let decision = decide(true, 58, &candidates);
-        assert_eq!(decision.promoted.len(), 1);
-        assert_eq!(decision.dropped, 1);
+        assert!(decision.legacy && decision.promoted.is_empty());
+        assert_eq!(decision.dropped, 2);
         // The flag off: the legacy ABI whole, whatever was declared.
         let decision = decide(false, 56, &candidates);
         assert!(decision.legacy && decision.promoted.is_empty());
@@ -349,9 +352,17 @@ mod tests {
         let same_register = candidate(0, 2, 0, 0);
         let far = candidate(0, 1, PROMOTE_ENTRY_MOST, 1);
         let other_kind = Candidate { kind: CandidateKind::Cbv, ..same_register };
-        let decision = decide(true, 0, &[first, same_register, far, other_kind]);
-        // The CBV at register 0 is another register file than the SRV's.
+        // A taken register or a far entry refuses the whole set: the
+        // DXIL names every candidate, so a subset is no ABI at all.
+        for set in [&[first, same_register][..], &[first, far][..]] {
+            let decision = decide(true, 0, set);
+            assert!(decision.legacy && decision.promoted.is_empty());
+            assert_eq!(decision.dropped, set.len());
+        }
+        // The CBV at register 0 is another register file than the
+        // SRV's: both promote together.
+        let decision = decide(true, 0, &[first, other_kind]);
         assert_eq!(decision.promoted, vec![first, other_kind]);
-        assert_eq!(decision.dropped, 2);
+        assert_eq!(decision.dropped, 0);
     }
 }

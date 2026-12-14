@@ -111,6 +111,14 @@ pub fn host_settings() -> String {
             put(name, &format!("{:?}", value.to_string_lossy()));
         }
     }
+    // The promoted-read form (`super::PROMOTE_READ_VERSION`): only
+    // where the switch asks for promotion, so the instrument step's
+    // kept translations (same switch, DXIL through the heap) are never
+    // served for a translation that reads the root descriptor, and
+    // unset the settings are byte for byte what they were.
+    if super::promote_bindings_requested() {
+        put("promote_read", &super::PROMOTE_READ_VERSION);
+    }
     out
 }
 
