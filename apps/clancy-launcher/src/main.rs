@@ -9,6 +9,7 @@
 #![windows_subsystem = "windows"]
 
 mod deps;
+mod donors;
 mod mods;
 mod optiscaler;
 mod options;

@@ -1,0 +1,1 @@
+# Names never shown in the top supporters list, one a line (case ignored).

@@ -18,7 +18,7 @@ use crate::settings::Settings;
 use crate::system::{self, Hardware, RES_SIZES};
 use crate::texts::{Lang, fmt, text};
 use crate::services::Progress;
-use crate::{deps, mods, optiscaler, options, play, services, update};
+use crate::{deps, donors, mods, optiscaler, options, play, services, update};
 
 mod ui_colors {
     use eframe::egui::Color32;
@@ -346,6 +346,11 @@ pub struct App {
     upd_rx: Option<Receiver<UpdMsg>>,
     upd: Option<update::Release>,
     upd_busy: bool,
+    /// The top supporters (Suporte/Apoio), read once at start; empty while
+    /// loading, when the list is not published yet, or when the network
+    /// fails -- the section then simply says nobody to show yet.
+    donors: Vec<donors::Donor>,
+    donors_rx: Option<Receiver<Vec<donors::Donor>>>,
 }
 
 /// The Game options page's state: F10's catalogue (asked of `clancy.exe` once a language) and
@@ -391,6 +396,12 @@ impl App {
         std::thread::spawn(move || {
             let _ = upd_tx.send(UpdMsg::Checked(update::check(&current).map_err(|e| format!("{e:#}")), false));
         });
+        // The top supporters, beside the update check: any failure is an
+        // empty list, never an error shown to the player.
+        let (donors_tx, donors_rx) = channel();
+        std::thread::spawn(move || {
+            let _ = donors_tx.send(donors::fetch().unwrap_or_default());
+        });
         let mut app = App {
             saved: s.clone(),
             s,
@@ -416,6 +427,8 @@ impl App {
             upd_rx: Some(upd_rx),
             upd: None,
             upd_busy: true,
+            donors: Vec::new(),
+            donors_rx: Some(donors_rx),
             root,
         };
         app.take_f10_changes();
@@ -1200,6 +1213,12 @@ impl App {
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
+        if let Some(rx) = &self.donors_rx
+            && let Ok(list) = rx.try_recv()
+        {
+            self.donors = list;
+            self.donors_rx = None;
+        }
         if let Some(rx) = &self.upd_rx
             && let Ok(msg) = rx.try_recv()
         {
@@ -1310,7 +1329,7 @@ impl App {
             self.running = (Some(std::time::Instant::now()), paths::game_processes_of(&layer.exe));
         }
         ctx.request_repaint_after(std::time::Duration::from_secs(poll));
-        if self.task.is_some() || self.hw_rx.is_some() || self.folder_rx.is_some() || self.tdr.1.is_some() || self.upd_rx.is_some() {
+        if self.task.is_some() || self.hw_rx.is_some() || self.folder_rx.is_some() || self.tdr.1.is_some() || self.upd_rx.is_some() || self.donors_rx.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
         }
     }
@@ -2848,11 +2867,44 @@ impl App {
         }
     }
 
+    /// Suporte/Apoio's head: the LivePix button and the top supporters.
+    /// The list comes from the repo's `donors` branch (see `donors.rs`);
+    /// while it loads, is unpublished or the network fails, the section
+    /// says discreetly that there is nobody to show yet -- no error, and
+    /// never an invented name.
+    fn support_section(&mut self, ui: &mut egui::Ui) {
+        head(ui, self.t("grp_support"), true);
+        let mut open = false;
+        card(ui, self.t("donate"), self.t("donate_tip"), true, |ui| {
+            open = button(ui, "LivePix", false, 140.0, 36.0).clicked();
+        });
+        if open {
+            paths::open(paths::DONATE_URL);
+        }
+        head(ui, self.t("donors_top"), false);
+        if self.donors.is_empty() {
+            ui.add(egui::Label::new(RichText::new(self.t("donors_none")).font(desc()).color(c::SUB)).wrap());
+            ui.add_space(4.0);
+        } else {
+            let donors = self.donors.clone();
+            for (n, d) in donors.iter().enumerate() {
+                let title = format!("{}. {}  ·  {}", n + 1, d.name, donors::reais(d.cents));
+                ui.add(egui::Label::new(RichText::new(title).font(strong()).color(c::TEXT)).wrap());
+                if !d.message.is_empty() {
+                    ui.add(egui::Label::new(RichText::new(&d.message).font(desc()).color(c::SUB)).wrap());
+                }
+                ui.add_space(6.0);
+            }
+        }
+        ui.add(egui::Label::new(RichText::new(self.t("donors_note")).font(small()).color(c::DIM)).wrap());
+        ui.add_space(8.0);
+    }
     fn page_tools(&mut self, ui: &mut egui::Ui) {
         let keys = ["b_open", "b_zip", "b_clear", "b_reset", "b_check", "b_import", "b_tdr_raise", "b_tdr_reset"];
         let bw = keys.iter().map(|k| ui.fonts_mut(|f| f.layout_no_wrap(self.t(k).to_owned(), body(), c::TEXT).size().x) + 36.0).fold(120.0, f32::max);
         let layer = self.root.layer.clone();
-        head(ui, self.t("grp_files"), true);
+        self.support_section(ui);
+        head(ui, self.t("grp_files"), false);
         self.toggle_card(ui, "save_backup", "save_backup", "save_backup_note", true);
         self.toggle_card(ui, "memory_check", "mem_check", "mem_check_note", true);
         let mut act = "";

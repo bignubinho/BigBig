@@ -1,0 +1,67 @@
+# Every 15 minutes: the top supporters list the launcher shows
+# (donors.txt on the `donors` branch, read by apps/clancy-launcher/src/donors.rs),
+# from the LivePix page's messages (tools/donors.py).
+#
+# Needs the repository secrets LIVEPIX_CLIENT_ID and LIVEPIX_CLIENT_SECRET
+# (Settings > Secrets and variables > Actions): the LivePix API client
+# credentials of the project's own page, scope messages:read. Only the
+# secret NAMES live in this file; the values never enter the repository
+# or the launcher. Without the secrets the run ends green with a notice
+# and publishes nothing, so the launcher keeps showing "no supporters to
+# show yet" until they are set. Actions > donors > Run workflow makes the
+# list at once.
+name: donors
+
+on:
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: donors
+  cancel-in-progress: false
+
+jobs:
+  list:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: tools
+      - name: Make the list
+        id: make
+        env:
+          LIVEPIX_CLIENT_ID: ${{ secrets.LIVEPIX_CLIENT_ID }}
+          LIVEPIX_CLIENT_SECRET: ${{ secrets.LIVEPIX_CLIENT_SECRET }}
+        run: |
+          if [ -z "$LIVEPIX_CLIENT_ID" ] || [ -z "$LIVEPIX_CLIENT_SECRET" ]; then
+            echo "::notice::LIVEPIX_CLIENT_ID / LIVEPIX_CLIENT_SECRET secrets are not set yet; publishing nothing. Set them in Settings > Secrets and variables > Actions."
+            echo "skip=1" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          python3 tools/donors.py "$RUNNER_TEMP/donors.txt"
+      - name: Publish it to the donors branch when it changed
+        if: steps.make.outputs.skip != '1'
+        run: |
+          set -e
+          cd "$RUNNER_TEMP"
+          git init -q site && cd site
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          url="https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git"
+          if git fetch -q --depth 1 "$url" donors 2>/dev/null; then
+            git checkout -q FETCH_HEAD
+            if diff -q <(grep -v '^#' donors.txt) <(grep -v '^#' ../donors.txt) >/dev/null; then
+              echo "no change"; exit 0
+            fi
+          else
+            git checkout -q --orphan donors
+          fi
+          cp ../donors.txt donors.txt
+          git add donors.txt
+          git commit -q -m "Top supporters list"
+          git push -q "$url" HEAD:refs/heads/donors
