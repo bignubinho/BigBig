@@ -94,6 +94,35 @@ fn wide() -> bool {
     crate::perf_flags::detile_wide()
 }
 
+/// Whether the small floor is on (`CLANCY_DETILE_SMALL`, opt-in;
+/// inert without wide, see [`min_bytes`]).
+fn small() -> bool {
+    crate::perf_flags::detile_small()
+}
+
+/// The small-mip floor in element bytes: 64 KiB narrow, 16 KiB wide,
+/// 4 KiB wide+small. Small without wide is the narrow floor, so the
+/// flag alone changes nothing.
+fn min_bytes(wide: bool, small: bool) -> u64 {
+    match (wide, small) {
+        (true, true) => 4 * 1024,
+        (true, false) => 16 * 1024,
+        (false, _) => 64 * 1024,
+    }
+}
+
+/// How many times a run of `dispatches` detile dispatches sets the
+/// compute root signature and pipeline: once a dispatch as before, or
+/// once for the run with `CLANCY_DETILE_BATCH_STATE`. An empty run
+/// sets nothing either way.
+fn state_sets(batch: bool, dispatches: usize) -> usize {
+    match (batch, dispatches) {
+        (_, 0) => 0,
+        (true, _) => 1,
+        (false, n) => n,
+    }
+}
+
 pub(crate) struct Scratch<T> {
     buffer: T,
     /// This arena's size, so a reservation never runs past the buffer
@@ -276,7 +305,7 @@ fn prepare_on(
     output_bytes: u64,
 ) -> Result<Prepared, Refusal> {
     let config = scratch_config(wide());
-    if let Some(reason) = refusal(layout, mip, wide()) {
+    if let Some(reason) = refusal_floor(layout, mip, wide(), min_bytes(wide(), small())) {
         return Err(reason);
     }
     if pass().is_none() {
@@ -403,13 +432,73 @@ pub(crate) unsafe fn record_dispatch(list: &ID3D12GraphicsCommandList, prepared:
     unsafe { dispatch_with(pass, list, prepared) };
 }
 
+/// Records a run of dispatches (a `Host::mips_send` GpuUpload run,
+/// barriers already recorded by the caller as for
+/// [`record_dispatch`]). With `CLANCY_DETILE_BATCH_STATE` the root
+/// signature and pipeline are set once for the run
+/// ([`state_sets`]): nothing between the dispatches changes either,
+/// each still binds its own constants and views, and the list is
+/// left in the same compute state the per-dispatch sets left it. An
+/// empty run records and sets nothing. Off, each dispatch records
+/// exactly as [`record_dispatch`] did.
+///
+/// # Safety
+/// As [`record_dispatch`], for every prepared mip in the run.
+pub(crate) unsafe fn record_dispatches<'a>(
+    list: &ID3D12GraphicsCommandList,
+    run: impl IntoIterator<Item = &'a Prepared>,
+) {
+    let mut run = run.into_iter().peekable();
+    if run.peek().is_none() {
+        return;
+    }
+    let Some(pass) = pass() else { return };
+    // SAFETY: the caller's contract above.
+    unsafe {
+        if crate::perf_flags::detile_batch_state() {
+            set_state(pass, list);
+            for prepared in run {
+                dispatch_bound(list, prepared);
+            }
+        } else {
+            for prepared in run {
+                dispatch_with(pass, list, prepared);
+            }
+        }
+    }
+}
+
+// SAFETY: caller supplies an open list.
+unsafe fn set_state(pass: &Pass, list: &ID3D12GraphicsCommandList) {
+    // SAFETY: the list is open.
+    unsafe {
+        list.SetComputeRootSignature(&pass.root);
+        list.SetPipelineState(&pass.pipeline);
+    }
+}
+
 // SAFETY: caller supplies an open list and keeps prepared resources alive through execution.
 unsafe fn dispatch_with(pass: &Pass, list: &ID3D12GraphicsCommandList, prepared: &Prepared) {
     // SAFETY: the list is open, the resources live through the submission, and
     // prepare established row, source, and output bounds.
     unsafe {
-        list.SetComputeRootSignature(&pass.root);
-        list.SetPipelineState(&pass.pipeline);
+        set_state(pass, list);
+        dispatch_bound(list, prepared);
+    }
+}
+
+/// One dispatch with the root signature and pipeline already set
+/// ([`set_state`]): its constants, views and size only.
+///
+/// # Safety
+/// As [`dispatch_with`], with the pass's state set on the list and
+/// nothing since that changed it.
+// SAFETY: caller supplies an open list, the pass's state set, and keeps
+// prepared resources alive through execution.
+unsafe fn dispatch_bound(list: &ID3D12GraphicsCommandList, prepared: &Prepared) {
+    // SAFETY: the list is open, the resources live through the submission, and
+    // prepare established row, source, and output bounds.
+    unsafe {
         list.SetComputeRoot32BitConstants(0, 26, prepared.params.as_ptr().cast(), 0);
         list.SetComputeRootShaderResourceView(
             1,
@@ -627,7 +716,7 @@ fn summary(
 /// Only layouts whose addresses the format library can calculate are eligible.
 /// The caller retains the CPU detile path for every other layout.
 pub(crate) fn supports(layout: &Layout, mip: u32) -> bool {
-    refusal(layout, mip, wide()).is_none()
+    refusal_floor(layout, mip, wide(), min_bytes(wide(), small())).is_none()
 }
 
 /// Why `supports` declines a mip, in its checks' order; none when the
@@ -643,11 +732,22 @@ pub(crate) fn supports(layout: &Layout, mip: u32) -> bool {
 /// reaches the tail check is a 2D non-XOR tail. Only a tail the
 /// shader cannot address still refuses.
 fn refusal(layout: &Layout, mip: u32, wide: bool) -> Option<Refusal> {
+    refusal_floor(layout, mip, wide, min_bytes(wide, false))
+}
+
+/// [`refusal`] at an explicit small-mip floor (`floor_bytes`, from
+/// [`min_bytes`]): the wide+small floor is the only caller that
+/// differs from the wide one.
+fn refusal_floor(
+    layout: &Layout,
+    mip: u32,
+    wide: bool,
+    floor_bytes: u64,
+) -> Option<Refusal> {
     let d = &layout.desc;
     let Some(m) = layout.mips.get(mip as usize) else {
         return Some(Refusal::MissingMip);
     };
-    let min_bytes: u64 = if wide { 16 * 1024 } else { 64 * 1024 };
     let reason = if d.dimension != Dimension::Tex2d {
         Refusal::Not2d
     } else if d.depth != 1 && !wide {
@@ -677,9 +777,9 @@ fn refusal(layout: &Layout, mip: u32, wide: bool) -> Option<Refusal> {
         // its eight pattern bits): no layout the format library makes
         // today, kept on the CPU if one ever appears.
         Refusal::Tail
-    } else if u64::from(m.width) * u64::from(m.height) * u64::from(d.element_bytes) < min_bytes {
+    } else if u64::from(m.width) * u64::from(m.height) * u64::from(d.element_bytes) < floor_bytes {
         Refusal::Small
-    } else if u64::from(m.pitch) * u64::from(m.rows) * u64::from(d.element_bytes) < min_bytes {
+    } else if u64::from(m.pitch) * u64::from(m.rows) * u64::from(d.element_bytes) < floor_bytes {
         Refusal::SmallPitch
     } else {
         return None;
@@ -900,6 +1000,54 @@ mod tests {
             .expect("a tail mip in a full chain");
         assert_eq!(refusal(&chained, tail_mip, true), None);
         assert_eq!(refusal(&chained, tail_mip, false), Some(Refusal::Small));
+    }
+
+    #[test]
+    fn small_floor_widens_wide_only_and_keeps_a_floor() {
+        use Dimension::Tex2d;
+        // The floors themselves: narrow 64 KiB, wide 16 KiB, wide+small
+        // 4 KiB; small without wide changes nothing (inert, as documented).
+        assert_eq!(min_bytes(false, false), 64 * 1024);
+        assert_eq!(min_bytes(true, false), 16 * 1024);
+        assert_eq!(min_bytes(true, true), 4 * 1024);
+        assert_eq!(min_bytes(false, true), 64 * 1024);
+        // 64x128 at 16 B an element is 8 KiB of elements: small wide,
+        // eligible wide+small. Half again (32x64, 2 KiB) stays small
+        // even wide+small: the floor drops, it does not vanish.
+        let under = layout(Swizzle::SW_64KB_S, Tex2d, 64, 128, 1);
+        assert_eq!(
+            refusal_floor(&under, 0, true, min_bytes(true, false)),
+            Some(Refusal::Small)
+        );
+        assert_eq!(refusal_floor(&under, 0, true, min_bytes(true, true)), None);
+        let tiny = layout(Swizzle::SW_64KB_S, Tex2d, 32, 64, 1);
+        assert_eq!(
+            refusal_floor(&tiny, 0, true, min_bytes(true, true)),
+            Some(Refusal::Small)
+        );
+        // Nothing else widens: XOR still refuses at the small floor.
+        assert_eq!(
+            refusal_floor(
+                &layout(Swizzle::SW_64KB_S_X, Tex2d, 64, 128, 1),
+                0,
+                true,
+                min_bytes(true, true)
+            ),
+            Some(Refusal::Xor)
+        );
+    }
+
+    #[test]
+    fn batch_state_sets_once_a_run_and_never_for_an_empty_run() {
+        // Off: the root signature and pipeline are set per dispatch, as
+        // before. On: once for the whole run. An empty run sets nothing
+        // either way, so a run with no destination leaves the list's
+        // compute state exactly as it found it.
+        assert_eq!(state_sets(false, 3), 3);
+        assert_eq!(state_sets(true, 3), 1);
+        assert_eq!(state_sets(true, 1), 1);
+        assert_eq!(state_sets(false, 0), 0);
+        assert_eq!(state_sets(true, 0), 0);
     }
 
     #[test]

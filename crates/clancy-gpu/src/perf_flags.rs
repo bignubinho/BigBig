@@ -31,6 +31,8 @@ pub(crate) const FLAGS: &[&str] = &[
     "CLANCY_UPLOAD_ARENA_AHEAD",
     "CLANCY_GPU_DETILE",
     "CLANCY_DETILE_WIDE",
+    "CLANCY_DETILE_SMALL",
+    "CLANCY_DETILE_BATCH_STATE",
     "CLANCY_UPLOAD_HEAP_RETAIN",
     "CLANCY_HEAP_GROW_ONE",
     "CLANCY_FILLED_LEVELS",
@@ -319,6 +321,37 @@ pub(crate) fn gpu_detile() -> bool {
 pub(crate) fn detile_wide() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_flag(&ON, "CLANCY_DETILE_WIDE", "perf: wide GPU detile eligibility (CLANCY_DETILE_WIDE)", false)
+}
+
+/// Small GPU detile floor (`CLANCY_DETILE_SMALL=1`, opt-in; inert
+/// without [`detile_wide`]): the wide small-mip floor drops from
+/// 16 KiB to 4 KiB (`crate::detile_gpu`), so the mips the V2.11 log
+/// counted refused `small` (15.3% of attempts, 803 MiB) detile on the
+/// GPU instead of a CPU worker. Whether a dispatch that small beats
+/// the CPU detile it replaces is the A/B: preparing/P95 and the
+/// `small` refusal count, same route. Off: the 16 KiB wide floor,
+/// exactly as before. Runtime-only in the warm manifest, like
+/// `CLANCY_DETILE_WIDE`: toggling it does not cool the manifest.
+#[inline]
+pub(crate) fn detile_small() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_flag(&ON, "CLANCY_DETILE_SMALL", "perf: small GPU detile floor 4 KiB with wide (CLANCY_DETILE_SMALL)", false)
+}
+
+/// Batched detile dispatch state (`CLANCY_DETILE_BATCH_STATE=1`,
+/// opt-in; inert without [`gpu_detile`]): a run of GPU detile
+/// dispatches in `Host::mips_send` sets the compute root signature
+/// and pipeline once for the run instead of once per dispatch
+/// (`crate::detile_gpu::record_dispatches`). Nothing between the
+/// dispatches of a run changes either, and the list is left in the
+/// same state as the per-dispatch sets left it, so the recorded work
+/// is the same with fewer recording calls. Off: per dispatch, as
+/// before. Runtime-only in the warm manifest, like
+/// `CLANCY_GPU_DETILE`: toggling it does not cool the manifest.
+#[inline]
+pub(crate) fn detile_batch_state() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_flag(&ON, "CLANCY_DETILE_BATCH_STATE", "perf: detile dispatch state once a run (CLANCY_DETILE_BATCH_STATE)", false)
 }
 
 /// Bounded upload heap reserve (`crate::heaps`), opt-in

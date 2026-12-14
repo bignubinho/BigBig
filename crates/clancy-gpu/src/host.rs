@@ -8719,14 +8719,16 @@ impl Host {
                 if !barriers.is_empty() {
                     list.ResourceBarrier(&std::mem::take(barriers));
                 }
-                for (op, dest) in run.iter().zip(&dests) {
-                    if dest.is_some() {
+                crate::detile_gpu::record_dispatches(
+                    list,
+                    run.iter().zip(dests.iter()).filter_map(|(op, dest)| {
+                        dest.as_ref()?;
                         let Op::GpuUpload { prepared, .. } = op else {
                             unreachable!("a GpuUpload run")
                         };
-                        crate::detile_gpu::record_dispatch(list, prepared);
-                    }
-                }
+                        Some(prepared)
+                    }),
+                );
                 if !arenas.is_empty() {
                     let to_copy: Vec<_> = arenas
                         .iter()
