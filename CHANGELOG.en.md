@@ -12,6 +12,21 @@ rollback. Measurement hardware: RX 9070 16 GB + Ryzen 5 5600 + 32 GB
 DDR4-3200, 2560×1440. Goal: everything on full, 35 native fps, no ugly
 picture.
 
+## V2.16 — shader INT_RANGE and mips_send panic fixed
+- New INT_RANGE pass (128) in CLANCY_SHADER_OPT (ALL 127→255): removes
+  redundant unsigned address clamps/masks and collapses integer cast chains,
+  exact integer arithmetic only, no memory/float changes. Trimmed port without
+  the descriptor special cases. A/B: CLANCY_SHADER_OPT=127 vs 255, measured on
+  the second run of each side.
+- Fixed the V2.15 mips_send panic (black screen on the first GPU detile): a
+  scheduled GpuUpload run fell into a standalone unreachable match; pure
+  mip_steps/MipStep segmentation with no allocation, 3-barrier batching and
+  queue order preserved.
+- Tests: clancy-shader 181 and clancy-gpu 769 green.
+- Note: the first launch is a cold prewarm (shader cache and manifest cool
+  once due to the optimiser edit) — it is not a measurement run.
+- Not V3 yet: texture still has to prove itself in the driving test.
+
 ## V2.15 ? detile tail, early textures and working switches
 - GPU detile addresses 2D non-XOR tail mips (was 73% of refusals, 7.1 GiB on
   CPU) and wide scratch 4?8 arenas; mips_send barriers batched (3 calls per

@@ -11,6 +11,21 @@ Base: Clancy oficial v1.8.3, fork lado a lado, oficial intacto como rollback.
 Hardware de medição: RX 9070 16 GB + Ryzen 5 5600 + 32 GB DDR4-3200,
 2560×1440. Meta: tudo no full, 35 fps nativos, sem gráfico feio.
 
+## V2.16 — INT_RANGE no shader e panic do mips_send corrigido
+- Novo passe INT_RANGE (128) no CLANCY_SHADER_OPT (ALL 127→255): remove
+  clamps/máscaras unsigned de endereço redundantes e colapsa cadeias de cast
+  inteiro, só aritmética inteira exata, sem tocar memória/float. Port cortado
+  sem os casos especiais de descritor. A/B: CLANCY_SHADER_OPT=127 × 255,
+  medindo na segunda rodada de cada lado.
+- Corrigido o panic da V2.15 no mips_send (tela preta no primeiro detile GPU):
+  run GpuUpload agendado caía num match avulso unreachable; segmentação pura
+  mip_steps/MipStep sem alocação, batching de 3 barriers e ordem da fila
+  preservados.
+- Testes: clancy-shader 181 e clancy-gpu 769 verdes.
+- Atenção: a primeira abertura é prewarm frio (cache de shader e manifesto
+  esfriam uma vez pela edição no otimizador) — não é rodada de medição.
+- Não é V3: textura ainda precisa provar no teste dirigindo.
+
 ## V2.15 ? detile tail, early textures e switches funcionais
 - Detile GPU endere?a mip tail 2D n?o-XOR (era 73% das recusas, 7,1 GiB na
   CPU) e scratch wide 4?8 arenas; barriers do mips_send em lote (3 chamadas
