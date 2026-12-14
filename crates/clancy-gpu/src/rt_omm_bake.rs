@@ -1751,9 +1751,13 @@ mod tests {
         }
         let r = r?;
         let mut at: *mut core::ffi::c_void = std::ptr::null_mut();
+        // Write-only: the CPU never reads this buffer back, so the map
+        // says no range is read (`{0, 0}`), as the persistent uploads
+        // that are never read do. Buffers the CPU may read keep `None`.
+        let no_read = D3D12_RANGE { Begin: 0, End: 0 };
         // SAFETY: an upload buffer mapped for its whole extent.
         unsafe {
-            r.Map(0, None, Some(&mut at)).ok()?;
+            r.Map(0, Some(&no_read), Some(&mut at)).ok()?;
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), at.cast::<u8>(), bytes.len());
             r.Unmap(0, None);
         }

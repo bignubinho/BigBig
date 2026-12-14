@@ -4456,15 +4456,23 @@ impl ZeroBuffer {
     /// The buffer's GPU address, `make` called where there is none yet and
     /// none failed this `frame`.
     fn address(&self, frame: u64, make: impl FnOnce() -> Option<(ID3D12Resource, u64)>) -> Option<u64> {
+        self.buffer(frame, make).map(|(_, address)| address)
+    }
+
+    /// The buffer and its GPU address, as [`ZeroBuffer::address`].
+    fn buffer(&self, frame: u64, make: impl FnOnce() -> Option<(ID3D12Resource, u64)>) -> Option<(&ID3D12Resource, u64)> {
         if let Some(made) = self.made.get() {
-            return Some(made.1);
+            return Some((&made.0, made.1));
         }
         if self.failed_in.load(Ordering::Relaxed) == frame.wrapping_add(1) {
             return None;
         }
         match make() {
             // Two asks that race may both make one; the second is dropped.
-            Some(made) => Some(self.made.get_or_init(|| made).1),
+            Some(made) => {
+                let made = self.made.get_or_init(|| made);
+                Some((&made.0, made.1))
+            }
             None => {
                 self.failed_in.store(frame.wrapping_add(1), Ordering::Relaxed);
                 None
@@ -4493,6 +4501,19 @@ pub(crate) fn zeros() -> Option<u64> {
     ZEROS.address(crate::frame::current(), || {
         zeroed_buffer(NULL_PAGE, crate::hostmem::Pool::Copies, "zeros for views at a null address")
     })
+}
+
+/// The bytes of [`copy_zeros`].
+pub(crate) const COPY_ZEROS_BYTES: u64 = 4 << 20;
+
+/// A buffer of [`COPY_ZEROS_BYTES`] zeros ([`ZeroBuffer`]) that textures
+/// are given zeros from by copies (`crate::barriers`), a band of rows at a
+/// time; `None` if it could not be made.
+pub(crate) fn copy_zeros() -> Option<&'static ID3D12Resource> {
+    static ZEROS: ZeroBuffer = ZeroBuffer::new();
+    ZEROS
+        .buffer(crate::frame::current(), || zeroed_buffer(COPY_ZEROS_BYTES, crate::hostmem::Pool::Bind, "zeros copied into textures"))
+        .map(|(buffer, _)| buffer)
 }
 
 /// The bytes of a table a shader indexes by view heap slot

@@ -23,8 +23,33 @@ fn old_path(exe: &Path) -> PathBuf {
 /// upstream update itself was removed (BIGBIG updates by fork deploy):
 /// folders updated by the old mechanism still carry the leftovers.
 pub fn tidy(root: &Root) {
+    // Every file an update swaps (`update::apply`'s list), not just the
+    // launcher: a `.old` beside a file that is there is the previous
+    // version, done with; a `.old` whose file is missing is an update that
+    // died between the rename and the copy, and the `.old` is the only
+    // copy there is -- it goes back in place, never deleted. (If the file
+    // was deleted on purpose, this restores it: recovery, said here.)
+    // A build tree is not packaged: its `VERSION` is the repository's and
+    // is never touched, only the launcher beside the layer is tidied.
+    let mut files = vec![root.dir.join(LAUNCHER_EXE)];
+    if root.packaged {
+        files.push(root.dir.join("bin").join("BigBig.exe"));
+        for name in ["VERSION", "BIGBIG_VERSION", "LICENSE", "NOTICE"] {
+            files.push(root.dir.join(name));
+        }
+    }
+    for dst in files {
+        let old = old_path(&dst);
+        if dst.is_file() {
+            let _ = std::fs::remove_file(&old);
+        } else if old.is_file() {
+            if let Some(parent) = dst.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::rename(&old, &dst);
+        }
+    }
     let me = root.dir.join(LAUNCHER_EXE);
-    let _ = std::fs::remove_file(old_path(&me));
     if root.packaged && me.is_file() {
         for leftover in ["launcher.ps1", "install-deps.ps1", "install-deps.cmd"] {
             let _ = std::fs::remove_file(root.dir.join(leftover));
@@ -224,6 +249,34 @@ mod tests {
         assert!(is_gpu_crash("clancy: host GPU failure: device removed after 1 submissions"));
         assert!(is_gpu_crash("A instância (0x887A0005)"));
         assert!(!is_gpu_crash("clancy: unhandled exception 0xc0000005"));
+    }
+
+    #[test]
+    fn tidy_restores_a_missing_file_from_its_old_and_clears_the_rest() {
+        let dir = std::env::temp_dir().join(format!("bigbig-tidy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        let root = Root {
+            dir: dir.clone(),
+            layer: None,
+            packaged: true,
+            version: "V2.22".into(),
+            display_version: "V2.22".into(),
+        };
+        // An update died mid-swap: the launcher is only its `.old`.
+        std::fs::write(dir.join("BIGBIG.exe.old"), "launcher").unwrap();
+        // The game is there, its `.old` is done with.
+        std::fs::write(dir.join("bin").join("BigBig.exe"), "game").unwrap();
+        std::fs::write(dir.join("bin").join("BigBig.exe.old"), "older game").unwrap();
+        std::fs::write(dir.join("VERSION"), "V2.22").unwrap();
+        std::fs::write(dir.join("VERSION.old"), "V2.21").unwrap();
+        tidy(&root);
+        assert_eq!(std::fs::read_to_string(dir.join("BIGBIG.exe")).unwrap(), "launcher");
+        assert!(!dir.join("BIGBIG.exe.old").exists());
+        assert_eq!(std::fs::read_to_string(dir.join("bin").join("BigBig.exe")).unwrap(), "game");
+        assert!(!dir.join("bin").join("BigBig.exe.old").exists());
+        assert!(!dir.join("VERSION.old").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

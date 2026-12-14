@@ -647,6 +647,17 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
     };
     // Eight at most: a recording thread's context takes a bit of a byte.
     let Some(threads) = asked((BUILT + s.added.len().min(clancy_loader::MAX_ADDED)).min(8)) else { return };
+    // More than the build's five recording threads turns the title's own
+    // async compute off (12 track slots: render + threads x 2). Say so when
+    // the host's true compute queue was also asked for: that flag only moves
+    // what compute the title still submits, which is less (or nothing) here.
+    if std::env::var("CLANCY_ASYNC_COMPUTE").is_ok_and(|v| v.trim() == "1" || v.trim().eq_ignore_ascii_case("on")) {
+        tracing::warn!(
+            "recording threads: {threads} turns the title's async compute off (12 track slots); \
+             CLANCY_ASYNC_COMPUTE only moves what compute the title still submits to a true compute queue. \
+             CLANCY_SUBRENDER_WORKERS=5 keeps the title's async compute"
+        );
+    }
     let added = &s.added[..threads - BUILT];
     let Some(tls) = clancy_loader::title_tls_index() else {
         tracing::warn!("recording threads: the title's TLS index is not known; the title keeps its {BUILT}");
@@ -681,7 +692,7 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
 
     match place(s, base, tls, threads) {
         Ok(replayed) => tracing::info!(
-            "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute off"
+            "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute off (CLANCY_SUBRENDER_WORKERS=5 keeps it)"
         ),
         Err(e) => tracing::warn!("recording threads: {e}; the title keeps its {BUILT}"),
     }

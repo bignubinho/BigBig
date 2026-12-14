@@ -11,9 +11,13 @@
 //! words are taken out of names, a message with a link or a command in it
 //! is not shown at all, names and messages are cut short, and only the
 //! first `MOST` lines are kept, so a bad file can show nothing worse than
-//! short plain text. Any failure (no network, no list published yet) is
-//! simply an empty list: the section then says there are no supporters to
-//! show yet, with no error.
+//! short plain text. The last list that fetched and parsed is kept beside
+//! `launcher.ini` (`donors-cache.txt`, the raw text, parsed and checked
+//! again on the way back in), so no network shows the last good list
+//! instead of none; with no cache either, the list is simply empty and the
+//! section says there are no supporters to show yet, with no error.
+
+use std::path::{Path, PathBuf};
 
 /// Where the list is published: the `donors` branch of the BIGBIG repo
 /// (chosen over `main` so the hourly list never touches the code branch).
@@ -85,9 +89,40 @@ pub fn parse(text: &str) -> Vec<Donor> {
         .collect()
 }
 
-/// The published list (`Ok` and empty: nobody to show yet).
+/// The supporters to show: the fetched list when it parsed to someone,
+/// else the cached one (a fetch that failed, or one that came back empty
+/// or unreadable, does not blank a list that was good).
+fn pick(fetched: Option<&str>, cached: Option<&str>) -> Vec<Donor> {
+    let fresh = fetched.map(parse).unwrap_or_default();
+    if !fresh.is_empty() {
+        return fresh;
+    }
+    cached.map(parse).unwrap_or_default()
+}
+
+/// Where the last good list is kept: beside the launcher (and its ini).
+fn cache_path() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    Some(exe.parent()?.join("donors-cache.txt"))
+}
+
+/// The published list, or the last good one cached beside the launcher
+/// when the fetch fails or parses to nobody (`Ok` and empty: nobody to
+/// show yet, and no cache). A good fetch replaces the cache, best-effort:
+/// a cache that cannot be written is not an error shown to the player.
 pub fn fetch() -> anyhow::Result<Vec<Donor>> {
-    Ok(parse(&clancy_net::text(DONORS_URL)?))
+    let cache = cache_path();
+    let fetched = clancy_net::text(DONORS_URL).ok();
+    if let (Some(text), Some(path)) = (&fetched, &cache)
+        && !parse(text).is_empty()
+    {
+        let tmp = path.with_extension("txt.tmp");
+        if std::fs::write(&tmp, text).is_ok() {
+            let _ = std::fs::rename(&tmp, path);
+        }
+    }
+    let cached = cache.as_deref().and_then(|p: &Path| std::fs::read_to_string(p).ok());
+    Ok(pick(fetched.as_deref(), cached.as_deref()))
 }
 
 /// An amount in cents as reais: `R$ 1.234,50`, the cents left out when none.
@@ -145,6 +180,18 @@ mod tests {
         assert_eq!(d[0].name.chars().count(), NAME_CHARS);
         assert!(d[0].name.ends_with('…'));
         assert_eq!(d[0].message.chars().count(), MESSAGE_CHARS);
+    }
+
+    #[test]
+    fn a_failed_or_empty_fetch_shows_the_last_good_list() {
+        let good = "5000\tAna\tValeu!\n";
+        let newer = "9000\tBeto\t\n";
+        assert_eq!(pick(Some(newer), Some(good))[0].name, "Beto");
+        assert_eq!(pick(None, Some(good))[0].name, "Ana");
+        assert_eq!(pick(Some(""), Some(good))[0].name, "Ana");
+        assert_eq!(pick(Some("bad line\n"), Some(good))[0].name, "Ana");
+        assert!(pick(None, None).is_empty());
+        assert!(pick(Some(""), None).is_empty());
     }
 
     #[test]

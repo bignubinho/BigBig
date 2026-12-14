@@ -525,7 +525,9 @@ fn retain_built_graphics(
     low: &AtomicBool,
     refresh: impl FnOnce(),
 ) -> bool {
-    if !guarded || low.load(Ordering::Relaxed) {
+    // Counted and sampled even while low: otherwise nothing ever
+    // rechecks the headroom and a pause outlives its cause.
+    if !guarded {
         return false;
     }
     let previous = builds.fetch_add(1, Ordering::Relaxed);
@@ -535,14 +537,39 @@ fn retain_built_graphics(
     !low.load(Ordering::Relaxed)
 }
 
+/// The commit guard's next state, with hysteresis: it pauses below
+/// [`DRAWN_LOW_COMMIT_HEADROOM_BYTES`] (4 GiB) and resumes only at
+/// [`LOW_COMMIT_HEADROOM_BYTES`] (8 GiB) or more, so headroom hovering
+/// at one line does not flap retention on and off. Between the two,
+/// the state stands.
+fn commit_low_next(was_low: bool, headroom: u64) -> bool {
+    if headroom < DRAWN_LOW_COMMIT_HEADROOM_BYTES {
+        true
+    } else if headroom >= LOW_COMMIT_HEADROOM_BYTES {
+        false
+    } else {
+        was_low
+    }
+}
+
+/// Windows commit headroom now, where it can be sampled (the upload
+/// heap trim's pressure, `crate::heaps::second`, reads the same floor).
+pub(crate) fn commit_headroom() -> Option<u64> {
+    SystemCommit::sample().map(|c| c.headroom())
+}
+
+/// The headroom floor the commit guard pauses under (4 GiB).
+pub(crate) const COMMIT_FLOOR_BYTES: u64 = DRAWN_LOW_COMMIT_HEADROOM_BYTES;
+
 fn refresh_drawn_commit_guard() {
-    if DRAWN_COMMIT_LOW.load(Ordering::Relaxed) {
+    let Some(commit) = SystemCommit::sample() else { return };
+    let was = DRAWN_COMMIT_LOW.load(Ordering::Relaxed);
+    let now = commit_low_next(was, commit.headroom());
+    if now == was {
         return;
     }
-    if let Some(commit) = SystemCommit::sample()
-        && drawn_commit_headroom_low(commit.headroom())
-    {
-        DRAWN_COMMIT_LOW.store(true, Ordering::Relaxed);
+    DRAWN_COMMIT_LOW.store(now, Ordering::Relaxed);
+    if now {
         if !DRAWN_COMMIT_WARNED.swap(true, Ordering::Relaxed) {
             tracing::warn!(
                 used_mib = commit.used >> 20,
@@ -552,6 +579,12 @@ fn refresh_drawn_commit_guard() {
                 "pipelines: Windows commit headroom fell below 4 GiB; pausing drawn-pipeline and quad mask variant retention to avoid OOM"
             );
         }
+    } else {
+        DRAWN_COMMIT_WARNED.store(false, Ordering::Relaxed);
+        tracing::info!(
+            headroom_mib = commit.headroom() >> 20,
+            "pipelines: Windows commit headroom recovered; drawn-pipeline retention resumes"
+        );
     }
 }
 
@@ -1584,8 +1617,7 @@ fn queue_skips_warmed(warmed: bool, world: bool) -> bool {
 /// At the title's creation of a pipeline: the one with its key, queued for
 /// the workers. The first creation starts the listed ones ([`listed`]).
 pub(crate) fn created(p: Pending) -> Arc<Pending> {
-    static LISTED: std::sync::Once = std::sync::Once::new();
-    LISTED.call_once(listed);
+    LISTED_ONCE.call_once(listed);
     CREATED[usize::from(p.computes())].fetch_add(1, Ordering::Relaxed);
     let p = shared(p);
     // The world's load (after the menu's hold, before the render phases):
@@ -1822,6 +1854,37 @@ static QUAD_AT_CREATION: AtomicU64 = AtomicU64::new(0);
 
 /// Whether [`listed`] has queued all it had.
 static LISTED_QUEUED: AtomicBool = AtomicBool::new(false);
+
+/// [`listed`] runs once a process: at the title's first creation
+/// ([`created`]), or from [`prepare_listed`] with no title at all.
+static LISTED_ONCE: std::sync::Once = std::sync::Once::new();
+
+/// Makes every pipeline earlier runs listed (`super::created`), with no
+/// title running: the launcher's "Preparar shaders" (`clancy.exe
+/// prepare-pipelines`). The same queue, workers, warm manifest and blob
+/// store a start uses ([`listed`]); only the trigger differs, so what is
+/// made here is exactly what the next start would make at its menu hold,
+/// and a pipeline already on disk is passed over as there. `progress`
+/// is told `(made, of)` as the queue drains (`of` grows while the list
+/// is still being read). Returns how many were made or passed over.
+/// Cancelling is the caller's: it ends the process, and blobs already
+/// written stay written.
+pub fn prepare_listed(progress: &dyn Fn(u64, u64)) -> u64 {
+    LISTED_ONCE.call_once(listed);
+    let mut said = None;
+    loop {
+        let made = FINISHED.load(Ordering::Relaxed);
+        let of = made + WAITING.load(Ordering::Relaxed);
+        if said != Some((made, of)) {
+            said = Some((made, of));
+            progress(made, of);
+        }
+        if LISTED_QUEUED.load(Ordering::Relaxed) && WAITING.load(Ordering::Relaxed) == 0 {
+            return FINISHED.load(Ordering::Relaxed);
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
 
 /// Whether the title is kept at its menu ([`holding_input`]).
 static HOLD: AtomicBool = AtomicBool::new(false);
@@ -2076,7 +2139,9 @@ fn progress() {
                         }
                         commit_warning_active = low;
                     }
-                    if keep_drawn_pipelines_enabled() && drawn_commit_headroom_low(commit.headroom()) {
+                    // Unconditional: a guard that only rechecks while
+                    // below the floor can never clear (hysteresis).
+                    if keep_drawn_pipelines_enabled() {
                         refresh_drawn_commit_guard();
                     }
                 }
@@ -4123,13 +4188,30 @@ mod tests {
         }
         assert_eq!(builds.load(Ordering::Relaxed), DRAWN_COMMIT_CHECK_STRIDE);
 
-        // A second speculative build already in flight sees the pause at completion.
-        let keep = retain_built_graphics(true, &builds, &low, || panic!("already paused"));
+        // A second speculative build already in flight sees the pause at
+        // completion; it is still counted (off the stride, unsampled),
+        // so a later stride can sample the recovery.
+        let keep = retain_built_graphics(true, &builds, &low, || panic!("sampled off the stride"));
+        assert_eq!(builds.load(Ordering::Relaxed), DRAWN_COMMIT_CHECK_STRIDE + 1);
         let unasked = pending("pixel", "background");
         assert!(unasked.release_if_unasked(keep));
         let demanded = pending("pixel", "a draw asked during the build");
         demanded.asked.store(1, Ordering::Relaxed);
         assert!(!demanded.release_if_unasked(keep));
+    }
+
+    #[test]
+    fn the_commit_guard_pauses_below_four_and_resumes_at_eight() {
+        let gib = 1u64 << 30;
+        assert!(commit_low_next(false, 3 * gib));
+        assert!(commit_low_next(true, 5 * gib));
+        assert!(!commit_low_next(true, 8 * gib));
+        assert!(!commit_low_next(false, 5 * gib));
+        // The exact lines: 4 GiB is not below the floor, 8 GiB resumes.
+        assert!(!commit_low_next(false, DRAWN_LOW_COMMIT_HEADROOM_BYTES));
+        assert!(commit_low_next(true, DRAWN_LOW_COMMIT_HEADROOM_BYTES));
+        assert!(commit_low_next(true, LOW_COMMIT_HEADROOM_BYTES - 1));
+        assert!(!commit_low_next(true, LOW_COMMIT_HEADROOM_BYTES));
     }
 
     #[test]

@@ -7651,6 +7651,155 @@ fn mip_steps<'a, T>(
     })
 }
 
+/// One queued mip op as the partition check sees it
+/// (`CLANCY_MIPS_PARTITION`): its phase rank, the texture it writes
+/// (`into`, by `Arc` address), a card copy's source, and the
+/// subresources it writes and reads. Pure, so the safety check and
+/// the order are unit-tested without a device.
+struct MipOpKey {
+    rank: u8,
+    into: usize,
+    from: Option<usize>,
+    writes: Vec<u32>,
+    reads: Vec<u32>,
+}
+
+/// The phase an op records in under `CLANCY_MIPS_PARTITION`: GPU
+/// uploads first (one batched run), then uploads, then card copies
+/// (which read what the uploads wrote), shows last (the slots are
+/// made again after every copy).
+fn mip_op_rank(op: &crate::mips::Op) -> u8 {
+    use crate::mips::Op;
+    match op {
+        Op::GpuUpload { .. } => 0,
+        Op::Upload { .. } => 1,
+        Op::Copy { .. } => 2,
+        Op::Shows { .. } => 3,
+    }
+}
+
+fn mip_op_key(op: &crate::mips::Op) -> MipOpKey {
+    use crate::mips::Op;
+    let at = |hosted: &std::sync::Arc<crate::texevents::Hosted>| {
+        std::sync::Arc::as_ptr(hosted) as usize
+    };
+    match op {
+        Op::GpuUpload { into, subresource, .. } => MipOpKey {
+            rank: 0,
+            into: at(into),
+            from: None,
+            writes: vec![*subresource],
+            reads: Vec::new(),
+        },
+        Op::Upload { into, copies, .. } => MipOpKey {
+            rank: 1,
+            into: at(into),
+            from: None,
+            writes: copies.iter().map(|&(sub, _)| sub).collect(),
+            reads: Vec::new(),
+        },
+        Op::Copy { from, into, subresources } => MipOpKey {
+            rank: 2,
+            into: at(into),
+            from: Some(at(from)),
+            writes: subresources.iter().map(|&(_, to)| to).collect(),
+            reads: subresources.iter().map(|&(from, _)| from).collect(),
+        },
+        Op::Shows { hosted, .. } => MipOpKey {
+            rank: 3,
+            into: at(hosted),
+            from: None,
+            writes: Vec::new(),
+            reads: Vec::new(),
+        },
+    }
+}
+
+/// Whether recording `keys` in phase order can change what any op
+/// reads or which write wins. Two hazards, both checked rather
+/// than trusted from how changes are built:
+///
+/// - the same subresource of the same texture written by ops of
+///   different phases: grouping would move one write past the
+///   other (a duplicate within a phase is stable, so the later
+///   op's bytes still win, as in queue order);
+/// - a card copy reading a subresource an upload or GPU upload
+///   queued after it writes: grouping would move that write
+///   before the read. A write queued before the copy stays before
+///   it in phase order, and copy-to-copy chains keep their order
+///   within the copy phase.
+fn partition_safe(keys: &[MipOpKey]) -> bool {
+    let mut written: std::collections::BTreeMap<(usize, u32), u8> =
+        std::collections::BTreeMap::new();
+    let mut last_early_write: std::collections::BTreeMap<(usize, u32), usize> =
+        std::collections::BTreeMap::new();
+    for (at, key) in keys.iter().enumerate() {
+        for &sub in &key.writes {
+            match written.get(&(key.into, sub)) {
+                Some(&rank) if rank != key.rank => return false,
+                Some(_) => {}
+                None => {
+                    written.insert((key.into, sub), key.rank);
+                }
+            }
+            if key.rank < 2 {
+                last_early_write.insert((key.into, sub), at);
+            }
+        }
+    }
+    for (at, key) in keys.iter().enumerate() {
+        if key.rank != 2 {
+            continue;
+        }
+        let Some(from) = key.from else { continue };
+        for &sub in &key.reads {
+            if last_early_write.get(&(from, sub)).is_some_and(|&written_at| written_at > at) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// The recording order of `keys` in phase order, stable within a
+/// phase, or none where [`partition_safe`] refuses.
+fn partition_order(keys: &[MipOpKey]) -> Option<Vec<usize>> {
+    if !partition_safe(keys) {
+        return None;
+    }
+    let mut order: Vec<usize> = (0..keys.len()).collect();
+    // Stable: equal ranks keep queue order.
+    order.sort_by_key(|&at| keys[at].rank);
+    Some(order)
+}
+
+/// `ops` in phase order (`CLANCY_MIPS_PARTITION`), or in queue
+/// order where the safety check refuses, counted and said at
+/// powers of two so a drain shape that never partitions is
+/// visible instead of silent.
+fn partition_mips_ops(ops: Vec<crate::mips::Op>) -> Vec<crate::mips::Op> {
+    let keys: Vec<MipOpKey> = ops.iter().map(mip_op_key).collect();
+    let Some(order) = partition_order(&keys) else {
+        static FALLBACKS: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(0);
+        let n = FALLBACKS.fetch_add(1, Ordering::Relaxed) + 1;
+        if n.is_power_of_two() {
+            tracing::warn!(
+                fallbacks = n,
+                ops = keys.len(),
+                "mips: partition unsafe for this drain, queue order kept (CLANCY_MIPS_PARTITION)"
+            );
+        }
+        return ops;
+    };
+    let mut slots: Vec<Option<crate::mips::Op>> =
+        ops.into_iter().map(Some).collect();
+    order
+        .into_iter()
+        .map(|at| slots[at].take().expect("a queued op is in one phase"))
+        .collect()
+}
+
 impl Host {
     /// Whether the host runs mesh shaders at shader model 6.6 (translated
     /// mesh shaders need both); logged once.
@@ -8616,8 +8765,12 @@ impl Host {
     }
 
     /// [`Host::texture_send`]'s part for the mip handles (`crate::mips`):
-    /// one list makes their queued uploads and card copies in the order
-    /// they were queued, each texture moved to the copy state it needs
+    /// one list makes their queued uploads and card copies group by
+    /// group ([`crate::mips::take`]: one group of everything queued,
+    /// or whole handle groups under `CLANCY_MIPS_DRAIN`, recorded
+    /// until `CLANCY_DRAIN_BUDGET_MS` runs out and the rest given
+    /// back), in queue order within a group or in kind phases under
+    /// `CLANCY_MIPS_PARTITION`, each texture moved to the copy state it needs
     /// (destination, or source for a card copy) from the state the last op
     /// left it in (one never drained is in the copy-destination state, one
     /// drained in its resting state, `crate::texevents::Hosted::rest`), and
@@ -8634,8 +8787,8 @@ impl Host {
         use crate::texevents::Hosted;
         // The kept textures' look at the card's memory, once a submission.
         crate::mips::submission();
-        let ops = crate::mips::take();
-        if ops.is_empty() {
+        let groups = crate::mips::take();
+        if groups.is_empty() {
             return;
         }
         let _zone = clancy_tracy::zone!("mips: the handles' copies");
@@ -8785,80 +8938,203 @@ impl Host {
         let mut shows = Vec::new();
         let mut buffers = Vec::new();
         let mut gpu_holds: Vec<(ID3D12Resource, std::sync::Arc<crate::detile_gpu::Scratch<ID3D12Resource>>)> = Vec::new();
+        // (`CLANCY_MIPS_PARTITION`: phases within each group; with
+        // the bounded drain off there is one group, so the whole
+        // drain partitions. `CLANCY_MIPS_DRAIN` +
+        // `CLANCY_DRAIN_BUDGET_MS`: recording stops at a group
+        // boundary past the budget, the first group always records,
+        // and what was not reached goes back to the queue's front.)
+        let partitioned = crate::perf_flags::mips_partition();
+        let budget = if crate::perf_flags::mips_drain() {
+            crate::perf_flags::drain_budget()
+        } else {
+            std::time::Duration::ZERO
+        };
+        let began = (!budget.is_zero()).then(std::time::Instant::now);
+        let mut remaining: Vec<Vec<crate::mips::QueuedOp>> = Vec::new();
+        let mut recorded = 0usize;
+        let mut groups: std::collections::VecDeque<Vec<crate::mips::QueuedOp>> =
+            groups.into();
         // SAFETY: the list's last submission finished; live textures and
         // upload buffers (retired below, held until then), footprints and
         // subresources inside them.
         let sent = unsafe {
             (|| -> windows::core::Result<()> {
                 let mut barriers = Vec::new();
-                for step in mip_steps(&ops, |op| matches!(op, Op::GpuUpload { .. })) {
-                    let at = match step {
-                        MipStep::GpuRun(run) => {
-                            // SAFETY: the list is open and buffers/gpu_holds
-                            // retain the run's resources through submission.
-                            gpu_batch(
-                                &list,
-                                &mut seen,
-                                &mut barriers,
-                                &mut buffers,
-                                &mut gpu_holds,
-                                &ops[run],
-                            );
-                            continue;
-                        }
-                        MipStep::Single(at) => at,
-                    };
-                    match &ops[at] {
-                        Op::Upload { into, buffer, copies } => {
-                            buffers.push(buffer.clone());
-                            let Some(i) = find(&mut seen, into) else { continue };
-                            move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
-                            if !barriers.is_empty() {
-                                list.ResourceBarrier(&std::mem::take(&mut barriers));
-                            }
-                            for &(subresource, footprint) in copies {
-                                let to = D3D12_TEXTURE_COPY_LOCATION {
-                                    pResource: std::mem::transmute_copy(&seen[i].texture),
-                                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
-                                };
-                                let from = D3D12_TEXTURE_COPY_LOCATION {
-                                    pResource: std::mem::transmute_copy(buffer),
-                                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
-                                };
-                                list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
-                            }
-                        }
-                        Op::GpuUpload { .. } => {
-                            unreachable!("a GpuUpload run is batched above")
-                        }
-                        Op::Copy { from, into, subresources } => {
-                            let (Some(f), Some(i)) = (find(&mut seen, from), find(&mut seen, into)) else {
+                while let Some(group) = groups.pop_front() {
+                    if recorded > 0
+                        && let Some(began) = began
+                        && began.elapsed() >= budget
+                    {
+                        remaining.push(group);
+                        remaining.extend(groups.drain(..));
+                        break;
+                    }
+                    crate::mips::tex_age_group(&group);
+                    let ops: Vec<Op> = group.into_iter().map(|q| q.op).collect();
+                    let ops = if partitioned { partition_mips_ops(ops) } else { ops };
+                    recorded += 1;
+                    for step in mip_steps(&ops, |op| matches!(op, Op::GpuUpload { .. })) {
+                        let at = match step {
+                            MipStep::GpuRun(run) => {
+                                // SAFETY: the list is open and buffers/gpu_holds
+                                // retain the run's resources through submission.
+                                gpu_batch(
+                                    &list,
+                                    &mut seen,
+                                    &mut barriers,
+                                    &mut buffers,
+                                    &mut gpu_holds,
+                                    &ops[run],
+                                );
                                 continue;
-                            };
-                            move_to(&mut seen, f, D3D12_RESOURCE_STATE_COPY_SOURCE, &mut barriers);
-                            move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
-                            if !barriers.is_empty() {
-                                list.ResourceBarrier(&std::mem::take(&mut barriers));
                             }
-                            for &(source, destination) in subresources {
-                                let to = D3D12_TEXTURE_COPY_LOCATION {
-                                    pResource: std::mem::transmute_copy(&seen[i].texture),
-                                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: destination },
-                                };
-                                let from = D3D12_TEXTURE_COPY_LOCATION {
-                                    pResource: std::mem::transmute_copy(&seen[f].texture),
-                                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: source },
-                                };
-                                list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                            MipStep::Single(at) => at,
+                        };
+                        if partitioned
+                            && (at == 0 || mip_op_rank(&ops[at - 1]) != mip_op_rank(&ops[at]))
+                        {
+                            // Entering a phase: every destination (and a
+                            // copy phase's sources, where no copy feeds
+                            // another) is found and moved before the
+                            // phase's first copy, so its barriers go in
+                            // one call instead of one a op. The arms
+                            // below find and move again, which is then
+                            // a no-op; a chained copy phase keeps the
+                            // sequential flips it needs.
+                            match &ops[at] {
+                                Op::Upload { .. } => {
+                                    for op in ops[at..]
+                                        .iter()
+                                        .take_while(|op| matches!(op, Op::Upload { .. }))
+                                    {
+                                        let Op::Upload { into, .. } = op else {
+                                            unreachable!("an upload phase")
+                                        };
+                                        if let Some(i) = find(&mut seen, into) {
+                                            move_to(
+                                                &mut seen,
+                                                i,
+                                                D3D12_RESOURCE_STATE_COPY_DEST,
+                                                &mut barriers,
+                                            );
+                                        }
+                                    }
+                                    if !barriers.is_empty() {
+                                        list.ResourceBarrier(&std::mem::take(&mut barriers));
+                                    }
+                                }
+                                Op::Copy { .. } => {
+                                    let phase: Vec<&Op> = ops[at..]
+                                        .iter()
+                                        .take_while(|op| matches!(op, Op::Copy { .. }))
+                                        .collect();
+                                    let mut chained = false;
+                                    for op in phase.iter().copied() {
+                                        let Op::Copy { into, .. } = op else { continue };
+                                        for other in phase.iter().copied() {
+                                            let Op::Copy { from, .. } = other else {
+                                                continue;
+                                            };
+                                            if std::sync::Arc::ptr_eq(into, from) {
+                                                chained = true;
+                                            }
+                                        }
+                                    }
+                                    if !chained {
+                                        for op in phase {
+                                            let Op::Copy { from, into, .. } = op else {
+                                                unreachable!("a copy phase")
+                                            };
+                                            let (Some(f), Some(i)) =
+                                                (find(&mut seen, from), find(&mut seen, into))
+                                            else {
+                                                continue;
+                                            };
+                                            move_to(
+                                                &mut seen,
+                                                f,
+                                                D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                                &mut barriers,
+                                            );
+                                            move_to(
+                                                &mut seen,
+                                                i,
+                                                D3D12_RESOURCE_STATE_COPY_DEST,
+                                                &mut barriers,
+                                            );
+                                        }
+                                        if !barriers.is_empty() {
+                                            list.ResourceBarrier(&std::mem::take(&mut barriers));
+                                        }
+                                    }
+                                }
+                                Op::Shows { .. } => {
+                                    for op in ops[at..]
+                                        .iter()
+                                        .take_while(|op| matches!(op, Op::Shows { .. }))
+                                    {
+                                        let Op::Shows { hosted, .. } = op else {
+                                            unreachable!("a shows phase")
+                                        };
+                                        let _ = find(&mut seen, hosted);
+                                    }
+                                }
+                                Op::GpuUpload { .. } => {}
                             }
                         }
-                        Op::Shows { handle, hosted } => {
-                            let _ = find(&mut seen, hosted);
-                            shows.push((*handle, hosted.clone()));
+                        match &ops[at] {
+                            Op::Upload { into, buffer, copies } => {
+                                buffers.push(buffer.clone());
+                                let Some(i) = find(&mut seen, into) else { continue };
+                                move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
+                                if !barriers.is_empty() {
+                                    list.ResourceBarrier(&std::mem::take(&mut barriers));
+                                }
+                                for &(subresource, footprint) in copies {
+                                    let to = D3D12_TEXTURE_COPY_LOCATION {
+                                        pResource: std::mem::transmute_copy(&seen[i].texture),
+                                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
+                                    };
+                                    let from = D3D12_TEXTURE_COPY_LOCATION {
+                                        pResource: std::mem::transmute_copy(buffer),
+                                        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+                                    };
+                                    list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                                }
+                            }
+                            Op::GpuUpload { .. } => {
+                                unreachable!("a GpuUpload run is batched above")
+                            }
+                            Op::Copy { from, into, subresources } => {
+                                let (Some(f), Some(i)) = (find(&mut seen, from), find(&mut seen, into)) else {
+                                    continue;
+                                };
+                                move_to(&mut seen, f, D3D12_RESOURCE_STATE_COPY_SOURCE, &mut barriers);
+                                move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
+                                if !barriers.is_empty() {
+                                    list.ResourceBarrier(&std::mem::take(&mut barriers));
+                                }
+                                for &(source, destination) in subresources {
+                                    let to = D3D12_TEXTURE_COPY_LOCATION {
+                                        pResource: std::mem::transmute_copy(&seen[i].texture),
+                                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: destination },
+                                    };
+                                    let from = D3D12_TEXTURE_COPY_LOCATION {
+                                        pResource: std::mem::transmute_copy(&seen[f].texture),
+                                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: source },
+                                    };
+                                    list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                                }
+                            }
+                            Op::Shows { handle, hosted } => {
+                                let _ = find(&mut seen, hosted);
+                                shows.push((*handle, hosted.clone()));
+                            }
                         }
                     }
                 }
@@ -8880,6 +9156,13 @@ impl Host {
         };
         if let Err(e) = sent {
             fail(format_args!("the mip handles' copies could not be sent ({e})"));
+        }
+        if !remaining.is_empty() {
+            // Recorded groups are submitted above; the rest go
+            // back to the queue's front for the next submission,
+            // ahead of arrivals meanwhile.
+            crate::mips::tex_age_deferred_groups(&remaining);
+            crate::mips::requeue_front(remaining);
         }
         for s in &seen {
             s.hosted.drained();
@@ -8907,7 +9190,6 @@ impl Host {
             retire(hold);
         }
         drop(seen);
-        drop(ops);
         for (handle, _) in shows {
             let slots = crate::texevents::slots_showing(handle);
             crate::mips::remade(slots.len() as u64);
@@ -16285,7 +16567,8 @@ impl Host {
             let now = std::time::Instant::now();
             let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(before) = last.replace(now) {
-                crate::hitch::frame(now.duration_since(before).as_micros() as u64, 0);
+                // Idle is not measured here: `None`, never a made-up 0.
+                crate::hitch::frame(now.duration_since(before).as_micros() as u64, None);
             }
         }
         let _zone = clancy_tracy::zone!("present: copy and Present");
@@ -19911,7 +20194,7 @@ mod fault_address_tests {
 
 #[cfg(test)]
 mod mip_steps_tests {
-    use super::{MipStep, mip_steps};
+    use super::{MipOpKey, MipStep, mip_steps, partition_order, partition_safe};
 
     fn steps(gpu: &[bool]) -> Vec<MipStep> {
         mip_steps(gpu, |g| *g).collect()
@@ -19942,5 +20225,101 @@ mod mip_steps_tests {
             steps(&[false, false]),
             vec![MipStep::Single(0), MipStep::Single(1)]
         );
+    }
+
+    fn key(
+        rank: u8,
+        into: usize,
+        from: Option<usize>,
+        writes: &[u32],
+        reads: &[u32],
+    ) -> MipOpKey {
+        MipOpKey {
+            rank,
+            into,
+            from,
+            writes: writes.to_vec(),
+            reads: reads.to_vec(),
+        }
+    }
+
+    #[test]
+    fn interleaved_handles_partition_stable_with_shows_last() {
+        // Upload A, GPU B, shows A, copy into B, upload C, shows B:
+        // phases in order, queue order kept inside each.
+        let keys = [
+            key(1, 10, None, &[0], &[]),
+            key(0, 20, None, &[0], &[]),
+            key(3, 10, None, &[], &[]),
+            key(2, 20, Some(30), &[1], &[0]),
+            key(1, 40, None, &[2], &[]),
+            key(3, 20, None, &[], &[]),
+        ];
+        assert!(partition_safe(&keys));
+        assert_eq!(partition_order(&keys), Some(vec![1, 0, 4, 3, 2, 5]));
+        assert_eq!(partition_order(&[]), Some(Vec::new()));
+        assert_eq!(partition_order(&[key(3, 10, None, &[], &[])]), Some(vec![0]));
+    }
+
+    #[test]
+    fn a_subresource_written_across_phases_keeps_queue_order() {
+        // GPU upload and upload into the same subresource: grouping
+        // would swap which write wins.
+        let keys = [key(0, 10, None, &[0], &[]), key(1, 10, None, &[0], &[])];
+        assert!(!partition_safe(&keys));
+        assert_eq!(partition_order(&keys), None);
+        let keys = [key(1, 10, None, &[0], &[]), key(2, 10, Some(20), &[0], &[1])];
+        assert!(!partition_safe(&keys));
+        // The same write twice in one phase is stable: the later
+        // op still wins, as in queue order.
+        let keys = [
+            key(1, 10, None, &[0], &[]),
+            key(1, 10, None, &[0], &[]),
+            key(3, 10, None, &[], &[]),
+        ];
+        assert!(partition_safe(&keys));
+        assert_eq!(partition_order(&keys), Some(vec![0, 1, 2]));
+    }
+
+    #[test]
+    fn a_copy_reading_a_later_upload_keeps_queue_order() {
+        // The copy reads subresource 0 of texture 10; an upload
+        // queued after it writes that subresource. Grouping would
+        // move the write before the read.
+        let keys = [
+            key(2, 20, Some(10), &[1], &[0]),
+            key(1, 10, None, &[0], &[]),
+        ];
+        assert!(!partition_safe(&keys));
+        assert_eq!(partition_order(&keys), None);
+        // Written before the copy, it stays before it in phase
+        // order, and the copy reads the completed source.
+        let keys = [
+            key(1, 10, None, &[0], &[]),
+            key(2, 20, Some(10), &[1], &[0]),
+        ];
+        assert!(partition_safe(&keys));
+        assert_eq!(partition_order(&keys), Some(vec![0, 1]));
+        // A later write to another subresource of the source is
+        // not what the copy reads.
+        let keys = [
+            key(2, 20, Some(10), &[1], &[0]),
+            key(0, 10, None, &[5], &[]),
+        ];
+        assert!(partition_safe(&keys));
+    }
+
+    #[test]
+    fn copy_chains_keep_their_order_inside_the_phase() {
+        // A -> B then B -> C, with an upload between them in the
+        // queue: the copies stay in order, the upload moves ahead
+        // of both (it writes neither source).
+        let keys = [
+            key(2, 20, Some(10), &[0], &[0]),
+            key(1, 40, None, &[0], &[]),
+            key(2, 30, Some(20), &[0], &[0]),
+        ];
+        assert!(partition_safe(&keys));
+        assert_eq!(partition_order(&keys), Some(vec![1, 0, 2]));
     }
 }

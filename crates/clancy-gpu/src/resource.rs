@@ -1355,6 +1355,9 @@ pub(crate) struct HostTexture {
     /// in, which holds the views' reads and the copies out of it). None
     /// for a title texture's host copy.
     rest: Option<u32>,
+    /// Placed in the alias pool's heap (`crate::poolheap::in_heap`): its
+    /// memory may hold what another member wrote ([`HostTexture::pooled`]).
+    pooled: bool,
 }
 
 /// The layouts of a host texture's subresources ([`HostTexture::layouts`]):
@@ -1815,6 +1818,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         }
         let mut host = HostTexture::new(texture, layout);
         host.filled = fills(&r.desc);
+        host.pooled = crate::poolheap::in_heap(&host.texture);
         if !casts.is_empty() {
             use crate::formatviews::{N, add};
             add(N::Made, 1);
@@ -2121,6 +2125,7 @@ impl HostTexture {
             casts: Box::default(),
             cast_viewed: std::sync::atomic::AtomicBool::new(false),
             rest: None,
+            pooled: false,
         }
     }
 
@@ -2142,6 +2147,13 @@ impl HostTexture {
         HOST_TEXTURES[1].fetch_sub(own.bytes, Relaxed);
         own.bytes = 0;
         own
+    }
+
+    /// Whether it lies in the alias pool's heap, where what another member
+    /// last wrote is in its memory until it is written (`crate::barriers`
+    /// gives a texture zeros where the title reads it unwritten).
+    pub(crate) fn pooled(&self) -> bool {
+        self.pooled
     }
 
     /// The state it rests in, if it is a texture of the layer's own

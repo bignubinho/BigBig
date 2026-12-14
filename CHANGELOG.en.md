@@ -12,6 +12,34 @@ rollback. Measurement hardware: RX 9070 16 GB + Ryzen 5 5600 + 32 GB
 DDR4-3200, 2560×1440. Goal: everything on full, 35 native fps, no ugly
 picture.
 
+## V2.22 — Neon audit by phases, Prepare shaders and DOM_LOADS
+- Phase 1 integrity: updater host pinning (only assets under
+  `github.com/bignubinho/BigBig/releases/download/<tag>/`), ZipSlip/symlink
+  pre-check on tar, fail-closed asset parser (no zip/sha256 fallback to
+  another asset), PLAY/update guards and CancelClose during the swap,
+  complete UTF-16 handling, `.old` tidy/rollback, 10 vars in manifest
+  RUNTIME_ONLY/PLACES, honest hitch attribution, complete BLAKE3 detile
+  gate key, 4/8 GiB commit hysteresis, upload-heap trim under low commit.
+- Prepare shaders right in the launcher (HOME): pipeline/shader prewarm
+  without launching the game, with done/total progress and cancel;
+  reuses the warm manifest and existing workers.
+- Phase 2 textures, default-OFF flags for one-at-a-time A/B:
+  `CLANCY_EARLY_AT_CREATION`, `CLANCY_DETILE_TILE8` ([numthreads(8,8,1)]),
+  `CLANCY_MIPS_PARTITION` (GpuUpload→Upload→Copy→Shows) and
+  `CLANCY_MIPS_DRAIN` (cap/budget/EDF/TEX_AGE on mips too, atomic per
+  handle). All in RUNTIME_ONLY.
+- Phase 3 CPU/GPU: subrender>5 × async-compute conflict warning (default
+  unchanged), TLS stack in joinwake (nested becomes diagnostic,
+  overflow/unmatched in MUST BE ZERO), `CLANCY_POOL_ZEROS` ported from
+  Clancy 1.8.4, case-insensitive launcher parser, streamline fg_backend
+  blocked on AMD, case-insensitive `CLANCY_OWNED`, offline supporters cache.
+- Shader: DOM_LOADS=8192 IR optimiser pass (ALL=10495; A/B
+  `CLANCY_SHADER_OPT=2303` vs `10495`, second run of each side) and
+  `CLANCY_FAST_FP` in LATER_SWITCHES. IDIOMS/WIDE stay one per version.
+  First launch may prewarm once.
+- Cargo tests green: launcher, net, shader, hle and gpu. No fps gain
+  claimed without a same-route driving A/B. Not V3.
+
 ## V2.21 \u2014 honest measurement, a race-free launcher and guided radio
 - `CLANCY_DSTORAGE_CACHE_CHECK` was dead in release builds (it required
   the `diagnostics` feature): the `CLANCY_FAST_BCPACK` equality gate never

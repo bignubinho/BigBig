@@ -674,9 +674,186 @@ pub(crate) enum Op {
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for Op {}
 
-static OPS: Mutex<Vec<Op>> = Mutex::new(Vec::new());
+/// One queued [`Op`] with what the bounded drain
+/// (`CLANCY_MIPS_DRAIN`, [`take`]) needs to group and order it: the
+/// handle it belongs to, the frame it was queued at, its bytes and
+/// whether its texture was already ready then (a refill against a
+/// first copy, `crate::texevents::upload_deadline`). With the flag
+/// off the frame, bytes and ready are not computed (zero/false) and
+/// cost nothing; the handle is always the queueing caller's.
+pub(crate) struct QueuedOp {
+    pub(crate) handle: u64,
+    pub(crate) frame: u64,
+    pub(crate) bytes: u64,
+    pub(crate) ready: bool,
+    pub(crate) op: Op,
+}
 
-fn queue(ops: impl IntoIterator<Item = Op>) {
+/// The metadata [`group_ops`] and [`select_groups`] work on, without
+/// the op itself, so the grouping and selection are unit-tested
+/// without a device.
+#[derive(Clone, Copy)]
+struct OpMeta {
+    handle: u64,
+    frame: u64,
+    bytes: u64,
+    ready: bool,
+    shows: bool,
+}
+
+/// One handle's ops up to and including its `Shows` (or all of them,
+/// for a change still open): the atomic unit of the bounded drain.
+/// A group is taken whole or waits whole, so a `Shows` never records
+/// without the writes before it and a later group of the handle
+/// never passes it. `frame` and `ready` are its first op's.
+struct MipGroup {
+    handle: u64,
+    frame: u64,
+    bytes: u64,
+    ready: bool,
+    /// Indices into the queue the group was cut from, in queue order.
+    ops: Vec<usize>,
+}
+
+/// Cuts a queue into [`MipGroup`]s: each op joins its handle's open
+/// group (opened at its first op, in queue order), and a `Shows`
+/// closes it, so the handle's next op opens another.
+fn group_ops(metas: &[OpMeta]) -> Vec<MipGroup> {
+    let mut groups: Vec<MipGroup> = Vec::new();
+    let mut open: HashMap<u64, usize> = HashMap::new();
+    for (at, meta) in metas.iter().enumerate() {
+        let group = *open.entry(meta.handle).or_insert_with(|| {
+            groups.push(MipGroup {
+                handle: meta.handle,
+                frame: meta.frame,
+                bytes: 0,
+                ready: meta.ready,
+                ops: Vec::new(),
+            });
+            groups.len() - 1
+        });
+        groups[group].bytes = groups[group].bytes.saturating_add(meta.bytes);
+        groups[group].ops.push(at);
+        if meta.shows {
+            open.remove(&meta.handle);
+        }
+    }
+    groups
+}
+
+/// Which groups a bounded drain takes, in recording order: only the
+/// first group of each handle is eligible (a later group waits for
+/// a later drain however urgent, so a handle's groups record in
+/// order); the eligible head always goes (progress, as
+/// `crate::texevents::drain_cap_allows`); the rest follow
+/// earliest-deadline first under `deadline`
+/// (`crate::texevents::upload_deadline`, size breaking ties),
+/// smallest first under `prio`, else FIFO. Taking stops once the
+/// bytes taken reach `cap` (0: no cap, every eligible group goes).
+/// What is not taken keeps its queue order and frame, so its
+/// deadline only comes closer: with the head always taken, nothing
+/// waits for ever.
+fn select_groups(groups: &[MipGroup], cap: u64, deadline: bool, prio: bool) -> Vec<usize> {
+    let mut seen: BTreeSet<u64> = BTreeSet::new();
+    let eligible: Vec<usize> = groups
+        .iter()
+        .enumerate()
+        .filter(|(_, group)| seen.insert(group.handle))
+        .map(|(at, _)| at)
+        .collect();
+    let ordered = if deadline {
+        crate::texevents::drain_order_by(eligible, |_| false, |&at| {
+            (
+                crate::texevents::upload_deadline(groups[at].frame, groups[at].ready),
+                groups[at].bytes,
+            )
+        })
+    } else if prio {
+        crate::texevents::drain_order_by(eligible, |_| false, |&at| (groups[at].bytes, 0))
+    } else {
+        eligible
+    };
+    let mut taken = Vec::new();
+    let mut taken_bytes = 0u64;
+    for at in ordered {
+        if !crate::texevents::drain_cap_allows(cap, taken_bytes) {
+            break;
+        }
+        taken_bytes = taken_bytes.saturating_add(groups[at].bytes);
+        taken.push(at);
+    }
+    taken
+}
+
+/// `front` ahead of `rest`, each in its own order: what a drain
+/// gives back ([`requeue_front`]) ahead of what arrived meanwhile.
+fn front_first<T>(front: Vec<T>, rest: Vec<T>) -> Vec<T> {
+    let mut all = front;
+    all.extend(rest);
+    all
+}
+
+static OPS: Mutex<Vec<QueuedOp>> = Mutex::new(Vec::new());
+
+/// `ops` stamped for the queue ([`QueuedOp`]): with
+/// `CLANCY_MIPS_DRAIN` off, no frame is read and no bytes counted.
+/// Called before the queue's lock is taken, so the footprint
+/// queries a `Copy`'s bytes need never run under it.
+fn queued_ops(handle: u64, ops: Vec<Op>) -> Vec<QueuedOp> {
+    if !crate::perf_flags::mips_drain() {
+        return ops
+            .into_iter()
+            .map(|op| QueuedOp { handle, frame: 0, bytes: 0, ready: false, op })
+            .collect();
+    }
+    let frame = crate::frame::current();
+    ops.into_iter()
+        .map(|op| {
+            let bytes = op_bytes(&op);
+            let ready = op_ready(&op);
+            QueuedOp { handle, frame, bytes, ready, op }
+        })
+        .collect()
+}
+
+/// Whether `op`'s texture had already had a drain when it was
+/// queued: a refill of a texture already showing, against a first
+/// copy whose placeholder is on screen.
+fn op_ready(op: &Op) -> bool {
+    match op {
+        Op::Upload { into, .. }
+        | Op::GpuUpload { into, .. }
+        | Op::Copy { into, .. }
+        | Op::Shows { hosted: into, .. } => into.ready(),
+    }
+}
+
+/// The bytes `op` copies on the card, for the drain cap: an
+/// upload's footprints, a card copy's destination footprints, a
+/// `Shows` none.
+fn op_bytes(op: &Op) -> u64 {
+    match op {
+        Op::Upload { copies, .. } => copies
+            .iter()
+            .map(|(_, f)| {
+                u64::from(f.Footprint.RowPitch)
+                    * u64::from(f.Footprint.Height)
+                    * u64::from(f.Footprint.Depth.max(1))
+            })
+            .fold(0u64, |sum, bytes| sum.saturating_add(bytes)),
+        Op::GpuUpload { prepared, .. } => {
+            let f = &prepared.footprint.Footprint;
+            u64::from(f.RowPitch) * u64::from(f.Height) * u64::from(f.Depth.max(1))
+        }
+        Op::Copy { into, subresources, .. } => subresources
+            .iter()
+            .map(|&(_, to)| footprint(into.desc(), to).map_or(0, |f| f.3))
+            .fold(0u64, |sum, bytes| sum.saturating_add(bytes)),
+        Op::Shows { .. } => 0,
+    }
+}
+
+fn queue(handle: u64, ops: impl IntoIterator<Item = Op>) {
     let ops: Vec<Op> = ops.into_iter().collect();
     if crate::perf_flags::early_textures() {
         for op in &ops {
@@ -687,7 +864,42 @@ fn queue(ops: impl IntoIterator<Item = Op>) {
             }
         }
     }
-    OPS.lock().unwrap_or_else(|e| e.into_inner()).extend(ops);
+    OPS.lock().unwrap_or_else(|e| e.into_inner()).extend(queued_ops(handle, ops));
+}
+
+/// Gives `hosted` to the early makers at its creation
+/// (`CLANCY_EARLY_AT_CREATION`, with `CLANCY_EARLY_TEXTURES`):
+/// before its reads land and detile, so the drain finds the texture
+/// made instead of paying its creation inline. Only a
+/// compare-exchange and a `try_send` of a clone ([`made_ahead`]),
+/// never a creation here, so it is safe under the handles' lock; a
+/// full channel or the undrained cap leaves it to the queue's give
+/// after the detile, and giving twice is a no-op
+/// (`Hosted::give_early`).
+fn made_ahead_at_creation(hosted: &Option<Arc<Hosted>>) {
+    if crate::perf_flags::early_textures()
+        && crate::perf_flags::early_at_creation()
+        && let Some(hosted) = hosted
+    {
+        made_ahead(hosted);
+    }
+}
+
+/// [`made_ahead_at_creation`] for every op about to be queued
+/// outside [`queue`] (an exchange's copies and shows, a loaded
+/// texture's upload): before the queue's lock, so the entry and the
+/// ops still land under it together.
+fn made_ahead_ops_at_creation(ops: &[Op]) {
+    if !(crate::perf_flags::early_textures() && crate::perf_flags::early_at_creation()) {
+        return;
+    }
+    for op in ops {
+        match op {
+            Op::Upload { into, .. } | Op::GpuUpload { into, .. } | Op::Copy { into, .. } | Op::Shows { hosted: into, .. } => {
+                made_ahead(into);
+            }
+        }
+    }
 }
 
 /// Has `hosted`'s host texture made ahead of the drain that records its
@@ -768,9 +980,134 @@ fn make_early(hosted: Arc<Hosted>) {
 const EARLY_MOST: u64 = 2048;
 const EARLY_THREADS: u64 = 2;
 
-/// What waits for the submission about to start, in order.
-pub(crate) fn take() -> Vec<Op> {
-    std::mem::take(&mut *OPS.lock().unwrap_or_else(|e| e.into_inner()))
+/// What waits for the submission about to start, as groups to
+/// record in order (`Host::mips_send`). With `CLANCY_MIPS_DRAIN`
+/// off, one group: everything queued, in queue order, as before.
+/// With it on, whole [`MipGroup`]s: every group in queue order
+/// when no cap or budget bounds the drain, else the groups
+/// [`select_groups`] takes under `CLANCY_DRAIN_CAP_MB` and the
+/// deadline/priority order, the rest staying queued in their
+/// relative order with their frames (their age grows, so a
+/// deadline is met by waiting). The time budget itself is spent
+/// recording, in `Host::mips_send`, which gives back what it did
+/// not reach ([`requeue_front`]). A group larger than the cap
+/// still goes whole when it is the head: atomicity over the cap,
+/// as the events' drain takes one oversize upload.
+pub(crate) fn take() -> Vec<Vec<QueuedOp>> {
+    let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
+    if queued.is_empty() {
+        return Vec::new();
+    }
+    if !crate::perf_flags::mips_drain() {
+        return vec![std::mem::take(&mut *queued)];
+    }
+    let metas: Vec<OpMeta> = queued
+        .iter()
+        .map(|q| OpMeta {
+            handle: q.handle,
+            frame: q.frame,
+            bytes: q.bytes,
+            ready: q.ready,
+            shows: matches!(q.op, Op::Shows { .. }),
+        })
+        .collect();
+    let groups = group_ops(&metas);
+    let cap = crate::perf_flags::drain_cap_bytes();
+    let budget = crate::perf_flags::drain_budget();
+    let taken = if cap == 0 && budget.is_zero() {
+        (0..groups.len()).collect()
+    } else {
+        select_groups(
+            &groups,
+            cap,
+            crate::perf_flags::drain_deadline(),
+            crate::perf_flags::drain_prio(),
+        )
+    };
+    if crate::perf_flags::tex_age() {
+        let now = crate::frame::current();
+        let mut is_taken = vec![false; groups.len()];
+        for &at in &taken {
+            is_taken[at] = true;
+        }
+        let deferred = groups
+            .iter()
+            .zip(&is_taken)
+            .filter(|(_, taken)| !**taken)
+            .map(|(group, _)| now.saturating_sub(group.frame))
+            .max()
+            .unwrap_or(0);
+        crate::texevents::tex_age_deferred(deferred);
+    }
+    let mut slots: Vec<Option<QueuedOp>> =
+        std::mem::take(&mut *queued).into_iter().map(Some).collect();
+    let taken_groups: Vec<Vec<QueuedOp>> = taken
+        .iter()
+        .map(|&at| {
+            groups[at]
+                .ops
+                .iter()
+                .map(|&i| slots[i].take().expect("a queued op is in one group"))
+                .collect()
+        })
+        .collect();
+    // What waits keeps its relative queue order, ahead of whatever
+    // arrives next.
+    *queued = slots.into_iter().flatten().collect();
+    taken_groups
+}
+
+/// Gives groups a drain took but did not record (its time budget
+/// ran out, `Host::mips_send`) back to the front of the queue, in
+/// their order, ahead of arrivals meanwhile, with their frames:
+/// they are the next drain's head, older than anything newer.
+pub(crate) fn requeue_front(groups: Vec<Vec<QueuedOp>>) {
+    if groups.is_empty() {
+        return;
+    }
+    let front: Vec<QueuedOp> = groups.into_iter().flatten().collect();
+    let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
+    let arrivals = std::mem::take(&mut *queued);
+    *queued = front_first(front, arrivals);
+}
+
+/// One recorded group counted by placeholder age (`CLANCY_TEX_AGE`
+/// with `CLANCY_MIPS_DRAIN`): its first op's frame and readiness,
+/// its bytes together, in the events' drain's counters. Counted
+/// when recorded, not when taken, so a group the budget gives back
+/// is counted once, at the drain that sends it.
+pub(crate) fn tex_age_group(group: &[QueuedOp]) {
+    if group.is_empty()
+        || !crate::perf_flags::mips_drain()
+        || !crate::perf_flags::tex_age()
+    {
+        return;
+    }
+    let bytes = group.iter().fold(0u64, |sum, q| sum.saturating_add(q.bytes));
+    crate::texevents::tex_age_record(
+        crate::frame::current().saturating_sub(group[0].frame),
+        group[0].ready,
+        bytes,
+    );
+}
+
+/// The oldest group a drain's budget gave back, for
+/// `CLANCY_TEX_AGE`'s deferred age beside [`take`]'s.
+pub(crate) fn tex_age_deferred_groups(groups: &[Vec<QueuedOp>]) {
+    if groups.is_empty()
+        || !crate::perf_flags::mips_drain()
+        || !crate::perf_flags::tex_age()
+    {
+        return;
+    }
+    let now = crate::frame::current();
+    let deferred = groups
+        .iter()
+        .filter_map(|group| group.first())
+        .map(|q| now.saturating_sub(q.frame))
+        .max()
+        .unwrap_or(0);
+    crate::texevents::tex_age_deferred(deferred);
 }
 
 /// The record of `handle`, or the premise its use breaks: not of a
@@ -806,6 +1143,12 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
         Some((hosted, hashes)) => (Some(hosted), true, hashes),
         None => (shape.as_deref().and_then(Hosted::for_handle), false, None),
     };
+    if !found {
+        // A texture of its own, not the store's already-made one:
+        // given to the early makers now, before its reads land
+        // (`CLANCY_EARLY_AT_CREATION`).
+        made_ahead_at_creation(&hosted);
+    }
     if shape.is_none() {
         premise(PLACE, || {
             format!(
@@ -1343,9 +1686,9 @@ pub fn landed(into: Destination, ok: bool) {
         let Ok(r) = record_in(&mut m.slots, handle) else { return };
         // Queued under the handles' lock, before a completion it allows.
         if let Some(upload) = d.upload {
-            queue([upload]);
+            queue(handle, [upload]);
         }
-        queue(d.gpu);
+        queue(handle, d.gpu);
         for (slice, image) in d.cpu {
             r.cpu_slices.insert(slice, image);
         }
@@ -1737,11 +2080,71 @@ struct DetileGateBatch {
     hash_us: u64,
 }
 
+/// The would-be cache key of one gate piece: the source bytes (with
+/// their length, so no two sources share a prefix reading) hashed with
+/// every field that decides the detiled bytes -- level, rows, row
+/// bytes, the footprint's pitch/size/format, the mip's size and padded
+/// size, element bytes, block, samples, dimension, swizzle, the layout
+/// block and thickness, and the tail place including `z`. Leaving any
+/// out counted two different detiles as a repetition (the gate
+/// overestimated a cache; as a real cache key it would serve the wrong
+/// texture), so the list is whole on purpose.
+fn detile_gate_key(
+    layout: &clancy_formats::texture::Layout,
+    m: &clancy_formats::texture::Mip,
+    f: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    level: u32,
+    rows: u32,
+    row_bytes: u64,
+    source: &[u8],
+) -> [u8; 32] {
+    use clancy_formats::texture::Dimension;
+    let mut h = blake3::Hasher::new();
+    h.update(b"bigbig detile gate v2\0");
+    h.update(&(source.len() as u64).to_le_bytes());
+    h.update(source);
+    let d = &layout.desc;
+    for v in [
+        u64::from(level),
+        u64::from(rows),
+        row_bytes,
+        u64::from(f.Footprint.RowPitch),
+        u64::from(f.Footprint.Width),
+        u64::from(f.Footprint.Height),
+        u64::from(f.Footprint.Depth),
+        u64::from(f.Footprint.Format.0 as u32),
+        u64::from(m.width),
+        u64::from(m.height),
+        u64::from(m.depth),
+        u64::from(m.pitch),
+        u64::from(m.rows),
+        u64::from(m.depth_pitch),
+        u64::from(d.element_bytes),
+        u64::from(d.block),
+        u64::from(d.samples),
+        match d.dimension {
+            Dimension::Tex1d => 1,
+            Dimension::Tex2d => 2,
+            Dimension::Tex3d => 3,
+        },
+        u64::from(d.swizzle.0),
+        u64::from(layout.block[0]),
+        u64::from(layout.block[1]),
+        u64::from(layout.block[2]),
+        u64::from(layout.thick),
+        m.tail.map_or(0, |t| u64::from(t.offset)),
+        m.tail.map_or(0, |t| u64::from(t.x)),
+        m.tail.map_or(0, |t| u64::from(t.y)),
+        m.tail.map_or(0, |t| u64::from(t.z)),
+    ] {
+        h.update(&v.to_le_bytes());
+    }
+    *h.finalize().as_bytes()
+}
+
 /// The gate pieces of one slice batch (`CLANCY_DETILE_CACHE`), or
 /// none with the flag off or a `cpu`/`hashes` batch, which a cache
-/// would not serve. The key is the source bytes hashed with the
-/// geometry that decides the detiled footprint (level, rows, row
-/// bytes, pitch, mip size, element bytes, tail place): the same
+/// would not serve. The key is [`detile_gate_key`]'s: the same
 /// content at another geometry is another entry, as it would be.
 #[allow(clippy::too_many_arguments)]
 fn detile_gate_pieces(
@@ -1770,23 +2173,8 @@ fn detile_gate_pieces(
         let Some(class) = detile_gate_class(m.tail.is_some(), source.len() as u64) else {
             continue;
         };
-        let mut h = blake3::Hasher::new();
-        h.update(source);
-        for v in [
-            u64::from(level),
-            u64::from(rows),
-            row_bytes,
-            u64::from(f.Footprint.RowPitch),
-            u64::from(m.width),
-            u64::from(m.height),
-            u64::from(layout.desc.element_bytes),
-            m.tail.map_or(0, |t| u64::from(t.offset)),
-            m.tail.map_or(0, |t| u64::from(t.x)),
-            m.tail.map_or(0, |t| u64::from(t.y)),
-        ] {
-            h.update(&v.to_le_bytes());
-        }
-        pieces.push((class, *h.finalize().as_bytes(), source.len() as u64, n));
+        let key = detile_gate_key(layout, m, &f, level, rows, row_bytes, source);
+        pieces.push((class, key, source.len() as u64, n));
     }
     Some(DetileGateBatch {
         pieces,
@@ -2004,9 +2392,13 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
 fn exchange(handle: u64, r: &Record, first: u32, shape: Arc<Shape>, hosted: Arc<Hosted>, mut ops: Vec<Op>) {
     ops.push(Op::Shows { handle, hosted: hosted.clone() });
     add(EXCHANGED, 1);
+    // Early making and the drain metadata before the queue's lock;
+    // the entry and the ops under it together, as before.
+    made_ahead_ops_at_creation(&ops);
+    let stamped = queued_ops(handle, ops);
     let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
     crate::texevents::handle_shows(handle, r.key, first, shape, hosted);
-    queued.extend(ops);
+    queued.extend(stamped);
 }
 
 /// A plain image of a texture's level ([`cpu_image`]: level 0;
@@ -2409,6 +2801,10 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
     let key = crate::resource::placed_desc_key(&l.desc);
     let shape = crate::texevents::handle_shape(&key, 0);
     let hosted = shape.as_deref().and_then(Hosted::for_loaded);
+    // Given to the early makers before the detile below runs on
+    // this thread, so the creation overlaps it
+    // (`CLANCY_EARLY_AT_CREATION`).
+    made_ahead_at_creation(&hosted);
     let texture = l.texture;
     let bytes: &[u8] = if l.memory == 0 || l.size == 0 {
         &[]
@@ -2487,9 +2883,11 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
             && let Some(Op::Shows { handle: h, .. }) = ops.last_mut()
         {
             *h = handle;
+            made_ahead_ops_at_creation(&ops);
+            let stamped = queued_ops(handle, ops);
             let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
             crate::texevents::handle_shows(handle, key, 0, shape.clone(), hosted.clone());
-            queued.extend(ops);
+            queued.extend(stamped);
         }
         handle
     });
@@ -3393,8 +3791,8 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 mod read_pool_tests {
     use super::{
-        POOL_BYTES, POOL_CLASSES, Pool, class_of, detile_gate_class, detile_gate_share,
-        pool_class,
+        POOL_BYTES, POOL_CLASSES, Pool, class_of, detile_gate_class, detile_gate_key,
+        detile_gate_share, pool_class,
     };
 
     #[test]
@@ -3449,6 +3847,46 @@ mod read_pool_tests {
     }
 
     #[test]
+    fn detile_gate_key_names_everything_that_decides_the_bytes() {
+        use clancy_formats::texture::{Desc, Dimension, Layout, Swizzle, Tail};
+        let desc = Desc {
+            dimension: Dimension::Tex2d,
+            width: 64,
+            height: 64,
+            depth: 1,
+            mips: 1,
+            element_bytes: 4,
+            block: 1,
+            samples: 1,
+            swizzle: Swizzle::SW_4KB_S,
+        };
+        let layout = Layout::new(&desc).unwrap();
+        let m = layout.mips[0];
+        let f = super::D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        let key = detile_gate_key(&layout, &m, &f, 0, 64, 256, b"piece");
+        assert_eq!(key, detile_gate_key(&layout, &m, &f, 0, 64, 256, b"piece"));
+        // Another swizzle, another block: another detile, another key.
+        let mut other = layout.clone();
+        other.desc.swizzle = Swizzle::SW_4KB_D;
+        assert_ne!(key, detile_gate_key(&other, &m, &f, 0, 64, 256, b"piece"));
+        let mut other = layout.clone();
+        other.desc.block = 4;
+        assert_ne!(key, detile_gate_key(&other, &m, &f, 0, 64, 256, b"piece"));
+        // The tail's z and the footprint's format are in the key too.
+        let mut tail = m;
+        tail.tail = Some(Tail { offset: 0, x: 0, y: 0, z: 1 });
+        let mut tail_z = tail;
+        tail_z.tail = Some(Tail { offset: 0, x: 0, y: 0, z: 2 });
+        assert_ne!(
+            detile_gate_key(&layout, &tail, &f, 0, 64, 256, b"piece"),
+            detile_gate_key(&layout, &tail_z, &f, 0, 64, 256, b"piece")
+        );
+        let mut format = f;
+        format.Footprint.Format.0 = 28;
+        assert_ne!(key, detile_gate_key(&layout, &m, &format, 0, 64, 256, b"piece"));
+    }
+
+    #[test]
     fn detile_gate_share_splits_the_batch_by_bytes() {
         assert_eq!(detile_gate_share(100, 1, 4), 25);
         assert_eq!(detile_gate_share(100, 4, 4), 100);
@@ -3487,5 +3925,142 @@ mod read_pool_tests {
         // SAFETY: as above.
         unsafe { std::ptr::write_bytes(next.at, 0, next.len) };
         assert!(next.cap >= next.len);
+    }
+}
+
+#[cfg(test)]
+mod mips_drain_tests {
+    use super::{OpMeta, front_first, group_ops, select_groups};
+
+    fn meta(handle: u64, frame: u64, bytes: u64, ready: bool, shows: bool) -> OpMeta {
+        OpMeta { handle, frame, bytes, ready, shows }
+    }
+
+    /// One whole group of `handle` in one op, for the selection tests.
+    fn group(handle: u64, frame: u64, bytes: u64, ready: bool) -> OpMeta {
+        meta(handle, frame, bytes, ready, true)
+    }
+
+    #[test]
+    fn groups_are_atomic_per_handle_and_close_at_shows() {
+        let metas = [
+            meta(1, 10, 100, false, false),
+            meta(2, 10, 50, false, false),
+            meta(1, 11, 0, false, true),
+            meta(1, 12, 30, true, false),
+            meta(2, 12, 0, false, true),
+            meta(1, 13, 0, true, true),
+        ];
+        let groups = group_ops(&metas);
+        assert_eq!(groups.len(), 3);
+        // Interleaved handles keep their own ops, in queue order; a
+        // handle's next change is another group behind its shows.
+        assert_eq!(groups[0].handle, 1);
+        assert_eq!(groups[0].ops, [0, 2]);
+        assert_eq!((groups[0].frame, groups[0].bytes, groups[0].ready), (10, 100, false));
+        assert_eq!(groups[1].handle, 2);
+        assert_eq!(groups[1].ops, [1, 4]);
+        assert_eq!(groups[2].handle, 1);
+        assert_eq!(groups[2].ops, [3, 5]);
+        assert_eq!((groups[2].frame, groups[2].bytes, groups[2].ready), (12, 30, true));
+        assert!(group_ops(&[]).is_empty());
+    }
+
+    #[test]
+    fn only_the_first_group_of_a_handle_is_eligible() {
+        // The second group of handle 1 is the smallest and would
+        // fit, but it waits: its handle's first group goes first,
+        // in this drain or a later one.
+        let groups = group_ops(&[
+            group(1, 0, 900, false),
+            group(1, 1, 10, true),
+            group(2, 1, 10, false),
+        ]);
+        assert_eq!(select_groups(&groups, 10_000, false, true), [0, 2]);
+        assert_eq!(select_groups(&groups, 10_000, true, false), [0, 2]);
+        assert_eq!(select_groups(&groups, 0, false, false), [0, 2]);
+    }
+
+    #[test]
+    fn deadline_first_copy_jumps_a_younger_refill() {
+        // The refill queued first (frame 1, due 17); the first copy
+        // queued at frame 10 is due at once, past the guaranteed
+        // head. Mirrors the events' drain's deadline tests.
+        let groups = group_ops(&[
+            group(1, 0, 500, true),
+            group(2, 1, 10, true),
+            group(3, 10, 900, false),
+        ]);
+        assert_eq!(select_groups(&groups, 10_000, true, false), [0, 2, 1]);
+    }
+
+    #[test]
+    fn deadline_old_refill_still_beats_a_new_first_copy() {
+        // A refill due at 16 before a first copy that arrived at
+        // 20: EDF, not class-absolute, so refills do not starve.
+        let groups = group_ops(&[
+            group(1, 0, 500, false),
+            group(2, 20, 10, false),
+            group(3, 0, 900, true),
+        ]);
+        assert_eq!(select_groups(&groups, 10_000, true, false), [0, 2, 1]);
+    }
+
+    #[test]
+    fn cap_takes_the_head_whole_and_stops_at_the_budget() {
+        // A head larger than the cap still goes whole (atomicity
+        // and progress); nothing behind it starts.
+        let groups = group_ops(&[
+            group(1, 0, 900, false),
+            group(2, 0, 10, false),
+            group(3, 0, 10, false),
+        ]);
+        assert_eq!(select_groups(&groups, 100, false, true), [0]);
+        // Under the cap before the second group, over it after:
+        // the second starts, the third waits.
+        assert_eq!(select_groups(&groups, 905, false, true), [0, 1]);
+        assert_eq!(select_groups(&groups, 920, false, true), [0, 1, 2]);
+    }
+
+    #[test]
+    fn prio_smallest_first_after_the_head_else_fifo() {
+        let groups = group_ops(&[
+            group(1, 0, 100, false),
+            group(2, 0, 50, false),
+            group(3, 0, 10, false),
+            group(4, 0, 50, false),
+        ]);
+        // Smallest first past the head; the two 50s keep FIFO.
+        assert_eq!(select_groups(&groups, 0, false, true), [0, 2, 1, 3]);
+        assert_eq!(select_groups(&groups, 0, false, false), [0, 1, 2, 3]);
+        // Deadline replaces prio when both are set: all due at 0,
+        // size breaks the tie, the same order here by construction
+        // of the frames; a later small first copy proves it above.
+        assert_eq!(select_groups(&groups, 0, true, true), [0, 2, 1, 3]);
+    }
+
+    #[test]
+    fn deferred_groups_keep_their_order_and_requeue_ahead_of_arrivals() {
+        let groups = group_ops(&[
+            group(1, 0, 100, false),
+            group(2, 0, 90, false),
+            group(3, 0, 80, false),
+            group(4, 0, 70, false),
+        ]);
+        let taken = select_groups(&groups, 150, false, false);
+        assert_eq!(taken, [0, 1]);
+        let deferred: Vec<usize> =
+            (0..groups.len()).filter(|at| !taken.contains(at)).collect();
+        assert_eq!(deferred, [2, 3], "queue order kept for the next drain");
+        assert_eq!(front_first(vec![2, 3], vec![4, 5]), [2, 3, 4, 5]);
+        assert_eq!(front_first(Vec::<u32>::new(), vec![4]), [4]);
+        assert_eq!(front_first(vec![2], Vec::<u32>::new()), [2]);
+    }
+
+    #[test]
+    fn selection_of_nothing_and_of_one() {
+        assert!(select_groups(&[], 100, true, true).is_empty());
+        let groups = group_ops(&[group(7, 3, 10, false)]);
+        assert_eq!(select_groups(&groups, 1, true, true), [0]);
     }
 }

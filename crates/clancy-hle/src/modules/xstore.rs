@@ -162,7 +162,9 @@ fn is_durable_owned(store_id: &str) -> bool {
     }
     let mut guard = OWNED.lock().unwrap_or_else(|e| e.into_inner());
     let owned = guard.get_or_insert_with(|| clancy_core::Config::load().map(|c| c.store.owned).unwrap_or_default());
-    owned.iter().any(|id| id == store_id)
+    // Store IDs are upper-case as the store writes them; a configured one
+    // in lower case (clancy.toml, a hand-set variable) is the same ID.
+    owned.iter().any(|id| id.eq_ignore_ascii_case(store_id))
 }
 
 /// Durables are owned only when their store ID is in the configured
@@ -472,7 +474,7 @@ mod tests {
     #[test]
     fn durable_license_is_valid_only_for_listed_store_ids() {
         let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        set_owned(vec!["9PN4LLBR8RCH".to_owned(), "9PLVSSH8849X".to_owned()]);
+        set_owned(vec!["9pn4llbr8rch".to_owned(), "9PLVSSH8849X".to_owned()]);
         assert_eq!(query_durable_license("9PN4LLBR8RCH"), handle(&VALID));
         assert!(is_license_valid(&OBJECT, query_durable_license("9PLVSSH8849X")));
         assert_eq!(query_durable_license("9OTHER000000"), handle(&INVALID));

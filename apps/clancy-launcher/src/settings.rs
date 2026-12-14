@@ -90,6 +90,21 @@ pub const RESET_KEEPS: &[&str] = &[
     "prompts_version",
 ];
 
+/// Keys whose value is a choice of the pages, written lower-case by the
+/// launcher: a hand-edited ini's `ON`/`Streamline`/`DLSS 2x` reads as the
+/// choice it names. Not here: paths (`game_dir`, `cache_dir`), `extra`,
+/// `store_owned`, `language`/`ui_language` (`pt-BR`) and `monitor` (a
+/// device name), whose case is kept as written.
+const CHOICE_KEYS: &[&str] = &[
+    "console", "skip_intro", "window_mode", "resolution", "screen_size", "frame_rate", "vsync",
+    "even_pacing", "hdr", "exposure", "upscaler", "fsr_version", "sharpening", "frame_generation",
+    "fg_backend", "texture_detail", "stream_budget", "texture_upgrades", "crowd_density",
+    "traffic_density", "input", "mouse_sens", "invert_y", "prompts", "ds_triggers", "sdl_pads",
+    "first_person", "perf_panel", "audio_lock", "weather_fix", "rt_omm", "quality_ultra",
+    "metrics", "pipeline_wait", "priority", "mmcss", "mods", "store_ultimate", "store_vice_city",
+    "save_backup", "memory_check", "close_on_play", "last_tab", "nv_heap", "saves_import",
+];
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
     values: Vec<(&'static str, String)>,
@@ -113,7 +128,7 @@ impl Settings {
     }
 
     pub fn on(&self, key: &str) -> bool {
-        self.get(key) == "on"
+        self.get(key).trim().eq_ignore_ascii_case("on")
     }
 
     /// The defaults with every line of `text` that names a known key (`key = value`).
@@ -123,14 +138,23 @@ impl Settings {
         for line in text.lines() {
             let line = line.trim_start_matches('\u{feff}');
             let Some((key, value)) = line.split_once('=') else { continue };
-            let key = key.trim();
-            if key.is_empty() || !key.bytes().all(|b| b.is_ascii_lowercase() || b == b'_') {
+            // A hand-edited key's case (and a digit in it) is not a reason
+            // to drop the line in silence: keys are lower-case as written.
+            let key = key.trim().to_ascii_lowercase();
+            if key.is_empty()
+                || !key.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+            {
                 continue;
             }
+            let value = value.trim();
             if key == "prompts_version" {
-                prompts_version = Some(value.trim());
+                prompts_version = Some(value);
             }
-            s.set(key, value.trim());
+            if CHOICE_KEYS.contains(&key.as_str()) {
+                s.set(&key, value.to_ascii_lowercase());
+            } else {
+                s.set(&key, value);
+            }
         }
         // Written before 1.7.4 (see [`PROMPTS_VERSION`]): `xbox`, the old default, becomes `auto`.
         if prompts_version != Some(PROMPTS_VERSION) {
@@ -143,7 +167,10 @@ impl Settings {
     }
 
     pub fn load(path: &Path) -> Settings {
-        std::fs::read_to_string(path).map(|t| Settings::parse(&t)).unwrap_or_default()
+        // UTF-16 too (an ini saved by Notepad): read as UTF-8 it failed
+        // whole, every choice fell back to its default, and the next save
+        // wrote those defaults over the player's choices.
+        Settings::parse(&crate::options::read_text(path))
     }
 
     pub fn text(&self) -> String {
@@ -192,6 +219,20 @@ mod tests {
         assert_eq!(s.get("bogus"), "");
         let back = Settings::parse(&s.text());
         assert_eq!(back, s);
+    }
+
+    #[test]
+    fn a_hand_edited_ini_reads_its_keys_and_choices_in_any_case() {
+        let s = Settings::parse(
+            "FG_BACKEND = Streamline\r\nStore_Ultimate = ON\r\nFRAME_GENERATION = DLSS 2x\r\n\
+             game_dir = D:\\Games\\X\r\nstore_owned = 9pn4llbr8rch\r\n",
+        );
+        assert_eq!(s.get("fg_backend"), "streamline");
+        assert!(s.on("store_ultimate"));
+        assert_eq!(s.get("frame_generation"), "dlss 2x");
+        // Case that means something is kept: a path, a typed store ID.
+        assert_eq!(s.get("game_dir"), "D:\\Games\\X");
+        assert_eq!(s.get("store_owned"), "9pn4llbr8rch");
     }
 
     #[test]

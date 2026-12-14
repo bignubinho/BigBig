@@ -11,6 +11,36 @@ Base: Clancy oficial v1.8.3, fork lado a lado, oficial intacto como rollback.
 Hardware de medição: RX 9070 16 GB + Ryzen 5 5600 + 32 GB DDR4-3200,
 2560×1440. Meta: tudo no full, 35 fps nativos, sem gráfico feio.
 
+## V2.22 — auditoria Neon por fases, Preparar shaders e DOM_LOADS
+- Fase 1 integridade: updater com host pinning (só assets de
+  `github.com/bignubinho/BigBig/releases/download/<tag>/`), pré-checagem
+  ZipSlip/symlink no tar, parser de assets fail-closed (sem fallback de
+  zip/sha256 de outro asset), guardas PLAY/update e CancelClose durante o
+  swap, UTF-16 completo, tidy/rollback de `.old`, 10 vars em
+  RUNTIME_ONLY/PLACES do manifesto, hitch honesto, chave BLAKE3 completa
+  do gate detile, histerese de commit 4/8 GiB, trim de upload heap sob
+  commit baixo.
+- Preparar shaders direto no launcher (INÍCIO): prewarm de
+  pipelines/shaders sem abrir o jogo, com progresso feitos/total e
+  cancelar; reutiliza warm manifest e workers existentes.
+- Fase 2 textura, flags default OFF para A/B um por vez:
+  `CLANCY_EARLY_AT_CREATION` (early na criação), `CLANCY_DETILE_TILE8`
+  ([numthreads(8,8,1)]), `CLANCY_MIPS_PARTITION` (GpuUpload→Upload→Copy→Shows)
+  e `CLANCY_MIPS_DRAIN` (cap/budget/EDF/TEX_AGE também em mips, atômico
+  por handle). Todas em RUNTIME_ONLY.
+- Fase 3 CPU/GPU: aviso de conflito subrender>5 × async compute (default
+  intacto), pilha TLS no joinwake (nested vira diagnóstico, overflow/
+  unmatched no MUST BE ZERO), `CLANCY_POOL_ZEROS` portado do Clancy
+  1.8.4, parser do launcher insensível a caixa, fg_backend streamline
+  barrado em AMD, `CLANCY_OWNED` case-insensitive e cache offline de
+  apoiadores.
+- Shader: passe DOM_LOADS=8192 no otimizador IR (ALL=10495; A/B
+  `CLANCY_SHADER_OPT=2303` × `10495`, segunda rodada de cada lado) e
+  `CLANCY_FAST_FP` em LATER_SWITCHES. IDIOMS/WIDE ficam um por versão.
+  Primeira abertura pode prewarmar uma vez.
+- Testes cargo verdes: launcher, net, shader, hle e gpu. Nenhum ganho de
+  fps declarado sem A/B dirigindo na mesma rota. Não é V3.
+
 ## V2.21 \u2014 medi\u00e7\u00e3o que n\u00e3o mente, launcher sem race e r\u00e1dio guiado
 - `CLANCY_DSTORAGE_CACHE_CHECK` estava morta em release (exigia a feature
   `diagnostics`): o gate de igualdade do `CLANCY_FAST_BCPACK` nunca rodava

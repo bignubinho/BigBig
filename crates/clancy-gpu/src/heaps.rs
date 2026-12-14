@@ -471,7 +471,9 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
             h.empty_since = Some(crate::host::now_ms());
         }
         let emptied = pool.heaps[heap].as_ref().is_some_and(Heap::empty);
-        if retain && emptied {
+        // Under pressure (VRAM or Windows commit, [`second`]) no new
+        // empty heap is retained at all.
+        if retain && emptied && !PRESSURE.load(Ordering::Relaxed) {
             // Bounded burst reserve, capped in bytes (not heap count: a
             // CLANCY_HEAP_MB=512 heap would make eight of them 4 GiB).
             let kept: u64 = pool.heaps.iter().flatten().filter(|h| h.empty()).map(|_| heap_size()).sum();
@@ -517,18 +519,27 @@ fn trim_upload(empty: usize, since: Option<u64>, now: u64, pressure: bool) -> bo
     pressure || (empty > 2 && since.is_some_and(|t| now.saturating_sub(t) >= UPLOAD_IDLE_MS))
 }
 
+/// Whether the retained upload heaps are under pressure: the card's
+/// non-local memory past three quarters of its budget, or Windows
+/// commit headroom below the pipeline guard's floor -- an upload heap
+/// is RAM commit, so 1 GiB retained empty is exactly what a tight
+/// commit cannot spare. No sample is no commit pressure.
+fn upload_pressure(vram: bool, headroom: Option<u64>) -> bool {
+    vram || headroom.is_some_and(|h| h < crate::pipeline::COMMIT_FLOOR_BYTES)
+}
+
 /// Once a second from the host's sweep: with `CLANCY_UPLOAD_HEAP_RETAIN`,
-/// trim the retained empty upload heaps — all of them while the card's
-/// non-local memory is past three quarters of its budget, else one cold
-/// spare per tick past the second. Releasing is done off the sweep's
-/// thread ([`retire_uploads`]).
+/// trim the retained empty upload heaps — all of them under pressure
+/// ([`upload_pressure`]), else one cold spare per tick past the second.
+/// Releasing is done off the sweep's thread ([`retire_uploads`]).
 pub(crate) fn second() {
     if !crate::perf_flags::upload_heap_retain() && !crate::perf_flags::heap_grow_one() {
         return;
     }
-    let pressure = crate::host::host()
+    let vram_pressure = crate::host::host()
         .and_then(|h| h.video_memory())
         .is_some_and(|[_, _, budget, used]| budget > 0 && used > budget / 4 * 3);
+    let pressure = upload_pressure(vram_pressure, crate::pipeline::commit_headroom());
     PRESSURE.store(pressure, Ordering::Relaxed);
     if !crate::perf_flags::upload_heap_retain() {
         return;
@@ -852,6 +863,17 @@ mod spare_tests {
         // The cap is bytes: eight 128 MiB heaps, two at CLANCY_HEAP_MB=512.
         assert_eq!(UPLOAD_RETAIN_BYTES, 8 * (128 << 20));
         assert_eq!(UPLOAD_RETAIN_BYTES / (512 << 20), 2);
+    }
+
+    #[test]
+    fn upload_pressure_is_vram_or_tight_windows_commit() {
+        use super::upload_pressure;
+        let floor = crate::pipeline::COMMIT_FLOOR_BYTES;
+        assert!(upload_pressure(true, None));
+        assert!(!upload_pressure(false, None));
+        assert!(upload_pressure(false, Some(floor - 1)));
+        assert!(!upload_pressure(false, Some(floor)));
+        assert!(!upload_pressure(false, Some(16 << 30)));
     }
 
     #[test]

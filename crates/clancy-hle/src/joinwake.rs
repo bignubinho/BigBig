@@ -226,6 +226,9 @@ struct Counters {
     bad_pool: AtomicU64,
     bad_link: AtomicU64,
     nested: AtomicU64,
+    nested_said: AtomicU64,
+    overflow: AtomicU64,
+    unmatched: AtomicU64,
     before_main: AtomicU64,
 }
 
@@ -248,12 +251,50 @@ static C: Counters = Counters {
     bad_pool: AtomicU64::new(0),
     bad_link: AtomicU64::new(0),
     nested: AtomicU64::new(0),
+    nested_said: AtomicU64::new(0),
+    overflow: AtomicU64::new(0),
+    unmatched: AtomicU64::new(0),
     before_main: AtomicU64::new(0),
 };
 
+/// The joins this thread is in, outermost first (graph, start in ticks, 1 if
+/// we woke someone) and how many: a stack, not one slot, so a join opened
+/// inside another (the main thread helping run a node that joins a
+/// sub-graph) keeps the outer join's duration instead of overwriting it.
+type OpenStack = ([(u64, u64, u64); 8], usize);
+
 thread_local! {
-    /// The join this thread is in: graph, start (ticks), 1 if we woke someone.
-    static OPEN: Cell<(u64, u64, u64)> = const { Cell::new((0, 0, 0)) };
+    static OPEN: Cell<OpenStack> = const { Cell::new(([(0, 0, 0); 8], 0)) };
+}
+
+/// Pushes a join; the depth it opened at (above 0: inside another), or
+/// `Err` when the stack is full (that join's duration is then lost, counted
+/// as overflow by the caller).
+fn open_push(stack: &mut OpenStack, entry: (u64, u64, u64)) -> Result<usize, ()> {
+    let depth = stack.1.min(stack.0.len());
+    if depth == stack.0.len() {
+        return Err(());
+    }
+    stack.0[depth] = entry;
+    stack.1 = depth + 1;
+    Ok(depth)
+}
+
+/// Takes `graph`'s join off the stack, most recent first: its entry and
+/// whether it was not the innermost (an end out of order: the inner join's
+/// end hook was missed, or its graph address was reused). `None` when this
+/// thread never opened it (another thread's join, or one that would not
+/// wait and was never pushed): not an error, and not counted.
+fn open_pop(stack: &mut OpenStack, graph: u64) -> Option<((u64, u64, u64), bool)> {
+    let depth = stack.1.min(stack.0.len());
+    let pos = (0..depth).rev().find(|&i| stack.0[i].0 == graph)?;
+    let entry = stack.0[pos];
+    for i in pos..depth - 1 {
+        stack.0[i] = stack.0[i + 1];
+    }
+    stack.0[depth - 1] = (0, 0, 0);
+    stack.1 = depth - 1;
+    Some((entry, pos != depth - 1))
 }
 
 fn mode() -> Mode {
@@ -391,8 +432,22 @@ fn entered(graph: u64, ret_off: u64, count: u32, nodes: u32, t: u64) {
     let plan: [(usize, u32); 3] =
         guard(|| {
             C.joins.fetch_add(1, Relaxed);
-            if OPEN.try_with(|o| o.get().0).unwrap_or(0) != 0 {
+            let depth = OPEN.try_with(|o| o.get().1).unwrap_or(0);
+            if depth > 0 {
                 C.nested.fetch_add(1, Relaxed);
+                // The first few, to tell real re-entry (depth 2, the same
+                // return) from a stale entry (depth growing, never back).
+                if C.nested_said.fetch_add(1, Relaxed) < 8 {
+                    let outer = OPEN
+                        .try_with(|o| {
+                            let s = o.get();
+                            s.0[..s.1.min(s.0.len())].last().map_or(0, |e| e.0)
+                        })
+                        .unwrap_or(0);
+                    tracing::warn!(
+                        "join wake: join opened inside another: depth {depth}, outer graph {outer:#x}, inner graph {graph:#x}, inner return title+{ret_off:#x}"
+                    );
+                }
             }
             let mut plan = [(0usize, 0u32); 3];
             let s: [Option<PoolState>; 2] = [state(0), state(1)];
@@ -477,20 +532,33 @@ fn entered(graph: u64, ret_off: u64, count: u32, nodes: u32, t: u64) {
             woke = 1;
         }
     }
-    let _ = OPEN.try_with(|o| o.set((graph, t, woke)));
+    let pushed = OPEN.try_with(|o| {
+        let mut stack = o.get();
+        let ok = open_push(&mut stack, (graph, t, woke)).is_ok();
+        o.set(stack);
+        ok
+    });
+    if matches!(pushed, Ok(false)) {
+        C.overflow.fetch_add(1, Relaxed);
+    }
 }
 
-/// The join's end (0x145098990, rcx = the graph), any thread.
+/// The join's end (0x145098990, rcx = the graph), any thread. Only an end
+/// out of order counts as unmatched: this hook also fires for joins this
+/// thread never opened (other threads', and ones that would not wait).
 unsafe extern "C" fn ended(regs: *mut Regs) {
     // SAFETY: `callhook`'s saved registers.
     let graph = unsafe { (*regs).rcx };
-    let Ok(open) = OPEN.try_with(Cell::get) else {
+    let Ok(mut stack) = OPEN.try_with(Cell::get) else {
         return;
     };
-    if open.0 == 0 || open.0 != graph {
+    let Some((open, out_of_order)) = open_pop(&mut stack, graph) else {
         return;
+    };
+    let _ = OPEN.try_with(|o| o.set(stack));
+    if out_of_order {
+        C.unmatched.fetch_add(1, Relaxed);
     }
-    let _ = OPEN.try_with(|o| o.set((0, 0, 0)));
     let t = tsc();
     guard(|| {
         let d = t.saturating_sub(open.1);
@@ -636,7 +704,7 @@ unsafe fn setup(base: usize, mut mode: Mode) -> bool {
     true
 }
 
-const N: usize = 19;
+const N: usize = 21;
 
 fn take() -> [u64; N] {
     [
@@ -659,6 +727,8 @@ fn take() -> [u64; N] {
         C.bad_link.load(Relaxed),
         C.nested.load(Relaxed),
         C.before_main.load(Relaxed),
+        C.overflow.load(Relaxed),
+        C.unmatched.load(Relaxed),
     ]
 }
 
@@ -684,7 +754,7 @@ fn line(d: &[u64], when: &str, longest: Option<u64>) {
         "join wake (CLANCY_JOINWAKE={}, mark {mark} ms){when}: main-thread joins with the graph not done {} (pool 0 had queued jobs at the \
          start in {}, any of pools 0/1 in {}, queued while a worker's flag was clear in {} = a wake could help); {wakes}; joins ended under \
          {mark} ms {} / over {} (with a wake {} / {}, without {} / {}), mean {:.2} ms{longest}; MUST BE ZERO: pool not as made at a join {}, \
-         linked pool unknown {}, join opened inside another {}; joins before the main thread was known {}",
+         linked pool unknown {}, join stack overflow {}, join end unmatched {}; join opened inside another {}; joins before the main thread was known {}",
         m.text(),
         d[0],
         d[1],
@@ -703,6 +773,8 @@ fn line(d: &[u64], when: &str, longest: Option<u64>) {
         },
         d[15],
         d[16],
+        d[19],
+        d[20],
         d[17],
         d[18],
     );
@@ -759,7 +831,7 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::queued_from;
+    use super::{open_pop, open_push, queued_from, OpenStack};
 
     #[test]
     fn queued_jobs_are_the_cursors_apart_and_a_torn_pair_counts_nothing() {
@@ -767,5 +839,35 @@ mod tests {
         assert_eq!(queued_from(&[(2, u32::MAX)]), 3);
         assert_eq!(queued_from(&[(4, 5), (7, 6)]), 1);
         assert_eq!(queued_from(&[]), 0);
+    }
+
+    #[test]
+    fn joins_stack_and_unstack_in_order_and_out_of_it() {
+        let mut s: OpenStack = ([(0, 0, 0); 8], 0);
+        // Sequential: each end takes its own join off.
+        assert_eq!(open_push(&mut s, (10, 100, 0)), Ok(0));
+        assert_eq!(open_pop(&mut s, 10), Some(((10, 100, 0), false)));
+        assert_eq!(s.1, 0);
+        // Nested B inside A's wait: B ends first, A's duration survives.
+        assert_eq!(open_push(&mut s, (10, 100, 1)), Ok(0));
+        assert_eq!(open_push(&mut s, (20, 200, 0)), Ok(1));
+        assert_eq!(open_pop(&mut s, 20), Some(((20, 200, 0), false)));
+        assert_eq!(open_pop(&mut s, 10), Some(((10, 100, 1), false)));
+        // An end out of order takes the outer join and says so; the inner
+        // one is still there to end after it.
+        open_push(&mut s, (10, 100, 0)).unwrap();
+        open_push(&mut s, (20, 200, 0)).unwrap();
+        assert_eq!(open_pop(&mut s, 10), Some(((10, 100, 0), true)));
+        assert_eq!(open_pop(&mut s, 20), Some(((20, 200, 0), false)));
+        // An end never opened here changes nothing.
+        assert_eq!(open_pop(&mut s, 99), None);
+        assert_eq!(s.1, 0);
+        // A full stack refuses the ninth join and keeps the eight.
+        for i in 0..8 {
+            assert_eq!(open_push(&mut s, (i + 1, i, 0)), Ok(i as usize));
+        }
+        assert_eq!(open_push(&mut s, (99, 0, 0)), Err(()));
+        assert_eq!(s.1, 8);
+        assert_eq!(open_pop(&mut s, 8), Some(((8, 7, 0), false)));
     }
 }

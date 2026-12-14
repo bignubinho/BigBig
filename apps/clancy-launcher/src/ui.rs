@@ -241,6 +241,9 @@ fn dark_title_bar() {
 
 enum Work {
     Deps(Vec<deps::Set>),
+    /// "Preparar shaders": the listed pipelines made without the game
+    /// (`play::prepare_pipelines`), cancellable from its card.
+    Prepare,
     /// The shader cache's contents moved from the first folder into the second.
     MoveCache(PathBuf, PathBuf),
     /// OptiScaler (or MFG Unlocker) installed in `bin`; NVIDIA Streamline fetched first (`true`).
@@ -357,6 +360,14 @@ pub struct App {
     upd_busy: bool,
     /// Busy installing (not just checking): the header says so.
     upd_installing: bool,
+    /// The install is swapping files (not just downloading): closing
+    /// the window then would kill the swap midway, so it is refused
+    /// until it ends. Set by the install thread's progress.
+    upd_swapping: Arc<std::sync::atomic::AtomicBool>,
+    /// The refused close was already explained once this install.
+    upd_close_warned: bool,
+    /// "Preparar shaders" asked to stop: its process is ended.
+    prepare_cancel: Arc<std::sync::atomic::AtomicBool>,
     bg_rx: Option<Receiver<BgMsg>>,
     /// Whether `logs\preflight-latest.txt` is there to keep as the baseline.
     preflight_latest: bool,
@@ -445,6 +456,9 @@ impl App {
             upd: None,
             upd_busy: true,
             upd_installing: false,
+            upd_swapping: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            upd_close_warned: false,
+            prepare_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             bg_rx: None,
             preflight_latest,
             donors: Vec::new(),
@@ -581,7 +595,10 @@ impl App {
     /// release waiting it asks and installs; otherwise it checks now and
     /// says the result. One button for verificar e atualizar, tudo junto.
     fn update_click(&mut self) {
-        if self.upd_busy {
+        // Never beside a task writing in `bin\` or the cache folder
+        // (deps, OptiScaler, a cache move, preparing shaders): an
+        // install swapping executables under it is a mixed folder.
+        if !can_update(self.upd_busy, self.task.is_some()) {
             return;
         }
         if let Some(rel) = self.upd.clone() {
@@ -662,13 +679,25 @@ impl App {
                 self.s.reset(&dir);
             }
             Then::Update(rel) => {
+                // Rechecked here, not only at the click: a dialog's Yes
+                // can arrive after a task started. `upd_busy` may
+                // already be the check's, so installing is the guard.
+                if !can_install_update(self.upd_installing, self.task.is_some()) {
+                    return;
+                }
                 self.upd_busy = true;
                 self.upd_installing = true;
+                self.upd_close_warned = false;
+                self.upd_swapping.store(false, std::sync::atomic::Ordering::Relaxed);
                 let (tx, rx) = channel();
                 self.upd_rx = Some(rx);
                 let root = self.root.clone();
+                let swapping = self.upd_swapping.clone();
                 std::thread::spawn(move || {
-                    let _ = tx.send(UpdMsg::Applied(update::apply(&root, &rel, &|_| {}).map_err(|e| format!("{e:#}"))));
+                    let progress = move |step: &str| {
+                        swapping.store(step == "installing", std::sync::atomic::Ordering::Relaxed);
+                    };
+                    let _ = tx.send(UpdMsg::Applied(update::apply(&root, &rel, &progress).map_err(|e| format!("{e:#}"))));
                 });
             }
             Then::VirtualMemory => {
@@ -1059,6 +1088,13 @@ impl App {
     /// a game already running, 4 NVIDIA's shader heap, 5 the start. A question stops it; its
     /// Yes goes on from the next check.
     fn play(&mut self, ctx: &egui::Context, from: u8) {
+        // Guarded here too, not only at the button and Enter: a
+        // dialog's continuation reaches Play without either. Never
+        // during an update install (the swap), nor while shaders are
+        // being prepared (the same cache, two makers).
+        if self.upd_installing || matches!(self.task.as_ref().map(|t| &t.work), Some(Work::Prepare)) {
+            return;
+        }
         let Some(layer) = self.root.layer.clone() else { return };
         if from == 0 {
             match self.game_state() {
@@ -1199,6 +1235,14 @@ impl App {
         let blocked = self.t("m_net_blocked").to_owned();
         let told = move |e: anyhow::Error| if clancy_net::unreachable(&e) { format!("{e:#}\n\n{blocked}") } else { format!("{e:#}") };
         match &work {
+            Work::Prepare => {
+                let s = self.s.clone();
+                let cancel = self.prepare_cancel.clone();
+                cancel.store(false, std::sync::atomic::Ordering::Relaxed);
+                std::thread::spawn(move || {
+                    let _ = tx.send(play::prepare_pipelines(&s, &layer, &p, &cancel));
+                });
+            }
             Work::Deps(sets) => {
                 let sets = sets.clone();
                 std::thread::spawn(move || {
@@ -1246,6 +1290,25 @@ impl App {
         self.task = Some(Task { work, progress, done: rx });
     }
 
+    /// "Preparar shaders" from its card: the listed pipelines made
+    /// without opening the game. Never beside the game itself, an
+    /// update install, or another task.
+    fn prepare_click(&mut self) {
+        if self.task.is_some() || self.upd_installing {
+            return;
+        }
+        if paths::game_running() {
+            self.say(self.t("m_close_game"), Kind::Warning);
+            return;
+        }
+        if !self.ok() {
+            self.say(self.t("m_folder"), Kind::Warning);
+            return;
+        }
+        self.save_choices();
+        self.start_task(Work::Prepare);
+    }
+
     fn poll(&mut self, ctx: &egui::Context) {
         if let Some(rx) = &self.donors_rx
             && let Ok(list) = rx.try_recv()
@@ -1288,6 +1351,8 @@ impl App {
             self.upd_rx = None;
             self.upd_busy = false;
             self.upd_installing = false;
+            self.upd_swapping.store(false, std::sync::atomic::Ordering::Relaxed);
+            self.upd_close_warned = false;
             match msg {
                 UpdMsg::Checked(Ok(Some(rel)), manual) => {
                     if manual {
@@ -1331,6 +1396,18 @@ impl App {
         if let Some(result) = finished {
             let task = self.task.take();
             match (task.map(|t| t.work), result) {
+                (Some(Work::Prepare), Ok(lines)) => {
+                    self.cache_mb = None;
+                    let made = lines.first().map_or("0", String::as_str);
+                    self.say(fmt(self.t("m_prepare_done"), &[made]), Kind::Info);
+                }
+                (Some(Work::Prepare), Err(e)) if e == play::PREPARE_CANCELLED => {
+                    self.cache_mb = None;
+                    self.say(self.t("m_prepare_cancelled").to_owned(), Kind::Info);
+                }
+                (Some(Work::Prepare), Err(e)) => {
+                    self.say(fmt(self.t("m_prepare_failed"), &[&e]), Kind::Warning);
+                }
                 (Some(Work::Deps(_)), Err(e)) => {
                     self.say(e, Kind::Warning);
                 }
@@ -1426,6 +1503,25 @@ impl App {
 
 /// Diego's footer signature, kept exact and discreet in the dock.
 const FOOTER_PHRASE: &str = "Projeto de BigNubinho";
+
+/// Whether the update button may act: no update work running and no
+/// task writing in the folder beside it.
+fn can_update(upd_busy: bool, task: bool) -> bool {
+    !upd_busy && !task
+}
+
+/// Whether an install may start from a dialog's Yes: not already
+/// installing, and no task writing in the folder (`upd_busy` may
+/// already be the check's, so it is not the guard here).
+fn can_install_update(upd_installing: bool, task: bool) -> bool {
+    !upd_installing && !task
+}
+
+/// Whether closing the window is refused: only while the update is
+/// swapping files, never during its download.
+fn close_blocked(swapping: bool, requested: bool) -> bool {
+    swapping && requested
+}
 
 /// Header and tab-bar heights: roomy at the usual window size, tighter at the
 /// minimum so the content and the summary dock keep their space.
@@ -2319,6 +2415,41 @@ impl App {
         });
         if reco {
             self.recommend(false, false);
+        }
+        // "Preparar shaders": make the pipelines earlier runs listed
+        // now, without opening the game, so the next start skips the
+        // compiling bar. Progress and cancel on the card itself.
+        {
+            let preparing = matches!(self.task.as_ref().map(|t| &t.work), Some(Work::Prepare));
+            let progress = if preparing {
+                self.task.as_ref().and_then(|t| t.progress.lock().ok().map(|p| p.clone())).unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let mut note = self.t("t_prepare_note").to_owned();
+            if preparing && !progress.is_empty() {
+                note = format!("{note}\n{} {progress}", self.t("b_prepare_busy"));
+            }
+            let can = self.ok() && self.task.is_none() && !self.upd_installing && self.running.1.is_empty();
+            let (mut start, mut cancel) = (false, false);
+            let (prepare_label, busy_label, cancel_label) =
+                (self.t("b_prepare").to_owned(), self.t("b_prepare_busy").to_owned(), self.t("b_prepare_cancel").to_owned());
+            card(ui, self.t("t_prepare"), &note, true, |ui| {
+                if preparing {
+                    let _ = button(ui, &busy_label, true, 190.0, 32.0);
+                    cancel = button(ui, &cancel_label, false, 120.0, 32.0).clicked();
+                } else {
+                    ui.add_enabled_ui(can, |ui| {
+                        start = button(ui, &prepare_label, true, 190.0, 32.0).clicked();
+                    });
+                }
+            });
+            if start {
+                self.prepare_click();
+            }
+            if cancel {
+                self.prepare_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
         }
         self.picker_card(ui, "console", "console", "console_note", true);
         self.picker_card(ui, "language", "game_language", "game_language_note", true);
@@ -3355,6 +3486,20 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        // Closing during the update's file swap would kill it midway
+        // and leave a mixed install: refused, and said once. Only the
+        // swap blocks closing -- a stuck download never traps the
+        // player in the window.
+        if close_blocked(
+            self.upd_swapping.load(std::sync::atomic::Ordering::Relaxed),
+            ctx.input(|i| i.viewport().close_requested()),
+        ) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            if !self.upd_close_warned {
+                self.upd_close_warned = true;
+                self.say(self.t("upd_installing_wait").to_owned(), Kind::Warning);
+            }
+        }
         self.first_frames(&ctx);
         self.poll(&ctx);
         let enter = self.keys(&ctx);
@@ -3462,6 +3607,21 @@ mod ui_tests {
     fn footer_phrase_is_exact() {
         assert_eq!(FOOTER_PHRASE, "Projeto de BigNubinho");
         assert_eq!(paths::DONATE_URL, "https://livepix.gg/bignubinho");
+    }
+
+    #[test]
+    fn update_and_close_guards_hold_their_table() {
+        assert!(can_update(false, false));
+        assert!(!can_update(true, false));
+        assert!(!can_update(false, true));
+        assert!(!can_update(true, true));
+        assert!(can_install_update(false, false));
+        assert!(!can_install_update(true, false));
+        assert!(!can_install_update(false, true));
+        assert!(close_blocked(true, true));
+        assert!(!close_blocked(true, false));
+        assert!(!close_blocked(false, true));
+        assert!(!close_blocked(false, false));
     }
 
     #[test]

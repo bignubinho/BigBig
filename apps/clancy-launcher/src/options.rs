@@ -220,13 +220,26 @@ pub fn controls_path(layer: &Layer) -> PathBuf {
     places.into_iter().find(|p| p.is_file()).unwrap_or_else(|| beside.join("controls.ini"))
 }
 
-/// A file's text: UTF-16 by its byte order mark, else UTF-8 (a byte that is not, replaced).
+/// A file's text whatever its encoding: UTF-16 by its byte order mark
+/// (little- or big-endian), UTF-8 without its mark, and anything else as
+/// UTF-8 with the bytes that are not UTF-8 replaced. A UTF-16 file cut
+/// off after an odd byte ends in U+FFFD for it, never silently shorter.
+/// (The same reading as the logs' zip, `ziplogs::decode_text`.)
 pub(crate) fn decode(bytes: &[u8]) -> String {
-    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
-        let units: Vec<u16> = rest.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
-        return String::from_utf16_lossy(&units);
+    let utf16 = |rest: &[u8], word: fn([u8; 2]) -> u16| {
+        let words = rest.chunks_exact(2).map(|c| word([c[0], c[1]]));
+        let mut text: String = char::decode_utf16(words).map(|c| c.unwrap_or('\u{FFFD}')).collect();
+        if !rest.len().is_multiple_of(2) {
+            text.push('\u{FFFD}');
+        }
+        text
+    };
+    match bytes {
+        [0xFF, 0xFE, rest @ ..] => utf16(rest, u16::from_le_bytes),
+        [0xFE, 0xFF, rest @ ..] => utf16(rest, u16::from_be_bytes),
+        [0xEF, 0xBB, 0xBF, rest @ ..] => String::from_utf8_lossy(rest).into_owned(),
+        _ => String::from_utf8_lossy(bytes).into_owned(),
     }
-    String::from_utf8_lossy(bytes).trim_start_matches('\u{FEFF}').to_owned()
 }
 
 /// A file's text as [`decode`] reads it; empty where there is none.
@@ -407,6 +420,17 @@ mod tests {
             bytes.extend_from_slice(&u.to_le_bytes());
         }
         assert_eq!(value_in(&decode(&bytes), "wheel_invert").as_deref(), Some("1"));
+        // Big-endian, a UTF-8 mark, and an odd trailing byte: read, not
+        // mangled or silently cut.
+        let mut be = vec![0xFE, 0xFF];
+        for u in "wheel_invert = 1\r\n".encode_utf16() {
+            be.extend_from_slice(&u.to_be_bytes());
+        }
+        assert_eq!(value_in(&decode(&be), "wheel_invert").as_deref(), Some("1"));
+        assert_eq!(decode(&[0xEF, 0xBB, 0xBF, b'a']), "a");
+        let mut odd = bytes.clone();
+        odd.push(0x61);
+        assert!(decode(&odd).ends_with('\u{FFFD}'));
     }
 
     #[test]

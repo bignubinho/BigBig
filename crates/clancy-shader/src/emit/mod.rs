@@ -275,7 +275,8 @@ fn loop_report_enabled(value: Option<&std::ffi::OsStr>) -> bool {
 ///   masks removed using integer bounds, and chains of integer casts
 ///   collapsed to one cast; 2048 guarded register selects traced through
 ///   shared ALU (a select read only on one side of its guard gives that
-///   arm). A/B: 255 (without GUARDS) against 2303 (with), second run of
+///   arm); 8192 raw SRV load reuse across write-free dominated blocks.
+///   A/B: 2303 (without DOM_LOADS) against 10495 (with), second run of
 ///   each side, first run of each is a cold prewarm.
 ///
 /// Part of the translation: the shader cache keys on it (`clancy-gpu`'s

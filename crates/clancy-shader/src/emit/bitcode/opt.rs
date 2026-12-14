@@ -43,6 +43,8 @@
 //!   register select inside it gives the arm those lanes actually read,
 //!   so the other arm's preservation select disappears. Exact: lanes that
 //!   never read the result cannot tell.
+//! - [`DOM_LOADS`]: raw SRV loads are reused across dominated blocks while
+//!   every path between them preserves memory.
 //!
 //! Which passes run is `emit::shader_opt()` (`CLANCY_SHADER_OPT`), part of
 //! the translation and so of the shader cache's key.
@@ -78,8 +80,13 @@ pub const INT_RANGE: u32 = 128;
 /// Guarded register selects traced through shared ALU (vodka-rdna/larp 4.7
 /// bit value, so masks mean the same across the family).
 pub const GUARDS: u32 = 2048;
+/// Reuse raw SRV loads across blocks dominated by the original load, while
+/// every path preserves its memory (vodka-rdna/larp 4.7 bit value, so masks
+/// mean the same across the family).
+pub const DOM_LOADS: u32 = 8192;
 /// The passes over the module.
-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | INT_RANGE | GUARDS;
+pub const MODULE: u32 =
+    DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | INT_RANGE | GUARDS | DOM_LOADS;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST;
 
@@ -498,10 +505,11 @@ pub(super) fn effect(f: &Func) -> Effect {
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
-        let effects = (passes & (FOLD | REUSE | FACTS | LOADS | FIXED | INT_RANGE | DEAD) != 0)
-            .then(|| self.effects());
+        let effects =
+            (passes & (FOLD | REUSE | FACTS | LOADS | FIXED | INT_RANGE | DOM_LOADS | DEAD) != 0)
+                .then(|| self.effects());
         let mut dead_clean = false;
-        if passes & (FOLD | REUSE | FACTS | LOADS | FIXED | INT_RANGE) != 0 {
+        if passes & (FOLD | REUSE | FACTS | LOADS | FIXED | INT_RANGE | DOM_LOADS) != 0 {
             let effects = effects.as_deref().expect("effects computed");
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), and a
@@ -554,7 +562,7 @@ impl Module {
             }
             self.drop_unused_functions();
             self.drop_unused_tables();
-        } else if passes & (FOLD | INT_RANGE | FIXED | LOADS) != 0 {
+        } else if passes & (FOLD | INT_RANGE | FIXED | LOADS | DOM_LOADS) != 0 {
             // Folding can remove the last call to an intrinsic. Its unused
             // declaration is invalid even when instruction DCE is disabled.
             self.drop_unused_functions();
@@ -1355,6 +1363,73 @@ impl Module {
         binding().unwrap_or(false)
     }
 
+    /// For a raw-buffer SRV `dx.op.rawBufferLoad.*` (`ResourceProperties` kind
+    /// `11`), returns `(func, args, source_handle)` from `annotateHandle`.
+    fn raw_srv_load(&self, i: u32) -> Option<(u32, &[V], V)> {
+        let Op::Call(f, args) = &self.insts[i as usize].op else {
+            return None;
+        };
+        if !self.funcs[*f as usize]
+            .name
+            .starts_with("dx.op.rawBufferLoad.")
+        {
+            return None;
+        }
+        let V::Inst(handle) = *args.get(1)? else {
+            return None;
+        };
+        let Op::Call(annotate, a) = &self.insts[handle as usize].op else {
+            return None;
+        };
+        if self.funcs[*annotate as usize].name != "dx.op.annotateHandle" {
+            return None;
+        }
+        let V::Const(props) = *a.get(2)? else {
+            return None;
+        };
+        let Const::Aggregate(words) = &self.consts[props as usize].1 else {
+            return None;
+        };
+        // RawBuffer SRV, no UAV/coherent/ROV flags.
+        let src = *a.get(1)?;
+        (self.int_k(V::Const(*words.first()?)) == Some((32, 11)))
+            .then_some((*f, args.as_slice(), src))
+    }
+
+    // A block inherits its predecessors' last memory definition only when
+    // they all agree. An unvisited back edge starts a new region at the
+    // header. A write anywhere on a branch (including a barrier or atomic)
+    // therefore cuts reuse through the join. Block and instruction IDs use
+    // disjoint ranges.
+    fn memory_regions(&self, tree: &Tree, effects: &[Effect]) -> Vec<usize> {
+        let n = self.blocks.len();
+        let mut entry: Vec<_> = (0..n).collect();
+        let mut exit = vec![None; n];
+        for &b in &tree.order {
+            if let Some((&p, rest)) = tree.preds[b].split_first()
+                && let Some(region) = exit[p]
+                && rest.iter().all(|&p| exit[p] == Some(region))
+            {
+                entry[b] = region;
+            }
+            exit[b] = Some(
+                self.blocks[b]
+                    .body
+                    .iter()
+                    .rev()
+                    .find(|&&i| self.class(effects, i) == Effect::Writes)
+                    .map_or(entry[b], |&i| n + i as usize),
+            );
+        }
+        entry
+    }
+
+    fn raw_srv_key(&self, i: u32, region: usize) -> Option<(usize, u32, Vec<V>)> {
+        let (f, args, _) = self.raw_srv_load(i)?;
+        // Handle, offset, mask and alignment must all match the dominating load.
+        Some((region, f, args.to_vec()))
+    }
+
     /// Per instruction: how the handles `createHandleFromHeap` makes with it as their index
     /// take it, [`UNIFORM_INDEX`] and [`NON_UNIFORM_INDEX`] (0: none does).
     ///
@@ -1383,8 +1458,8 @@ impl Module {
         kinds
     }
 
-    /// [`FOLD`], [`INT_RANGE`], [`REUSE`], [`FACTS`], [`LOADS`] and [`FIXED`]: one walk over the
-    /// dominator tree. Returns whether anything changed.
+    /// [`FOLD`], [`INT_RANGE`], [`REUSE`], [`FACTS`], [`LOADS`], [`FIXED`] and
+    /// [`DOM_LOADS`]: one walk over the dominator tree. Returns whether anything changed.
     fn merge(&mut self, passes: u32, effects: &[Effect]) -> bool {
         if self.blocks.is_empty() {
             return false;
@@ -1406,8 +1481,16 @@ impl Module {
         let mut alt_known_undo: Vec<(u32, u8)> = Vec::new();
         let mut alt_read: FxHashMap<(u32, u8), u32> = FxHashMap::default();
         let mut alt_joins: FxHashMap<(u32, u8), u32> = FxHashMap::default();
+        // [`DOM_LOADS`]: the first raw SRV load of each (memory region, call)
+        // on the path from the entry, undone as the walk leaves a block like
+        // `known`; `alt_dom` is its kinds-apart twin, as `alt_known` is.
+        let mut known_dom_loads: FxHashMap<(usize, u32, Vec<V>), u32> = FxHashMap::default();
+        let mut dom_loads_undo: Vec<(usize, u32, Vec<V>)> = Vec::new();
+        let mut alt_dom: FxHashMap<((usize, u32, Vec<V>), u8), u32> = FxHashMap::default();
+        let mut alt_dom_undo: Vec<((usize, u32, Vec<V>), u8)> = Vec::new();
         let tree = self.dominator_tree();
         let fixed = (passes & FIXED != 0).then(|| (!self.stores_to_buffers(), self.fixed_funcs()));
+        let regions = (passes & DOM_LOADS != 0).then(|| self.memory_regions(&tree, effects));
         let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
         let mut changed = false;
         // Joins of one value: until none is left (one gone can leave
@@ -1457,18 +1540,24 @@ impl Module {
         let (yes, no) = (self.bool(true), self.bool(false));
         enum Step {
             Enter(usize),
-            Leave(usize, usize, usize, usize),
+            Leave(usize, usize, usize, usize, usize, usize),
         }
         let mut steps = vec![Step::Enter(0)];
         while let Some(step) = steps.pop() {
             let b = match step {
                 Step::Enter(b) => b,
-                Step::Leave(known_mark, bits_mark, cmp_mark, alt_mark) => {
+                Step::Leave(known_mark, bits_mark, cmp_mark, alt_mark, dom_mark, alt_dom_mark) => {
                     for (hash, idx) in known_undo.drain(known_mark..) {
                         known.remove(hash, idx);
                     }
                     for key in alt_known_undo.drain(alt_mark..) {
                         alt_known.remove(&key);
+                    }
+                    for key in dom_loads_undo.drain(dom_mark..) {
+                        known_dom_loads.remove(&key);
+                    }
+                    for key in alt_dom_undo.drain(alt_dom_mark..) {
+                        alt_dom.remove(&key);
                     }
                     for idx in facts.bits_undo.drain(bits_mark..) {
                         facts.bits[idx as usize] = 0;
@@ -1483,6 +1572,8 @@ impl Module {
             let bits_mark = facts.bits_undo.len();
             let cmp_mark = facts.compares_undo.len();
             let alt_mark = alt_known_undo.len();
+            let dom_mark = dom_loads_undo.len();
+            let alt_dom_mark = alt_dom_undo.len();
             // Reached from one block alone, by one side of its branch: the
             // condition is that side's, here and in every block below.
             if passes & FACTS != 0
@@ -1501,6 +1592,7 @@ impl Module {
                 },
                 _ => v,
             };
+            let mut region = regions.as_ref().map_or(0, |r| r[b]);
             read.clear();
             alt_read.clear();
             // Two joins of the same values from the same blocks are one.
@@ -1618,6 +1710,36 @@ impl Module {
                         Lookup::Inserted(hash) => known_undo.push((hash, i)),
                         Lookup::Unkeyable => {}
                     }
+                } else if regions.is_some()
+                    && class == Effect::Reads
+                    && let Some(key) = self.raw_srv_key(i, region)
+                {
+                    // A raw SRV load an earlier block on this path already
+                    // made, with no write on any path between them (the
+                    // region is the same): that one's result.
+                    match known_dom_loads.get(&key).copied() {
+                        Some(first) if !kinds_apart(&index_kinds, i, V::Inst(first)) => {
+                            index_kinds[first as usize] |= index_kinds[i as usize];
+                            repl[i as usize] = Some(V::Inst(first));
+                            changed = true;
+                            continue;
+                        }
+                        Some(_) => {
+                            // Apart by kind: the first of this kind, if any.
+                            let slot = (key, index_kinds[i as usize]);
+                            if let Some(&r) = alt_dom.get(&slot) {
+                                repl[i as usize] = Some(V::Inst(r));
+                                changed = true;
+                                continue;
+                            }
+                            alt_dom.insert(slot.clone(), i);
+                            alt_dom_undo.push(slot);
+                        }
+                        None => {
+                            known_dom_loads.insert(key.clone(), i);
+                            dom_loads_undo.push(key);
+                        }
+                    }
                 }
                 // Reads of memory, and wave operations (the same lanes run
                 // the whole block): the block's own earlier one.
@@ -1645,6 +1767,7 @@ impl Module {
                     alt_read.insert(slot, i);
                 }
                 if class == Effect::Writes {
+                    region = self.blocks.len() + i as usize;
                     read.clear();
                     alt_read.clear();
                 }
@@ -1656,7 +1779,9 @@ impl Module {
                 let c = if has_bits { known_bit(&facts.bits, c) } else { c };
                 self.blocks[b].term = Some(Term::CondBr(c, t, f));
             }
-            steps.push(Step::Leave(known_mark, bits_mark, cmp_mark, alt_mark));
+            steps.push(Step::Leave(
+                known_mark, bits_mark, cmp_mark, alt_mark, dom_mark, alt_dom_mark,
+            ));
             for &c in tree.children[b].iter().rev() {
                 steps.push(Step::Enter(c));
             }
@@ -3261,6 +3386,95 @@ mod tests {
             .collect()
     }
 
+    /// entry: `c = x < y`, branch to `then` or `other`, which join.
+    struct Diamond {
+        k: Kit,
+        x: V,
+        y: V,
+        c: V,
+        then: usize,
+        other: usize,
+        join: usize,
+    }
+
+    fn diamond() -> Diamond {
+        let mut k = kit();
+        let (one, two) = (k.m.i32(1), k.m.i32(2));
+        let x = k.m.call(k.b, k.reads, vec![one, one]);
+        let y = k.m.call(k.b, k.reads, vec![two, two]);
+        let c = k.m.cmp(k.b, pred::IULT, x, y);
+        let (then, other, join) = (k.m.new_block(), k.m.new_block(), k.m.new_block());
+        k.m.terminate(k.b, Term::CondBr(c, then, other));
+        k.m.terminate(then, Term::Br(join));
+        k.m.terminate(other, Term::Br(join));
+        k.m.terminate(join, Term::Ret);
+        Diamond {
+            k,
+            x,
+            y,
+            c,
+            then,
+            other,
+            join,
+        }
+    }
+
+    #[test]
+    fn raw_srv_reuse_requires_dominance_and_an_unbroken_memory_region() {
+        for (uav, write, back_edge, different_offset, same) in [
+            (false, false, false, false, true),
+            (false, true, false, false, false),
+            (false, false, true, false, false),
+            (true, false, false, false, false),
+            (false, false, false, true, false),
+        ] {
+            let Diamond {
+                k: Kit {
+                    mut m, b, writes, ..
+                },
+                then,
+                other,
+                join,
+                x,
+                y,
+                c,
+            } = diamond();
+            let i32t = m.int(32);
+            let props = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+            let ty = m.func_ty(i32t, vec![i32t, i32t, props]);
+            let annotate = m.function("dx.op.annotateHandle", ty, Some(Attr::ReadNone), false);
+            let ty = m.func_ty(i32t, vec![i32t, i32t, i32t]);
+            let load = m.function("dx.op.rawBufferLoad.i32", ty, Some(Attr::ReadOnly), false);
+            let (op, zero) = (m.i32(216), m.i32(0));
+            let kind = m.i32(if uav { 0x100b } else { 11 });
+            let desc = m.aggregate(props, &[kind, zero]);
+            let h = m.call(b, annotate, vec![op, x, desc]);
+            let op = m.i32(139);
+            let first = m.call(b, load, vec![op, h, x]);
+            if write {
+                m.call(other, writes, vec![x, y]);
+            }
+            if back_edge {
+                let tail = m.new_block();
+                m.terminate(join, Term::CondBr(c, then, tail));
+                m.terminate(tail, Term::Ret);
+                // The next iteration observes this store before reaching join.
+                m.call(then, writes, vec![y, x]);
+            }
+            let second = m.call(
+                join,
+                load,
+                vec![op, h, if different_offset { y } else { x }],
+            );
+            m.call(join, writes, vec![first, second]);
+            m.optimise(DOM_LOADS);
+            assert_eq!(
+                stores(&m, join),
+                [vec![first, if same { first } else { second }]]
+            );
+        }
+    }
+
     #[test]
     fn simplify_cfg_coalesces_chains_dead_diamonds_and_unlocks_cross_block_loads() {
         // 1. Chain `entry -> b1 -> b2` with chained single-pred phis and duplicate
@@ -4193,7 +4407,7 @@ mod tests {
 
     #[test]
     fn optimise_single_pass_flags_do_not_panic() {
-        for flag in [DEAD, FOLD, INT_RANGE, GUARDS, GUARDS | DEAD, FIRST, 0] {
+        for flag in [DEAD, FOLD, INT_RANGE, GUARDS, GUARDS | DEAD, DOM_LOADS, FIRST, 0] {
             let mut m = build_random_module(7);
             m.optimise(flag);
             m.write();

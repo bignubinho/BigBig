@@ -228,13 +228,23 @@ fn age_bucket(age: u64) -> usize {
 /// One upload a drain sends, counted by class and age
 /// (`CLANCY_TEX_AGE`): `ready` is the hosted texture's state before
 /// this copy, so not ready is the first copy ending a placeholder.
-fn tex_age_record(age: u64, ready: bool, bytes: u64) {
+pub(crate) fn tex_age_record(age: u64, ready: bool, bytes: u64) {
     let class = ready as usize;
     let at = class * 8 + age_bucket(age);
     TEX_AGE_COUNTS[at].fetch_add(1, Relaxed);
     TEX_AGE_BYTES[at].fetch_add(bytes, Relaxed);
     TEX_AGE_SUM[class].fetch_add(age, Relaxed);
     TEX_AGE_MAX[class].fetch_max(age, Relaxed);
+}
+
+/// The oldest age a drain left deferred (`CLANCY_TEX_AGE`), for the
+/// mip handles' drain (`crate::mips`, `CLANCY_MIPS_DRAIN`) beside
+/// this module's own: the same counter [`tex_age_submission`] says
+/// and resets, so both drains' deferrals are read together.
+pub(crate) fn tex_age_deferred(age: u64) {
+    if age > 0 {
+        TEX_AGE_DEFERRED_MAX.fetch_max(age, Relaxed);
+    }
 }
 
 /// One submission done (`CLANCY_TEX_AGE`): every 1,000, the window's
@@ -4402,7 +4412,7 @@ pub(crate) struct Drained {
 /// `size` bytes, `read` already read this drain: no cap, or the budget
 /// not yet spent. The first waiting upload always goes (progress: one
 /// larger than the cap must not wait for ever).
-fn drain_cap_allows(cap: u64, read: u64) -> bool {
+pub(crate) fn drain_cap_allows(cap: u64, read: u64) -> bool {
     cap == 0 || read < cap
 }
 
@@ -4428,7 +4438,7 @@ fn drain_order<T>(
 /// (`CLANCY_DRAIN_DEADLINE` orders by `(deadline, size)`): reading
 /// first FIFO, the head waiting always next, then the rest by key,
 /// ties FIFO. Only the snapshot copy is reordered either way.
-fn drain_order_by<T, K: Ord>(
+pub(crate) fn drain_order_by<T, K: Ord>(
     items: Vec<T>,
     reading: impl Fn(&T) -> bool,
     key: impl Fn(&T) -> K,
@@ -4466,7 +4476,7 @@ const DRAIN_REFILL_SLACK_FRAMES: u64 = 16;
 /// (`ready` false), [`DRAIN_REFILL_SLACK_FRAMES`] later for a
 /// refill. No player speed reaches this layer, so the class is the
 /// urgency there is; size breaks the tie in the order itself.
-fn upload_deadline(frame: u64, ready: bool) -> u64 {
+pub(crate) fn upload_deadline(frame: u64, ready: bool) -> u64 {
     frame.saturating_add(if ready { DRAIN_REFILL_SLACK_FRAMES } else { 0 })
 }
 
@@ -6028,6 +6038,24 @@ mod early_tests {
         track.made(&undrained);
         assert_eq!(undrained.get().0, 0);
         assert!(!track.drained(&undrained));
+    }
+
+    #[test]
+    fn giving_early_twice_gives_it_once() {
+        // `CLANCY_EARLY_AT_CREATION` gives a texture at creation and
+        // the upload queue gives it again after the detile: the
+        // second give is a no-op, so it is made once and counted
+        // once, whichever give the maker took.
+        let undrained = Undrained::new();
+        let track = EarlyTrack::default();
+        assert!(track.give(), "the give at creation");
+        assert!(!track.give(), "the give from the queue is a no-op");
+        track.made(&undrained);
+        assert_eq!(undrained.get(), (1, 1));
+        assert!(!track.give(), "still given while undrained");
+        assert!(track.drained(&undrained));
+        assert_eq!(undrained.get().0, 0);
+        assert!(!track.give(), "and never given again after the drain");
     }
 }
 

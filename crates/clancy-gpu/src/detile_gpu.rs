@@ -45,6 +45,39 @@ void main(uint3 id : SV_DispatchThreadID) {
 struct Pass {
     root: ID3D12RootSignature,
     pipeline: ID3D12PipelineState,
+    /// The pipeline was compiled from the 8x8 shader
+    /// (`CLANCY_DETILE_TILE8`): the dispatch must divide by 8 on
+    /// both axes to match. Kept in the pass, made once, so shader
+    /// and dispatch are chosen together and never read apart.
+    tile8: bool,
+}
+
+/// The detile shader, 64x1 as always or 8x8 with
+/// `CLANCY_DETILE_TILE8`: the same source with only the workgroup
+/// shape changed, so the two can never drift apart in the detiling
+/// itself. The guard in the shader already discards past both
+/// edges, which the 8x8 dispatch's rounding on the height needs.
+fn detile_shader(tile8: bool) -> std::borrow::Cow<'static, str> {
+    if tile8 {
+        std::borrow::Cow::Owned(
+            SHADER.replace("[numthreads(64, 1, 1)]", "[numthreads(8, 8, 1)]"),
+        )
+    } else {
+        std::borrow::Cow::Borrowed(SHADER)
+    }
+}
+
+/// The workgroups a detile dispatch of a `width` by `height` mip
+/// (in elements) records: 64x1 groups a row at a time as always, or
+/// 8x8 tiles rounded up on both axes with `CLANCY_DETILE_TILE8`.
+/// Either way 64 threads a group and every element covered once;
+/// the shader's edge guard discards the rounding.
+fn dispatch_groups(width: u32, height: u32, tile8: bool) -> (u32, u32) {
+    if tile8 {
+        (width.div_ceil(8), height.div_ceil(8))
+    } else {
+        (width.div_ceil(64), height)
+    }
 }
 
 static PASS: OnceLock<Option<Pass>> = OnceLock::new();
@@ -221,9 +254,18 @@ fn make_pass_for(device: &ID3D12Device) -> windows::core::Result<Pass> {
         crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
     ];
     let root = crate::host::root_signature_from_params(device, &params)?;
+    let tile8 = crate::perf_flags::detile_tile8();
+    let shader = detile_shader(tile8);
+    if tile8 && !shader.contains("[numthreads(8, 8, 1)]") {
+        // The 64x1 shape the replace looks for is gone from the
+        // source: no pass (CPU detile) rather than an 8x8 dispatch
+        // over a 64x1 shader, which would leave most of every mip
+        // unwritten.
+        return Err(windows::core::Error::empty());
+    }
     // SAFETY: the descriptions and compiled bytes live through their calls.
     unsafe {
-        let code = crate::host::compile(SHADER, s!("main"), s!("cs_5_1"))?;
+        let code = crate::host::compile(&*shader, s!("main"), s!("cs_5_1"))?;
         let pipeline = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
             pRootSignature: std::mem::transmute_copy(&root),
             CS: D3D12_SHADER_BYTECODE {
@@ -232,7 +274,7 @@ fn make_pass_for(device: &ID3D12Device) -> windows::core::Result<Pass> {
             },
             ..Default::default()
         })?;
-        Ok(Pass { root, pipeline })
+        Ok(Pass { root, pipeline, tile8 })
     }
 }
 
@@ -458,7 +500,7 @@ pub(crate) unsafe fn record_dispatches<'a>(
         if crate::perf_flags::detile_batch_state() {
             set_state(pass, list);
             for prepared in run {
-                dispatch_bound(list, prepared);
+                dispatch_bound(list, prepared, pass.tile8);
             }
         } else {
             for prepared in run {
@@ -483,7 +525,7 @@ unsafe fn dispatch_with(pass: &Pass, list: &ID3D12GraphicsCommandList, prepared:
     // prepare established row, source, and output bounds.
     unsafe {
         set_state(pass, list);
-        dispatch_bound(list, prepared);
+        dispatch_bound(list, prepared, pass.tile8);
     }
 }
 
@@ -495,7 +537,7 @@ unsafe fn dispatch_with(pass: &Pass, list: &ID3D12GraphicsCommandList, prepared:
 /// nothing since that changed it.
 // SAFETY: caller supplies an open list, the pass's state set, and keeps
 // prepared resources alive through execution.
-unsafe fn dispatch_bound(list: &ID3D12GraphicsCommandList, prepared: &Prepared) {
+unsafe fn dispatch_bound(list: &ID3D12GraphicsCommandList, prepared: &Prepared, tile8: bool) {
     // SAFETY: the list is open, the resources live through the submission, and
     // prepare established row, source, and output bounds.
     unsafe {
@@ -508,7 +550,9 @@ unsafe fn dispatch_bound(list: &ID3D12GraphicsCommandList, prepared: &Prepared) 
             2,
             prepared.output.GetGPUVirtualAddress() + prepared.output_at,
         );
-        list.Dispatch(prepared.params[0].div_ceil(64), prepared.params[1], 1);
+        let (groups_x, groups_y) =
+            dispatch_groups(prepared.params[0], prepared.params[1], tile8);
+        list.Dispatch(groups_x, groups_y, 1);
     }
 }
 
@@ -1048,6 +1092,50 @@ mod tests {
         assert_eq!(state_sets(true, 1), 1);
         assert_eq!(state_sets(false, 0), 0);
         assert_eq!(state_sets(true, 0), 0);
+    }
+
+    #[test]
+    fn dispatch_groups_cover_the_mip_in_both_shapes() {
+        // (width, height, 64x1 groups, 8x8 groups)
+        for (width, height, wide, tile) in [
+            (1, 1, (1, 1), (1, 1)),
+            (8, 8, (1, 8), (1, 1)),
+            (9, 7, (1, 7), (2, 1)),
+            (64, 64, (1, 64), (8, 8)),
+            (65, 1, (2, 1), (9, 1)),
+            (1, 65, (1, 65), (1, 9)),
+            (1024, 4, (16, 4), (128, 1)),
+            (32, 1024, (1, 1024), (4, 128)),
+        ] {
+            assert_eq!(dispatch_groups(width, height, false), wide, "{width}x{height} 64x1");
+            assert_eq!(dispatch_groups(width, height, true), tile, "{width}x{height} 8x8");
+        }
+        // Every size is covered, and by no group more than needed:
+        // the shader's guard discards only the last group's excess.
+        for width in [1, 7, 8, 9, 63, 64, 65, 255, 256, 1024] {
+            for height in [1, 7, 8, 9, 63, 64, 65, 255, 256, 1024] {
+                let (gx, gy) = dispatch_groups(width, height, true);
+                assert!(gx * 8 >= width && (gx - 1) * 8 < width, "{width}x{height} tile x");
+                assert!(gy * 8 >= height && (gy - 1) * 8 < height, "{width}x{height} tile y");
+                let (gx, gy) = dispatch_groups(width, height, false);
+                assert!(gx * 64 >= width && (gx - 1) * 64 < width, "{width}x{height} wide x");
+                assert_eq!(gy, height, "{width}x{height} wide y");
+            }
+        }
+    }
+
+    #[test]
+    fn the_tile8_shader_is_the_same_source_with_an_8x8_shape() {
+        assert!(detile_shader(false).contains("[numthreads(64, 1, 1)]"));
+        let tile = detile_shader(true);
+        assert!(tile.contains("[numthreads(8, 8, 1)]"));
+        assert!(!tile.contains("[numthreads(64, 1, 1)]"));
+        // Nothing else moved: putting the shape back gives the
+        // shader as it was, byte for byte.
+        assert_eq!(
+            tile.replace("[numthreads(8, 8, 1)]", "[numthreads(64, 1, 1)]"),
+            SHADER
+        );
     }
 
     #[test]

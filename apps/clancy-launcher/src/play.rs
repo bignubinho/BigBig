@@ -1,7 +1,9 @@
 //! PLAY: the choices as the game's own files take them (`settings.ini`, `menu_style.ini` in the
 //! title's data folder), the environment `clancy.exe` is started with, and the start.
 
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::paths::{GAME_EXE, Layer};
 use crate::settings::Settings;
@@ -25,9 +27,16 @@ pub fn owned_env(s: &Settings) -> Option<String> {
     if s.on("store_vice_city") {
         owned.push(STORE_ID_VICE_CITY_PACK.to_owned());
     }
-    for id in s.get("store_owned").split(',').map(str::trim).filter(|id| !id.is_empty()) {
-        if !owned.iter().any(|existing| existing == id) {
-            owned.push(id.to_owned());
+    // Store IDs are upper-case as the store writes them; one typed in
+    // lower case is the same ID, not a different (unowned) one.
+    for id in s
+        .get("store_owned")
+        .split(',')
+        .map(|id| id.trim().to_ascii_uppercase())
+        .filter(|id| !id.is_empty())
+    {
+        if !owned.contains(&id) {
+            owned.push(id);
         }
     }
     (!owned.is_empty()).then(|| owned.join(","))
@@ -44,7 +53,20 @@ pub fn has_dlss(layer: Option<&Layer>) -> bool {
 /// Whether the Streamline backend can be picked: its files here, and DLSS's frame generation
 /// asked for (Streamline makes DLSS's frames, no one else's).
 pub fn streamline_usable(s: &Settings, layer: Option<&Layer>) -> bool {
-    has_streamline(layer) && s.get("frame_generation").starts_with("dlss ")
+    has_streamline(layer)
+        && s.get("frame_generation").get(..5).is_some_and(|p| p.eq_ignore_ascii_case("dlss "))
+}
+
+/// The `fg_backend` a Play writes: Streamline only where it can run (an
+/// NVIDIA card, its files here, DLSS frame generation asked for) and was
+/// chosen; anything else (an ini from an NVIDIA PC read on AMD, a value
+/// edited by hand) writes `ngx`, as the picker's hiding on AMD intends.
+fn fg_backend_choice(has_nvidia: bool, usable: bool, asked: &str) -> &'static str {
+    if has_nvidia && usable && asked.eq_ignore_ascii_case("streamline") {
+        "streamline"
+    } else {
+        "ngx"
+    }
 }
 
 /// A native-size upscaler choice as Series S made quality (+0x2219650: no room at boot).
@@ -200,8 +222,13 @@ pub fn menu_choices(s: &Settings, layer: Option<&Layer>) -> (Values, Values) {
     menu.push(("controls", s.get("input").into()));
     menu.push(("ds_triggers", if s.on("ds_triggers") { "1" } else { "0" }.into()));
     menu.push(("perf_overlay", if s.on("perf_panel") { "1" } else { "0" }.into()));
-    // Streamline only where it can run: its files here and DLSS's frame generation asked for.
-    menu.push(("fg_backend", if streamline_usable(s, layer) && s.get("fg_backend") == "streamline" { "streamline" } else { "ngx" }.into()));
+    // Streamline only where it can run: an NVIDIA card, its files here and
+    // DLSS's frame generation asked for (the picker is hidden without one,
+    // but an ini can still ask).
+    menu.push((
+        "fg_backend",
+        fg_backend_choice(system::has_nvidia(), streamline_usable(s, layer), s.get("fg_backend")).into(),
+    ));
     (file, menu)
 }
 
@@ -350,9 +377,17 @@ pub fn f10_changes(before: &str, settings: &str, menu: &str, controls: &str, dls
             _ => {}
         }
     }
-    for (file_key, key) in [("prompts", "prompts"), ("controls", "input"), ("fg_backend", "fg_backend")] {
+    for (file_key, key) in [("prompts", "prompts"), ("controls", "input")] {
         if let Some(v) = mn(file_key) {
             out.push((key, v));
+        }
+    }
+    // Only the two backends the picker offers come back from F10; a strange
+    // value there does not enter the launcher's ini to be written again.
+    if let Some(v) = mn("fg_backend") {
+        let v = v.trim().to_ascii_lowercase();
+        if v == "ngx" || v == "streamline" {
+            out.push(("fg_backend", v));
         }
     }
     for (file_key, key) in [("ds_triggers", "ds_triggers"), ("perf_overlay", "perf_panel"), ("output", "hdr")] {
@@ -369,7 +404,7 @@ pub fn f10_changes(before: &str, settings: &str, menu: &str, controls: &str, dls
 pub fn f10_changes_of(layer: &Layer, game_dir: &str, dlss: bool) -> Vec<(&'static str, String)> {
     let Some(id) = crate::paths::title_id(game_dir) else { return Vec::new() };
     let data = layer.home.join("data").join(id);
-    let read = |name: &str| std::fs::read_to_string(data.join(name)).unwrap_or_default();
+    let read = |name: &str| crate::options::read_text(&data.join(name));
     let controls = crate::options::read_text(&crate::options::controls_path(layer));
     f10_changes(&read(WRITTEN), &read("settings.ini"), &read("menu_style.ini"), &controls, dlss)
 }
@@ -379,8 +414,8 @@ pub fn f10_changes_of(layer: &Layer, game_dir: &str, dlss: bool) -> Vec<(&'stati
 pub fn ultra_off(layer: &Layer, game_dir: &str) -> std::io::Result<()> {
     let Some(id) = crate::paths::title_id(game_dir) else { return Ok(()) };
     let ini = layer.home.join("data").join(id).join("settings.ini");
-    let now = match std::fs::read_to_string(&ini) {
-        Ok(t) => t,
+    let now = match std::fs::read(&ini) {
+        Ok(b) => crate::options::decode(&b),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e),
     };
@@ -925,8 +960,8 @@ pub fn start(s: &Settings, layer: &Layer) -> anyhow::Result<Vec<String>> {
         // a change made in F10 since then stays.
         let menu_ini = data.join("menu_style.ini");
         let kept = data.join(WRITTEN);
-        let before = std::fs::read_to_string(&kept).unwrap_or_default();
-        let read = |p: &Path| std::fs::read_to_string(p).unwrap_or_default();
+        let before = crate::options::read_text(&kept);
+        let read = |p: &Path| crate::options::read_text(p);
         // The mouse as F10 keeps it, in controls.ini (a variable would fix F10's rows).
         let controls_ini = crate::options::controls_path(layer);
         let controls = controls_choices(s);
@@ -969,9 +1004,128 @@ pub fn start(s: &Settings, layer: &Layer) -> anyhow::Result<Vec<String>> {
     Ok(unwritten)
 }
 
+/// `prepare_pipelines` was cancelled from the window: the answer the
+/// window tells apart from a failure.
+pub const PREPARE_CANCELLED: &str = "cancelled";
+
+/// One progress line of `clancy.exe prepare-pipelines`
+/// (`prepare-pipelines made=<n> of=<m>`, or `... done made=<n>`):
+/// `(made, of)`, `of` being `made` itself at the end. Other lines
+/// (the runtime's own) are none.
+fn parse_prepare_line(line: &str) -> Option<(u64, u64)> {
+    let rest = line.trim().strip_prefix("prepare-pipelines ")?;
+    let (done, rest) = match rest.strip_prefix("done ") {
+        Some(rest) => (true, rest),
+        None => (false, rest),
+    };
+    let mut made = None;
+    let mut of = None;
+    for field in rest.split_whitespace() {
+        if let Some(n) = field.strip_prefix("made=") {
+            made = n.parse().ok();
+        } else if let Some(n) = field.strip_prefix("of=") {
+            of = n.parse().ok();
+        }
+    }
+    let made = made?;
+    Some((made, if done { made } else { of? }))
+}
+
+/// "Preparar shaders": `clancy.exe prepare-pipelines` with the very
+/// environment and console a Play would start with, so what it makes
+/// is what the next start needs. Its progress lines go to `progress`
+/// as `made / of`; `cancel` ends the process (blobs already written
+/// stay). Ok: the count made, as one line for the window's message.
+pub fn prepare_pipelines(
+    s: &Settings,
+    layer: &Layer,
+    progress: &crate::services::Progress,
+    cancel: &AtomicBool,
+) -> Result<Vec<String>, String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    for d in ["data", "cache", "logs"] {
+        std::fs::create_dir_all(layer.home.join(d)).map_err(|e| e.to_string())?;
+    }
+    let id = crate::paths::title_id(s.get("game_dir"));
+    let env = environment(s, layer, id.is_some(), &crate::paths::stamp_now());
+    let log = layer.home.join("logs").join("prepare.log");
+    let err = std::fs::File::create(&log).map_err(|e| e.to_string())?;
+    let mut cmd = std::process::Command::new(&layer.exe);
+    cmd.arg("prepare-pipelines")
+        .arg(Path::new(s.get("game_dir").trim()).join(GAME_EXE))
+        .arg("--console")
+        .arg(s.get("console"))
+        .current_dir(&layer.home)
+        .stdout(std::process::Stdio::piped())
+        .stderr(err)
+        .creation_flags(CREATE_NO_WINDOW);
+    // As a Play: only the variables the launcher sets are passed on.
+    for (k, _) in std::env::vars_os() {
+        if k.to_string_lossy().to_ascii_uppercase().starts_with("CLANCY_") {
+            cmd.env_remove(&k);
+        }
+    }
+    for (k, v) in &env {
+        cmd.env(k, v);
+    }
+    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    let made = std::sync::Arc::new(std::sync::Mutex::new(0u64));
+    let reader = child.stdout.take().map(|out| {
+        let (progress, made) = (progress.clone(), made.clone());
+        std::thread::spawn(move || {
+            for line in BufReader::new(out).lines().map_while(Result::ok) {
+                if let Some((done, of)) = parse_prepare_line(&line) {
+                    if let Ok(mut m) = made.lock() {
+                        *m = done;
+                    }
+                    if let Ok(mut p) = progress.lock() {
+                        *p = format!("{done} / {of}");
+                    }
+                }
+            }
+        })
+    });
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if cancel.load(Ordering::Relaxed) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    if let Some(reader) = reader {
+                        let _ = reader.join();
+                    }
+                    return Err(PREPARE_CANCELLED.to_owned());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    };
+    if let Some(reader) = reader {
+        let _ = reader.join();
+    }
+    if status.success() {
+        let made = made.lock().map(|m| *m).unwrap_or(0);
+        Ok(vec![made.to_string()])
+    } else {
+        Err(format!("{status} (logs\\prepare.log)"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prepare_progress_lines_are_read_and_others_passed_over() {
+        assert_eq!(parse_prepare_line("prepare-pipelines made=12 of=340"), Some((12, 340)));
+        assert_eq!(parse_prepare_line("prepare-pipelines done made=340"), Some((340, 340)));
+        assert_eq!(parse_prepare_line("prepare-pipelines made=0 of=0"), Some((0, 0)));
+        assert_eq!(parse_prepare_line("D3D12 runtime: asking Windows"), None);
+        assert_eq!(parse_prepare_line("prepare-pipelines made=x of=3"), None);
+    }
 
     #[test]
     fn the_shader_notice_follows_the_programs_translated_again() {
@@ -1399,11 +1553,44 @@ mod tests {
         s.set("store_vice_city", "off");
         s.set("store_owned", " 9NBLGGH4R2V6 , 9P1234567890 , ");
         assert_eq!(owned_env(&s).as_deref(), Some("9NBLGGH4R2V6,9P1234567890"));
+        // Typed in lower case: the same IDs, upper-case as the store writes
+        // them, and a duplicate of a switch's ID in any case is one ID.
+        s.set("store_ultimate", "on");
+        s.set("store_owned", "9pn4llbr8rch, 9nblggh4r2v6");
+        assert_eq!(
+            owned_env(&s).as_deref(),
+            Some("9PN4LLBR8RCH,9NBLGGH4R2V6")
+        );
+        s.set("store_ultimate", "off");
+        s.set("store_owned", " 9NBLGGH4R2V6 , 9P1234567890 , ");
         // And the environment carries it (extra variables may still override).
         let d = scratch("owned");
         let e = environment(&s, &layer_in(&d, false, false), true, "20260101-000000");
         assert!(e.iter().any(|(n, v)| n == "CLANCY_OWNED" && v == "9NBLGGH4R2V6,9P1234567890"));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn streamline_is_written_only_on_an_nvidia_card_that_can_run_it() {
+        assert_eq!(fg_backend_choice(true, true, "streamline"), "streamline");
+        assert_eq!(fg_backend_choice(true, true, "Streamline"), "streamline");
+        // An ini from an NVIDIA PC, read on AMD: ngx, as the hidden picker intends.
+        assert_eq!(fg_backend_choice(false, true, "streamline"), "ngx");
+        assert_eq!(fg_backend_choice(true, false, "streamline"), "ngx");
+        assert_eq!(fg_backend_choice(true, true, "ngx"), "ngx");
+        assert_eq!(fg_backend_choice(true, true, "bogus"), "ngx");
+    }
+
+    #[test]
+    fn only_the_two_fg_backends_come_back_from_f10() {
+        let file: Values = Vec::new();
+        let menu: Values = vec![("fg_backend", "ngx".into())];
+        let before = written_text(&file, &menu, &Vec::new());
+        assert_eq!(
+            f10_changes(&before, "", "fg_backend = Streamline\n", "", true),
+            vec![("fg_backend", "streamline".to_owned())]
+        );
+        assert!(f10_changes(&before, "", "fg_backend = bogus\n", "", true).is_empty());
     }
 
     #[test]

@@ -386,13 +386,62 @@ pub fn signer(path: &Path) -> Result<String> {
     subject.flatten().with_context(|| format!("no signer in {}", path.display()))
 }
 
+/// Whether every entry of an archive that would be extracted stays inside
+/// the folder it is extracted into: `names` is `tar -tf`'s listing and
+/// `verbose` `tar -tvf`'s, in the same order, the first character of each
+/// verbose line its type (`-` a file, `d` a folder, `l` a symlink, `h` a
+/// hard link). Only what would be extracted is checked: every entry when
+/// `members` is empty, else the entries named exactly there. A link, an
+/// absolute or drive path, a backslash, an alternate data stream
+/// (`name:stream`) or a `..` step is refused: `tar -xf` alone is not the
+/// contract, whatever this Windows' bsdtar happens to refuse itself.
+fn check_listing(names: &str, verbose: &str, members: &[String]) -> Result<()> {
+    let names: Vec<&str> = names.lines().collect();
+    let modes: Vec<char> = verbose.lines().map(|l| l.chars().next().unwrap_or('?')).collect();
+    if names.len() != modes.len() {
+        bail!("tar listing does not match the archive");
+    }
+    for (name, mode) in names.iter().zip(&modes) {
+        if !members.is_empty() && !members.iter().any(|m| m == name) {
+            continue;
+        }
+        if !matches!(mode, '-' | 'd') {
+            bail!("refusing archive entry {name} (type {mode})");
+        }
+        let bad = name.starts_with(['/', '\\'])
+            || name.contains('\\')
+            || name.contains(':')
+            || name.split('/').any(|p| p == "..");
+        if bad {
+            bail!("refusing archive entry {name}");
+        }
+    }
+    Ok(())
+}
+
 /// The archive (or the members named) into `dir` with the system's `tar.exe`; its window hidden.
+/// Its listing is checked first ([`check_listing`]): nothing is extracted
+/// from an archive whose entries would land outside `dir` or link out of it.
 pub fn unzip(archive: &Path, dir: &Path, members: &[String]) -> Result<()> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     let system = std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from("C:\\Windows"), PathBuf::from);
     let tar = system.join("System32").join("tar.exe");
+    let listing = |flag: &str| -> Result<String> {
+        let output = std::process::Command::new(&tar)
+            .arg(flag)
+            .arg(archive)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .with_context(|| format!("running {}", tar.display()))?;
+        if !output.status.success() {
+            bail!("tar could not list {} ({}): {}", archive.display(), output.status, String::from_utf8_lossy(&output.stderr).trim());
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    };
+    check_listing(&listing("-tf")?, &listing("-tvf")?, members)
+        .with_context(|| format!("refusing {}", archive.display()))?;
     let output = std::process::Command::new(&tar)
         .arg("-xf")
         .arg(archive)
@@ -475,6 +524,41 @@ mod tests {
         std::fs::write(&f, b"abc").unwrap();
         assert_eq!(sha256_file(&f).unwrap(), "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_archive_entry_that_would_leave_the_folder_is_refused() {
+        let listing = |entries: &[(&str, char)]| {
+            (
+                entries.iter().map(|(n, _)| *n).collect::<Vec<_>>().join("\n"),
+                entries.iter().map(|(_, m)| format!("{m}rw-r--r-- 0 0 0 Jan  1  2026 x")).collect::<Vec<_>>().join("\n"),
+            )
+        };
+        let check = |entries: &[(&str, char)], members: &[String]| {
+            let (names, verbose) = listing(entries);
+            check_listing(&names, &verbose, members)
+        };
+        // A plain release layout passes, folders and files.
+        assert!(check(&[("bin/", 'd'), ("bin/BigBig.exe", '-'), ("VERSION", '-')], &[]).is_ok());
+        for (name, mode) in [
+            ("../evil.exe", '-'),
+            ("bin/../../evil.exe", '-'),
+            ("/abs.exe", '-'),
+            ("C:\\evil.exe", '-'),
+            ("bin\\evil.exe", '-'),
+            ("bin/BigBig.exe:stream", '-'),
+            ("bin/link", 'l'),
+            ("bin/hard", 'h'),
+        ] {
+            assert!(check(&[(name, mode)], &[]).is_err(), "{name} ({mode})");
+        }
+        // A member not asked for is not extracted, so it is not checked;
+        // the one asked for still is.
+        let members = vec!["bin/BigBig.exe".to_owned()];
+        assert!(check(&[("../evil.exe", '-'), ("bin/BigBig.exe", '-')], &members).is_ok());
+        assert!(check(&[("bin/BigBig.exe", 'l')], &members).is_err());
+        // Listings that disagree are no listing to trust.
+        assert!(check_listing("a\nb", "-rw-r--r-- x", &[]).is_err());
     }
 
     #[test]

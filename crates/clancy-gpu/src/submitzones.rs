@@ -189,16 +189,20 @@ pub(crate) struct Opened {
     outer: Option<Zone>,
     /// A submission whose stages are timed ([`timing`]).
     timed: bool,
+    /// A submission ([`submission`]), whose drop ends the hitch stage
+    /// timing; a nested place ([`enter`]) must not truncate the outer
+    /// submission's stage attribution.
+    submission: bool,
 }
 
 /// In `place` until the guard goes.
 pub(crate) fn enter(place: Place) -> Opened {
     if !clancy_tracy::ON {
-        return Opened { zone: None, outer: None, timed: false };
+        return Opened { zone: None, outer: None, timed: false, submission: false };
     }
     let zone = of(place);
     let outer = STAGE.with(|s| s.take());
-    Opened { zone: Some(zone), outer, timed: false }
+    Opened { zone: Some(zone), outer, timed: false, submission: false }
 }
 
 /// `Host::submit` until the guard goes: its first stage is the lock.
@@ -209,16 +213,18 @@ pub(crate) fn submission() -> Opened {
         TIMED_STAGE.with(|t| t.set(Some((Place::Lock, Instant::now()))));
     }
     if !clancy_tracy::ON {
-        return Opened { zone: None, outer: None, timed };
+        return Opened { zone: None, outer: None, timed, submission: true };
     }
     let zone = clancy_tracy::zone!("submission");
     let outer = STAGE.with(|s| s.replace(Some(of(Place::Lock))));
-    Opened { zone: Some(zone), outer, timed }
+    Opened { zone: Some(zone), outer, timed, submission: true }
 }
 
 impl Drop for Opened {
     fn drop(&mut self) {
-        crate::hitch::stage_end();
+        if self.submission {
+            crate::hitch::stage_end();
+        }
         if self.timed {
             if let Some((place, since)) = TIMED_STAGE.with(|t| t.take()) {
                 add(place, since);

@@ -1002,6 +1002,7 @@ pub fn stacks_at_stall(dump: fn()) {
 }
 
 pub use make::configure_graphics_pipeline_residency;
+pub(crate) use make::{COMMIT_FLOOR_BYTES, commit_headroom};
 
 /// Keeps compiled host pipelines, and the list of the pipelines the title
 /// creates, in `dir` (a folder of the cache) across runs.
@@ -1031,6 +1032,12 @@ pub fn wait_until_all_made() {
 /// (`make::render_phases_hooked`).
 pub fn render_phases_hooked() {
     make::render_phases_hooked();
+}
+
+/// Makes the pipelines earlier runs listed, with no title running
+/// (`make::prepare_listed`): the launcher's "Preparar shaders".
+pub fn prepare_listed(progress: &dyn Fn(u64, u64)) -> u64 {
+    make::prepare_listed(progress)
 }
 
 /// Before the host device is made (`blobs::prepare_host`).

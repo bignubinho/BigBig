@@ -33,11 +33,15 @@ pub(crate) const FLAGS: &[&str] = &[
     "CLANCY_DETILE_WIDE",
     "CLANCY_DETILE_SMALL",
     "CLANCY_DETILE_BATCH_STATE",
+    "CLANCY_DETILE_TILE8",
     "CLANCY_UPLOAD_HEAP_RETAIN",
     "CLANCY_HEAP_GROW_ONE",
     "CLANCY_FILLED_LEVELS",
     "CLANCY_EARLY_TEXTURES",
+    "CLANCY_EARLY_AT_CREATION",
     "CLANCY_MIPS_READ_POOL",
+    "CLANCY_MIPS_PARTITION",
+    "CLANCY_MIPS_DRAIN",
     "CLANCY_PREP_TIMES",
     "CLANCY_DRAIN_CAP_MB",
     "CLANCY_DRAIN_PRIO",
@@ -359,6 +363,23 @@ pub(crate) fn detile_batch_state() -> bool {
     env_flag(&ON, "CLANCY_DETILE_BATCH_STATE", "perf: detile dispatch state once a run (CLANCY_DETILE_BATCH_STATE)", false)
 }
 
+/// 8x8 GPU detile workgroups (`CLANCY_DETILE_TILE8=1`, opt-in; inert
+/// without [`gpu_detile`]): the detile compute shader runs
+/// `[numthreads(8, 8, 1)]` with a `div_ceil` dispatch on both axes
+/// instead of `[numthreads(64, 1, 1)]` one workgroup row at a time
+/// (`crate::detile_gpu`), for 2D locality in the tiled source and no
+/// wasted threads on narrow mips. The choice is made once, when the
+/// detile pass is created, and the dispatch follows the pass, so the
+/// shader and its dispatch can never disagree. Off: the 64x1 shader
+/// and dispatch, exactly as before. Runtime-only in the warm
+/// manifest, like `CLANCY_GPU_DETILE`: toggling it does not cool the
+/// manifest.
+#[inline]
+pub(crate) fn detile_tile8() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_flag(&ON, "CLANCY_DETILE_TILE8", "perf: GPU detile 8x8 workgroups (CLANCY_DETILE_TILE8)", false)
+}
+
 /// Bounded upload heap reserve (`crate::heaps`), opt-in
 /// (`CLANCY_UPLOAD_HEAP_RETAIN=1` or `on`; ported from the vodka
 /// launcher, where it is on by default — here off until measured):
@@ -405,6 +426,56 @@ pub(crate) fn filled_levels() -> bool {
 pub(crate) fn early_textures() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_flag(&ON, "CLANCY_EARLY_TEXTURES", "perf: host textures made ahead of the drain (CLANCY_EARLY_TEXTURES)", false)
+}
+
+/// Host textures given to the early makers at creation
+/// (`CLANCY_EARLY_AT_CREATION=1`, opt-in; inert without
+/// [`early_textures`]): a change's or loaded texture's `Hosted` is
+/// queued for early making when it is created, before its reads land
+/// and detile, and the exchange/loaded queues give theirs too
+/// (`crate::mips`), instead of only when an upload is queued after
+/// the detile. The drain then finds the texture made instead of
+/// paying its creation inline. Bounded by the same undrained cap;
+/// the cost it can add is placed-heap pressure earlier in a burst.
+/// Off: early making only from the upload queue, as before.
+/// Runtime-only in the warm manifest, like `CLANCY_EARLY_TEXTURES`.
+#[inline]
+pub(crate) fn early_at_creation() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_flag(&ON, "CLANCY_EARLY_AT_CREATION", "perf: host textures made ahead from creation (CLANCY_EARLY_AT_CREATION)", false)
+}
+
+/// Partitioned mip-handle drain recording (`CLANCY_MIPS_PARTITION=1`,
+/// opt-in): `Host::mips_send` records a drain's queued ops grouped
+/// by kind -- GPU uploads, uploads, card copies, shows -- stable
+/// within a kind, instead of in queue order, so the GPU uploads form
+/// one batched run and each phase's barriers go in one call. A pure
+/// safety check on the ops' writes and reads keeps the queue order
+/// whenever grouping could change what a copy reads or which write
+/// wins. Off: queue order, exactly as before. Runtime-only in the
+/// warm manifest: toggling it for an A/B does not cool the manifest.
+#[inline]
+pub(crate) fn mips_partition() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_flag(&ON, "CLANCY_MIPS_PARTITION", "perf: mip drain recorded in kind phases (CLANCY_MIPS_PARTITION)", false)
+}
+
+/// Bounded mip-handle drain (`CLANCY_MIPS_DRAIN=1`, opt-in): the mip
+/// handles' queue (`crate::mips::take`) is drained under the same
+/// knobs as the texture events' drain -- `CLANCY_DRAIN_CAP_MB`,
+/// `CLANCY_DRAIN_BUDGET_MS`, `CLANCY_DRAIN_DEADLINE`,
+/// `CLANCY_DRAIN_PRIO` and `CLANCY_TEX_AGE` -- in whole groups per
+/// handle (a change's uploads, copies and shows are never split),
+/// the rest waiting for the next submission instead of one drain
+/// recording everything queued. The knobs are shared with the
+/// events' drain, which runs after this one in the same submission,
+/// so a cap or budget can be spent up to twice a submission until
+/// calibrated. Off: everything queued is taken, as before, and the
+/// queue carries no metadata. Runtime-only in the warm manifest.
+#[inline]
+pub(crate) fn mips_drain() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_flag(&ON, "CLANCY_MIPS_DRAIN", "perf: mip drain under the drain cap/budget/deadline (CLANCY_MIPS_DRAIN)", false)
 }
 
 /// Mip read buffers from a pool of reused blocks (`crate::mips`

@@ -99,22 +99,27 @@ const RUNTIME_ONLY: &[&str] = &[
     "CLANCY_SUBMIT_AHEAD",
     "CLANCY_HITCH",
     "CLANCY_CULL_FIRST",
+    "CLANCY_POOL_ZEROS",
     // BIGBIG streaming/texture admission (the launcher's `extra`): they
     // change where bytes wait and which thread detiles them, never a
     // pipeline's host description, so toggling one for an A/B keeps the
     // warm manifest instead of paying a redescription on the first run.
     "CLANCY_FILLED_LEVELS",
     "CLANCY_EARLY_TEXTURES",
+    "CLANCY_EARLY_AT_CREATION",
     "CLANCY_GPU_DETILE",
     "CLANCY_DETILE_WIDE",
     "CLANCY_DETILE_SMALL",
     "CLANCY_DETILE_BATCH_STATE",
+    "CLANCY_DETILE_TILE8",
     "CLANCY_UPLOAD_ARENA_SHARED",
     "CLANCY_UPLOAD_ARENA_AHEAD",
     "CLANCY_UPLOAD_HEAP_RETAIN",
     "CLANCY_HEAP_GROW_ONE",
     "CLANCY_POOL_NATIVE",
     "CLANCY_MIPS_READ_POOL",
+    "CLANCY_MIPS_PARTITION",
+    "CLANCY_MIPS_DRAIN",
     // Threads, priority and queues: where and when work runs.
     "CLANCY_PIPELINE_HOLD",
     "CLANCY_PIPELINE_WORKERS",
@@ -225,6 +230,20 @@ const RUNTIME_ONLY: &[&str] = &[
     "CLANCY_DLSS_PRESET",
     "CLANCY_VSYNC",
     "CLANCY_TRAINER",
+    // Window, monitor, frame generation, the upscaler's version, language,
+    // input and capture: the launcher sets them and none reaches a
+    // pipeline's description, so changing one must not cool the manifest.
+    // Not CLANCY_RESOLUTION / CLANCY_TEXTURE_DETAIL / CLANCY_HDR /
+    // CLANCY_UPSCALER / CLANCY_FRAME_GENERATION: title settings, kept.
+    "CLANCY_DISPLAY_MODE",
+    "CLANCY_DISPLAY_SIZE",
+    "CLANCY_MONITOR",
+    "CLANCY_XESS_FG",
+    "CLANCY_FSR_VERSION",
+    "CLANCY_LANGUAGE",
+    "CLANCY_DS_TRIGGERS",
+    "CLANCY_MOUSE_INVERT_Y",
+    "CLANCY_CAPTURE_FRAMES",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["CLANCY_PRELOAD_", "CLANCY_LOG_"];
@@ -237,7 +256,7 @@ const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["CLANCY_PRELOAD_", "CLANCY_LOG_"];
 /// with its own rules). Not
 /// `CLANCY_SHADER_REPLACE`, whose replacements a description is made from, nor
 /// `CLANCY_GAME_DIR`, the title itself.
-const PLACES: [&str; 11] = [
+const PLACES: [&str; 12] = [
     "CLANCY_DATA_DIR",
     "CLANCY_CACHE_DIR",
     "CLANCY_CAPTURE",
@@ -249,6 +268,7 @@ const PLACES: [&str; 11] = [
     "CLANCY_STREAMLINE_DIR",
     "CLANCY_SDL_PATH",
     "CLANCY_MFG_UNLOCKER_DLL",
+    "CLANCY_XESS_PATH",
 ];
 
 /// `CLANCY_WARM_MANIFEST`.
@@ -929,6 +949,18 @@ mod tests {
             ("CLANCY_MIPS_READ_POOL", "0"),
             ("CLANCY_PIPELINES_ALL", "1"),
             ("CLANCY_METRICS", "C:/runs/2026-12-13/metrics.csv"),
+            // Window/monitor/frame-gen/upscaler-version/language/input/
+            // capture and the XeSS folder: no pipeline description.
+            ("CLANCY_DISPLAY_MODE", "fullscreen"),
+            ("CLANCY_DISPLAY_SIZE", "host"),
+            ("CLANCY_MONITOR", "2"),
+            ("CLANCY_XESS_FG", "2"),
+            ("CLANCY_FSR_VERSION", "3"),
+            ("CLANCY_LANGUAGE", "pt-BR"),
+            ("CLANCY_DS_TRIGGERS", "1"),
+            ("CLANCY_MOUSE_INVERT_Y", "1"),
+            ("CLANCY_CAPTURE_FRAMES", "1"),
+            ("CLANCY_XESS_PATH", "C:/BIGBIG/bin/xess"),
         ] {
             let mut recording = base.clone();
             recording.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));

@@ -376,6 +376,52 @@ pub fn run(
     Ok(())
 }
 
+/// `clancy.exe prepare-pipelines <exe>`: makes the pipelines earlier
+/// runs listed, without starting the title -- the launcher's "Preparar
+/// shaders". The setup is a start's own up to the caches (the settings
+/// file's residency and pipeline folder, the shader cache, the
+/// replacement shaders, the console), then the listed queue drains
+/// (`prepare_listed`) and the cache is saved as at a run's end.
+/// Progress is one line a change on stdout, for the launcher to show:
+/// `prepare-pipelines made=<n> of=<m>`, and at the end
+/// `prepare-pipelines done made=<n>`. A first run has no list yet, so
+/// it makes none and says so by the count; the title itself is never
+/// mapped or executed.
+pub fn prepare_pipelines(exe: &Path, console: Option<Console>) -> Result<()> {
+    use std::io::Write;
+    let cfg = clancy_core::Config::load()?;
+    let title_dir = exe.parent().unwrap_or(Path::new("."));
+    let manifest =
+        std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
+    let title = clancy_hle::runtime::Title::from_manifest(&manifest);
+    let settings = cfg.data_dir.join(format!("{:08X}", title.id)).join("settings.ini");
+    let keep = clancy_hle::settings::layer_value(&settings, "keep_graphics_pipelines");
+    let keep_env = std::env::var_os("CLANCY_KEEP_GRAPHICS_PIPELINES");
+    clancy_hle::modules::d3d12x::configure_graphics_pipeline_residency(keep_graphics_pipelines(
+        keep_env.as_deref(),
+        keep.as_deref(),
+    ));
+    clancy_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?, pipelines_dir(&cfg, &settings)?);
+    clancy_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
+    let chosen = clancy_hle::settings::chosen_console(&settings);
+    clancy_hle::settings::console_from_command_line(console.is_some());
+    let console = console.unwrap_or(if chosen == Some(true) { Console::SeriesS } else { Console::SeriesX });
+    clancy_hle::console::set(match console {
+        Console::SeriesX => clancy_hle::console::Console::SeriesX,
+        Console::SeriesS => clancy_hle::console::Console::SeriesS,
+    });
+    println!("prepare-pipelines made=0 of=0");
+    let _ = std::io::stdout().flush();
+    let made = clancy_hle::modules::d3d12x::prepare_listed(&|made, of| {
+        println!("prepare-pipelines made={made} of={of}");
+        let _ = std::io::stdout().flush();
+    });
+    clancy_hle::modules::d3d12x::save_pipeline_cache();
+    println!("prepare-pipelines done made={made}");
+    let _ = std::io::stdout().flush();
+    Ok(())
+}
+
 /// The folder compiled pipelines are kept in: `CLANCY_PIPELINE_CACHE_DIR`,
 /// else `pipeline_cache_dir` of the title's settings file (read here, before
 /// the title starts), else the cache's `pipelines`. A folder asked for that

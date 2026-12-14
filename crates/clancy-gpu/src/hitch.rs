@@ -136,9 +136,10 @@ fn follow(usual: u64, us: u64) -> u64 {
     if usual == 0 { us } else { (usual * 15 + us.min(usual * 2)) / 16 }
 }
 
-/// A frame was presented `us` microseconds after the one before; of them the
-/// card had `idle` with nothing of ours to run.
-pub(crate) fn frame(us: u64, idle: u64) {
+/// A frame was presented `us` microseconds after the one before; of them
+/// the card had `idle` with nothing of ours to run, where that was
+/// measured (`None`: it was not, and the line does not claim it).
+pub(crate) fn frame(us: u64, idle: Option<u64>) {
     if !on() {
         return;
     }
@@ -154,19 +155,19 @@ pub(crate) fn frame(us: u64, idle: u64) {
     tracing::info!("{}{}", line(us, usual, idle, &spent), stage_text(&stages));
 }
 
-fn line(us: u64, usual: u64, idle: u64, spent: &[[u64; 3]; KINDS]) -> String {
+fn line(us: u64, usual: u64, idle: Option<u64>, spent: &[[u64; 3]; KINDS]) -> String {
     use std::fmt::Write;
     let ms = |us: u64| us as f64 / 1000.0;
-    let mut text = format!(
-        "long frame: {:.0} ms (usual {:.0}); the card had nothing to run for {:.0} ms of it",
-        ms(us),
-        ms(usual),
-        ms(idle.min(us))
-    );
+    let mut text = format!("long frame: {:.0} ms (usual {:.0})", ms(us), ms(usual));
+    if let Some(idle) = idle {
+        let _ = write!(text, "; the card had nothing to run for {:.0} ms of it", ms(idle.min(us)));
+    }
     let mut kinds: Vec<usize> = (0..KINDS).filter(|&i| spent[i][1] >= 1000).collect();
     kinds.sort_by_key(|&i| std::cmp::Reverse(spent[i][1]));
     if kinds.is_empty() {
-        text.push_str("; nothing of the layer's took 1 ms (the game's own work, its files, or another program)");
+        // Honest about the instrument: nothing is noted per kind yet, so
+        // an empty sum blames nobody -- least of all only the game.
+        text.push_str("; nothing noted per kind (the game's own work, its files, another program, or an unnoted layer path)");
         return text;
     }
     text.push_str("; summed over the threads:");
@@ -241,12 +242,15 @@ mod tests {
     #[test]
     fn the_line_names_the_largest_first() {
         let mut spent = [[0; 3]; KINDS];
-        let none = line(100_000, 30_000, 80_000, &spent);
-        assert!(none.contains("long frame: 100 ms (usual 30)") && none.contains("the game's own work"));
+        let none = line(100_000, 30_000, None, &spent);
+        assert!(none.contains("long frame: 100 ms (usual 30)") && none.contains("nothing noted per kind"));
+        // Unmeasured idle is not claimed; measured idle is.
+        assert!(!none.contains("nothing to run"));
+        assert!(line(100_000, 30_000, Some(80_000), &spent).contains("nothing to run for 80 ms"));
         spent[What::Pipeline as usize] = [2, 40_000, 30_000];
         spent[What::Texture as usize] = [5, 70_000, 20_000];
         spent[What::Present as usize] = [1, 300, 300];
-        let text = line(100_000, 30_000, 80_000, &spent);
+        let text = line(100_000, 30_000, Some(80_000), &spent);
         assert!(text.find("making textures 70 ms (5 times, longest 20)") < text.find("waiting for pipelines 40 ms"));
         assert!(!text.contains("in Present"));
     }

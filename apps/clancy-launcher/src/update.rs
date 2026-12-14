@@ -20,6 +20,20 @@ use crate::paths::{self, Root};
 pub const UPDATE_API: &str = "https://api.github.com/repos/bignubinho/BigBig/releases/latest";
 /// The releases page, for a human.
 pub const UPDATE_PAGE: &str = "https://github.com/bignubinho/BigBig/releases";
+/// Where a release asset is downloaded from: this repository's releases,
+/// the tag's own folder, a plain file name. Anything else is not installed,
+/// whatever the JSON says (the `.sha256` beside it would come from the same
+/// place, so it cannot vouch for the origin). The redirect WinHTTP then
+/// follows to GitHub's CDN (`objects.githubusercontent.com`) is GitHub's
+/// own; the pinning is of the address asked for.
+const RELEASE_DOWNLOAD: &str = "https://github.com/bignubinho/BigBig/releases/download/";
+
+/// Whether `url` is an asset of release `tag` of this repository.
+fn pinned_asset(url: &str, tag: &str) -> bool {
+    let Some(rest) = url.strip_prefix(RELEASE_DOWNLOAD) else { return false };
+    let Some((url_tag, name)) = rest.split_once('/') else { return false };
+    url_tag == tag && !name.is_empty() && !name.contains(['/', '\\', '?', '#', '%'])
+}
 
 /// A published BIGBIG release, as the update needs it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -77,6 +91,17 @@ fn json_string(json: &str, key: &str) -> Option<String> {
                 'n' => out.push('\n'),
                 't' => out.push('\t'),
                 'r' => out.push('\r'),
+                // A `\uXXXX` escape: the character it names. A surrogate
+                // half (or bad hex) is no character: the value is refused
+                // whole rather than read as something else (asset
+                // addresses are ASCII, so nothing real is lost).
+                'u' => {
+                    let hex: String = chars.by_ref().take(4).collect();
+                    match u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
+                        Some(c) => out.push(c),
+                        None => return None,
+                    }
+                }
                 other => out.push(other),
             },
             c => out.push(c),
@@ -104,8 +129,14 @@ fn asset_urls(json: &str) -> Vec<String> {
 /// A release from the GitHub API's JSON.
 pub fn parse_release(json: &str) -> Result<Release> {
     let tag = json_string(json, "tag_name").context("the release has no tag_name")?;
-    let page = json_string(json, "html_url").unwrap_or_else(|| UPDATE_PAGE.to_owned());
-    let urls = asset_urls(json);
+    // The page is shown and opened, never downloaded from; still, only this
+    // repository's own release page is taken from the JSON.
+    let page = json_string(json, "html_url")
+        .filter(|p| p.starts_with(&format!("{UPDATE_PAGE}/tag/")))
+        .unwrap_or_else(|| UPDATE_PAGE.to_owned());
+    // Only this tag's assets of this repository ([`pinned_asset`]): a
+    // planted or renamed asset elsewhere is not an update.
+    let urls: Vec<String> = asset_urls(json).into_iter().filter(|u| pinned_asset(u, &tag)).collect();
     // The BIGBIG zip, not just the first zip a release may carry; and its
     // own checksum (`<zip>.sha256`), never another asset's.
     let zips: Vec<&String> = urls.iter().filter(|u| u.to_ascii_lowercase().ends_with(".zip")).collect();
@@ -117,12 +148,13 @@ pub fn parse_release(json: &str) -> Result<Release> {
                 name.starts_with("bigbig") && name.contains(&tag.trim_start_matches(['V', 'v']).to_ascii_lowercase())
             })
         })
-        .or_else(|| zips.first())
         .map(|u| (*u).clone());
+    // Fail closed: no BIGBIG zip for this tag, or no checksum of its own,
+    // is no installable update -- never the first zip or checksum a
+    // release happens to carry.
     let sha256 = zip
         .as_ref()
-        .and_then(|z| urls.iter().find(|u| u.eq_ignore_ascii_case(&format!("{z}.sha256"))).cloned())
-        .or_else(|| urls.iter().find(|u| u.to_ascii_lowercase().ends_with(".sha256")).cloned());
+        .and_then(|z| urls.iter().find(|u| u.eq_ignore_ascii_case(&format!("{z}.sha256"))).cloned());
     Ok(Release { tag, page, zip, sha256 })
 }
 
@@ -162,6 +194,13 @@ fn rollback(dst: &Path) {
     if old.is_file() {
         let _ = std::fs::remove_file(dst);
         let _ = std::fs::rename(&old, dst);
+    } else {
+        // There was no `dst` before the swap (a file the zip brought new,
+        // or a copy that failed partway): restoring it is it not being
+        // there, not leaving the new file in a mixed install. Only ever
+        // called for a `dst` already swapped or whose copy failed, and a
+        // `dst` that is a folder makes `remove_file` fail harmlessly.
+        let _ = std::fs::remove_file(dst);
     }
 }
 
@@ -182,6 +221,11 @@ pub fn apply(root: &Root, release: &Release, progress: &dyn Fn(&str)) -> Result<
         bail!("the game is running: close it before updating");
     }
     let zip_url = release.zip.as_deref().context("the release has no zip to install")?;
+    // Defence in depth: `parse_release` already keeps only pinned assets,
+    // but an install never downloads from anywhere else.
+    if !pinned_asset(zip_url, &release.tag) {
+        bail!("the update zip is not a BIGBIG release asset");
+    }
     let work = root.dir.join(".bigbig-update");
     let _ = std::fs::remove_dir_all(&work);
     std::fs::create_dir_all(&work).with_context(|| format!("creating {}", work.display()))?;
@@ -192,6 +236,9 @@ pub fn apply(root: &Root, release: &Release, progress: &dyn Fn(&str)) -> Result<
         // SHA-256 is mandatory: a release without its checksum is not
         // installed unverified.
         let sha_url = release.sha256.as_deref().context("the release has no .sha256 to verify")?;
+        if !pinned_asset(sha_url, &release.tag) {
+            bail!("the update checksum is not a BIGBIG release asset");
+        }
         progress("verifying");
         let want = clancy_net::text(sha_url).context("fetching the update checksum")?;
         let want = want.split_whitespace().next().unwrap_or_default();
@@ -276,9 +323,66 @@ mod tests {
     #[test]
     fn the_zip_and_its_own_checksum_are_paired() {
         // Another zip first, and its checksum first: the BIGBIG pair wins.
-        let json = r#"{"tag_name":"V2.19","assets":[{"browser_download_url":"https://x/other.zip"},{"browser_download_url":"https://x/other.zip.sha256"},{"browser_download_url":"https://x/BIGBIG-V2.19.zip"},{"browser_download_url":"https://x/BIGBIG-V2.19.zip.sha256"}]}"#;
+        let json = r#"{"tag_name":"V2.19","assets":[{"browser_download_url":"https://github.com/bignubinho/BigBig/releases/download/V2.19/other.zip"},{"browser_download_url":"https://github.com/bignubinho/BigBig/releases/download/V2.19/other.zip.sha256"},{"browser_download_url":"https://github.com/bignubinho/BigBig/releases/download/V2.19/BIGBIG-V2.19.zip"},{"browser_download_url":"https://github.com/bignubinho/BigBig/releases/download/V2.19/BIGBIG-V2.19.zip.sha256"}]}"#;
         let r = parse_release(json).unwrap();
         assert!(r.zip.unwrap().ends_with("BIGBIG-V2.19.zip"));
         assert!(r.sha256.unwrap().ends_with("BIGBIG-V2.19.zip.sha256"));
+    }
+
+    #[test]
+    fn an_unpaired_or_foreign_asset_is_no_update() {
+        let rel = |assets: &str| {
+            parse_release(&format!(r#"{{"tag_name":"V2.19","assets":[{assets}]}}"#)).unwrap()
+        };
+        let asset = |url: &str| format!(r#"{{"browser_download_url":"{url}"}}"#);
+        let base = "https://github.com/bignubinho/BigBig/releases/download/V2.19";
+        // Only another zip and its checksum: not the BIGBIG pair, no fallback.
+        let r = rel(&format!("{},{}", asset(&format!("{base}/other.zip")), asset(&format!("{base}/other.zip.sha256"))));
+        assert_eq!((r.zip, r.sha256), (None, None));
+        // The BIGBIG zip with only another asset's checksum: no checksum.
+        let r = rel(&format!("{},{}", asset(&format!("{base}/BIGBIG-V2.19.zip")), asset(&format!("{base}/other.zip.sha256"))));
+        assert!(r.zip.is_some() && r.sha256.is_none());
+        // The right names from another host, another repository, or
+        // another tag's folder: pinned out, however they are named.
+        for url in [
+            "https://x/BIGBIG-V2.19.zip",
+            "https://github.com/other/BigBig/releases/download/V2.19/BIGBIG-V2.19.zip",
+            "https://github.com/bignubinho/BigBig/releases/download/V2.18/BIGBIG-V2.19.zip",
+            "https://github.com/bignubinho/BigBig/releases/download/V2.19/sub/BIGBIG-V2.19.zip",
+            "https://github.com/bignubinho/BigBig/releases/download/V2.19/BIGBIG-V2.19.zip?x=1",
+        ] {
+            let r = rel(&asset(url));
+            assert_eq!((r.zip, r.sha256), (None, None), "{url}");
+        }
+        // A `\u0026`-escaped address is read as the address it names, and
+        // a surrogate escape refuses the value instead of mangling it.
+        let json = r#"{"tag_name":"V2.19","html_url":"https://github.com/bignubinho/BigBig/releases/tag/V2.19"}"#;
+        assert!(parse_release(json).unwrap().page.ends_with("/tag/V2.19"));
+        assert_eq!(json_string(r#"{"k":"a\u0026b"}"#, "k").as_deref(), Some("a&b"));
+        assert_eq!(json_string(r#"{"k":"\uD83D\uDE00"}"#, "k"), None);
+    }
+
+    #[test]
+    fn a_rollback_restores_what_was_there_and_removes_what_was_not() {
+        let dir = std::env::temp_dir().join(format!("bigbig-update-rollback-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // A file that was there: its old contents come back.
+        let dst = dir.join("BIGBIG_VERSION");
+        std::fs::write(&dst, "old").unwrap();
+        let src = dir.join("new");
+        std::fs::write(&src, "new").unwrap();
+        swap(&src, &dst).unwrap();
+        assert_eq!(std::fs::read_to_string(&dst).unwrap(), "new");
+        rollback(&dst);
+        assert_eq!(std::fs::read_to_string(&dst).unwrap(), "old");
+        // A file the zip brought new: after a rollback it is absent again,
+        // not left behind in a mixed install.
+        let fresh = dir.join("LICENSE");
+        swap(&src, &fresh).unwrap();
+        assert!(fresh.is_file());
+        rollback(&fresh);
+        assert!(!fresh.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
