@@ -44,6 +44,7 @@ pub(crate) const FLAGS: &[&str] = &[
     "CLANCY_DRAIN_BUDGET_MS",
     "CLANCY_DETILE_STATS",
     "CLANCY_TEX_AGE",
+    "CLANCY_DRAIN_DEADLINE",
 ];
 
 #[inline]
@@ -503,6 +504,27 @@ fn parse_drain_cap_mb(value: Option<&str>) -> u64 {
 pub(crate) fn drain_prio() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_flag(&ON, "CLANCY_DRAIN_PRIO", "perf: drain priority smallest first (CLANCY_DRAIN_PRIO)", false)
+}
+
+/// Drain deadline order (`CLANCY_DRAIN_DEADLINE=1`, opt-in): under a
+/// drain cap or time budget, `crate::texevents::take` reads the
+/// waiting uploads earliest-deadline first instead of smallest first
+/// (`CLANCY_DRAIN_PRIO`, which it replaces when both are set): a
+/// first copy, whose placeholder is on screen, is due at its event
+/// frame; a refill of a texture already ready is due 16 frames
+/// later, so under streaming pressure the placeholder ends before
+/// the refill, size breaking ties. Uploads already being read go
+/// first (FIFO) and the FIFO head waiting always goes next, as under
+/// PRIO, so nothing starves. Without a cap or budget the drain reads
+/// everything and order changes nothing, so this only takes effect
+/// with `CLANCY_DRAIN_CAP_MB` or `CLANCY_DRAIN_BUDGET_MS` set. Off:
+/// the drain as before. Runtime-only in the warm manifest, like the
+/// cap: toggling it for an A/B does not cool the manifest. Read it
+/// against `CLANCY_TEX_AGE`.
+#[inline]
+pub(crate) fn drain_deadline() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_flag(&ON, "CLANCY_DRAIN_DEADLINE", "perf: drain deadline order, first copy before refill (CLANCY_DRAIN_DEADLINE)", false)
 }
 
 /// The drain's time budget a submission (`CLANCY_DRAIN_BUDGET_MS=`,

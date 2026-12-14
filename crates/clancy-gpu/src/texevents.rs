@@ -4421,6 +4421,18 @@ fn drain_order<T>(
     reading: impl Fn(&T) -> bool,
     size: impl Fn(&T) -> u64,
 ) -> Vec<T> {
+    drain_order_by(items, reading, size)
+}
+
+/// [`drain_order`]'s shape under another key for the rest
+/// (`CLANCY_DRAIN_DEADLINE` orders by `(deadline, size)`): reading
+/// first FIFO, the head waiting always next, then the rest by key,
+/// ties FIFO. Only the snapshot copy is reordered either way.
+fn drain_order_by<T, K: Ord>(
+    items: Vec<T>,
+    reading: impl Fn(&T) -> bool,
+    key: impl Fn(&T) -> K,
+) -> Vec<T> {
     let mut ordered = Vec::with_capacity(items.len());
     let mut waiting = Vec::new();
     for item in items {
@@ -4435,10 +4447,27 @@ fn drain_order<T>(
         ordered.push(head);
     }
     let mut rest: Vec<T> = waiting.collect();
-    // Stable: equal sizes keep FIFO.
-    rest.sort_by_key(|item| size(item));
+    // Stable: equal keys keep FIFO.
+    rest.sort_by_key(|item| key(item));
     ordered.extend(rest);
     ordered
+}
+
+/// Frames a refill may wait past its event before its deadline
+/// (`CLANCY_DRAIN_DEADLINE`): a first copy has no slack, its
+/// placeholder is on screen; a refill's texture already shows, so
+/// it yields to first copies that arrived up to this many frames
+/// after it, and no longer -- an older refill still beats a newer
+/// first copy, which is what keeps EDF from starving refills.
+const DRAIN_REFILL_SLACK_FRAMES: u64 = 16;
+
+/// The frame an upload queued at `frame` is due by
+/// (`CLANCY_DRAIN_DEADLINE`): its event frame for a first copy
+/// (`ready` false), [`DRAIN_REFILL_SLACK_FRAMES`] later for a
+/// refill. No player speed reaches this layer, so the class is the
+/// urgency there is; size breaks the tie in the order itself.
+fn upload_deadline(frame: u64, ready: bool) -> u64 {
+    frame.saturating_add(if ready { DRAIN_REFILL_SLACK_FRAMES } else { 0 })
 }
 
 /// Splits the first `snap` of `items` (a drain's snapshot; what arrived
@@ -4490,6 +4519,10 @@ fn take_snapshot<T>(items: &mut Vec<T>, snap: usize) -> Vec<T> {
 /// `CLANCY_DRAIN_PRIO=1` as well ([`crate::perf_flags::drain_prio`]) the
 /// capped drain reads smallest first ([`drain_order`]): more textures
 /// complete inside the budget, the large ones are deferred instead.
+/// `CLANCY_DRAIN_DEADLINE=1` ([`crate::perf_flags::drain_deadline`])
+/// instead reads earliest-deadline first ([`upload_deadline`]): a
+/// first copy before a refill, so the placeholder ends first; it
+/// replaces PRIO when both are set, under the same cap/budget.
 pub(crate) fn take() -> Option<Drained> {
     let _zone = clancy_tracy::zone!("texture events: take for a submission");
     #[cfg(feature = "diagnostics")]
@@ -4529,22 +4562,38 @@ pub(crate) fn take() -> Option<Drained> {
     let mut read_bytes = 0u64;
     let mut read_any = false;
     let (pending, mut mirrors, unbind, mut remakes) = loop {
-        let unread: Vec<Arc<Late>> = with_queue(|q| {
+        let unread: Vec<(u64, Arc<Late>)> = with_queue(|q| {
             let unread = |p: &&Pending| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading);
-            q.uploads[..snap.0.min(q.uploads.len())].iter().filter(unread).map(|p| p.late.clone()).collect()
+            q.uploads[..snap.0.min(q.uploads.len())]
+                .iter()
+                .filter(unread)
+                .map(|p| (p.frame, p.late.clone()))
+                .collect()
         });
-        // Priority only under a cap: without one the drain reads
-        // everything and the FIFO order stands, flag on or off.
-        let unread = if (cap > 0 || !budget.is_zero()) && crate::perf_flags::drain_prio() {
+        // Priority only under a cap or budget: without one the drain
+        // reads everything and the FIFO order stands, flags on or off.
+        // Deadline replaces smallest-first when both are set: the
+        // class (first copy against refill) is the urgency, size
+        // only breaks its ties.
+        let capped = cap > 0 || !budget.is_zero();
+        let unread = if capped && crate::perf_flags::drain_deadline() {
+            drain_order_by(
+                unread,
+                |(_, late)| matches!(*late.state(), Bytes::Reading),
+                |(frame, late)| {
+                    (upload_deadline(*frame, late.hosted.ready()), late.shape.size as u64)
+                },
+            )
+        } else if capped && crate::perf_flags::drain_prio() {
             drain_order(
                 unread,
-                |late| matches!(*late.state(), Bytes::Reading),
-                |late| late.shape.size as u64,
+                |(_, late)| matches!(*late.state(), Bytes::Reading),
+                |(_, late)| late.shape.size as u64,
             )
         } else {
             unread
         };
-        for late in &unread {
+        for (_, late) in &unread {
             // Past the budget a waiting upload stays for the next drain;
             // one being read is waited for inside `read_late`, as before.
             if matches!(*late.state(), Bytes::Waiting) {
@@ -6259,6 +6308,85 @@ mod drain_cap_tests {
         // large one starts too: all five complete.
         assert_eq!(completed(&prio_sizes, cap), 5);
         assert!(completed(&prio_sizes, cap) >= completed(&fifo_sizes, cap));
+    }
+
+    /// (name, reading, event frame, ready, size bytes)
+    type Dated = (&'static str, bool, u64, bool, u64);
+
+    fn deadline_names(items: Vec<Dated>) -> Vec<&'static str> {
+        drain_order_by(
+            items,
+            |i| i.1,
+            |i| (upload_deadline(i.2, i.3), i.4),
+        )
+        .iter()
+        .map(|i| i.0)
+        .collect()
+    }
+
+    #[test]
+    fn upload_deadline_gives_only_refills_slack() {
+        assert_eq!(upload_deadline(100, false), 100);
+        assert_eq!(upload_deadline(100, true), 100 + DRAIN_REFILL_SLACK_FRAMES);
+        assert_eq!(upload_deadline(u64::MAX, true), u64::MAX);
+        assert_eq!(upload_deadline(u64::MAX, false), u64::MAX);
+    }
+
+    #[test]
+    fn drain_deadline_first_copy_jumps_a_younger_refill() {
+        // The refill queued first (frame 1, due 17); the first copy
+        // queued at frame 10 is due at once, so it reads before the
+        // refill, past the guaranteed head. Under smallest-first the
+        // refill (smaller) would have gone first.
+        let items: Vec<Dated> = vec![
+            ("head", false, 0, true, 500),
+            ("refill", false, 1, true, 10),
+            ("first-copy", false, 10, false, 900),
+        ];
+        assert_eq!(deadline_names(items), ["head", "first-copy", "refill"]);
+    }
+
+    #[test]
+    fn drain_deadline_old_refill_still_beats_a_new_first_copy() {
+        // EDF, not class-absolute: a refill due at 16 reads before a
+        // first copy that only arrived at 20, so refills cannot
+        // starve behind a stream of new textures.
+        let items: Vec<Dated> = vec![
+            ("head", false, 0, false, 500),
+            ("first-copy", false, 20, false, 10),
+            ("refill", false, 0, true, 900),
+        ];
+        assert_eq!(deadline_names(items), ["head", "refill", "first-copy"]);
+    }
+
+    #[test]
+    fn drain_deadline_keeps_reading_first_and_head_second() {
+        // The anti-starvation shape is PRIO's, unchanged: reading
+        // FIFO first, then the FIFO head waiting however late its
+        // deadline, then the rest by deadline.
+        let items: Vec<Dated> = vec![
+            ("head-refill", false, 0, true, 900),
+            ("reading", true, 50, false, 1),
+            ("first-copy", false, 1, false, 1),
+        ];
+        assert_eq!(
+            deadline_names(items),
+            ["reading", "head-refill", "first-copy"]
+        );
+    }
+
+    #[test]
+    fn drain_deadline_ties_break_by_size_then_fifo() {
+        let items: Vec<Dated> = vec![
+            ("head", false, 0, false, 500),
+            ("mid-a", false, 5, false, 50),
+            ("small", false, 5, false, 10),
+            ("mid-b", false, 5, false, 50),
+        ];
+        assert_eq!(
+            deadline_names(items),
+            ["head", "small", "mid-a", "mid-b"]
+        );
     }
 
     #[test]
