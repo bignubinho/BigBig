@@ -12,6 +12,35 @@ rollback. Measurement hardware: RX 9070 16 GB + Ryzen 5 5600 + 32 GB
 DDR4-3200, 2560×1440. Goal: everything on full, 35 native fps, no ugly
 picture.
 
+## V2.18 \u2014 batched GPU detile behind flags and an audited launcher
+- Two new GPU detile flags, **off by default** and runtime-only in the
+  manifest (toggling cools neither cache nor manifest). No gain claimed:
+  nothing has been measured driving yet, the A/B decides.
+  - `CLANCY_DETILE_BATCH_STATE=1`: a run of detile dispatches sets the root
+    signature + PSO once per run instead of once per mip; each mip's
+    constant/view binds are untouched.
+  - `CLANCY_DETILE_SMALL=1` (only with `CLANCY_DETILE_WIDE=1`): the GPU
+    detile small floor drops from 16 KiB to 4 KiB, so small mips detile on
+    the GPU instead of a CPU worker; it may help or hurt (small dispatch),
+    watch `small`/`no-scratch` in the detile statistics lines.
+  - How to test, one factor at a time on the same route, second run of each
+    side: baseline without the new flags \u2192 BATCH_STATE only \u2192 SMALL
+    only. Check `on=true` on the flag's `perf:` log line. Rollback: remove
+    the flag from the extra-variables field, no new build.
+- Launcher audited code by code: the game-folder field no longer eats the
+  backslash while typing; F10 density, 120/240 cap and XeSS changes come
+  back to the launcher; a second open launcher no longer counts as the game
+  running; saves in a neighbouring BIGBIG folder are detected; the updater
+  pairs the BIGBIG zip with its own checksum and sorts a pre-release before
+  its release; `launcher.ini` is written atomically; the logs zip and cache
+  clearing run off the window thread; moving the cache merges into what is
+  already there; focus ring on Updates, Home/End on sliders, an honest
+  "installing" state, PLAY hover contrast fixed, `CLANCY_NAME=` placeholder
+  in all 11 languages, public-fork wording, a release-notes button and
+  `launcher-crash.log` beside the exe.
+- Tests: launcher 79 and clancy-gpu 771 green; both release builds checked.
+- Not V3 yet: texture still has to prove itself in the driving test.
+
 ## V2.17 \u2014 top 3 supporters, shader GUARDS and autosave instrumentation
 - Top 3 supporters in the dock above \u201cSupport the project\u201d, with gold,
   silver and bronze trophies, name and amount; the SUPPORT list is now podium

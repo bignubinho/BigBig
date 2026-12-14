@@ -11,6 +11,35 @@ Base: Clancy oficial v1.8.3, fork lado a lado, oficial intacto como rollback.
 Hardware de medição: RX 9070 16 GB + Ryzen 5 5600 + 32 GB DDR4-3200,
 2560×1440. Meta: tudo no full, 35 fps nativos, sem gráfico feio.
 
+## V2.18 \u2014 detile GPU em lote atr\u00e1s de flag e launcher auditado
+- Duas flags novas de detile GPU, **desligadas por padr\u00e3o** e runtime-only
+  no manifesto (alternar n\u00e3o esfria cache/manifesto). Sem ganho declarado:
+  nada foi medido dirigindo ainda, o A/B decide.
+  - `CLANCY_DETILE_BATCH_STATE=1`: um run de dispatches de detile seta root
+    signature + PSO uma vez por run em vez de uma vez por mip; binds de
+    constantes/views de cada mip intactos.
+  - `CLANCY_DETILE_SMALL=1` (s\u00f3 com `CLANCY_DETILE_WIDE=1`): piso small do
+    detile GPU cai de 16 KiB para 4 KiB, ent\u00e3o mips pequenos detilam na GPU
+    em vez de num worker de CPU; pode ajudar ou piorar (dispatch pequeno),
+    vigiar `small`/`no-scratch` nas linhas de estat\u00edstica do detile.
+  - Como testar, um fator por vez na mesma rota, segunda rodada de cada
+    lado: baseline sem as flags novas \u2192 s\u00f3 BATCH_STATE \u2192 s\u00f3 SMALL.
+    Conferir `on=true` na linha `perf:` da flag no log. Rollback: tirar a
+    flag do campo de vari\u00e1veis extras, sem build novo.
+- Launcher auditado c\u00f3digo por c\u00f3digo: campo da pasta do jogo n\u00e3o apaga mais
+  a barra ao digitar; mudan\u00e7as do F10 de densidade, cap 120/240 e XeSS voltam
+  ao launcher; um segundo launcher aberto n\u00e3o conta mais como jogo rodando;
+  saves de pasta BIGBIG vizinha detectados; updater pareia o zip BIGBIG com o
+  checksum dele e ordena pre-release antes da release; `launcher.ini` gravado
+  de forma at\u00f4mica; zip de logs e limpar cache fora da thread da janela;
+  mover cache mescla com o que j\u00e1 existe; anel de foco em Atualiza\u00e7\u00f5es,
+  Home/End nos sliders, estado "instalando" honesto, contraste do hover do
+  JOGAR corrigido, placeholder `CLANCY_NAME=` nos 11 idiomas, textos de fork
+  p\u00fablico, bot\u00e3o de notas da vers\u00e3o e `launcher-crash.log` ao lado do exe.
+- Testes: launcher 79 e clancy-gpu 771 verdes; builds release dos dois
+  execut\u00e1veis conferidos.
+- N\u00e3o \u00e9 V3: textura ainda precisa provar no teste dirigindo.
+
 ## V2.17 \u2014 top 3 apoiadores, GUARDS no shader e autosave instrumentado
 - Top 3 apoiadores na doca acima de \u201cAjude o projeto\u201d, com trof\u00e9u
   ouro/prata/bronze, nome e valor; lista em SUPORTE/APOIO em cards de p\u00f3dio
