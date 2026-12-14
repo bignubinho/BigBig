@@ -452,7 +452,23 @@ static WORK: Condvar = Condvar::new();
 const WORKER_QUANTUM: usize = 4;
 static SUBMITTING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// Demand bound (`CLANCY_THIN_DEMAND`): at most this many required
+/// recordings may jump the oldest background one in a row before a free
+/// translator takes that background one, so next-frame work cannot
+/// starve behind a submission every frame (~1.3 per translator on 6).
+const DEMAND_BYPASS_MAX: usize = 8;
+/// Consecutive bypasses of the oldest background recording. Only ever
+/// read or written while holding `READY` (the take in `start`, the
+/// quantum `handoff`), so it needs no lock of its own.
+static DEMAND_BYPASSES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 fn early_priority() -> bool {
+    // `CLANCY_THIN_DEMAND` is the launcher-reachable name (the `extra`
+    // parser only accepts `CLANCY_*`); the legacy `LARP_*` name keeps
+    // working alone, with the plain unbounded behaviour it always had.
+    if crate::perf_flags::thin_demand() {
+        return true;
+    }
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
         // Opt in until matched captures demonstrate a benefit on real workloads.
@@ -483,10 +499,35 @@ fn take_required(ready: &mut VecDeque<Arc<Recording>>) -> Option<Arc<Recording>>
     ready.remove(index)
 }
 
-fn take_ready(ready: &mut VecDeque<Arc<Recording>>, submitting: bool) -> Option<Arc<Recording>> {
-    if submitting && let Some(required) = take_required(ready) {
-        return Some(required);
+fn take_ready(
+    ready: &mut VecDeque<Arc<Recording>>,
+    submitting: bool,
+    demand: bool,
+    bypasses: &mut usize,
+) -> Option<Arc<Recording>> {
+    if submitting && let Some(required) = ready.iter().position(|r| r.required.load(Acquire)) {
+        if demand {
+            // Anti-starvation: after DEMAND_BYPASS_MAX required takes in
+            // a row, the oldest background recording goes next even
+            // while a submission is still blocked.
+            if let Some(background) = ready.iter().position(|r| !r.required.load(Acquire)) {
+                if *bypasses >= DEMAND_BYPASS_MAX {
+                    *bypasses = 0;
+                    return ready.remove(background);
+                }
+                *bypasses += 1;
+            } else {
+                // Nothing background to starve: the streak starts over.
+                *bypasses = 0;
+            }
+        } else {
+            *bypasses = 0;
+        }
+        return ready.remove(required);
     }
+    // No blocked submission (or nothing it waits on): plain FIFO, and
+    // any bypass streak is over.
+    *bypasses = 0;
     ready.pop_front()
 }
 
@@ -496,12 +537,23 @@ fn take_ready(ready: &mut VecDeque<Arc<Recording>>, submitting: bool) -> Option<
 fn handoff(
     ready: &mut VecDeque<Arc<Recording>>,
     current: &Arc<Recording>,
+    demand: bool,
+    bypasses: &mut usize,
 ) -> Option<Arc<Recording>> {
     if current.required.load(Acquire) || current.waiters.load(Acquire) != 0 {
         return None;
     }
     let next = take_required(ready)?;
-    ready.push_back(current.clone());
+    if demand {
+        // The swapped-out background recording keeps its seniority at
+        // the front of the queue (required work still jumps it via
+        // `take_required`), and the swap counts as one bypass of it, so
+        // the bound in `take_ready` cannot leak through the quantum.
+        *bypasses = bypasses.saturating_add(1);
+        ready.push_front(current.clone());
+    } else {
+        ready.push_back(current.clone());
+    }
     Some(next)
 }
 
@@ -787,15 +839,28 @@ impl Recording {
                         (next_chunk?, false)
                     } else {
                         completed += 1;
-                        if worker
+                        let exchanged = if worker
                             && completed.is_multiple_of(WORKER_QUANTUM)
                             && inner.has_pending()
                             && !wake
                             && !self.required.load(Acquire)
                             && SUBMITTING.load(Acquire) != 0
-                            && let Ok(mut ready) = READY.try_lock()
-                            && let Some(next) = handoff(&mut ready, self)
                         {
+                            READY.try_lock().ok().and_then(move |mut ready| {
+                                let mut bypasses = DEMAND_BYPASSES.load(Acquire);
+                                let next = handoff(
+                                    &mut ready,
+                                    self,
+                                    crate::perf_flags::thin_demand(),
+                                    &mut bypasses,
+                                );
+                                DEMAND_BYPASSES.store(bypasses, Release);
+                                next
+                            })
+                        } else {
+                            None
+                        };
+                        if let Some(next) = exchanged {
                             // Exchange one active recording for one queued one.
                             // The number of runnable jobs has not changed.
                             if let Some(t) = &mut inner.trace {
@@ -947,6 +1012,7 @@ fn disable_thread_power_throttling() {
 
 fn start() {
     let n = threads();
+    let demand = crate::perf_flags::thin_demand();
     let boost_prio = !matches!(
         std::env::var("LARP_THIN_PRIORITY").ok().as_deref().map(str::trim),
         Some("0" | "normal" | "off" | "NORMAL" | "OFF")
@@ -976,7 +1042,15 @@ fn start() {
                 let mut recording = {
                     let mut ready = held(&READY);
                     loop {
-                        if let Some(r) = take_ready(&mut ready, SUBMITTING.load(Acquire) != 0) {
+                        let mut bypasses = DEMAND_BYPASSES.load(Acquire);
+                        let taken = take_ready(
+                            &mut ready,
+                            SUBMITTING.load(Acquire) != 0,
+                            demand,
+                            &mut bypasses,
+                        );
+                        DEMAND_BYPASSES.store(bypasses, Release);
+                        if let Some(r) = taken {
                             break r;
                         }
                         ready = WORK.wait(ready).unwrap_or_else(|e| e.into_inner());
@@ -996,6 +1070,7 @@ fn start() {
     tracing::info!(
         threads = n,
         largest_first = largest_first(),
+        demand = demand,
         priority = if boost_prio { "above_normal" } else { "normal" },
         cores = if fast_cores { "fast" } else { "all" },
         "deferred lists: list calls are written down and translated by threads of ours (CLANCY_DEFER_LISTS=1, or auto: as tried)"
@@ -2151,12 +2226,106 @@ mod scheduler_tests {
         let mut queue = VecDeque::from([a.clone(), b.clone(), c.clone(), d.clone()]);
         let mut fifo = queue.clone();
         for expected in [&b, &d, &a, &c] {
-            assert!(Arc::ptr_eq(&take_ready(&mut queue, true).unwrap(), expected));
+            assert!(Arc::ptr_eq(&take_ready(&mut queue, true, false, &mut 0).unwrap(), expected));
         }
         assert!(queue.is_empty());
         for expected in [&a, &b, &c, &d] {
-            assert!(Arc::ptr_eq(&take_ready(&mut fifo, false).unwrap(), expected));
+            assert!(Arc::ptr_eq(&take_ready(&mut fifo, false, false, &mut 0).unwrap(), expected));
         }
+    }
+
+    #[test]
+    fn demand_bound_lets_the_oldest_background_through_after_eight_bypasses() {
+        let background = job(false);
+        let required: Vec<_> = (0..9).map(|_| job(true)).collect();
+        let mut queue: VecDeque<Arc<Recording>> = std::iter::once(background.clone())
+            .chain(required.iter().cloned())
+            .collect();
+        let mut bypasses = 0;
+        for expected in &required[..DEMAND_BYPASS_MAX] {
+            assert!(Arc::ptr_eq(
+                &take_ready(&mut queue, true, true, &mut bypasses).unwrap(),
+                expected
+            ));
+        }
+        assert_eq!(bypasses, DEMAND_BYPASS_MAX);
+        // The ninth take is the background recording, even though a
+        // required one is still waiting; then demand resumes.
+        assert!(Arc::ptr_eq(
+            &take_ready(&mut queue, true, true, &mut bypasses).unwrap(),
+            &background
+        ));
+        assert_eq!(bypasses, 0);
+        assert!(Arc::ptr_eq(
+            &take_ready(&mut queue, true, true, &mut bypasses).unwrap(),
+            &required[DEMAND_BYPASS_MAX]
+        ));
+        // No background left to bypass: the streak stays reset.
+        assert_eq!(bypasses, 0);
+    }
+
+    #[test]
+    fn demand_without_a_blocked_submission_stays_fifo_and_resets_the_streak() {
+        let [a, b, c] = [job(false), job(true), job(false)];
+        // Not submitting: FIFO even under demand, streak reset.
+        let mut queue = VecDeque::from([a.clone(), b.clone(), c.clone()]);
+        let mut bypasses = DEMAND_BYPASS_MAX;
+        for expected in [&a, &b, &c] {
+            assert!(Arc::ptr_eq(
+                &take_ready(&mut queue, false, true, &mut bypasses).unwrap(),
+                expected
+            ));
+            assert_eq!(bypasses, 0);
+        }
+        // Submitting but nothing required queued: FIFO, streak reset.
+        let mut queue = VecDeque::from([a.clone(), c.clone()]);
+        bypasses = DEMAND_BYPASS_MAX;
+        for expected in [&a, &c] {
+            assert!(Arc::ptr_eq(
+                &take_ready(&mut queue, true, true, &mut bypasses).unwrap(),
+                expected
+            ));
+            assert_eq!(bypasses, 0);
+        }
+        // Demand off (legacy early priority alone): unbounded, as before.
+        let mut queue = VecDeque::from([a.clone(), b.clone()]);
+        bypasses = DEMAND_BYPASS_MAX;
+        assert!(Arc::ptr_eq(
+            &take_ready(&mut queue, true, false, &mut bypasses).unwrap(),
+            &b
+        ));
+        assert_eq!(bypasses, 0);
+    }
+
+    #[test]
+    fn demand_handoff_keeps_the_swapped_background_at_the_front() {
+        let active = job(false);
+        let other = job(false);
+        let urgent = job(true);
+        let mut queue = VecDeque::from([other.clone(), urgent.clone()]);
+        let mut bypasses = 0;
+        assert!(Arc::ptr_eq(
+            &handoff(&mut queue, &active, true, &mut bypasses).unwrap(),
+            &urgent
+        ));
+        assert_eq!(bypasses, 1);
+        // Required work still jumps first (and counts another bypass);
+        // then the swapped-out background, ahead of the younger one.
+        let later = job(true);
+        queue.push_back(later.clone());
+        assert!(Arc::ptr_eq(
+            &take_ready(&mut queue, true, true, &mut bypasses).unwrap(),
+            &later
+        ));
+        assert_eq!(bypasses, 2);
+        assert!(Arc::ptr_eq(
+            &take_ready(&mut queue, true, true, &mut bypasses).unwrap(),
+            &active
+        ));
+        assert!(Arc::ptr_eq(
+            &take_ready(&mut queue, true, true, &mut bypasses).unwrap(),
+            &other
+        ));
     }
 
     #[test]
@@ -2171,15 +2340,15 @@ mod scheduler_tests {
         let first = inner.next_chunk().unwrap();
         inner.finish_chunk(first);
         assert!(inner.has_pending());
-        assert!(handoff(&mut queue, &active).is_none());
+        assert!(handoff(&mut queue, &active, false, &mut 0).is_none());
         queue.push_back(urgent.clone());
         active.waiters.store(1, Release);
-        assert!(handoff(&mut queue, &active).is_none());
+        assert!(handoff(&mut queue, &active, false, &mut 0).is_none());
         active.waiters.store(0, Release);
         active.required.store(true, Release);
-        assert!(handoff(&mut queue, &active).is_none());
+        assert!(handoff(&mut queue, &active, false, &mut 0).is_none());
         active.required.store(false, Release);
-        assert!(Arc::ptr_eq(&handoff(&mut queue, &active).unwrap(), &urgent));
+        assert!(Arc::ptr_eq(&handoff(&mut queue, &active, false, &mut 0).unwrap(), &urgent));
         assert_eq!(queue.len(), 2);
         assert!(Arc::ptr_eq(&queue[0], &other));
         assert!(Arc::ptr_eq(&queue[1], &active));

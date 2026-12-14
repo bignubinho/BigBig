@@ -91,6 +91,7 @@ const RUNTIME_ONLY: &[&str] = &[
     // not a pipeline's host description, so an A/B keeps the manifest.
     "CLANCY_ASYNC_COMPUTE",
     "CLANCY_DEFER_LISTS",
+    "CLANCY_THIN_DEMAND",
     "CLANCY_JOINWAKE",
     "CLANCY_JOINWAKE_MS",
     "CLANCY_GEOMETRY_WHOLE",
@@ -193,6 +194,10 @@ const RUNTIME_ONLY: &[&str] = &[
     "CLANCY_CROWD_DENSITY",
     "CLANCY_TRAFFIC_DENSITY",
     "CLANCY_ZLIB_STORE",
+    // V2.20: where streamed bytes are decoded and whether DirectStorage
+    // counters run, never a pipeline's host description.
+    "CLANCY_FAST_BCPACK",
+    "CLANCY_DS_STATS",
     // Launcher runtime knobs (Neon audit H6): pacing, input, post and
     // store answers reach no pipeline description, so changing mouse
     // sensitivity, FPS cap or exposure must not throw the warm manifest

@@ -47,6 +47,7 @@ pub(crate) const FLAGS: &[&str] = &[
     "CLANCY_DRAIN_DEADLINE",
     "CLANCY_DETILE_CACHE",
     "CLANCY_BLOB_FSYNC",
+    "CLANCY_THIN_DEMAND",
 ];
 
 #[inline]
@@ -499,6 +500,21 @@ pub(crate) fn detile_cache() -> bool {
 pub(crate) fn blob_fsync() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_flag(&ON, "CLANCY_BLOB_FSYNC", "perf: sync_data pipeline blobs before rename (CLANCY_BLOB_FSYNC)", false)
+}
+
+/// Demand-driven thin-list scheduling (`CLANCY_THIN_DEMAND=1`, opt-in):
+/// while a submission is blocked, the translator threads prefer the
+/// recordings it waits on over next-frame background lists, swapping
+/// jobs only at chunk boundaries and never raising a translator above
+/// the title's job threads (`crate::list::thin`). A bypass bound keeps
+/// the oldest background list from starving. Off: plain FIFO, as
+/// before (the legacy `LARP_THIN_EARLY_PRIORITY` still works alone,
+/// unbounded). Runtime-only in the warm manifest: an A/B does not
+/// cool it.
+#[inline]
+pub(crate) fn thin_demand() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_flag(&ON, "CLANCY_THIN_DEMAND", "perf: demand-driven thin-list scheduling (CLANCY_THIN_DEMAND)", false)
 }
 
 /// The drain's byte budget a submission (`CLANCY_DRAIN_CAP_MB=<n>`,
