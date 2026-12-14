@@ -2965,9 +2965,11 @@ impl App {
         if !self.s.on("mods") {
             note = format!("{note}\n{}", self.t("spotify_mods_off"));
         }
-        let keys = ["b_spotify_config", "b_spotify_page", "b_open"];
+        note = format!("{note}\n{}", self.t("spotify_steps"));
+        let keys = ["b_spotify_config", "b_spotify_page", "b_spotify_vise", "b_spotify_vicehook", "b_spotify_ytm", "b_open"];
         let bw = keys.iter().map(|k| ui.fonts_mut(|f| f.layout_no_wrap(self.t(k).to_owned(), body(), c::TEXT).size().x) + 36.0).fold(120.0, f32::max);
         let (config_label, page_label, open_label) = (self.t("b_spotify_config"), self.t("b_spotify_page"), self.t("b_open"));
+        let (vise_label, vicehook_label, ytm_label) = (self.t("b_spotify_vise"), self.t("b_spotify_vicehook"), self.t("b_spotify_ytm"));
         let has_config = radio.config.is_some();
         let mut act = "";
         card(ui, self.t("spotify_title"), &note, true, |ui| {
@@ -2978,6 +2980,15 @@ impl App {
             });
             if button(ui, page_label, false, bw, 32.0).clicked() {
                 act = "page";
+            }
+            if button(ui, vise_label, false, bw, 32.0).clicked() {
+                act = "vise";
+            }
+            if button(ui, vicehook_label, false, bw, 32.0).clicked() {
+                act = "vicehook";
+            }
+            if button(ui, ytm_label, false, bw, 32.0).clicked() {
+                act = "ytm";
             }
             if button(ui, open_label, false, bw, 32.0).clicked() {
                 act = "folder";
@@ -2990,6 +3001,9 @@ impl App {
                 }
             }
             "page" => paths::open(paths::SPOTIFY_RADIO_PAGE),
+            "vise" => paths::open(paths::VISE_PAGE),
+            "vicehook" => paths::open(paths::VICEHOOK_PAGE),
+            "ytm" => paths::open(paths::YTMDESKTOP_PAGE),
             "folder" => {
                 let dir = mods::main_dir(layer);
                 let _ = std::fs::create_dir_all(&dir);

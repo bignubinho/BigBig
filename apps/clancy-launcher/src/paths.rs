@@ -20,6 +20,13 @@ pub const XESS_PAGE: &str = "https://github.com/intel/xess/releases/tag/v3.0.2";
 /// The third-party SpotifyRadio mod's releases (Jogo e Mod's optional radio card): the
 /// launcher only points there, it bundles no installer and downloads nothing.
 pub const SPOTIFY_RADIO_PAGE: &str = "https://github.com/alexguale0508/LARP-SpotifyRadio/releases";
+/// Official releases of the loaders the radio mod needs (VISE, MIT; ViceHook, MIT)
+/// and of YTMDesktop (GPL-3.0), the YouTube Music desktop source. The card only
+/// points at the official pages: nothing is bundled or downloaded by BIGBIG, and
+/// each installer runs with the game closed, with its own backup/restore.
+pub const VISE_PAGE: &str = "https://github.com/letilav0/VISE/releases";
+pub const VICEHOOK_PAGE: &str = "https://github.com/0x000NULL/vicehook/releases";
+pub const YTMDESKTOP_PAGE: &str = "https://github.com/ytmdesktop/ytmdesktop/releases";
 pub const GAME_EXE: &str = "game_scarlett_master.exe";
 /// The launcher's own file name in a packaged folder (not `clancy.exe`: a process of that name
 /// is the game to [`game_running`]).
