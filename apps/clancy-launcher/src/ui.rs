@@ -1462,6 +1462,50 @@ fn gradient_fill(p: &egui::Painter, rect: Rect, radius: f32) {
 }
 
 /// A section heading inside an area: the title and a hairline to the edge.
+/// Podium colours for the top supporters: gold, silver, bronze.
+fn medal_color(rank: usize) -> Color32 {
+    match rank {
+        0 => Color32::from_rgb(255, 194, 75),
+        1 => Color32::from_rgb(203, 213, 225),
+        2 => Color32::from_rgb(217, 138, 84),
+        _ => c::DIM,
+    }
+}
+
+/// A small trophy (cup, handles, stem, base) centred at `center`, drawn
+/// with shapes only: no emoji, no image asset, legible at dock size.
+fn paint_trophy(p: &egui::Painter, center: egui::Pos2, color: Color32) {
+    let (cx, cy) = (center.x, center.y);
+    // Handles behind the cup.
+    p.circle_stroke(pos2(cx - 7.0, cy - 4.0), 3.5, Stroke::new(1.6, color));
+    p.circle_stroke(pos2(cx + 7.0, cy - 4.0), 3.5, Stroke::new(1.6, color));
+    // Cup: wide rim tapering to the stem.
+    p.add(egui::Shape::convex_polygon(
+        vec![
+            pos2(cx - 6.0, cy - 8.0),
+            pos2(cx + 6.0, cy - 8.0),
+            pos2(cx + 3.5, cy + 1.0),
+            pos2(cx - 3.5, cy + 1.0),
+        ],
+        color,
+        Stroke::NONE,
+    ));
+    p.rect_filled(Rect::from_min_size(pos2(cx - 1.5, cy + 1.0), vec2(3.0, 4.0)), CornerRadius::ZERO, color);
+    p.rect_filled(Rect::from_min_size(pos2(cx - 5.0, cy + 5.0), vec2(10.0, 2.5)), CornerRadius::same(1), color);
+}
+
+/// Height of the dock's top-supporters block for `count` rows (title plus
+/// one row each), and whether it fits between the summary rows ending at
+/// `rows_end` and the phrase pinned at `height - 142`. At the minimum
+/// window it does not fit and the dock simply omits it (the full list is
+/// in Suporte/Apoio); it never overlaps the summary or the phrase.
+fn top3_height(count: usize) -> f32 {
+    26.0 + 22.0 * count.min(3) as f32
+}
+fn top3_fits(rows_end: f32, height: f32, count: usize) -> bool {
+    count > 0 && rows_end + top3_height(count) + 8.0 <= height - 150.0
+}
+
 fn head(ui: &mut egui::Ui, s: &str, first: bool) {
     if !first {
         ui.add_space(20.0);
@@ -1915,32 +1959,18 @@ impl App {
             (self.t("framegen"), self.label_of("frame_generation", self.s.get("frame_generation"))),
             (self.t("texture"), self.label_of("texture_detail", self.s.get("texture_detail"))),
         ];
-        // Compact summary: name over a shortened value, tight rows.
+        // Summary rows are always the tight stacked form (name over a
+        // shortened, measured value): the tall form ate the dock height
+        // the top supporters now use, and stacked text can never overlap
+        // at any width or language.
         for (name, value) in summary {
-            if compact {
-                let short = value.split(" (").next().unwrap_or(&value);
-                paint_text(ui, pos2(x, y), Align2::LEFT_CENTER, name, small(), c::DIM);
-                paint_text(ui, pos2(x, y + 15.0), Align2::LEFT_CENTER, short, strong(), c::TEXT);
-                y += 24.0;
-                ui.painter().line_segment([pos2(x, y), pos2(x + w, y)], Stroke::new(1.0, c::BORDER));
-                y += 7.0;
-                continue;
-            }
-            // Measured, never painted blind: when name and value do not share
-            // the dock's width they stack, so they can never overlap.
-            let name_w = ui.fonts_mut(|f| f.layout_no_wrap(name.to_owned(), desc(), c::DIM).size().x);
-            let value_w = ui.fonts_mut(|f| f.layout_no_wrap(value.clone(), strong(), c::TEXT).size().x);
-            if name_w + value_w + 16.0 <= w {
-                paint_text(ui, pos2(x, y), Align2::LEFT_CENTER, name, desc(), c::DIM);
-                paint_text(ui, pos2(x + w, y), Align2::RIGHT_CENTER, &value, strong(), c::TEXT);
-                y += 24.0;
-            } else {
-                paint_text(ui, pos2(x, y), Align2::LEFT_CENTER, name, desc(), c::DIM);
-                paint_text(ui, pos2(x, y + 20.0), Align2::LEFT_CENTER, &value, strong(), c::TEXT);
-                y += 44.0;
-            }
+            let short = value.split(" (").next().unwrap_or(&value);
+            let short = fit_label(ui, short, strong(), w);
+            paint_text(ui, pos2(x, y), Align2::LEFT_CENTER, name, small(), c::DIM);
+            paint_text(ui, pos2(x, y + 15.0), Align2::LEFT_CENTER, &short, strong(), c::TEXT);
+            y += 24.0;
             ui.painter().line_segment([pos2(x, y), pos2(x + w, y)], Stroke::new(1.0, c::BORDER));
-            y += 14.0;
+            y += 7.0;
         }
         // Close-on-play, stacked so its long label never collides with PLAY.
         let mut close = self.s.on("close_on_play");
@@ -1962,6 +1992,25 @@ impl App {
             ui.painter().rect_stroke(tr.shrink(1.0), CornerRadius::same(8), Stroke::new(1.5, c::FOCUS), StrokeKind::Inside);
         }
         self.s.set("close_on_play", if close { "on" } else { "off" });
+        // Top 3 supporters in the corner, above "Ajude o projeto": trophy
+        // and medal colour per place, name measured, value at the right.
+        // Painted only when the dock has the height for it (never over the
+        // summary or the phrase); Suporte/Apoio always has the full list.
+        let rows_end = y + 76.0;
+        if top3_fits(rows_end, rect.height(), self.donors.len()) {
+            let count = self.donors.len().min(3);
+            let top = rect.bottom() - 150.0 - top3_height(count);
+            paint_text(ui, pos2(x, top + 8.0), Align2::LEFT_CENTER, self.t("donors_top"), semi(11.0), c::DIM);
+            for (rank, d) in self.donors.iter().take(3).enumerate() {
+                let cy = top + 30.0 + 22.0 * rank as f32;
+                paint_trophy(ui.painter(), pos2(x + 9.0, cy), medal_color(rank));
+                let value = donors::reais(d.cents);
+                let value_w = ui.fonts_mut(|f| f.layout_no_wrap(value.clone(), strong(), c::TEXT).size().x);
+                let name = fit_label(ui, &format!("{}. {}", rank + 1, d.name), strong(), (w - 30.0 - value_w - 10.0).max(30.0));
+                paint_text(ui, pos2(x + 24.0, cy), Align2::LEFT_CENTER, &name, strong(), c::TEXT);
+                paint_text(ui, pos2(x + w, cy), Align2::RIGHT_CENTER, &value, strong(), medal_color(rank));
+            }
+        }
         // Phrase and Enter hint above the support button, discreet and
         // always in the dock.
         paint_text(ui, pos2(x, rect.bottom() - 142.0), Align2::LEFT_CENTER, FOOTER_PHRASE, small(), c::DIM);
@@ -2935,11 +2984,35 @@ impl App {
         } else {
             let donors = self.donors.clone();
             for (n, d) in donors.iter().enumerate() {
-                let title = format!("{}. {}  ·  {}", n + 1, d.name, donors::reais(d.cents));
-                ui.add(egui::Label::new(RichText::new(title).font(strong()).color(c::TEXT)).wrap());
-                if !d.message.is_empty() {
-                    ui.add(egui::Label::new(RichText::new(&d.message).font(desc()).color(c::SUB)).wrap());
-                }
+                // One card per supporter: trophy and medal colour for the
+                // podium, rank and name, value at the right, message under.
+                egui::Frame::new()
+                    .fill(c::CARD)
+                    .stroke(Stroke::new(1.0, if n < 3 { medal_color(n) } else { c::BORDER }))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(egui::Margin { left: 12, right: 12, top: 9, bottom: 9 })
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            let (r, _) = ui.allocate_exact_size(vec2(30.0, 30.0), Sense::hover());
+                            if n < 3 {
+                                paint_trophy(ui.painter(), r.center(), medal_color(n));
+                            } else {
+                                paint_text(ui, r.center(), Align2::CENTER_CENTER, &format!("{}", n + 1), semi(13.0), c::DIM);
+                            }
+                            ui.vertical(|ui| {
+                                ui.add(egui::Label::new(
+                                    RichText::new(format!("{}. {}", n + 1, d.name)).font(strong()).color(c::TEXT),
+                                ).wrap());
+                                if !d.message.is_empty() {
+                                    ui.add(egui::Label::new(RichText::new(&d.message).font(desc()).color(c::SUB)).wrap());
+                                }
+                            });
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(RichText::new(donors::reais(d.cents)).font(semi(13.0)).color(medal_color(n)));
+                            });
+                        });
+                    });
                 ui.add_space(6.0);
             }
         }
@@ -3198,11 +3271,19 @@ mod ui_tests {
         assert!(rows_end < height - 142.0, "rows {rows_end} vs phrase {}", height - 142.0);
         assert!(height - 126.0 + 46.0 <= height - 72.0, "LivePix above PLAY, no overlap");
         assert!(height - 72.0 + 52.0 <= height, "PLAY inside the dock");
-        // Usual window: 720-64-48 = 608, full dock, worst case every
-        // summary row stacked (44+14 each).
+        // Usual window: 720-64-48 = 608, summary rows in the tight stacked
+        // form (24+7 each) at every size, leaving room for the top 3.
         let height = 720.0 - 64.0 - 48.0;
-        let rows_end = 22.0 + 30.0 + 52.0 + 4.0 * (44.0 + 14.0) + 76.0;
+        let rows_end = 22.0 + 30.0 + 52.0 + 4.0 * (24.0 + 7.0) + 76.0;
         assert!(rows_end < height - 142.0, "rows {rows_end} vs phrase {}", height - 142.0);
+        assert!(top3_fits(rows_end, height, 3), "top 3 fits the usual dock");
+        // Minimum window: no room, the block is omitted, never overlapped.
+        let height = 540.0 - 58.0 - 44.0;
+        let rows_end = 16.0 + 28.0 + 44.0 + 4.0 * (24.0 + 7.0) + 76.0;
+        assert!(!top3_fits(rows_end, height, 3), "top 3 omitted at the minimum");
+        assert!(!top3_fits(rows_end, height, 0), "no donors, no block");
+        assert_eq!(top3_height(1), 48.0);
+        assert_eq!(top3_height(9), top3_height(3));
     }
 
     #[test]
