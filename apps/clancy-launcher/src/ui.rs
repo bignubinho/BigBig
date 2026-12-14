@@ -18,7 +18,7 @@ use crate::settings::Settings;
 use crate::system::{self, Hardware, RES_SIZES};
 use crate::texts::{Lang, fmt, text};
 use crate::services::Progress;
-use crate::{cachesize, deps, donors, mods, optiscaler, options, play, preflight, services, update};
+use crate::{cachesize, deps, donors, mods, optiscaler, options, play, preflight, profiles, services, update};
 
 mod ui_colors {
     use eframe::egui::Color32;
@@ -296,6 +296,12 @@ enum Then {
     OptiScaler(optiscaler::Part),
     /// A newer BIGBIG release, downloaded and installed over this folder.
     Update(update::Release),
+    /// A configuration profile saved over one of the same name.
+    SaveProfile(String),
+    /// A configuration profile applied (the game closed, checked again).
+    ApplyProfile(String),
+    /// A configuration profile deleted.
+    DeleteProfile(String),
 }
 
 /// What the update thread answers: a check (and whether Diego asked for it, so
@@ -404,6 +410,10 @@ pub struct App {
     cache_clean_rx: Option<Receiver<CleanMsg>>,
     /// Removing the old pipeline folders was offered this session.
     old_offered: bool,
+    /// The profile name being typed (Suporte/Apoio), and the saved
+    /// profiles as last listed (`None`: list again, after a change).
+    profile_name: String,
+    profiles: Option<Vec<String>>,
 }
 
 /// The Game options page's state: F10's catalogue (asked of `clancy.exe` once a language) and
@@ -497,6 +507,8 @@ impl App {
             cache_sizes_rx: None,
             cache_clean_rx: None,
             old_offered: false,
+            profile_name: String::new(),
+            profiles: None,
             root,
         };
         app.take_f10_changes();
@@ -738,6 +750,26 @@ impl App {
                 let dir = self.s.get("game_dir").to_owned();
                 self.s.reset(&dir);
             }
+            Then::SaveProfile(name) => self.save_profile_now(&name),
+            Then::ApplyProfile(name) => {
+                // Rechecked here, not only at the click: the dialog's Yes
+                // can arrive after the game was started.
+                if let Some(info) = paths::game_running_info() {
+                    self.say(format!("{} {}", self.t("m_close_game"), info.describe()), Kind::Warning);
+                } else {
+                    match profiles::apply(&self.root.ini(), &mut self.s, &name, &paths::stamp_now()) {
+                        Ok(backup) => {
+                            let done = fmt(self.t("m_profile_done"), &[&name]);
+                            self.say(format!("{done} ({})", backup.display()), Kind::Info);
+                        }
+                        Err(e) => self.say(fmt(self.t("m_profile_failed"), &[&e.to_string()]), Kind::Warning),
+                    }
+                }
+            }
+            Then::DeleteProfile(name) => match profiles::delete(&self.root.ini(), &mut self.s, &name) {
+                Ok(_) => self.profiles = None,
+                Err(e) => self.say(fmt(self.t("m_profile_failed"), &[&e.to_string()]), Kind::Warning),
+            },
             Then::Update(rel) => {
                 // Rechecked here, not only at the click: a dialog's Yes
                 // can arrive after a task started. `upd_busy` may
@@ -3514,6 +3546,87 @@ impl App {
         ui.add(egui::Label::new(RichText::new(self.t("donors_note")).font(small()).color(c::DIM)).wrap());
         ui.add_space(8.0);
     }
+    /// Saves the current choices as profile `name` and marks it active
+    /// (the choices on screen are that profile now).
+    fn save_profile_now(&mut self, name: &str) {
+        match profiles::save(&self.root.ini(), &self.s, name) {
+            Ok(()) => {
+                self.s.set("profile", name.trim());
+                self.profiles = None;
+                self.say(fmt(self.t("m_profile_done"), &[name.trim()]), Kind::Info);
+            }
+            Err(e) => self.say(fmt(self.t("m_profile_failed"), &[&e.to_string()]), Kind::Warning),
+        }
+    }
+
+    /// Configuration profiles (Suporte/Apoio): the saved ones as chips
+    /// (click applies, after asking; the game must be closed), a name
+    /// field and Save, and a Delete beside each chip. What a profile
+    /// carries is `crate::profiles`' whitelist; applying backs
+    /// `launcher.ini` up and takes effect at the next game start.
+    fn profiles_card(&mut self, ui: &mut egui::Ui, bw: f32) {
+        if self.profiles.is_none() {
+            self.profiles = Some(profiles::list(&self.root.ini()));
+        }
+        let names = self.profiles.clone().unwrap_or_default();
+        let active = self.s.get("profile").to_owned();
+        let (title, note, none, save_label, delete_label) = (
+            self.t("grp_profiles"),
+            self.t("profile_note"),
+            self.t("profile_none"),
+            self.t("b_profile_save"),
+            self.t("b_profile_delete"),
+        );
+        let mut name_field = self.profile_name.clone();
+        let mut act: Option<(&str, String)> = None;
+        card(ui, title, note, true, |ui| {
+            if names.is_empty() {
+                ui.label(RichText::new(none).font(body()).color(c::SUB));
+            }
+            for name in &names {
+                if chip_button(ui, name, *name == active, 90.0, 32.0).clicked() {
+                    act = Some(("apply", name.clone()));
+                }
+                if button(ui, delete_label, false, bw, 32.0).clicked() {
+                    act = Some(("delete", name.clone()));
+                }
+            }
+            ui.add_sized(
+                vec2(220.0, 36.0),
+                egui::TextEdit::singleline(&mut name_field).hint_text("FPS / Quality").font(body()).align(Align2::LEFT_CENTER).margin(vec2(10.0, 6.0)),
+            );
+            if button(ui, save_label, true, bw, 36.0).clicked() {
+                act = Some(("save", name_field.trim().to_owned()));
+            }
+        });
+        self.profile_name = name_field;
+        match act {
+            Some(("save", name)) => {
+                if !profiles::valid_name(&name) {
+                    self.say(self.t("m_profile_bad_name").to_owned(), Kind::Warning);
+                } else if names.iter().any(|n| n.eq_ignore_ascii_case(&name)) {
+                    let ask = fmt(self.t("m_profile_overwrite_ask"), &[&name]);
+                    self.ask(ask, Kind::Question, Then::SaveProfile(name));
+                } else {
+                    self.save_profile_now(&name);
+                }
+            }
+            Some(("apply", name)) => {
+                if let Some(info) = paths::game_running_info() {
+                    self.say(format!("{} {}", self.t("m_close_game"), info.describe()), Kind::Warning);
+                } else {
+                    let ask = fmt(self.t("m_profile_apply_ask"), &[&name]);
+                    self.ask(ask, Kind::Question, Then::ApplyProfile(name));
+                }
+            }
+            Some(("delete", name)) => {
+                let ask = fmt(self.t("m_profile_delete_ask"), &[&name]);
+                self.ask(ask, Kind::Question, Then::DeleteProfile(name));
+            }
+            _ => {}
+        }
+    }
+
     fn page_tools(&mut self, ui: &mut egui::Ui) {
         let keys = ["b_open", "b_zip", "b_clear", "b_clear_old", "b_reset", "b_check", "b_import", "b_tdr_raise", "b_tdr_reset", "b_notes", "upd_check", "b_preflight", "b_preflight_busy", "b_preflight_base"];
         let bw = keys.iter().map(|k| ui.fonts_mut(|f| f.layout_no_wrap(self.t(k).to_owned(), body(), c::TEXT).size().x) + 36.0).fold(120.0, f32::max);
@@ -3620,6 +3733,7 @@ impl App {
         self.cache_folder_card(ui, bw);
         self.tdr_card(ui, bw);
         head(ui, self.t("grp_launcher"), false);
+        self.profiles_card(ui, bw);
         card(ui, self.t("t_reset"), self.t("t_reset_note"), true, |ui| {
             if button(ui, self.t("b_reset"), false, bw, 32.0).clicked() {
                 act = "reset";
