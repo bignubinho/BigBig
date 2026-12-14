@@ -173,6 +173,13 @@ pub(crate) struct Host {
     tiles_fence: ID3D12Fence,
     tiles_sent: std::sync::atomic::AtomicU64,
     tiles_waited: std::sync::atomic::AtomicU64,
+    /// Signalled on the graphics queue behind a mip drain's phase A
+    /// (the routed textures taken to COMMON, `Host::mips_send` with
+    /// `CLANCY_MIPS_COPY_QUEUE`), which the copy queue then waits for
+    /// before the routed copies; the last value signalled. Under the
+    /// submission lock, as the sends are.
+    mips_copy_fence: ID3D12Fence,
+    mips_copy_sent: std::sync::atomic::AtomicU64,
     /// Waited on under the submission lock, for `fences[GRAPHICS]`.
     event: HANDLE,
     /// The size of a render target descriptor, for the slots of the
@@ -264,12 +271,13 @@ static COPIES_UNSIGNALLED: std::sync::atomic::AtomicBool = std::sync::atomic::At
 /// was put on the queue).
 static COPY_WAITS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
-/// Since the last frame line, with `CLANCY_MIPS_COPY_QUEUE` (V3
-/// Sprint 1, count only): mip drain chunks with an upload the copy
-/// queue could take ([`copy_queue_eligible`]), those uploads, and
-/// their footprint bytes. Recording never moves in this sprint.
-static MIPS_COPY_COUNTS: [std::sync::atomic::AtomicU64; 3] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+/// Since the last frame line, with `CLANCY_MIPS_COPY_QUEUE`: mip
+/// drain chunks with an upload the copy queue could take
+/// ([`copy_queue_eligible`]), those uploads, and their footprint
+/// bytes; then the uploads actually routed to the copy queue
+/// ([`Host::mips_send`]) and their footprint bytes.
+static MIPS_COPY_COUNTS: [std::sync::atomic::AtomicU64; 5] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
 /// Since the last frame line: per [`CopyClass`], the copies the copy queue
 /// was sent and their bytes; then its lists (each an `ExecuteCommandLists`
@@ -723,8 +731,8 @@ pub(crate) fn copy_line(frames: f64) {
     let c: [u64; 2 * COPY_CLASSES + 2] = std::array::from_fn(|i| COPY_COUNTS[i].swap(0, Ordering::Relaxed));
     crate::record_stats::report(frames, &c[..2 * COPY_CLASSES]);
     let waits = COPY_WAITS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
-    let mip_copy: [u64; 3] = std::array::from_fn(|i| MIPS_COPY_COUNTS[i].swap(0, Ordering::Relaxed));
-    if c.iter().all(|&v| v == 0) && waits == [0, 0] && mip_copy == [0, 0, 0] {
+    let mip_copy: [u64; 5] = std::array::from_fn(|i| MIPS_COPY_COUNTS[i].swap(0, Ordering::Relaxed));
+    if c.iter().all(|&v| v == 0) && waits == [0, 0] && mip_copy == [0, 0, 0, 0, 0] {
         return;
     }
     let n = |v: u64| v as f64 / frames;
@@ -741,7 +749,8 @@ pub(crate) fn copy_line(frames: f64) {
         "the copy queue per frame: copies sent (MB) of the fed graphics heap {:.1} ({:.2}), of buffer objects {:.1} \
          ({:.2}), of taken buffers {:.1} ({:.2}), of pieces {:.1} ({:.2}); {:.1} lists, {:.1} fence \
          signals; host submissions put behind it {:.1}, of them {:.1} it had not reached; \
-         mip uploads eligible for it, count only (CLANCY_MIPS_COPY_QUEUE) {:.1} in {:.1} drains, {:.2} MB",
+         mip uploads eligible for it (CLANCY_MIPS_COPY_QUEUE) {:.1} in {:.1} drains, {:.2} MB, \
+         routed {:.1}, {:.2} MB",
         h.0,
         h.1,
         o.0,
@@ -757,6 +766,8 @@ pub(crate) fn copy_line(frames: f64) {
         n(mip_copy[1]),
         n(mip_copy[0]),
         mb(mip_copy[2]),
+        n(mip_copy[3]),
+        mb(mip_copy[4]),
     );
 }
 
@@ -2902,6 +2913,7 @@ fn create() -> windows::core::Result<Host> {
         })?;
         let copy_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let tiles_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+        let mips_copy_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let event = CreateEventW(None, false, false, None)?;
         let rtv_size = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
@@ -3033,6 +3045,8 @@ fn create() -> windows::core::Result<Host> {
             tiles_fence,
             tiles_sent: std::sync::atomic::AtomicU64::new(0),
             tiles_waited: std::sync::atomic::AtomicU64::new(0),
+            mips_copy_fence,
+            mips_copy_sent: std::sync::atomic::AtomicU64::new(0),
             event,
             rtv_size,
             messages,
@@ -7761,6 +7775,7 @@ fn flatten_mip_groups<T>(groups: Vec<Vec<T>>) -> Vec<T> {
 /// (`into`, by `Arc` address), a card copy's source, and the
 /// subresources it writes and reads. Pure, so the safety check and
 /// the order are unit-tested without a device.
+#[derive(Debug)]
 struct MipOpKey {
     rank: u8,
     into: usize,
@@ -7912,10 +7927,10 @@ fn partition_mips_ops(ops: Vec<crate::mips::Op>) -> Vec<crate::mips::Op> {
 /// copy reading or writing the texture keeps the upload on the
 /// graphics list: intra-chunk order on one texture is semantic
 /// (the later write wins), and this conservative subset needs no
-/// per-texture fence. Pure, unit-tested below. FAIL-CLOSED: the
-/// sprint only counts these ([`note_mips_copy_eligible`]); moving
-/// the recording waits on the fence order against the collected
-/// pre-sends and a debug-layer run.
+/// per-texture fence. Pure, unit-tested below. Counted per chunk
+/// ([`note_mips_copy_eligible`]); routing applies the same rule to
+/// the whole drain ([`copy_queue_candidates`]), so a routed texture
+/// is touched by no other op of the drain, recorded or requeued.
 fn copy_queue_eligible(keys: &[MipOpKey]) -> Vec<bool> {
     keys.iter()
         .enumerate()
@@ -7928,6 +7943,96 @@ fn copy_queue_eligible(keys: &[MipOpKey]) -> Vec<bool> {
                 })
         })
         .collect()
+}
+
+/// [`copy_queue_eligible`] for a whole drain, in linear time: the
+/// same answer per op (unit-tested against it), by counting how
+/// many non-`Shows` ops touch each texture instead of rescanning.
+/// An upload is a candidate only where it is the one touch of its
+/// texture in the drain.
+fn copy_queue_candidates(keys: &[MipOpKey]) -> Vec<bool> {
+    let mut touches: std::collections::BTreeMap<usize, usize> = std::collections::BTreeMap::new();
+    for key in keys {
+        if key.rank == 3 {
+            continue;
+        }
+        *touches.entry(key.into).or_default() += 1;
+        if let Some(from) = key.from {
+            *touches.entry(from).or_default() += 1;
+        }
+    }
+    keys.iter()
+        .map(|key| {
+            // An upload's own `from` is none by construction; discount
+            // it anyway so this stays exactly `copy_queue_eligible`.
+            let own_from = usize::from(key.from == Some(key.into));
+            key.rank == 1 && touches.get(&key.into).copied().unwrap_or(0) - own_from == 1
+        })
+        .collect()
+}
+
+/// The least aggregate footprint bytes of one drain's candidate
+/// uploads for routing them to the copy queue
+/// (`CLANCY_MIPS_COPY_QUEUE`): below it the fence, the two extra
+/// graphics lists and the two queue waits are not worth moving the
+/// copies off the graphics list, and the uploads record there as
+/// before. A starting gate to calibrate from the routed counters
+/// ([`MIPS_COPY_COUNTS`]), not a measured optimum.
+pub(crate) const MIPS_COPY_MIN_BYTES: u64 = 1 << 20;
+
+/// Whether one drain's stashed candidate uploads route to the copy
+/// queue: only unpartitioned (under `CLANCY_MIPS_PARTITION` the
+/// recording order is phased and the candidate indices no longer
+/// name the ops, so routing fails closed to the graphics list),
+/// only with at least one upload, and only at or over the byte
+/// gate ([`MIPS_COPY_MIN_BYTES`]). Pure, unit-tested below.
+fn copy_queue_decision(partitioned: bool, uploads: usize, bytes: u64) -> bool {
+    !partitioned && uploads > 0 && bytes >= MIPS_COPY_MIN_BYTES
+}
+
+/// The order a routed drain is sent in ([`Host::mips_send`]), as a
+/// contract the recording follows step by step: the main graphics
+/// list and phase A (routed textures to COMMON) are flushed out of
+/// the collected pre-sends before anything is signalled, so no
+/// collected list can land behind the signal; the graphics fence
+/// is signalled behind phase A and the copy queue waits for it;
+/// the copies go to the copy queue; the graphics queue goes behind
+/// them ([`Host::behind_copies`]); phase C (COMMON to the resting
+/// state) records on the graphics queue behind that wait, ahead of
+/// the submission's lists. Unit-tested below.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+enum CopyQueuePhase {
+    FlushPreSends,
+    ToCommon,
+    SignalGraphics,
+    CopyWait,
+    CopyList,
+    BehindCopies,
+    ToRest,
+}
+
+#[allow(dead_code)]
+const COPY_QUEUE_PHASES: [CopyQueuePhase; 7] = [
+    CopyQueuePhase::ToCommon,
+    CopyQueuePhase::FlushPreSends,
+    CopyQueuePhase::SignalGraphics,
+    CopyQueuePhase::CopyWait,
+    CopyQueuePhase::CopyList,
+    CopyQueuePhase::BehindCopies,
+    CopyQueuePhase::ToRest,
+];
+
+/// An upload's footprint bytes, as the counters count them.
+fn upload_footprint_bytes(copies: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)]) -> u64 {
+    copies
+        .iter()
+        .map(|&(_, footprint)| {
+            u64::from(footprint.Footprint.RowPitch)
+                * u64::from(footprint.Footprint.Height)
+                * u64::from(footprint.Footprint.Depth)
+        })
+        .sum()
 }
 
 /// Counts one chunk's copy-queue-eligible uploads
@@ -8939,6 +9044,10 @@ impl Host {
             hosted: std::sync::Arc<Hosted>,
             texture: ID3D12Resource,
             state: D3D12_RESOURCE_STATES,
+            /// Its upload is stashed for the copy queue
+            /// (`CLANCY_MIPS_COPY_QUEUE`): the main list leaves it in
+            /// `state` for phase A instead of taking it to rest.
+            routed: bool,
         }
         // (A texture the host had no memory for has no copy and no state.)
         fn find(seen: &mut Vec<Seen>, hosted: &std::sync::Arc<Hosted>) -> Option<usize> {
@@ -8947,7 +9056,7 @@ impl Host {
             }
             let texture = hosted.texture(crate::texevents::Maker::Drain)?.clone();
             let state = if hosted.ready() { hosted.rest() } else { D3D12_RESOURCE_STATE_COPY_DEST };
-            seen.push(Seen { hosted: hosted.clone(), texture, state });
+            seen.push(Seen { hosted: hosted.clone(), texture, state, routed: false });
             Some(seen.len() - 1)
         }
         fn move_to(seen: &mut [Seen], i: usize, state: D3D12_RESOURCE_STATES, barriers: &mut Vec<D3D12_RESOURCE_BARRIER>) {
@@ -9085,6 +9194,19 @@ impl Host {
         let mut shows = Vec::new();
         let mut buffers = Vec::new();
         let mut gpu_holds: Vec<(ID3D12Resource, std::sync::Arc<crate::detile_gpu::Scratch<ID3D12Resource>>)> = Vec::new();
+        // (`CLANCY_MIPS_COPY_QUEUE`: candidate uploads stashed out of
+        // the main list while the chunks record, routed or recorded
+        // back into it at the drain's end by the byte gate. Empty
+        // with the flag off, and under `CLANCY_MIPS_PARTITION`.)
+        struct Stashed {
+            seen: usize,
+            buffer: ID3D12Resource,
+            copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
+            bytes: u64,
+        }
+        let mut stashed: Vec<Stashed> = Vec::new();
+        let mut route_copy = false;
+        let mut op_index = 0usize;
         // (The selected groups record as flattened batches, so a
         // GPU-upload run and, under `CLANCY_MIPS_PARTITION`, the
         // phases cross handle boundaries: without a budget every
@@ -9095,6 +9217,17 @@ impl Host {
         // and the groups past the budget go back to the queue's
         // front whole.)
         let partitioned = crate::perf_flags::mips_partition();
+        // Candidate uploads of the whole drain, by flattened op
+        // index: recorded chunks are a prefix of it (the budget
+        // requeues whole later groups), so a candidate in a
+        // requeued chunk is simply never stashed, and no recorded
+        // or requeued op touches a stashed texture.
+        let candidates: Vec<bool> = if crate::perf_flags::mips_copy_queue() && !partitioned {
+            let keys: Vec<MipOpKey> = groups.iter().flatten().map(|q| mip_op_key(&q.op)).collect();
+            copy_queue_candidates(&keys)
+        } else {
+            Vec::new()
+        };
         let budget = if crate::perf_flags::mips_drain() {
             crate::perf_flags::drain_budget()
         } else {
@@ -9129,6 +9262,8 @@ impl Host {
                     let ops: Vec<Op> =
                         flatten_mip_groups(chunk).into_iter().map(|q| q.op).collect();
                     let ops = if partitioned { partition_mips_ops(ops) } else { ops };
+                    let chunk_at = op_index;
+                    op_index += ops.len();
                     if crate::perf_flags::mips_copy_queue() {
                         note_mips_copy_eligible(&ops);
                     }
@@ -9245,6 +9380,22 @@ impl Host {
                             Op::Upload { into, buffer, copies } => {
                                 buffers.push(buffer.clone());
                                 let Some(i) = find(&mut seen, into) else { continue };
+                                if candidates.get(chunk_at + at).copied().unwrap_or(false) {
+                                    // Stashed for the copy queue: no
+                                    // other op of the drain touches
+                                    // this texture, so recording it
+                                    // back at the end (below the
+                                    // byte gate) or routing it after
+                                    // the main list keeps its order.
+                                    seen[i].routed = true;
+                                    stashed.push(Stashed {
+                                        seen: i,
+                                        buffer: buffer.clone(),
+                                        copies: copies.clone(),
+                                        bytes: upload_footprint_bytes(copies),
+                                    });
+                                    continue;
+                                }
                                 move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
                                 if !barriers.is_empty() {
                                     list.ResourceBarrier(&std::mem::take(&mut barriers));
@@ -9296,7 +9447,44 @@ impl Host {
                         }
                     }
                 }
+                route_copy = copy_queue_decision(
+                    partitioned,
+                    stashed.len(),
+                    stashed.iter().map(|s| s.bytes).sum(),
+                );
+                if !route_copy && !stashed.is_empty() {
+                    // Below the gate (or partitioned, where nothing
+                    // was stashed): the candidates record into the
+                    // main list here, in stash order, as they would
+                    // have in place -- no other op of the drain
+                    // touches their textures, so the order against
+                    // everything else is unchanged.
+                    for s in &stashed {
+                        seen[s.seen].routed = false;
+                        move_to(&mut seen, s.seen, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
+                        if !barriers.is_empty() {
+                            list.ResourceBarrier(&std::mem::take(&mut barriers));
+                        }
+                        for &(subresource, footprint) in &s.copies {
+                            let to = D3D12_TEXTURE_COPY_LOCATION {
+                                pResource: std::mem::transmute_copy(&seen[s.seen].texture),
+                                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
+                            };
+                            let from = D3D12_TEXTURE_COPY_LOCATION {
+                                pResource: std::mem::transmute_copy(&s.buffer),
+                                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+                            };
+                            list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                        }
+                    }
+                }
                 for i in 0..seen.len() {
+                    if route_copy && seen[i].routed {
+                        // Left in its tracked state for phase A.
+                        continue;
+                    }
                     let rest = seen[i].hosted.rest();
                     move_to(&mut seen, i, rest, &mut barriers);
                 }
@@ -9310,6 +9498,127 @@ impl Host {
         };
         if let Err(e) = sent {
             fail(format_args!("the mip handles' copies could not be sent ({e})"));
+        }
+        if route_copy {
+            // The routed uploads in three phases (`CopyQueuePhase`):
+            // phase A takes their textures from the state the main
+            // list left them in (their resting state, or the copy
+            // destination state a never-drained texture was made in)
+            // to COMMON on the graphics queue, behind every compute
+            // flight `graphics_send` ordered this drain behind; the
+            // collected pre-sends are flushed before the fence is
+            // signalled, so the copy queue cannot copy ahead of the
+            // transitions; the copies run on the copy queue, where a
+            // resource begins in COMMON, is promoted to the copy
+            // destination by the copy itself, and decays back to
+            // COMMON when the call completes; the graphics queue
+            // goes behind them, and phase C takes the textures from
+            // COMMON to rest there, ahead of this submission's lists
+            // (which also go behind the copies where they are sent,
+            // and compute submissions behind the sends signal).
+            // Retention: the copy list is kept for this submission
+            // (`keep_copy`), the upload buffers are retired below
+            // with the main list's, and the textures are retired
+            // here, all until this submission has finished -- whose
+            // queue went behind the copies before its lists and its
+            // signal, so finished means the copies have run.
+            let Some((lease_a, list_a)) = self.small_list() else {
+                fail(format_args!("no host list for the mip uploads' phase A"));
+            };
+            crate::cardzones::layer(&list_a, true, "layer: mip uploads to common (copy queue)");
+            // SAFETY: the list's last submission finished; live
+            // textures, retired below until this one has.
+            let sent_a = unsafe {
+                (|| -> windows::core::Result<()> {
+                    let barriers: Vec<D3D12_RESOURCE_BARRIER> = stashed
+                        .iter()
+                        .filter(|s| seen[s.seen].state != D3D12_RESOURCE_STATE_COMMON)
+                        .map(|s| transition(&seen[s.seen].texture, seen[s.seen].state, D3D12_RESOURCE_STATE_COMMON))
+                        .collect();
+                    if !barriers.is_empty() {
+                        list_a.ResourceBarrier(&barriers);
+                    }
+                    crate::cardzones::layer_close(&list_a);
+                    self.pre_send(&list_a)
+                })()
+            };
+            if let Err(e) = sent_a {
+                fail(format_args!("the mip uploads' phase A could not be sent ({e})"));
+            }
+            let collecting = self.flush_pre_sends();
+            self.mips_copies_behind_graphics();
+            let Some((lease_copy, list_copy)) = self.copy_list() else {
+                fail(format_args!("no list for the mip uploads on the copy queue"));
+            };
+            // SAFETY: the list's last submission finished; live
+            // textures and upload buffers (retired until this
+            // submission has), footprints inside them, and the
+            // textures in COMMON behind the wait above.
+            let sent_copy = unsafe {
+                (|| -> windows::core::Result<()> {
+                    for s in &stashed {
+                        for &(subresource, footprint) in &s.copies {
+                            let to = D3D12_TEXTURE_COPY_LOCATION {
+                                pResource: std::mem::transmute_copy(&seen[s.seen].texture),
+                                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
+                            };
+                            let from = D3D12_TEXTURE_COPY_LOCATION {
+                                pResource: std::mem::transmute_copy(&s.buffer),
+                                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+                            };
+                            list_copy.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                        }
+                    }
+                    list_copy.Close()?;
+                    self.copy_queue.ExecuteCommandLists(&[Some(list_copy.cast()?)]);
+                    Ok(())
+                })()
+            };
+            if let Err(e) = sent_copy {
+                fail(format_args!("the mip uploads could not be sent on the copy queue ({e})"));
+            }
+            keep_copy(number, (lease_copy, list_copy));
+            COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
+            COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
+            self.behind_copies(crate::queues::GRAPHICS);
+            self.resume_pre_sends(collecting);
+            let Some((lease_c, list_c)) = self.small_list() else {
+                fail(format_args!("no host list for the mip uploads' phase C"));
+            };
+            crate::cardzones::layer(&list_c, true, "layer: mip uploads to rest (copy queue)");
+            // SAFETY: as phase A; the textures are in COMMON behind
+            // the graphics queue's wait for the copies.
+            let sent_c = unsafe {
+                (|| -> windows::core::Result<()> {
+                    let barriers: Vec<D3D12_RESOURCE_BARRIER> = stashed
+                        .iter()
+                        .map(|s| transition(&seen[s.seen].texture, D3D12_RESOURCE_STATE_COMMON, seen[s.seen].hosted.rest()))
+                        .collect();
+                    if !barriers.is_empty() {
+                        list_c.ResourceBarrier(&barriers);
+                    }
+                    crate::cardzones::layer_close(&list_c);
+                    self.pre_send(&list_c)
+                })()
+            };
+            if let Err(e) = sent_c {
+                fail(format_args!("the mip uploads' phase C could not be sent ({e})"));
+            }
+            keep_small(number, (lease_a, list_a), Vec::new());
+            keep_small(number, (lease_c, list_c), Vec::new());
+            for s in &stashed {
+                retire((seen[s.seen].hosted.clone(), seen[s.seen].texture.clone()));
+            }
+            MIPS_COPY_COUNTS[3].fetch_add(stashed.len() as u64, Ordering::Relaxed);
+            MIPS_COPY_COUNTS[4].fetch_add(stashed.iter().map(|s| s.bytes).sum::<u64>(), Ordering::Relaxed);
+            tracing::debug!(
+                uploads = stashed.len(),
+                bytes = stashed.iter().map(|s| s.bytes).sum::<u64>(),
+                submission = number,
+                "mips: uploads routed to the copy queue (CLANCY_MIPS_COPY_QUEUE)"
+            );
         }
         if !remaining.is_empty() {
             // Recorded groups are submitted above; the rest go
@@ -11036,11 +11345,19 @@ impl Host {
     /// Called in `Host::submit` where the last of them would have
     /// gone: behind every wait their sends put on the queue, ahead of
     /// the tile mappings, the card copies, the sends signal and the
-    /// title's lists, as each of them was.
-    fn flush_pre_sends(&self) {
-        let lists = PRE_SENDS.with(|sends| sends.borrow_mut().take());
+    /// title's lists, as each of them was. Also called mid-submission
+    /// by a routed mip drain (`CLANCY_MIPS_COPY_QUEUE`), which must
+    /// have its lists on the queue before it signals a fence behind
+    /// them; whether collecting was on is given back for
+    /// [`Host::resume_pre_sends`].
+    fn flush_pre_sends(&self) -> bool {
+        let (lists, collecting) = PRE_SENDS.with(|sends| {
+            let mut sends = sends.borrow_mut();
+            let collecting = sends.active;
+            (sends.take(), collecting)
+        });
         if lists.is_empty() {
-            return;
+            return collecting;
         }
         crate::submitzones::host(|| {
             // SAFETY: closed lists, kept by their senders until this
@@ -11048,6 +11365,48 @@ impl Host {
             unsafe { self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&lists) };
         });
         self.card_sent(crate::queues::GRAPHICS);
+        collecting
+    }
+
+    /// Collecting pre-sends again after a mid-submission
+    /// [`Host::flush_pre_sends`] that found it on: the flushed lists
+    /// are already on the graphics queue, so the ones collected from
+    /// here keep their recorded order behind them and go out at
+    /// `Host::submit`'s flush, as they would have. Off stays off:
+    /// every pre-send executes where it is.
+    fn resume_pre_sends(&self, collecting: bool) {
+        if collecting {
+            PRE_SENDS.with(|sends| sends.borrow_mut().begin());
+        }
+    }
+
+    /// The copy queue runs nothing sent to it from here on before
+    /// the graphics queue has run everything sent to it so far: the
+    /// mip copy fence signalled behind that work (a routed drain's
+    /// phase A, flushed onto the queue first), and a wait on the
+    /// copy queue for it, unless the fence has reached it already.
+    /// Under the submission lock, as the sends are. No queue waits
+    /// for what is sent after its own wait: the signal is on the
+    /// graphics queue before this wait is on the copy queue, and the
+    /// graphics queue's wait for the copies
+    /// ([`Host::behind_copies`]) is for a signal the copy queue gets
+    /// behind this.
+    fn mips_copies_behind_graphics(&self) {
+        let value = self.mips_copy_sent.load(Ordering::Relaxed) + 1;
+        // SAFETY: our queue and a fence of ours.
+        if let Err(e) = unsafe { self.queues[crate::queues::GRAPHICS].Signal(&self.mips_copy_fence, value) } {
+            fail(format_args!("the mip copy fence could not be signalled on the graphics queue ({e})"));
+        }
+        self.mips_copy_sent.store(value, Ordering::Relaxed);
+        // SAFETY: a plain query.
+        if unsafe { self.mips_copy_fence.GetCompletedValue() } >= value {
+            return;
+        }
+        // SAFETY: our copy queue and the mip copy fence, at a value
+        // whose signal is on the graphics queue.
+        if let Err(e) = unsafe { self.copy_queue.Wait(&self.mips_copy_fence, value) } {
+            fail(format_args!("the copy queue could not be told to wait for the mip phase A ({e})"));
+        }
     }
 
     /// After a submission's sends to the graphics queue (if it made any):
@@ -20573,8 +20932,9 @@ mod fault_address_tests {
 #[cfg(test)]
 mod mip_steps_tests {
     use super::{
-        MipOpKey, MipStep, copy_queue_eligible, flatten_mip_groups, mip_chunk_len, mip_steps,
-        partition_order, partition_safe,
+        COPY_QUEUE_PHASES, CopyQueuePhase, MIPS_COPY_MIN_BYTES, MipOpKey, MipStep,
+        copy_queue_candidates, copy_queue_decision, copy_queue_eligible, flatten_mip_groups,
+        mip_chunk_len, mip_steps, partition_order, partition_safe,
     };
 
     fn steps(gpu: &[bool]) -> Vec<MipStep> {
@@ -20748,6 +21108,65 @@ mod mip_steps_tests {
             copy_queue_eligible(&[key(1, 10, None, &[0], &[]), key(0, 10, None, &[1], &[])]),
             vec![false, false]
         );
+    }
+
+    #[test]
+    fn whole_drain_candidates_match_the_per_chunk_rule() {
+        // The linear whole-drain classification is the per-chunk
+        // rule applied to the drain as one chunk, case by case:
+        // lone uploads, shows beside them, other textures, and
+        // every touch that blocks (second upload, GPU upload, card
+        // copy either way, a copy from and into the texture).
+        let cases: Vec<Vec<MipOpKey>> = vec![
+            vec![],
+            vec![key(1, 10, None, &[0], &[])],
+            vec![key(1, 10, None, &[0], &[]), key(3, 10, None, &[], &[])],
+            vec![key(1, 10, None, &[0], &[]), key(1, 20, None, &[0], &[]), key(3, 20, None, &[], &[])],
+            vec![key(1, 10, None, &[0], &[]), key(1, 10, None, &[1], &[])],
+            vec![key(0, 10, None, &[1], &[]), key(1, 10, None, &[0], &[])],
+            vec![key(1, 10, None, &[0], &[]), key(2, 10, Some(20), &[1], &[0])],
+            vec![key(1, 10, None, &[0], &[]), key(2, 20, Some(10), &[0], &[1])],
+            vec![key(1, 10, None, &[0], &[]), key(2, 10, Some(10), &[1], &[0])],
+            vec![
+                key(1, 10, None, &[0], &[]),
+                key(3, 10, None, &[], &[]),
+                key(1, 20, None, &[0], &[]),
+                key(0, 20, None, &[1], &[]),
+                key(1, 30, None, &[0], &[]),
+            ],
+        ];
+        for keys in &cases {
+            assert_eq!(copy_queue_candidates(keys), copy_queue_eligible(keys), "{keys:?}");
+        }
+        // And the routed set of the mixed drain is the lone one.
+        let mixed = cases.last().unwrap();
+        assert_eq!(copy_queue_candidates(mixed), vec![true, false, false, false, true]);
+    }
+
+    #[test]
+    fn routing_needs_the_byte_gate_and_no_partition() {
+        assert!(!copy_queue_decision(false, 0, MIPS_COPY_MIN_BYTES * 4), "nothing stashed");
+        assert!(!copy_queue_decision(false, 3, MIPS_COPY_MIN_BYTES - 1), "below the gate");
+        assert!(copy_queue_decision(false, 1, MIPS_COPY_MIN_BYTES), "at the gate");
+        assert!(copy_queue_decision(false, 3, MIPS_COPY_MIN_BYTES * 4), "over the gate");
+        assert!(
+            !copy_queue_decision(true, 3, MIPS_COPY_MIN_BYTES * 4),
+            "partitioned recording fails closed to the graphics list"
+        );
+    }
+
+    #[test]
+    fn the_copy_queue_phases_are_sent_in_fence_order() {
+        // Phase A is flushed onto the graphics queue before the
+        // signal the copy queue waits for, and phase C records only
+        // behind the graphics queue's wait for the copies.
+        let at = |phase: CopyQueuePhase| COPY_QUEUE_PHASES.iter().position(|&p| p == phase).unwrap();
+        assert!(at(CopyQueuePhase::ToCommon) < at(CopyQueuePhase::FlushPreSends));
+        assert!(at(CopyQueuePhase::FlushPreSends) < at(CopyQueuePhase::SignalGraphics));
+        assert!(at(CopyQueuePhase::SignalGraphics) < at(CopyQueuePhase::CopyWait));
+        assert!(at(CopyQueuePhase::CopyWait) < at(CopyQueuePhase::CopyList));
+        assert!(at(CopyQueuePhase::CopyList) < at(CopyQueuePhase::BehindCopies));
+        assert!(at(CopyQueuePhase::BehindCopies) < at(CopyQueuePhase::ToRest));
     }
 
     #[test]
