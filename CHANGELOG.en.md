@@ -12,6 +12,34 @@ rollback. Measurement hardware: RX 9070 16 GB + Ryzen 5 5600 + 32 GB
 DDR4-3200, 2560×1440. Goal: everything on full, 35 native fps, no ugly
 picture.
 
+## V2.21 \u2014 honest measurement, a race-free launcher and guided radio
+- `CLANCY_DSTORAGE_CACHE_CHECK` was dead in release builds (it required
+  the `diagnostics` feature): the `CLANCY_FAST_BCPACK` equality gate never
+  ran and `checked/different=0` proved nothing. It now lives in release
+  behind the flag, off by default, logging when enabled. Valid in-game
+  gate: `CLANCY_FAST_BCPACK=1` + `CLANCY_DSTORAGE_CACHE_CHECK=1` requiring
+  `checked > 0, different = 0`.
+- DirectStorage knobs (`STAGING_MB`, `SIDE_BY_SIDE`, `FILE_READS`,
+  `CACHE_GB`, `CACHE_CHECK`) and `CLANCY_KEPT_CHECK` joined
+  `RUNTIME_ONLY`: toggling them in an A/B no longer cools the warm
+  manifest.
+- The `HOST_WRITTEN_AT` diagnostic map (lock + O(n) sweep per release,
+  only for a debug log) is out of release builds.
+- Launcher: clicking PLAY now blocks during update installation just
+  like Enter (close-on-play could kill the swap midway before);
+  `set_ini_values` reads UTF-16 like F10, never wipes an unreadable file
+  and no longer panics on accented keys.
+- Guided Spotify/YouTube Music radio in GAME & MOD: official Download
+  VISE / ViceHook / YTMDesktop buttons and the full install order (game
+  closed, loader, the mod installer picking loader and source,
+  YTMDesktop logged in on a separate inaudible output, "Load mods" on,
+  tune YT Music Radio on the WKTT slot). Nothing bundled or downloaded
+  by BIGBIG; every installer is the official one with its own backup.
+  The mod is not yet validated on BIGBIG: test it and A/B the same route.
+- Tests: launcher 86, clancy-gpu 783 and clancy-hle 497 green (one hle
+  timing failure on the first run passed isolated and in the full suite).
+- Not V3 yet: texture still has to prove itself in the driving test.
+
 ## V2.20 \u2014 fast BCPack, demand priority and a DirectStorage counter
 - Three new flags, **off by default** and runtime-only in the manifest
   (toggling cools neither cache, manifest nor store). No in-game gain

@@ -11,6 +11,33 @@ Base: Clancy oficial v1.8.3, fork lado a lado, oficial intacto como rollback.
 Hardware de medição: RX 9070 16 GB + Ryzen 5 5600 + 32 GB DDR4-3200,
 2560×1440. Meta: tudo no full, 35 fps nativos, sem gráfico feio.
 
+## V2.21 \u2014 medi\u00e7\u00e3o que n\u00e3o mente, launcher sem race e r\u00e1dio guiado
+- `CLANCY_DSTORAGE_CACHE_CHECK` estava morta em release (exigia a feature
+  `diagnostics`): o gate de igualdade do `CLANCY_FAST_BCPACK` nunca rodava
+  e `checked/different=0` n\u00e3o provava nada. Agora vive em release atr\u00e1s
+  da flag, desligada por padr\u00e3o, com log ao ligar. Gate v\u00e1lido em jogo:
+  `CLANCY_FAST_BCPACK=1` + `CLANCY_DSTORAGE_CACHE_CHECK=1` exigindo
+  `checked > 0, different = 0`.
+- Knobs de DirectStorage (`STAGING_MB`, `SIDE_BY_SIDE`, `FILE_READS`,
+  `CACHE_GB`, `CACHE_CHECK`) e `CLANCY_KEPT_CHECK` entraram em
+  `RUNTIME_ONLY`: alternar no A/B n\u00e3o esfria o warm manifest.
+- Mapa de diagn\u00f3stico `HOST_WRITTEN_AT` (lock + varredura O(n) por
+  release, s\u00f3 para log debug) saiu do build release.
+- Launcher: PLAY por clique agora bloqueia durante a instala\u00e7\u00e3o do update
+  igual ao Enter (antes, close-on-play podia matar o swap no meio);
+  `set_ini_values` l\u00ea UTF-16 como o F10, n\u00e3o apaga arquivo ileg\u00edvel e
+  n\u00e3o panica com chave acentuada.
+- R\u00e1dio Spotify/YouTube Music guiado em JOGO E MOD: bot\u00f5es oficiais
+  Baixar VISE / ViceHook / YTMDesktop e a ordem completa de instala\u00e7\u00e3o
+  (jogo fechado, loader, instalador do mod escolhendo loader e fonte,
+  YTMDesktop logado em sa\u00edda inaud\u00edvel separada, "Carregar mods" ligado,
+  sintonizar YT Music Radio no slot WKTT). Nada embutido nem baixado pelo
+  BIGBIG; cada instalador \u00e9 o oficial, com backup pr\u00f3prio. O mod ainda
+  n\u00e3o foi validado no BIGBIG: testar e medir A/B mesma rota.
+- Testes: launcher 86, clancy-gpu 783 e clancy-hle 497 verdes (uma falha
+  de timing do hle na primeira rodada passou isolada e na su\u00edte completa).
+- N\u00e3o \u00e9 V3: textura ainda precisa provar no teste dirigindo.
+
 ## V2.20 \u2014 BCPack r\u00e1pido, prioridade demand e contador DirectStorage
 - Tr\u00eas flags novas, **desligadas por padr\u00e3o** e runtime-only no manifesto
   (alternar n\u00e3o esfria cache/manifesto/store). Sem ganho declarado no jogo:
