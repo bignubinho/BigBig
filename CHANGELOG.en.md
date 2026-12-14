@@ -12,6 +12,20 @@ rollback. Measurement hardware: RX 9070 16 GB + Ryzen 5 5600 + 32 GB
 DDR4-3200, 2560×1440. Goal: everything on full, 35 native fps, no ugly
 picture.
 
+## V2.26 — opt-in sharpness, larger early cap and Clancy 1.8.6 parity
+- Texture: opt-in `CLANCY_MIP_BIAS` (default OFF; `auto`, `auto-soft` or a
+  number) adjusts dynamic sampler LOD bias under FSR, preserving comparison,
+  reduction, flat LOD and point samplers. Configurable `CLANCY_EARLY_MOST`
+  (512-8192; default 4096 with `CLANCY_EARLY_AT_CREATION=1`, else 2048).
+- Clancy 1.8.6 parity: `CLANCY_INDIRECT_PARTS` (fdd6c9d+a0f12ef, parts follow
+  output size; still 2 at 2560x1440), `CLANCY_COPY_SLAB=0` (270aaa6, VRAM
+  escape hatch) and the old driver-cache cleaner under SUPPORT (e358df3,
+  old folders only, with confirmation and refusal while the game runs;
+  11 languages).
+- Quick fix: duplicate `#[test]` removed; `.gitignore` covers RTX artifacts.
+- No fps gain claimed without a same-route A/B without Frame Generation.
+  Not V3 yet.
+
 ## V2.25 — Neon patch (5 bugs) + texture streaming on
 - Shader: WIDE only merges 4-byte-aligned loads with a no-wraparound
   proof, loop Phis coalesce, IDIOMS respects the strict cone under

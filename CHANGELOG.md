@@ -11,6 +11,20 @@ Base: Clancy oficial v1.8.3, fork lado a lado, oficial intacto como rollback.
 Hardware de medição: RX 9070 16 GB + Ryzen 5 5600 + 32 GB DDR4-3200,
 2560×1440. Meta: tudo no full, 35 fps nativos, sem gráfico feio.
 
+## V2.26 — nitidez opt-in, early maior e paridade Clancy 1.8.6
+- Textura: `CLANCY_MIP_BIAS` opt-in (default OFF; `auto`, `auto-soft` ou número)
+  ajusta LOD bias de samplers dinâmicos com FSR, preservando comparison,
+  reduction, flat LOD e point. `CLANCY_EARLY_MOST` configurável
+  (512–8192; default 4096 com `CLANCY_EARLY_AT_CREATION=1`, senão 2048).
+- Paridade Clancy 1.8.6: `CLANCY_INDIRECT_PARTS` (fdd6c9d+a0f12ef, partes
+  conforme tamanho de saída; em 2560x1440 segue 2), `CLANCY_COPY_SLAB=0`
+  (270aaa6, válvula de VRAM) e limpador de cache de driver antigo em
+  SUPORTE/APOIO (e358df3, só pastas antigas, com confirmação e recusa
+  com jogo aberto; 11 idiomas).
+- Quick fix: `#[test]` duplicado removido; `.gitignore` cobre artefatos RTX.
+- Sem ganho de fps declarado sem A/B na mesma rota sem Frame Generation.
+  Não é V3 ainda.
+
 ## V2.25 — patch Neon (5 bugs) + streaming de textura ligado
 - Shader: WIDE só funde loads alinhados de 4 bytes e com prova de não
   wraparound, Phi em loop coalesce, IDIOMS respeita o cone estrito com
