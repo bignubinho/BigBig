@@ -202,6 +202,7 @@ m_saves_copied = The saves were copied. Start the game as usual and load your pr
 m_saves_failed = The saves could not be copied ({0}). You can copy the data folder from the other BIGBIG folder by hand.
 m_saves_found = This BIGBIG folder has no game saves yet, and another BIGBIG folder beside it has some:\n\n{0}\n({1} save files, the newest from {2})\n\nCopy its saves and game settings here? The other folder is left as it is.
 m_shaders = This version translates part of the shaders again. The first start can take a few minutes more on the Compiling pipelines bar; the game has not stopped. Later starts are quick again.
+m_task_close = Something is still being installed or moved, so the window stays open. Wait for it to finish before closing.
 m_tdr_done = Done. Restart Windows for the new GPU timeout to count.
 m_tdr_failed = Windows' GPU timeout could not be changed. Run BigBig.exe tdr in an Administrator terminal to see why.
 mem_check = Memory check

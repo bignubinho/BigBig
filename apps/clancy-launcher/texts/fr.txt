@@ -202,6 +202,7 @@ m_saves_copied = Les sauvegardes ont été copiées. Lancez le jeu comme d'habit
 m_saves_failed = Impossible de copier les sauvegardes ({0}). Vous pouvez copier à la main le dossier data depuis l'autre dossier de BIGBIG.
 m_saves_found = Ce dossier de BIGBIG n'a pas encore de sauvegardes, mais un autre dossier de BIGBIG à côté en a :\n\n{0}\n({1} fichiers de sauvegarde, le plus récent : {2})\n\nCopier ici ses sauvegardes et les paramètres du jeu ? L'autre dossier reste tel quel.
 m_shaders = Cette version retraduit une partie des shaders. Le premier démarrage peut prendre quelques minutes de plus sur la barre Compilation des pipelines ; le jeu n'est pas bloqué. Les démarrages suivants redeviennent rapides.
+m_task_close = Une installation ou un déplacement est encore en cours, la fenêtre reste donc ouverte. Attendez la fin avant de la fermer.
 m_tdr_done = Fait. Redémarrez Windows pour que le nouveau délai GPU compte.
 m_tdr_failed = Impossible de changer le délai GPU. Lancez BigBig.exe tdr dans un terminal administrateur pour voir pourquoi.
 mem_check = Vérification de la mémoire

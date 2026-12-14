@@ -45,15 +45,18 @@ pub struct Release {
 }
 
 /// `V2.13`, `v2.13.1` or `2.13` as comparable numbers; `None` for anything
-/// else. A pre-release (`V2.19-beta`) sorts before its release, and a
-/// fourth number or a word in the core is not a version at all.
-pub fn version_of(s: &str) -> Option<(u32, u32, u32, u8)> {
+/// else. A pre-release sorts before its release, and among pre-releases
+/// by kind and number (`V2.24-beta1` < `V2.24-beta2` < `V2.24`): the
+/// fourth number is the kind's rank (alpha/dev 0, beta 1, rc 2, the
+/// release itself 3), the fifth its number. A fourth number or a word
+/// in the core is not a version at all.
+pub fn version_of(s: &str) -> Option<(u32, u32, u32, u8, u32)> {
     let s = s.trim();
     let s = s.strip_prefix(['V', 'v']).unwrap_or(s);
     let (core, pre) = match s.split_once('-') {
-        Some((core, pre)) if !pre.is_empty() => (core, true),
+        Some((core, pre)) if !pre.is_empty() => (core, Some(pre)),
         Some(_) => return None,
-        None => (s, false),
+        None => (s, None),
     };
     let core = core.split('+').next().unwrap_or(core);
     let mut parts = core.split('.');
@@ -63,7 +66,45 @@ pub fn version_of(s: &str) -> Option<(u32, u32, u32, u8)> {
     if parts.next().is_some() {
         return None;
     }
-    Some((major, minor, patch, u8::from(!pre)))
+    let (rank, number) = match pre {
+        None => (3, 0),
+        Some(pre) => pre_release(pre)?,
+    };
+    Some((major, minor, patch, rank, number))
+}
+
+/// A pre-release's (rank, number): `beta1`, `beta.2` and `rc-1` alike.
+/// Build metadata (`+...`) does not order. Anything with characters a
+/// pre-release cannot have is no version at all.
+fn pre_release(pre: &str) -> Option<(u8, u32)> {
+    let pre = pre.split('+').next().unwrap_or(pre).to_ascii_lowercase();
+    let mut ids = pre.split(['.', '-']);
+    let first = ids.next()?;
+    let word_len = first.find(|c: char| c.is_ascii_digit()).unwrap_or(first.len());
+    let (word, digits) = first.split_at(word_len);
+    if word.is_empty() || !word.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return None;
+    }
+    let rank = match word {
+        "alpha" | "a" | "dev" | "nightly" | "snapshot" => 0,
+        "beta" | "b" => 1,
+        "rc" | "pre" | "preview" => 2,
+        // Another word (`hotfix`, `test`): a pre-release still, ranked
+        // with the betas rather than refused or taken as the release.
+        _ => 1,
+    };
+    // The number: the first identifier's digits (`beta2`), else the
+    // next identifier whole (`beta.2`), else 0 (`beta` before `beta1`).
+    let mut number = if digits.is_empty() { None } else { Some(digits.parse().ok()?) };
+    for id in ids {
+        if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return None;
+        }
+        if number.is_none() {
+            number = Some(id.parse().ok()?);
+        }
+    }
+    Some((rank, number.unwrap_or(0)))
 }
 
 /// Whether `tag` is a newer BIGBIG than `current` (the display version).
@@ -109,11 +150,73 @@ fn json_string(json: &str, key: &str) -> Option<String> {
     }
 }
 
-/// Every `browser_download_url` of a release's JSON, in order.
+/// The `assets` array of a release's JSON, brackets and all: the one
+/// place asset addresses are read from. The release body is text a
+/// human wrote and can quote a `browser_download_url` (a planted one
+/// included); scoped to the array, it collects nothing. `None` where
+/// there is no array (`"assets": null`, or no such key).
+fn assets_array(json: &str) -> Option<&str> {
+    let mut rest = json;
+    loop {
+        let at = rest.find("\"assets\"")?;
+        let before = &rest[..at];
+        // A key, not the word inside a string (the body): there its
+        // quotes are escaped, and a real key follows `{` or `,`.
+        let is_key = !before.ends_with('\\') && before.trim_end().ends_with(['{', ',']);
+        let after = rest[at + "\"assets\"".len()..].trim_start();
+        if is_key && let Some(after) = after.strip_prefix(':') {
+            let after = after.trim_start();
+            // The real key with no array after it: no assets, and no
+            // later look-alike in the body is taken instead.
+            return after.starts_with('[').then(|| array_span(after)).flatten();
+        }
+        rest = &rest[at + "\"assets\"".len()..];
+    }
+}
+
+/// `s` up to the `]` that closes its first `[`, strings (and their
+/// escapes and brackets) passed over whole.
+fn array_span(s: &str) -> Option<&str> {
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (i, c) in s.char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match c {
+            '"' => in_string = true,
+            '[' | '{' => depth += 1,
+            ']' | '}' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(&s[..i + c.len_utf8()]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Every `browser_download_url` of a release's `assets` array, in order.
 fn asset_urls(json: &str) -> Vec<String> {
     let mut urls = Vec::new();
-    let mut rest = json;
+    let Some(mut rest) = assets_array(json) else { return urls };
     while let Some(at) = rest.find("\"browser_download_url\"") {
+        // Inside a string value of the array its quotes are escaped:
+        // that is a name quoting the key, not an asset's address.
+        if at > 0 && rest.as_bytes()[at - 1] == b'\\' {
+            rest = &rest[at + "\"browser_download_url\"".len()..];
+            continue;
+        }
         rest = &rest[at..];
         match json_string(rest, "browser_download_url") {
             Some(url) => {
@@ -293,15 +396,28 @@ mod tests {
 
     #[test]
     fn versions_compare_as_numbers() {
-        assert_eq!(version_of("V2.13"), Some((2, 13, 0, 1)));
-        assert_eq!(version_of("v2.13.1"), Some((2, 13, 1, 1)));
-        assert_eq!(version_of("1.8.3"), Some((1, 8, 3, 1)));
+        assert_eq!(version_of("V2.13"), Some((2, 13, 0, 3, 0)));
+        assert_eq!(version_of("v2.13.1"), Some((2, 13, 1, 3, 0)));
+        assert_eq!(version_of("1.8.3"), Some((1, 8, 3, 3, 0)));
         assert_eq!(version_of("latest"), None);
         assert_eq!(version_of("V2.13.1.4"), None);
         assert_eq!(version_of("V2.13junk"), None);
         assert!(newer("V2.19", "V2.19-beta"), "a release beats its pre-release");
         assert!(!newer("V2.19-beta", "V2.19"));
         assert!(newer("V2.19-beta", "V2.18"));
+        // Pre-releases order among themselves: beta1 < beta2 < final,
+        // in either spelling, and a later beta is an update over an
+        // earlier one (the V2.24 line's own case).
+        assert!(version_of("V2.24-beta1") < version_of("V2.24-beta2"));
+        assert!(version_of("V2.24-beta2") < version_of("V2.24"));
+        assert_eq!(version_of("V2.24-beta.2"), version_of("V2.24-beta2"));
+        assert!(newer("V2.24-beta2", "V2.24-beta1"));
+        assert!(!newer("V2.24-beta1", "V2.24-beta2"));
+        assert!(newer("V2.24", "V2.24-beta2"));
+        assert!(version_of("V2.24-alpha9") < version_of("V2.24-beta1"));
+        assert!(version_of("V2.24-beta9") < version_of("V2.24-rc1"));
+        assert!(version_of("V2.24-beta") < version_of("V2.24-beta1"));
+        assert_eq!(version_of("V2.24-beta!"), None);
         assert!(newer("V2.13", "V2.12"));
         assert!(newer("V3.0", "V2.99"));
         assert!(!newer("V2.12", "V2.12"));
@@ -360,6 +476,38 @@ mod tests {
         assert!(parse_release(json).unwrap().page.ends_with("/tag/V2.19"));
         assert_eq!(json_string(r#"{"k":"a\u0026b"}"#, "k").as_deref(), Some("a&b"));
         assert_eq!(json_string(r#"{"k":"\uD83D\uDE00"}"#, "k"), None);
+    }
+
+    #[test]
+    fn asset_addresses_come_from_the_assets_array_not_the_body() {
+        let base = "https://github.com/bignubinho/BigBig/releases/download/V2.19";
+        // The body quotes the BIGBIG pair (before and after the array):
+        // only the array's own asset is collected, so no installable
+        // pair is made out of body text.
+        let fake = format!(
+            r#"see \"assets\": [{\"browser_download_url\": \"{base}/BIGBIG-V2.19.zip\"}] and \"browser_download_url\": \"{base}/BIGBIG-V2.19.zip\" and \"browser_download_url\": \"{base}/BIGBIG-V2.19.zip.sha256\""#
+        );
+        let json = format!(
+            r#"{{"tag_name":"V2.19","body":"{fake}","assets":[{{"name":"x[1].zip","browser_download_url":"{base}/other.zip"}}],"body2":"{fake}"}}"#
+        );
+        assert_eq!(asset_urls(&json), vec![format!("{base}/other.zip")]);
+        let r = parse_release(&json).unwrap();
+        assert_eq!((r.zip, r.sha256), (None, None));
+        // No array, or a null one: nothing, whatever the body quotes.
+        for json in [
+            format!(r#"{{"tag_name":"V2.19","body":"{fake}"}}"#),
+            format!(r#"{{"tag_name":"V2.19","assets":null,"body":"{fake}"}}"#),
+            format!(r#"{{"tag_name":"V2.19","assets":[],"body":"{fake}"}}"#),
+        ] {
+            assert!(asset_urls(&json).is_empty(), "{json}");
+        }
+        // The real pair in the array still wins beside a quoting body.
+        let json = format!(
+            r#"{{"tag_name":"V2.19","assets":[{{"browser_download_url":"{base}/BIGBIG-V2.19.zip"}},{{"browser_download_url":"{base}/BIGBIG-V2.19.zip.sha256"}}],"body":"{fake}"}}"#
+        );
+        let r = parse_release(&json).unwrap();
+        assert!(r.zip.unwrap().ends_with("BIGBIG-V2.19.zip"));
+        assert!(r.sha256.unwrap().ends_with("BIGBIG-V2.19.zip.sha256"));
     }
 
     #[test]
