@@ -164,10 +164,50 @@ pub(crate) fn prime(device: &ID3D12Device) {
 
 /// What the name of a blob takes besides its root signature: the places of
 /// its samplers. Empty without samplers and where the order does not matter.
+/// With an anisotropy floor (`CLANCY_ANISOTROPY`) that changes one of its
+/// samplers, the floor's tag too, on every host: such a pipeline has
+/// another root signature, so its saved blob is another file, and the
+/// blobs saved without the switch stay good for a start without it.
 /// For a sampler [`prime`] did not place the place is this run's own, and so
 /// is the name: a later run never reads the blob. Call before the root
 /// signature is made.
 pub(crate) fn places(device: &ID3D12Device, samplers: &[StaticSampler]) -> Vec<u8> {
+    let mut name = ordered_places(device, samplers);
+    name.extend(raised_tag(samplers, crate::perf_flags::anisotropy_floor()));
+    name
+}
+
+/// The anisotropic filters (`D3D12_FILTER_ANISOTROPIC` 0x55 and its
+/// comparison, minimum and maximum forms, which differ only in the
+/// reduction bits above it).
+fn anisotropic(filter: u32) -> bool {
+    filter & 0x7f == 0x55
+}
+
+/// The level a static sampler filters at on the host: the title's,
+/// raised to the `CLANCY_ANISOTROPY` floor when it is anisotropic.
+pub(crate) fn host_anisotropy(filter: u32, level: u32) -> u32 {
+    crate::sampler::raised(level, anisotropic(filter), crate::perf_flags::anisotropy_floor())
+}
+
+/// What a blob's name takes when the anisotropy floor changes one of its
+/// pipeline's samplers. Empty when nothing changes (no floor, the
+/// default, keeps every blob's name byte for byte as before).
+fn raised_tag(samplers: &[StaticSampler], floor: Option<u32>) -> Vec<u8> {
+    let changed = samplers
+        .iter()
+        .any(|s| {
+            crate::sampler::raised(s.max_anisotropy, anisotropic(s.filter), floor)
+                != s.max_anisotropy
+        });
+    match floor {
+        Some(n) if changed => [b"anisotropy at least".as_slice(), &n.to_le_bytes()].concat(),
+        _ => Vec::new(),
+    }
+}
+
+/// [`places`] without the anisotropy floor's tag.
+fn ordered_places(device: &ID3D12Device, samplers: &[StaticSampler]) -> Vec<u8> {
     let Some(made) = MADE.get().filter(|_| !samplers.is_empty()) else {
         return Vec::new();
     };
@@ -246,17 +286,26 @@ pub(crate) fn take_run_own() -> bool {
 
 /// What [`places`] puts in this run's names, for the identity of the
 /// pipelines' warm manifest (`super::manifest`): "unordered" where the
-/// order does not matter, the places of [`TITLE`] when [`prime`] placed it
-/// whole, and with how many it placed when the driver refused one. A run
-/// then never reads the manifest of one that placed a different number.
+/// order does not matter, the places of [`TITLE`] when [`prime`] placed
+/// it whole, and with how many it placed when the driver refused one;
+/// and the anisotropy floor when one is asked for, whose tag a changed
+/// blob's name takes. A run then never reads the manifest of one that
+/// placed a different number, or filtered at another floor. Without a
+/// floor the identity is byte for byte as before.
 pub(crate) fn identity() -> Vec<u8> {
-    let Some(made) = MADE.get() else {
-        return b"unordered".to_vec();
+    let mut identity = match MADE.get() {
+        None => b"unordered".to_vec(),
+        Some(made) => made
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .list
+            .identity(),
     };
-    made.lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .list
-        .identity()
+    if let Some(n) = crate::perf_flags::anisotropy_floor() {
+        identity.extend(b"anisotropy at least");
+        identity.extend(n.to_le_bytes());
+    }
+    identity
 }
 
 /// A number of this run's own.
@@ -299,7 +348,10 @@ fn root_with(device: &ID3D12Device, w: &Words) -> windows::core::Result<ID3D12Ro
         AddressV: D3D12_TEXTURE_ADDRESS_MODE(w[2] as i32),
         AddressW: D3D12_TEXTURE_ADDRESS_MODE(w[3] as i32),
         MipLODBias: f32::from_bits(w[4]),
-        MaxAnisotropy: w[5],
+        // The sampler as the host will filter with it, floor and all, so
+        // the place [`prime`] takes for it is the pipeline's own. TITLE
+        // and its order stand; only the level given to the driver rises.
+        MaxAnisotropy: host_anisotropy(w[0], w[5]),
         ComparisonFunc: D3D12_COMPARISON_FUNC(w[6] as i32),
         BorderColor: D3D12_STATIC_BORDER_COLOR(w[7] as i32),
         MinLOD: f32::from_bits(w[8]),
@@ -695,6 +747,39 @@ mod tests {
         }
     }
 
+    /// The anisotropy floor's tag in a blob's name: present, with the
+    /// floor, only when the floor changes one of the pipeline's
+    /// samplers; without a floor (the default) a name is as before.
+    /// TITLE and its order are untouched either way.
+    #[test]
+    fn the_anisotropy_tag_names_only_changed_blobs() {
+        // TITLE[10] is anisotropic at 4x, TITLE[0] is bilinear.
+        let aniso = sampler(&TITLE[10]);
+        assert!(anisotropic(aniso.filter));
+        assert_eq!(aniso.max_anisotropy, 4);
+        let plain = sampler(&TITLE[0]);
+        assert!(!anisotropic(plain.filter));
+
+        assert!(raised_tag(&[aniso], None).is_empty(), "no floor, no tag");
+        assert_eq!(
+            raised_tag(&[aniso], Some(16)),
+            [b"anisotropy at least".as_slice(), &16u32.to_le_bytes()].concat()
+        );
+        assert!(
+            raised_tag(&[plain], Some(16)).is_empty(),
+            "a plain sampler stands"
+        );
+        assert!(
+            raised_tag(&[aniso], Some(2)).is_empty(),
+            "a floor under the title changes nothing"
+        );
+        assert_eq!(
+            raised_tag(&[plain, aniso], Some(8)),
+            [b"anisotropy at least".as_slice(), &8u32.to_le_bytes()].concat()
+        );
+        assert!(raised_tag(&[], Some(16)).is_empty());
+    }
+
     /// Needs an NVIDIA card on native Windows, where [`prime`] makes the
     /// list: every listed sampler is accepted and has its index as its place;
     /// one not listed gets a name of this run's own. Skipped elsewhere.
@@ -702,18 +787,28 @@ mod tests {
     #[ignore = "needs an NVIDIA card on native Windows"]
     fn places_are_the_lists() {
         let device = &crate::host::host().expect("a device").device;
+        let floor = crate::perf_flags::anisotropy_floor();
+        let floor_tag = floor.map_or_else(Vec::new, |n| {
+            [b"anisotropy at least".as_slice(), &n.to_le_bytes()].concat()
+        });
         if crate::host::on_wine() || !nvidia(device) {
-            assert_eq!(identity(), b"unordered");
+            assert_eq!(identity(), [b"unordered".as_slice(), &floor_tag].concat());
             eprintln!("not NVIDIA on native Windows, static samplers are not primed; skipped");
             return;
         }
-        assert_eq!(identity(), b"title places");
+        assert_eq!(identity(), [b"title places".as_slice(), &floor_tag].concat());
         let _ = take_run_own();
         for (i, w) in TITLE.iter().enumerate() {
             let name = places(device, &[sampler(w)]);
             assert_eq!(
                 name,
-                [b"sampler places".as_slice(), &GENERATION.to_le_bytes(), &(i as u32).to_le_bytes()].concat()
+                [
+                    b"sampler places".as_slice(),
+                    &GENERATION.to_le_bytes(),
+                    &(i as u32).to_le_bytes(),
+                    &raised_tag(&[sampler(w)], floor),
+                ]
+                .concat()
             );
             assert!(!take_run_own(), "a listed sampler's place is every run's");
         }
@@ -728,6 +823,6 @@ mod tests {
         assert!(places(device, &[]).is_empty());
         assert!(!take_run_own());
         // Samplers made past the list leave the identity as it was.
-        assert_eq!(identity(), b"title places");
+        assert_eq!(identity(), [b"title places".as_slice(), &floor_tag].concat());
     }
 }

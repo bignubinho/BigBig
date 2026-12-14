@@ -134,8 +134,10 @@ const RUNTIME_ONLY: &[&str] = &[
     "CLANCY_EVEN_PACING",
     // The perf_flags optimizations (default-on and opt-in alike): upload,
     // copy, mirror, list and residency paths, not descriptions. Not
-    // CLANCY_SECONDARY_BIAS: it sums into a sampler descriptor and stays
-    // in the identity until no description path is proven to read it.
+    // CLANCY_SECONDARY_BIAS or CLANCY_ANISOTROPY: they sum into a sampler
+    // descriptor / raise a static sampler's level in a root signature,
+    // so they stay in the identity (and a changed blob's name takes the
+    // anisotropy tag, `super::samplers::places`).
     "CLANCY_FAST_HEAP_TABLES",
     "CLANCY_OPT_COPY_BATCH",
     "CLANCY_OPT_VIEW_MIRROR",
@@ -575,6 +577,7 @@ const DESCRIPTION_EPOCH: u32 = 2;
 const DESCRIPTION_SOURCES: &[(&str, &str)] = &[
     ("pipeline/host.rs", include_str!("host.rs")),
     ("pipeline/samplers.rs", include_str!("samplers.rs")),
+    ("sampler.rs", include_str!("../sampler.rs")),
     ("pipeline/make.rs", include_str!("make.rs")),
     ("pipeline/blobs.rs", include_str!("blobs.rs")),
     ("pipeline.rs", include_str!("../pipeline.rs")),
@@ -944,15 +947,16 @@ mod tests {
     }
 
     /// Every perf flag is runtime-only, except the ones named here on
-    /// purpose: CLANCY_SECONDARY_BIAS sums into a sampler descriptor, so it
-    /// stays in the identity until no description path reads it. The other
+    /// purpose: CLANCY_SECONDARY_BIAS sums into a sampler descriptor and
+    /// CLANCY_ANISOTROPY raises a static sampler's level in a root
+    /// signature, so both stay in the identity. The other
     /// exclusions are translation/title inputs: fast float and host float
     /// change translation, mods can replace shaders, skipping pipelines is
     /// kept conservative, and the title's own display/texture settings
     /// change what the title asks for.
     #[test]
     fn perf_flags_are_runtime_only_except_the_named_exclusions() {
-        const EXCLUDED: &[&str] = &["CLANCY_SECONDARY_BIAS"];
+        const EXCLUDED: &[&str] = &["CLANCY_SECONDARY_BIAS", "CLANCY_ANISOTROPY"];
         for flag in crate::perf_flags::FLAGS.iter().copied() {
             if EXCLUDED.contains(&flag) {
                 assert!(affects_blobs(OsStr::new(flag)), "{flag} must stay in the identity");

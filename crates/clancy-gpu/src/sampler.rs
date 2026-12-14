@@ -54,7 +54,11 @@ impl Fields {
             AddressW: D3D12_TEXTURE_ADDRESS_MODE(self.address[2] as i32),
             MipLODBias: self.bias,
             MaxAnisotropy: if aniso {
-                self.anisotropy.clamp(1, 16)
+                raised(
+                    self.anisotropy.clamp(1, 16),
+                    true,
+                    crate::perf_flags::anisotropy_floor(),
+                )
             } else {
                 1
             },
@@ -68,6 +72,17 @@ impl Fields {
                 self.max_lod
             },
         }
+    }
+}
+
+/// The level a sampler filters at on the host: the title's `level`,
+/// raised to `floor` (`CLANCY_ANISOTROPY`) when the sampler is
+/// anisotropic (its filter says so and its level is over 1), and never
+/// lowered. Without a floor the title's level stands, as before.
+pub(crate) fn raised(level: u32, anisotropic: bool, floor: Option<u32>) -> u32 {
+    match floor {
+        Some(n) if anisotropic && level > 1 => level.max(n).min(16),
+        _ => level,
     }
 }
 
@@ -120,7 +135,7 @@ fn level_bias(primary: f32, secondary: Option<f32>) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use super::title_bias;
+    use super::{raised, title_bias};
 
     fn words(primary: f32, secondary: f32) -> [u32; 27] {
         let mut w = [0u32; 27];
@@ -165,5 +180,18 @@ mod tests {
         let w = words(-0.5, -1.585);
         assert!((title_bias(&w, true) - -2.085).abs() < 1e-6);
         assert_eq!(title_bias(&w, false), -0.5);
+    }
+
+    #[test]
+    fn only_anisotropic_samplers_are_raised_and_never_lowered() {
+        // No floor (the default): the title's level, as before.
+        assert_eq!(raised(4, true, None), 4);
+        assert_eq!(raised(4, true, Some(16)), 16);
+        assert_eq!(raised(2, true, Some(8)), 8);
+        // A floor under the title's level never lowers it.
+        assert_eq!(raised(16, true, Some(8)), 16);
+        // Anisotropic in name only (level 1) and plain samplers stand.
+        assert_eq!(raised(1, true, Some(16)), 1);
+        assert_eq!(raised(4, false, Some(16)), 4);
     }
 }

@@ -13,6 +13,7 @@ use std::sync::OnceLock;
 pub(crate) const FLAGS: &[&str] = &[
     "CLANCY_RECORD_PRIORITY",
     "CLANCY_SECONDARY_BIAS",
+    "CLANCY_ANISOTROPY",
     "CLANCY_FAST_HEAP_TABLES",
     "CLANCY_OPT_COPY_BATCH",
     "CLANCY_OPT_VIEW_MIRROR",
@@ -71,6 +72,51 @@ pub(crate) fn record_priority() -> bool {
 pub(crate) fn secondary_bias() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_flag(&ON, "CLANCY_SECONDARY_BIAS", "sampler secondary (upscaler) LOD bias summed", true)
+}
+
+/// The anisotropy floor (`CLANCY_ANISOTROPY=<2..16>`, opt-in; unset, `0`
+/// or `off` keeps the title's levels, as before): samplers the title made
+/// anisotropic filter at this level at least (the console build asks for
+/// 2x to 8x, never 16x), so ground and road textures stay sharp at flat
+/// angles. Only a sampler already anisotropic with a level over 1 is
+/// raised, and never lowered (`crate::sampler::raised`): point, bilinear,
+/// shadow and reduction samplers stay as the title made them. Ported from
+/// the vodka-rdna / larp 4.7 launchers, where 16x is the AMD default;
+/// here it stays opt-in until Diego's A/B (`CLANCY_ANISOTROPY=16` in the
+/// launcher's `extra`, rollback is taking it out). It changes sampler
+/// descriptions and static-sampler root signatures, so unlike the other
+/// perf flags it is not runtime-only: it stays in the warm manifest's
+/// identity and in a changed blob's name (`pipeline::samplers`).
+pub(crate) fn anisotropy_floor() -> Option<u32> {
+    static FLOOR: OnceLock<Option<u32>> = OnceLock::new();
+    *FLOOR.get_or_init(|| {
+        let text = std::env::var("CLANCY_ANISOTROPY").ok();
+        let floor = parse_anisotropy_floor(text.as_deref());
+        match (floor, text.as_deref()) {
+            (Some(n), _) => {
+                tracing::info!(
+                    "samplers: anisotropic ones filter at {n}x at least (CLANCY_ANISOTROPY)"
+                )
+            }
+            (None, Some(v))
+                if !matches!(v.trim().to_ascii_lowercase().as_str(), "" | "0" | "off") =>
+            {
+                tracing::warn!(
+                    value = v,
+                    "CLANCY_ANISOTROPY is no level from 2 to 16; the title's levels stand"
+                )
+            }
+            _ => {}
+        }
+        floor
+    })
+}
+
+/// `CLANCY_ANISOTROPY`'s value: a level from 2 to 16 (`16`, ` 8x `),
+/// else none (the title's levels). A typo never raises a sampler.
+fn parse_anisotropy_floor(text: Option<&str>) -> Option<u32> {
+    let n: u32 = text?.trim().trim_end_matches(['x', 'X']).parse().ok()?;
+    (2..=16).contains(&n).then_some(n)
 }
 
 #[inline]
@@ -387,6 +433,17 @@ mod tests {
         }
         assert_eq!(super::parse_drain_cap_mb(Some("4")), 4 << 20);
         assert_eq!(super::parse_drain_cap_mb(Some(" 8 ")), 8 << 20);
+    }
+
+    #[test]
+    fn anisotropy_floor_reads_a_level_from_2_to_16_or_nothing() {
+        assert_eq!(super::parse_anisotropy_floor(None), None);
+        assert_eq!(super::parse_anisotropy_floor(Some("16")), Some(16));
+        assert_eq!(super::parse_anisotropy_floor(Some(" 8x ")), Some(8));
+        assert_eq!(super::parse_anisotropy_floor(Some("2")), Some(2));
+        for bad in ["", "0", "1", "17", "on", "off", "-4", "garbage"] {
+            assert_eq!(super::parse_anisotropy_floor(Some(bad)), None, "{bad:?}");
+        }
     }
 
     /// The default-on flags: on unless turned off with an off word.
