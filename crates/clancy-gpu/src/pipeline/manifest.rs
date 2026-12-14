@@ -177,6 +177,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "CLANCY_SESSION_WATCH",
     "CLANCY_PREP_TIMES",
     "CLANCY_DRAIN_CAP_MB",
+    "CLANCY_DRAIN_PRIO",
     "CLANCY_DETILE_STATS",
 ];
 /// Nor do those with these prefixes.

@@ -37,6 +37,7 @@ pub(crate) const FLAGS: &[&str] = &[
     "CLANCY_MIPS_READ_POOL",
     "CLANCY_PREP_TIMES",
     "CLANCY_DRAIN_CAP_MB",
+    "CLANCY_DRAIN_PRIO",
     "CLANCY_DETILE_STATS",
 ];
 
@@ -418,6 +419,22 @@ fn parse_drain_cap_mb(value: Option<&str>) -> u64 {
         .map(str::trim)
         .and_then(|v| v.parse::<u64>().ok())
         .map_or(0, |mb| mb.saturating_mul(1 << 20))
+}
+
+/// Drain priority (`CLANCY_DRAIN_PRIO=1`, opt-in): under a drain cap
+/// (`CLANCY_DRAIN_CAP_MB`), `crate::texevents::take` reads the waiting
+/// uploads smallest first instead of FIFO, so more textures complete
+/// inside the byte budget and the large ones are the deferred ones.
+/// Uploads already being read go first and the FIFO head always goes
+/// next, so no upload starves behind newer small ones. Without a cap
+/// the drain reads everything and order changes nothing, so this only
+/// takes effect with `CLANCY_DRAIN_CAP_MB` set. Off: the FIFO drain,
+/// exactly as before. Runtime-only in the warm manifest, like the cap:
+/// toggling it for an A/B does not cool the manifest.
+#[inline]
+pub(crate) fn drain_prio() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_flag(&ON, "CLANCY_DRAIN_PRIO", "perf: drain priority smallest first (CLANCY_DRAIN_PRIO)", false)
 }
 
 #[cfg(test)]

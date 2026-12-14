@@ -4325,6 +4325,41 @@ fn drain_cap_allows(cap: u64, read: u64) -> bool {
     cap == 0 || read < cap
 }
 
+/// The order a capped drain reads its snapshot's unread uploads under
+/// `CLANCY_DRAIN_PRIO` ([`crate::perf_flags::drain_prio`]): those already
+/// being read first, FIFO (the drain waits for them in `read_late`, so
+/// they are not delayed); then the first waiting one, FIFO, always (the
+/// head moves every drain, so a large texture never waits for ever
+/// behind newer small ones); then the rest waiting, smallest first,
+/// ties FIFO, so the most textures complete inside the cap's budget
+/// and the large ones are the deferred ones. Only the snapshot copy is
+/// reordered: the queue, mirrors, remakes and unbind are untouched, and
+/// who is deferred keeps the cap's semantics (`partition_snapshot`).
+fn drain_order<T>(
+    items: Vec<T>,
+    reading: impl Fn(&T) -> bool,
+    size: impl Fn(&T) -> u64,
+) -> Vec<T> {
+    let mut ordered = Vec::with_capacity(items.len());
+    let mut waiting = Vec::new();
+    for item in items {
+        if reading(&item) {
+            ordered.push(item);
+        } else {
+            waiting.push(item);
+        }
+    }
+    let mut waiting = waiting.into_iter();
+    if let Some(head) = waiting.next() {
+        ordered.push(head);
+    }
+    let mut rest: Vec<T> = waiting.collect();
+    // Stable: equal sizes keep FIFO.
+    rest.sort_by_key(|item| size(item));
+    ordered.extend(rest);
+    ordered
+}
+
 /// Splits the first `snap` of `items` (a drain's snapshot; what arrived
 /// during it, past `snap`, is not this drain's) into those taken and
 /// those that stay, order kept in both: a waiting item of the snapshot
@@ -4370,7 +4405,10 @@ fn take_snapshot<T>(items: &mut Vec<T>, snap: usize) -> Vec<T> {
 /// mirrors/remakes/unbind -- a mirror made before its texture's copy
 /// would show the texture in the copy state -- and go at the drain that
 /// empties the queue; uploads already read by the texture thread always
-/// go, and one the thread is reading is waited for, as before.
+/// go, and one the thread is reading is waited for, as before. With
+/// `CLANCY_DRAIN_PRIO=1` as well ([`crate::perf_flags::drain_prio`]) the
+/// capped drain reads smallest first ([`drain_order`]): more textures
+/// complete inside the budget, the large ones are deferred instead.
 pub(crate) fn take() -> Option<Drained> {
     let _zone = clancy_tracy::zone!("texture events: take for a submission");
     #[cfg(feature = "diagnostics")]
@@ -4409,6 +4447,17 @@ pub(crate) fn take() -> Option<Drained> {
             let unread = |p: &&Pending| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading);
             q.uploads[..snap.0.min(q.uploads.len())].iter().filter(unread).map(|p| p.late.clone()).collect()
         });
+        // Priority only under a cap: without one the drain reads
+        // everything and the FIFO order stands, flag on or off.
+        let unread = if cap > 0 && crate::perf_flags::drain_prio() {
+            drain_order(
+                unread,
+                |late| matches!(*late.state(), Bytes::Reading),
+                |late| late.shape.size as u64,
+            )
+        } else {
+            unread
+        };
         for late in &unread {
             // Past the budget a waiting upload stays for the next drain;
             // one being read is waited for inside `read_late`, as before.
@@ -5944,7 +5993,7 @@ mod arena_tests {
 
 #[cfg(test)]
 mod drain_cap_tests {
-    use super::{drain_cap_allows, partition_snapshot, take_snapshot};
+    use super::{drain_cap_allows, drain_order, partition_snapshot, take_snapshot};
 
     #[test]
     fn drain_cap_allows_first_and_stops_at_the_budget() {
@@ -5988,6 +6037,110 @@ mod drain_cap_tests {
         assert_eq!(taken.len(), 2);
         assert_eq!(rest.iter().map(|i| i.0).collect::<Vec<_>>(), ["arrival"]);
         assert_eq!(taken_counted, 12);
+    }
+
+    /// (name, reading, size bytes)
+    type Sized = (&'static str, bool, u64);
+
+    fn ordered_names(items: Vec<Sized>) -> Vec<&'static str> {
+        drain_order(items, |i| i.1, |i| i.2).iter().map(|i| i.0).collect()
+    }
+
+    #[test]
+    fn drain_order_keeps_reading_first_fifo() {
+        // Reading first in arrival order, even when large and behind
+        // waiting uploads in the queue.
+        let items: Vec<Sized> = vec![
+            ("waiting-small", false, 1),
+            ("reading-large", true, 900),
+            ("waiting-head", false, 500),
+            ("reading-small", true, 2),
+        ];
+        assert_eq!(
+            ordered_names(items),
+            ["reading-large", "reading-small", "waiting-small", "waiting-head"]
+        );
+    }
+
+    #[test]
+    fn drain_order_head_waiting_always_second() {
+        // Anti-starvation: the FIFO head waiting upload is not passed
+        // by smaller newer ones, however large it is.
+        let items: Vec<Sized> = vec![
+            ("head-large", false, 900),
+            ("small-a", false, 1),
+            ("small-b", false, 2),
+        ];
+        assert_eq!(ordered_names(items), ["head-large", "small-a", "small-b"]);
+        // And with one reading, the head follows it, still unpassed.
+        let items: Vec<Sized> = vec![
+            ("reading", true, 900),
+            ("head-large", false, 800),
+            ("small", false, 1),
+        ];
+        assert_eq!(ordered_names(items), ["reading", "head-large", "small"]);
+    }
+
+    #[test]
+    fn drain_order_rest_smallest_first_stable() {
+        let items: Vec<Sized> = vec![
+            ("head", false, 100),
+            ("mid-a", false, 50),
+            ("small", false, 10),
+            ("mid-b", false, 50),
+            ("large", false, 500),
+        ];
+        // Smallest first after the head; the two 50s keep FIFO.
+        assert_eq!(
+            ordered_names(items),
+            ["head", "small", "mid-a", "mid-b", "large"]
+        );
+    }
+
+    #[test]
+    fn drain_order_empty_and_single() {
+        assert!(ordered_names(Vec::new()).is_empty());
+        assert_eq!(ordered_names(vec![("only", false, 7)]), ["only"]);
+        assert_eq!(ordered_names(vec![("only", true, 7)]), ["only"]);
+    }
+
+    #[test]
+    fn drain_order_completes_at_least_as_many_under_the_cap() {
+        // The property the piece exists for: under the same budget,
+        // smallest first (past the guaranteed head) completes at
+        // least as many waiting uploads as FIFO, by the drain's own
+        // stopping rule.
+        fn completed(sizes: &[u64], cap: u64) -> usize {
+            let mut read = 0u64;
+            let mut done = 0usize;
+            for size in sizes {
+                if !drain_cap_allows(cap, read) {
+                    break;
+                }
+                read += size;
+                done += 1;
+            }
+            done
+        }
+        // FIFO: the 60 head, then 50 spends past the 100 cap and the
+        // small ones behind it never start. Priority: head, then the
+        // small ones fit before the 50 is reached.
+        let fifo: Vec<Sized> = vec![
+            ("head", false, 60),
+            ("large", false, 50),
+            ("small-a", false, 10),
+            ("small-b", false, 10),
+            ("small-c", false, 10),
+        ];
+        let cap = 100;
+        let fifo_sizes: Vec<u64> = fifo.iter().map(|i| i.2).collect();
+        let prio_sizes: Vec<u64> =
+            drain_order(fifo, |i| i.1, |i| i.2).iter().map(|i| i.2).collect();
+        assert_eq!(completed(&fifo_sizes, cap), 2);
+        // Head + three small = 90 read, still under the cap, so the
+        // large one starts too: all five complete.
+        assert_eq!(completed(&prio_sizes, cap), 5);
+        assert!(completed(&prio_sizes, cap) >= completed(&fifo_sizes, cap));
     }
 
     #[test]
