@@ -46,27 +46,67 @@ static PASS: OnceLock<Option<Pass>> = OnceLock::new();
 
 /// A scratch buffer is reused only after every command holding it finishes.
 const SCRATCH_BYTES: u64 = 8 * 1024 * 1024;
-struct Scratch<T> {
-    buffer: T,
-    used: AtomicU64,
-}
+const WIDE_SCRATCH_BYTES: u64 = 16 * 1024 * 1024;
 // A burst of high-detail textures used to allocate an unlimited number of
 // default-heap buffers on storage workers, then release them on the next
 // burst. Driver work there can block command recording for hundreds of ms.
 // Keep a small reusable pool. Overflow is detiled on the requesting CPU
 // worker, which already has the complete source data.
 const SCRATCH_ARENAS: usize = 2;
+const WIDE_SCRATCH_ARENAS: usize = 4;
+
+/// The scratch pool's shape: arena size, arena count, and how many
+/// arenas may be created at once. Narrow is the pool as it always was
+/// (2 x 8 MiB, one creation at a time, so a caller arriving during a
+/// creation falls back to the CPU). Wide (`CLANCY_DETILE_WIDE`) is
+/// 4 x 16 MiB created concurrently: the measured `no-scratch` refusals
+/// were the large eligible mips lost to a burst pinning both arenas,
+/// and to the one-creation-at-a-time warm-up.
+#[derive(Clone, Copy)]
+struct ScratchConfig {
+    arena_bytes: u64,
+    arenas: usize,
+    max_creating: usize,
+}
+
+const NARROW_SCRATCH: ScratchConfig = ScratchConfig {
+    arena_bytes: SCRATCH_BYTES,
+    arenas: SCRATCH_ARENAS,
+    max_creating: 1,
+};
+const WIDE_SCRATCH: ScratchConfig = ScratchConfig {
+    arena_bytes: WIDE_SCRATCH_BYTES,
+    arenas: WIDE_SCRATCH_ARENAS,
+    max_creating: WIDE_SCRATCH_ARENAS,
+};
+
+fn scratch_config(wide: bool) -> ScratchConfig {
+    if wide { WIDE_SCRATCH } else { NARROW_SCRATCH }
+}
+
+/// Whether wide eligibility is on (`CLANCY_DETILE_WIDE`, opt-in).
+fn wide() -> bool {
+    crate::perf_flags::detile_wide()
+}
+
+struct Scratch<T> {
+    buffer: T,
+    /// This arena's size, so a reservation never runs past the buffer
+    /// it was handed even if the pool's shape ever changed mid-run.
+    bytes: u64,
+    used: AtomicU64,
+}
 
 struct ScratchPool<T> {
     arenas: Vec<Arc<Scratch<T>>>,
-    creating: bool,
+    creating: usize,
 }
 
 impl<T> ScratchPool<T> {
     const fn new() -> Self {
         Self {
             arenas: Vec::new(),
-            creating: false,
+            creating: 0,
         }
     }
 }
@@ -75,18 +115,20 @@ static SCRATCH: Mutex<ScratchPool<ID3D12Resource>> = Mutex::new(ScratchPool::new
 
 fn output_buffer(
     bytes: u64,
+    config: ScratchConfig,
     make: impl FnOnce(u64) -> Option<ID3D12Resource>,
 ) -> Option<(ID3D12Resource, u64, Arc<Scratch<ID3D12Resource>>)> {
-    output_buffer_in(&SCRATCH, bytes, make)
+    output_buffer_in(&SCRATCH, bytes, config, make)
 }
 
 fn output_buffer_in<T: Clone>(
     scratch: &Mutex<ScratchPool<T>>,
     bytes: u64,
+    config: ScratchConfig,
     make: impl FnOnce(u64) -> Option<T>,
 ) -> Option<(T, u64, Arc<Scratch<T>>)> {
     let len = bytes.checked_next_multiple_of(512)?;
-    if len == 0 || len > SCRATCH_BYTES {
+    if len == 0 || len > config.arena_bytes {
         return None;
     }
     let mut pool = scratch.lock().unwrap_or_else(|e| e.into_inner());
@@ -98,21 +140,24 @@ fn output_buffer_in<T: Clone>(
         } else {
             arena.used.load(Ordering::Relaxed)
         };
-        if at + len <= SCRATCH_BYTES {
+        if at + len <= arena.bytes {
             arena.used.store(at + len, Ordering::Relaxed);
             return Some((arena.buffer.clone(), at, arena.clone()));
         }
     }
-    if pool.creating || pool.arenas.len() >= SCRATCH_ARENAS {
+    if pool.creating >= config.max_creating
+        || pool.arenas.len() + pool.creating >= config.arenas
+    {
         return None;
     }
-    pool.creating = true;
+    pool.creating += 1;
     drop(pool);
-    let buffer = make(SCRATCH_BYTES);
+    let buffer = make(config.arena_bytes);
     let mut pool = scratch.lock().unwrap_or_else(|e| e.into_inner());
-    pool.creating = false;
+    pool.creating -= 1;
     let arena = Arc::new(Scratch {
         buffer: buffer?,
+        bytes: config.arena_bytes,
         used: AtomicU64::new(len),
     });
     pool.arenas.push(arena.clone());
@@ -205,11 +250,11 @@ pub(crate) fn prepare(
     let bytes = source.len() as u64;
     match prepare_on(layout, mip, source, footprint, output_bytes) {
         Ok(prepared) => {
-            note(None, bytes);
+            note(None, bytes, output_bytes);
             Some(prepared)
         }
         Err(reason) => {
-            note(Some(reason), bytes);
+            note(Some(reason), bytes, 0);
             None
         }
     }
@@ -225,7 +270,8 @@ fn prepare_on(
     mut footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
     output_bytes: u64,
 ) -> Result<Prepared, Refusal> {
-    if let Some(reason) = refusal(layout, mip) {
+    let config = scratch_config(wide());
+    if let Some(reason) = refusal(layout, mip, wide()) {
         return Err(reason);
     }
     if pass().is_none() {
@@ -237,13 +283,14 @@ fn prepare_on(
     let host = crate::host::host().ok_or(Refusal::NoHost)?;
     let params = parameters(layout, mip, footprint.Footprint.RowPitch).ok_or(Refusal::Params)?;
     let (output, output_at, scratch) =
-        output_buffer(output_bytes, |size| host.uav_buffer(Pool::Streamed, size)).ok_or(
-            if output_bytes == 0 || output_bytes > SCRATCH_BYTES {
-                Refusal::OutputTooBig
-            } else {
-                Refusal::NoScratch
-            },
-        )?;
+        output_buffer(output_bytes, config, |size| {
+            host.uav_buffer(Pool::Streamed, size)
+        })
+        .ok_or(if output_bytes == 0 || output_bytes > config.arena_bytes {
+            Refusal::OutputTooBig
+        } else {
+            Refusal::NoScratch
+        })?;
     let (raw, raw_at, data) =
         crate::texevents::upload_memory(source.len() as u64).ok_or(Refusal::NoUpload)?;
     // SAFETY: upload_memory maps at least source.len() writable bytes at data.
@@ -409,12 +456,16 @@ impl Refusal {
     }
 }
 
-/// The refusal counters: attempts, prepared, and per reason a count
+/// The refusal counters: attempts, prepared (with the source and
+/// output bytes prepared, so the share of bytes reaching the GPU is
+/// known and not only the share of attempts), and per reason a count
 /// and the source bytes declined for it (a reason with many small
 /// mips and one with few large ones ask for different widenings).
 struct Stats {
     attempts: AtomicU64,
     prepared: AtomicU64,
+    prepared_source_bytes: AtomicU64,
+    prepared_output_bytes: AtomicU64,
     counts: [AtomicU64; Refusal::ALL.len()],
     bytes: [AtomicU64; Refusal::ALL.len()],
 }
@@ -422,24 +473,33 @@ struct Stats {
 static STATS: Stats = Stats {
     attempts: AtomicU64::new(0),
     prepared: AtomicU64::new(0),
+    prepared_source_bytes: AtomicU64::new(0),
+    prepared_output_bytes: AtomicU64::new(0),
     counts: [const { AtomicU64::new(0) }; Refusal::ALL.len()],
     bytes: [const { AtomicU64::new(0) }; Refusal::ALL.len()],
 };
 
-/// Counts one attempt (`None`: prepared) and, every 1,000 attempts,
-/// says the running totals. No-op without `CLANCY_DETILE_STATS`.
-fn note(reason: Option<Refusal>, bytes: u64) {
+/// Counts one attempt (`None`: prepared, with its source and output
+/// bytes) and, every 1,000 attempts, says the running totals. No-op
+/// without `CLANCY_DETILE_STATS`.
+fn note(reason: Option<Refusal>, source_bytes: u64, output_bytes: u64) {
     if !crate::perf_flags::detile_stats() {
         return;
     }
     match reason {
         None => {
             STATS.prepared.fetch_add(1, Ordering::Relaxed);
+            STATS
+                .prepared_source_bytes
+                .fetch_add(source_bytes, Ordering::Relaxed);
+            STATS
+                .prepared_output_bytes
+                .fetch_add(output_bytes, Ordering::Relaxed);
         }
         Some(reason) => {
             let at = reason as usize;
             STATS.counts[at].fetch_add(1, Ordering::Relaxed);
-            STATS.bytes[at].fetch_add(bytes, Ordering::Relaxed);
+            STATS.bytes[at].fetch_add(source_bytes, Ordering::Relaxed);
         }
     }
     let attempts = STATS.attempts.fetch_add(1, Ordering::Relaxed) + 1;
@@ -459,6 +519,8 @@ fn note(reason: Option<Refusal>, bytes: u64) {
             summary(
                 attempts,
                 STATS.prepared.load(Ordering::Relaxed),
+                STATS.prepared_source_bytes.load(Ordering::Relaxed),
+                STATS.prepared_output_bytes.load(Ordering::Relaxed),
                 &counts,
                 &bytes,
             )
@@ -467,8 +529,16 @@ fn note(reason: Option<Refusal>, bytes: u64) {
 }
 
 /// The counters' log line: attempts, prepared, refused, then each
-/// reason that refused anything, with its count and declined MiB.
-fn summary(attempts: u64, prepared: u64, counts: &[u64], bytes: &[u64]) -> String {
+/// reason that refused anything, with its count and declined MiB,
+/// then the prepared source/output MiB once anything prepared.
+fn summary(
+    attempts: u64,
+    prepared: u64,
+    prepared_source_bytes: u64,
+    prepared_output_bytes: u64,
+    counts: &[u64],
+    bytes: &[u64],
+) -> String {
     let mut line = format!(
         "gpu detile (CLANCY_DETILE_STATS): attempts {attempts}, prepared {prepared}, refused {}",
         attempts.saturating_sub(prepared)
@@ -482,25 +552,39 @@ fn summary(attempts: u64, prepared: u64, counts: &[u64], bytes: &[u64]) -> Strin
             ));
         }
     }
+    if prepared_source_bytes > 0 || prepared_output_bytes > 0 {
+        line.push_str(&format!(
+            "; prepared-bytes source {:.2} MiB, output {:.2} MiB",
+            prepared_source_bytes as f64 / (1024.0 * 1024.0),
+            prepared_output_bytes as f64 / (1024.0 * 1024.0)
+        ));
+    }
     line
 }
 
 /// Only layouts whose addresses the format library can calculate are eligible.
 /// The caller retains the CPU detile path for every other layout.
 pub(crate) fn supports(layout: &Layout, mip: u32) -> bool {
-    refusal(layout, mip).is_none()
+    refusal(layout, mip, wide()).is_none()
 }
 
 /// Why `supports` declines a mip, in its checks' order; none when the
 /// mip is eligible. The same conditions, named for the counters.
-fn refusal(layout: &Layout, mip: u32) -> Option<Refusal> {
+/// Wide (`CLANCY_DETILE_WIDE`) widens two of them and no others: a 2D
+/// array's mip is eligible (the dimension check above already kept
+/// 3D out, `thick` still refuses, and the caller hands over one
+/// slice's source with slice-0 parameters), and the small floor
+/// drops from 64 KiB to 16 KiB. Tail still refuses in both modes:
+/// its origin inside the tail block is not in the shader yet.
+fn refusal(layout: &Layout, mip: u32, wide: bool) -> Option<Refusal> {
     let d = &layout.desc;
     let Some(m) = layout.mips.get(mip as usize) else {
         return Some(Refusal::MissingMip);
     };
+    let min_bytes: u64 = if wide { 16 * 1024 } else { 64 * 1024 };
     let reason = if d.dimension != Dimension::Tex2d {
         Refusal::Not2d
-    } else if d.depth != 1 {
+    } else if d.depth != 1 && !wide {
         Refusal::Depth
     } else if layout.thick {
         Refusal::Thick
@@ -518,9 +602,9 @@ fn refusal(layout: &Layout, mip: u32) -> Option<Refusal> {
         Refusal::NotAddressable
     } else if m.tail.is_some() {
         Refusal::Tail
-    } else if u64::from(m.width) * u64::from(m.height) * u64::from(d.element_bytes) < 64 * 1024 {
+    } else if u64::from(m.width) * u64::from(m.height) * u64::from(d.element_bytes) < min_bytes {
         Refusal::Small
-    } else if u64::from(m.pitch) * u64::from(m.rows) * u64::from(d.element_bytes) < 64 * 1024 {
+    } else if u64::from(m.pitch) * u64::from(m.rows) * u64::from(d.element_bytes) < min_bytes {
         Refusal::SmallPitch
     } else {
         return None;
@@ -537,7 +621,7 @@ mod tests {
     fn scratch_pool_bounds_bursts_and_reuses_only_retired_space() {
         let pool = Mutex::new(ScratchPool::new());
         let make = |size| pool.try_lock().ok().map(|_| size);
-        let reserve = |size| output_buffer_in(&pool, size, make);
+        let reserve = |size| output_buffer_in(&pool, size, NARROW_SCRATCH, make);
         let first = reserve(1).unwrap();
         let rest = reserve(SCRATCH_BYTES - 512).unwrap();
         assert_eq!(rest.1, 512);
@@ -547,7 +631,8 @@ mod tests {
         drop(first);
         assert!(reserve(512).is_none());
         drop(rest);
-        let reused = output_buffer_in(&pool, 512, |_| panic!("should reuse")).unwrap();
+        let reused =
+            output_buffer_in(&pool, 512, NARROW_SCRATCH, |_| panic!("should reuse")).unwrap();
         assert_eq!(reused.1, 0);
         assert!(!Arc::ptr_eq(&second.2, &reused.2));
         assert!(reserve(SCRATCH_BYTES + 1).is_none());
@@ -557,11 +642,59 @@ mod tests {
     #[test]
     fn scratch_allocation_is_unlocked_and_failure_allows_retry() {
         let pool = Mutex::new(ScratchPool::<u64>::new());
-        assert!(output_buffer_in(&pool, 512, |_| {
-            assert!(output_buffer_in(&pool, 512, |_| panic!("concurrent allocation")).is_none());
+        assert!(output_buffer_in(&pool, 512, NARROW_SCRATCH, |_| {
+            assert!(output_buffer_in(&pool, 512, NARROW_SCRATCH, |_| {
+                panic!("concurrent allocation")
+            })
+            .is_none());
             None
-        }).is_none());
-        assert!(output_buffer_in(&pool, 512, Some).is_some());
+        })
+        .is_none());
+        assert!(output_buffer_in(&pool, 512, NARROW_SCRATCH, Some).is_some());
+    }
+
+    #[test]
+    fn wide_scratch_pool_is_four_16mib_arenas_created_concurrently() {
+        // The shapes themselves: narrow is the pool as it always was.
+        assert_eq!(scratch_config(false).arena_bytes, 8 * 1024 * 1024);
+        assert_eq!(scratch_config(false).arenas, 2);
+        assert_eq!(scratch_config(false).max_creating, 1);
+        assert_eq!(scratch_config(true).arena_bytes, 16 * 1024 * 1024);
+        assert_eq!(scratch_config(true).arenas, 4);
+        assert_eq!(scratch_config(true).max_creating, 4);
+
+        // Four whole wide arenas can be in flight at once; the fifth
+        // reservation falls back, and a retired arena is reused whole.
+        let pool = Mutex::new(ScratchPool::<u64>::new());
+        let reserve = |size| output_buffer_in(&pool, size, WIDE_SCRATCH, Some);
+        let held: Vec<_> = (0..4)
+            .map(|_| reserve(WIDE_SCRATCH_BYTES).unwrap())
+            .collect();
+        for (i, a) in held.iter().enumerate() {
+            for b in &held[i + 1..] {
+                assert!(!Arc::ptr_eq(&a.2, &b.2));
+            }
+            assert_eq!(a.1, 0);
+        }
+        assert!(reserve(512).is_none());
+        assert!(reserve(WIDE_SCRATCH_BYTES + 1).is_none());
+        drop(held);
+        let reused = output_buffer_in(&pool, 512, WIDE_SCRATCH, |_| panic!("should reuse"))
+            .unwrap();
+        assert_eq!(reused.1, 0);
+
+        // Creation is concurrent in wide mode: a caller arriving while
+        // another arena is being made creates its own instead of
+        // falling back (the narrow pool above refuses that caller).
+        let pool = Mutex::new(ScratchPool::<u64>::new());
+        let outer = output_buffer_in(&pool, 512, WIDE_SCRATCH, |size| {
+            assert!(
+                output_buffer_in(&pool, 512, WIDE_SCRATCH, Some).is_some(),
+                "concurrent wide creation"
+            );
+            Some(size)
+        });
+        assert!(outer.is_some());
     }
 
     fn layout(
@@ -620,7 +753,7 @@ mod tests {
         use Dimension::{Tex2d, Tex3d};
         // Eligible: no reason.
         assert_eq!(
-            refusal(&layout(Swizzle::SW_64KB_S, Tex2d, 512, 512, 1), 0),
+            refusal(&layout(Swizzle::SW_64KB_S, Tex2d, 512, 512, 1), 0, false),
             None
         );
         for (swizzle, dimension, width, depth, mip, reason) in [
@@ -630,14 +763,14 @@ mod tests {
             (Swizzle::SW_64KB_S, Tex2d, 64, 1, 0, Refusal::Small),
         ] {
             assert_eq!(
-                refusal(&layout(swizzle, dimension, width, width, depth), mip),
+                refusal(&layout(swizzle, dimension, width, width, depth), mip, false),
                 Some(reason),
                 "{reason:?}"
             );
         }
         // A mip the layout does not have.
         assert_eq!(
-            refusal(&layout(Swizzle::SW_64KB_S, Tex2d, 512, 512, 1), 9),
+            refusal(&layout(Swizzle::SW_64KB_S, Tex2d, 512, 512, 1), 9, false),
             Some(Refusal::MissingMip)
         );
         // Every reason is listed once, in discriminant order (the
@@ -650,6 +783,48 @@ mod tests {
     }
 
     #[test]
+    fn wide_refusal_accepts_2d_arrays_and_16kib_mips_only() {
+        use Dimension::{Tex2d, Tex3d};
+        // A 2D array: depth refuses narrow, is eligible wide, and its
+        // slice-0 addresses are the single-slice layout's (the shader
+        // parameters are relative to slice 0).
+        let array = layout(Swizzle::SW_64KB_S, Tex2d, 512, 512, 4);
+        assert_eq!(refusal(&array, 0, false), Some(Refusal::Depth));
+        assert_eq!(refusal(&array, 0, true), None);
+        let single = layout(Swizzle::SW_64KB_S, Tex2d, 512, 512, 1);
+        for (x, y) in [(0, 0), (1, 0), (0, 1), (37, 91), (127, 127)] {
+            assert_eq!(
+                array.offset(0, x, y, 0).unwrap(),
+                single.offset(0, x, y, 0).unwrap(),
+                "slice 0 ({x},{y})"
+            );
+        }
+        // The floor: 128x128 texels at 16 B an element is 16 KiB of
+        // elements, small narrow and eligible wide; half that is
+        // small in both modes.
+        let floor = layout(Swizzle::SW_64KB_S, Tex2d, 128, 128, 1);
+        assert_eq!(refusal(&floor, 0, false), Some(Refusal::Small));
+        assert_eq!(refusal(&floor, 0, true), None);
+        let under = layout(Swizzle::SW_64KB_S, Tex2d, 64, 128, 1);
+        assert_eq!(refusal(&under, 0, true), Some(Refusal::Small));
+        // Nothing else widens: 3D, XOR and tail still refuse wide.
+        assert_eq!(
+            refusal(&layout(Swizzle::SW_64KB_S, Tex3d, 512, 512, 8), 0, true),
+            Some(Refusal::Not2d)
+        );
+        assert_eq!(
+            refusal(&layout(Swizzle::SW_64KB_S_X, Tex2d, 512, 512, 1), 0, true),
+            Some(Refusal::Xor)
+        );
+        let chained = layout_with(Swizzle::SW_64KB_S, Tex2d, 512, 512, 1, 16, 10);
+        let tail_mip = (0..chained.desc.mips)
+            .find(|&mip| chained.mips[mip as usize].tail.is_some())
+            .expect("a tail mip in a full chain");
+        assert_eq!(refusal(&chained, tail_mip, true), Some(Refusal::Tail));
+        assert_eq!(refusal(&chained, tail_mip, false), Some(Refusal::Tail));
+    }
+
+    #[test]
     fn the_summary_says_attempts_prepared_and_each_reason() {
         let mut counts = [0u64; Refusal::ALL.len()];
         let mut bytes = [0u64; Refusal::ALL.len()];
@@ -658,12 +833,27 @@ mod tests {
         counts[Refusal::NoScratch as usize] = 2;
         bytes[Refusal::NoScratch as usize] = 512 * 1024;
         assert_eq!(
-            summary(1000, 968, &counts, &bytes),
+            summary(
+                1000,
+                968,
+                100 * 1024 * 1024,
+                90 * 1024 * 1024,
+                &counts,
+                &bytes
+            ),
             "gpu detile (CLANCY_DETILE_STATS): attempts 1000, prepared 968, \
-             refused 32; small 30 (3.00 MiB); no-scratch 2 (0.50 MiB)"
+             refused 32; small 30 (3.00 MiB); no-scratch 2 (0.50 MiB); \
+             prepared-bytes source 100.00 MiB, output 90.00 MiB"
         );
         assert_eq!(
-            summary(0, 0, &[0; Refusal::ALL.len()], &[0; Refusal::ALL.len()]),
+            summary(
+                0,
+                0,
+                0,
+                0,
+                &[0; Refusal::ALL.len()],
+                &[0; Refusal::ALL.len()]
+            ),
             "gpu detile (CLANCY_DETILE_STATS): attempts 0, prepared 0, refused 0"
         );
     }
@@ -899,9 +1089,11 @@ mod tests {
                         D3D12_RESOURCE_STATE_COMMON,
                     ))
                 };
-                let _dummy = output_buffer(512, make_output).expect("scratch reservation");
+                let _dummy = output_buffer(512, NARROW_SCRATCH, make_output)
+                    .expect("scratch reservation");
                 let (output, output_at, scratch) =
-                    output_buffer(output_bytes as u64, make_output).expect("scratch output");
+                    output_buffer(output_bytes as u64, NARROW_SCRATCH, make_output)
+                        .expect("scratch output");
                 assert_ne!(output_at, 0, "test a nonzero scratch offset");
                 assert!(Arc::ptr_eq(&_dummy.2, &scratch));
                 let readback = buffer(

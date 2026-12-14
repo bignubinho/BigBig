@@ -30,6 +30,7 @@ pub(crate) const FLAGS: &[&str] = &[
     "CLANCY_UPLOAD_ARENA_SHARED",
     "CLANCY_UPLOAD_ARENA_AHEAD",
     "CLANCY_GPU_DETILE",
+    "CLANCY_DETILE_WIDE",
     "CLANCY_UPLOAD_HEAP_RETAIN",
     "CLANCY_HEAP_GROW_ONE",
     "CLANCY_FILLED_LEVELS",
@@ -301,6 +302,22 @@ pub(crate) fn upload_arena_ahead() -> bool {
 pub(crate) fn gpu_detile() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_flag(&ON, "CLANCY_GPU_DETILE", "perf: GPU detile of streamed mips (CLANCY_GPU_DETILE)", false)
+}
+
+/// Wide GPU detile eligibility (`CLANCY_DETILE_WIDE=1`, opt-in; inert
+/// without [`gpu_detile`]): the scratch pool grows from 2 arenas of
+/// 8 MiB, created one at a time, to 4 of 16 MiB created concurrently,
+/// 2D array mips are eligible (the caller already hands over one
+/// slice's source), and the small-mip floor drops from 64 KiB to
+/// 16 KiB (`crate::detile_gpu`). Tail, XOR, linear and every other
+/// refusal still fall back to the CPU detile, as does any wide
+/// refusal. Off: the narrow eligibility and pool, exactly as before.
+/// Runtime-only in the warm manifest, like `CLANCY_GPU_DETILE`:
+/// toggling it for an A/B does not cool the manifest.
+#[inline]
+pub(crate) fn detile_wide() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_flag(&ON, "CLANCY_DETILE_WIDE", "perf: wide GPU detile eligibility (CLANCY_DETILE_WIDE)", false)
 }
 
 /// Bounded upload heap reserve (`crate::heaps`), opt-in
