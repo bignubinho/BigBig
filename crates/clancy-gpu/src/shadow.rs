@@ -2227,6 +2227,9 @@ impl Shadow {
             // Else placed with other copies (`crate::ownedslab`), zeroed as a
             // committed buffer is.
             let pooled = pooled.or_else(|| {
+                if !crate::perf_flags::copy_slab() {
+                    return None;
+                }
                 let (heap, offset, placed) = crate::ownedslab::place(size)?;
                 let buffer = host()?
                     .owned_title_buffer(size, Some((&heap, offset)))
