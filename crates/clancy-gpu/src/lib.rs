@@ -128,6 +128,7 @@ pub mod rootsize;
 mod rt;
 mod rt_hw;
 mod rt_omm_bake;
+mod mip_bias;
 mod sampler;
 mod sessionwatch;
 pub mod shader_cache;

@@ -915,7 +915,9 @@ fn made_ahead(hosted: &Arc<Hosted>) {
     }
     static MAKER: std::sync::OnceLock<Option<std::sync::mpsc::SyncSender<Arc<Hosted>>>> = std::sync::OnceLock::new();
     let maker = MAKER.get_or_init(|| {
-        let (to, from) = std::sync::mpsc::sync_channel::<Arc<Hosted>>(EARLY_MOST as usize);
+        let (to, from) = std::sync::mpsc::sync_channel::<Arc<Hosted>>(
+            crate::perf_flags::early_most() as usize,
+        );
         // One queue, two takers: whichever thread is free takes the
         // next texture. The lock is held across the recv, so the
         // other thread waits on the mutex while this one waits for
@@ -958,16 +960,21 @@ fn make_early(hosted: Arc<Hosted>) {
         hosted.early_dealt_with();
         return;
     }
-    if crate::texevents::early_undrained().0 >= EARLY_MOST {
+    let (undrained, most) = crate::texevents::early_undrained();
+    let cap = crate::perf_flags::early_most();
+    if undrained >= cap {
         // Held back at the cap: said at powers of two, so a cap that
-        // never comes back down is visible instead of silent.
+        // never comes back down is visible instead of silent. The real
+        // undrained count and its peak, not the cap dressed as both.
         static HELD_BACK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = HELD_BACK.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         if n.is_power_of_two() {
             tracing::warn!(
                 held_back = n,
-                undrained = EARLY_MOST,
-                "mips: early textures held back at the undrained cap (CLANCY_EARLY_TEXTURES)"
+                undrained,
+                most,
+                cap,
+                "mips: early textures held back at the undrained cap (CLANCY_EARLY_TEXTURES, CLANCY_EARLY_MOST)"
             );
         }
         hosted.not_given_early();
@@ -977,9 +984,12 @@ fn make_early(hosted: Arc<Hosted>) {
     hosted.early_dealt_with();
 }
 
-const EARLY_MOST: u64 = 2048;
-// The maker-thread count is `CLANCY_EARLY_THREADS` (default 2, inert
-// without CLANCY_EARLY_TEXTURES): `crate::perf_flags::early_threads`.
+// The undrained cap is `CLANCY_EARLY_MOST` (512..8192; unset is 4096
+// with CLANCY_EARLY_AT_CREATION, else the 2048 of before) and the
+// maker-thread count is `CLANCY_EARLY_THREADS` (default 2); both inert
+// without CLANCY_EARLY_TEXTURES: `crate::perf_flags::early_most`,
+// `crate::perf_flags::early_threads`. The channel above is sized by the
+// cap once, when the makers start, so the knob is read at the start.
 
 /// What waits for the submission about to start, as groups to
 /// record in order (`Host::mips_send`). With `CLANCY_MIPS_DRAIN`

@@ -744,7 +744,8 @@ static UNDRAINED: Undrained = Undrained::new();
 
 /// Made early and dropped before any drain gave the slot back
 /// ([`Hosted`]'s `Drop`): counted, warned at powers of two. Without
-/// giving it back, 2048 such leaks held early making off for good.
+/// giving it back, a cap's worth of such leaks (`CLANCY_EARLY_MOST`)
+/// held early making off for good.
 static EARLY_LEAKED: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn early_undrained() -> (u64, u64) {

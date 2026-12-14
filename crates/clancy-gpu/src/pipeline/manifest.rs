@@ -108,6 +108,7 @@ const RUNTIME_ONLY: &[&str] = &[
     // lookup cache (default on): where bytes wait / how a lookup is
     // answered, never a description, so an A/B keeps the manifest.
     "CLANCY_EARLY_THREADS",
+    "CLANCY_EARLY_MOST",
     "CLANCY_TEXTURE_AT_CACHE",
     "CLANCY_JOINWAKE",
     "CLANCY_JOINWAKE_MS",
@@ -163,7 +164,12 @@ const RUNTIME_ONLY: &[&str] = &[
     // CLANCY_SECONDARY_BIAS or CLANCY_ANISOTROPY: they sum into a sampler
     // descriptor / raise a static sampler's level in a root signature,
     // so they stay in the identity (and a changed blob's name takes the
-    // anisotropy tag, `super::samplers::places`).
+    // anisotropy tag, `super::samplers::places`). CLANCY_MIP_BIAS is the
+    // exception that proves the line: it only offsets the dynamic sampler
+    // descriptors the title makes at runtime (`descriptor::host`), never a
+    // static sampler in a root signature, so no blob's name follows from
+    // it and an A/B toggle keeps the warm manifest.
+    "CLANCY_MIP_BIAS",
     "CLANCY_FAST_HEAP_TABLES",
     "CLANCY_OPT_COPY_BATCH",
     "CLANCY_OPT_VIEW_MIRROR",
@@ -1049,7 +1055,9 @@ mod tests {
     /// Every perf flag is runtime-only, except the ones named here on
     /// purpose: CLANCY_SECONDARY_BIAS sums into a sampler descriptor and
     /// CLANCY_ANISOTROPY raises a static sampler's level in a root
-    /// signature, so both stay in the identity. The other
+    /// signature, so both stay in the identity. CLANCY_MIP_BIAS offsets
+    /// only dynamic sampler descriptors, so it is runtime-only like the
+    /// rest (and this test holds it there). The other
     /// exclusions are translation/title inputs: fast float and host float
     /// change translation, mods can replace shaders, skipping pipelines is
     /// kept conservative, and the title's own display/texture settings
