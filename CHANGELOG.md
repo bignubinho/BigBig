@@ -1,0 +1,93 @@
+# BIGBIG — changelog
+
+Versionamento próprio: deploy comum sobe o minor (V2.1, V2.2, ...); mudança
+grande sobe o major. **V3 só quando a textura de carros, terreno e humanos
+estiver corrigida no teste dirigindo**, sem perder fps. Regra completa em
+[docs/bigbig-versioning.md](docs/bigbig-versioning.md).
+
+Base: Clancy oficial v1.8.3, fork lado a lado, oficial intacto como rollback.
+Hardware de medição: RX 9070 16 GB + Ryzen 5 5600 + 32 GB DDR4-3200,
+2560×1440. Meta: tudo no full, 35 fps nativos, sem gráfico feio.
+
+## V2.14 — launcher profissional clean
+- Abas INÍCIO, GRÁFICO, CONTROLES, JOGO E MOD, SUPORTE/APOIO.
+- Grafite neutro, neon rosa/laranja/azul discreto, sem glow e sem cópia de
+  outro launcher. LivePix acima do JOGAR, Atualizações ao lado do idioma,
+  frase "Projeto de BigNubinho".
+- Primeira release pública neste repositório, zip limpo + `.sha256`.
+
+## V2.13 — update próprio
+- Launcher verifica releases deste repo ao abrir (silencioso); botão
+  Atualizações ao lado do idioma verifica e instala tudo junto.
+- SHA-256 conferido antes de trocar, backup `.old`, rollback, preserva
+  configuração, saves e cache. Nunca instala o Clancy oficial por cima.
+
+## V2.12 — LivePix + pacote seletivo 1.8.4
+- Botão LivePix chamativo acima do JOGAR ("Ajude o projeto").
+- Backports seletivos do Clancy 1.8.4, um commit por item: lookup da faixa
+  streamed, alocador de heap cheio sem varrer blocos livres, kept views e
+  cópia host liberadas na hora, Ctrl tap, recaptura do mouse, farol,
+  warm list preservada.
+
+## V2.11 — densidade populacional + drain orçado + zlib store
+- Pedestres e tráfego em 25/50/75/100%, padrão 100%, launcher e F10 ao vivo.
+- Streaming loads (mip ainda não enviado lido de memória upload).
+- Orçamento de tempo do drain: 2 ms além do teto de 4 MB, contra travadinha.
+- Store zlib contra inflate repetido de pedidos só-zlib.
+- Log da sessão: 32,7 fps nativos de mediana no mundo, P95 38,7 ms
+  (ressalvas em docs/BIGBIG-LOGS.md).
+
+## V2.10 — launcher original sem deformação
+- Correção do layout que espremia texto e sobrepunha a doca de comando.
+
+## V2.9 — launcher 100% original
+- Layout novo (trilho + doca), reorganização própria, neon rosa/laranja/azul,
+  JOGAR sempre visível. Sem copiar o launcher novo do Clancy.
+
+## V2.8 — detile largo etapa A
+- Scratch 4×16 MiB, array 2D aceito, limiar small 64→16 KiB, stats de bytes.
+- Instrumentação ligada: tempos de preparing, hitch, joinwake em modo report.
+
+## V2.7 — drain com teto e prioridade
+- Teto de drain de 4 MB + prioridade (leitura primeiro, cabeça FIFO
+  anti-inanição, restante menor-primeiro). Textura ~80% no teste dirigindo.
+
+## V2.6 — anisotropia 16x + launcher neon
+- Piso de anisotropia 16x opt-in, contador de recusa do detile por motivo.
+- Textura ~70% no teste dirigindo.
+
+## V2.5 — auditoria de código aplicada
+- Filled levels ligando em release pela primeira vez (era no-op).
+- Update upstream desligado de verdade (sem rede, sem instalar Clancy por
+  cima), doação upstream fora, parser de flags único, manifesto corrigido,
+  fast-FP com cone estrito, instrumentação de preparing/drain.
+- Launcher clean (depois substituído pelo original V2.9/V2.14).
+
+## V2.4 — mips read pool + workers (revertido)
+- Workers de gravação 6, tradutoras thin 4 e mips read pool pioraram fps e
+  textura no teste; revertido no mesmo dia. Fica o registro para não repetir.
+
+## V2.3 — pool native + contadores de admissão
+- Pool nativo opt-in e contadores provaram que o pool não era o teto
+  (2,6 GB usados, zero recusas). Hipótese morta com evidência.
+
+## V2.2 — pacote de streaming ligado
+- Secondary bias do upscaler corrigido, detile GPU, arenas de upload,
+  retenção de heaps, geometry whole, thin lists, filled levels, early
+  textures — em paridade Series X com o oficial.
+
+## V2.1 — correção de residência de pipelines
+- `pipelines_all` compila e guarda blobs no disco sem manter tudo residente
+  (a residência pesada derrubava fps e VRAM). Parser do `extra` corrigido.
+- Thin lists medidas: **+4–5 fps** dirigindo. Fica.
+
+## V2.0 — paridade
+- Fork sobre a tag v1.8.3, renomeação só do visível (BIGBIG), cache e data
+  próprios, identidade rosa/laranja/preto, F9 reduzido central, cullfirst,
+  manifesto warm corrigido, cap de 3 workers in-world no Ryzen 5600.
+
+## Antes do V2.0 (fundação)
+- Auditoria completa da base e das linhagens (vodka, vodka-rdna, LarpCity
+  1.3.1-amd, larp 4.7): thin lists, async compute atrás de flag, joinwake,
+  submit ahead opt-in, arenas, detile GPU, filled levels, early textures —
+  cada peça atrás de flag, com A/B e critério duro de ganho em ms.
