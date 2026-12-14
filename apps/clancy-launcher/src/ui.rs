@@ -20,34 +20,46 @@ use crate::{deps, mods, optiscaler, options, play, services};
 
 mod ui_colors {
     use eframe::egui::Color32;
-    // Neutros escuros fazem a tela; rosa so em acao/selecao, laranja so no foco.
-    pub const BASE: Color32 = Color32::from_rgb(17, 17, 20);
-    pub const SIDE: Color32 = Color32::from_rgb(22, 22, 26);
-    pub const PAGE: Color32 = Color32::from_rgb(17, 17, 20);
-    pub const CARD: Color32 = Color32::from_rgb(27, 27, 32);
-    pub const ELEVATED: Color32 = Color32::from_rgb(32, 32, 39);
-    pub const BORDER: Color32 = Color32::from_rgb(42, 42, 49);
-    pub const BORDER_STRONG: Color32 = Color32::from_rgb(58, 58, 66);
-    pub const FIELD: Color32 = Color32::from_rgb(34, 34, 40);
-    pub const FIELD_HOVER: Color32 = Color32::from_rgb(40, 40, 47);
-    pub const FIELD_DOWN: Color32 = Color32::from_rgb(26, 26, 31);
-    pub const FIELD_OFF: Color32 = Color32::from_rgb(23, 23, 27);
-    pub const TEXT: Color32 = Color32::from_rgb(242, 242, 244);
-    pub const SUB: Color32 = Color32::from_rgb(185, 185, 194);
-    pub const DIM: Color32 = Color32::from_rgb(156, 156, 166);
+    // Deep blue-black canvas; neon pink, orange and blue carry selection,
+    // focus and the primary action, never body text. The bright neons are
+    // for thin borders, icons and glow; fills under white text use the
+    // darker gradient stops below, each clearing WCAG 4.5:1 with white.
+    pub const BASE: Color32 = Color32::from_rgb(5, 8, 20);
+    pub const SIDE: Color32 = Color32::from_rgb(7, 11, 28);
+    pub const PAGE: Color32 = Color32::from_rgb(5, 8, 20);
+    pub const CARD: Color32 = Color32::from_rgb(11, 16, 38);
+    pub const ELEVATED: Color32 = Color32::from_rgb(18, 27, 61);
+    pub const BORDER: Color32 = Color32::from_rgb(35, 64, 110);
+    pub const BORDER_STRONG: Color32 = Color32::from_rgb(38, 96, 170);
+    pub const FIELD: Color32 = Color32::from_rgb(14, 22, 51);
+    pub const FIELD_HOVER: Color32 = Color32::from_rgb(22, 34, 74);
+    pub const FIELD_DOWN: Color32 = Color32::from_rgb(10, 17, 40);
+    pub const FIELD_OFF: Color32 = Color32::from_rgb(8, 13, 30);
+    pub const TEXT: Color32 = Color32::from_rgb(244, 247, 255);
+    pub const SUB: Color32 = Color32::from_rgb(198, 210, 238);
+    pub const DIM: Color32 = Color32::from_rgb(163, 180, 216);
     pub const WHITE: Color32 = Color32::from_rgb(255, 255, 255);
-    pub const ACCENT: Color32 = Color32::from_rgb(194, 37, 92);
-    pub const ACCENT_HOVER: Color32 = Color32::from_rgb(214, 51, 108);
-    pub const ACCENT_DOWN: Color32 = Color32::from_rgb(166, 30, 77);
-    pub const PINK_SOFT: Color32 = Color32::from_rgb(255, 92, 147);
-    pub const NAV_SEL: Color32 = Color32::from_rgb(43, 26, 36);
-    pub const NAV_HOVER: Color32 = Color32::from_rgb(32, 32, 39);
-    pub const FOCUS: Color32 = Color32::from_rgb(255, 138, 61);
-    pub const GOOD: Color32 = Color32::from_rgb(123, 216, 143);
-    pub const WARN: Color32 = Color32::from_rgb(232, 193, 90);
-    pub const BAD: Color32 = Color32::from_rgb(240, 138, 138);
-    pub const OFF: Color32 = Color32::from_rgb(46, 46, 53);
-    pub const SELECTION: Color32 = Color32::from_rgb(92, 36, 64);
+    pub const ACCENT: Color32 = Color32::from_rgb(194, 24, 107);
+    pub const ACCENT_HOVER: Color32 = Color32::from_rgb(214, 36, 124);
+    pub const ACCENT_DOWN: Color32 = Color32::from_rgb(166, 18, 92);
+    pub const PINK_SOFT: Color32 = Color32::from_rgb(255, 46, 154);
+    pub const NEON_PINK: Color32 = PINK_SOFT;
+    pub const NEON_ORANGE: Color32 = Color32::from_rgb(255, 122, 26);
+    pub const NEON_BLUE: Color32 = Color32::from_rgb(0, 183, 255);
+    pub const NAV_SEL: Color32 = Color32::from_rgb(27, 18, 64);
+    pub const NAV_HOVER: Color32 = Color32::from_rgb(16, 26, 58);
+    pub const FOCUS: Color32 = NEON_ORANGE;
+    pub const GOOD: Color32 = Color32::from_rgb(74, 222, 128);
+    pub const WARN: Color32 = Color32::from_rgb(255, 194, 75);
+    pub const BAD: Color32 = Color32::from_rgb(255, 143, 163);
+    pub const OFF: Color32 = Color32::from_rgb(26, 35, 64);
+    pub const SELECTION: Color32 = Color32::from_rgb(59, 29, 94);
+    // Gradient stops for the mark and the primary action: pink to orange
+    // to blue, bridged through violet so orange never muddies into blue.
+    pub const GRAD_PINK: Color32 = ACCENT;
+    pub const GRAD_ORANGE: Color32 = Color32::from_rgb(199, 81, 0);
+    pub const GRAD_VIOLET: Color32 = Color32::from_rgb(91, 46, 229);
+    pub const GRAD_BLUE: Color32 = Color32::from_rgb(11, 99, 184);
 }
 use ui_colors as c;
 
@@ -136,11 +148,11 @@ pub fn style(ctx: &egui::Context) {
         v.faint_bg_color = c::CARD;
         v.extreme_bg_color = c::FIELD;
         v.override_text_color = Some(c::TEXT);
-        v.hyperlink_color = c::PINK_SOFT;
+        v.hyperlink_color = c::NEON_BLUE;
         v.warn_fg_color = c::WARN;
         v.error_fg_color = c::BAD;
         v.selection.bg_fill = c::SELECTION;
-        v.selection.stroke = Stroke::new(1.0, c::PINK_SOFT);
+        v.selection.stroke = Stroke::new(1.0, c::NEON_PINK);
         v.widgets.noninteractive.bg_fill = c::CARD;
         v.widgets.noninteractive.weak_bg_fill = c::CARD;
         v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, c::BORDER);
@@ -190,7 +202,7 @@ fn dark_title_bar() {
                 if DwmSetWindowAttribute(hwnd, 20, (&raw const on).cast(), 4) != 0 {
                     DwmSetWindowAttribute(hwnd, 19, (&raw const on).cast(), 4);
                 }
-                let caption: u32 = 0x0014_1111;
+                let caption: u32 = 0x0014_0805; // BASE in BGR
                 DwmSetWindowAttribute(hwnd, 35, (&raw const caption).cast(), 4);
             }
         }
@@ -433,7 +445,7 @@ impl App {
             Kind::Error => ("!", c::BAD),
         };
         let mut answer = None;
-        let frame = egui::Frame::new().fill(c::CARD).stroke(Stroke::new(1.0, c::BORDER)).corner_radius(CornerRadius::same(12)).inner_margin(egui::Margin::same(20));
+        let frame = egui::Frame::new().fill(c::CARD).stroke(Stroke::new(1.0, c::BORDER_STRONG)).corner_radius(CornerRadius::same(12)).inner_margin(egui::Margin::same(20));
         let shown = egui::Modal::new(egui::Id::unique("dialog")).frame(frame).backdrop_color(Color32::from_black_alpha(160)).show(ctx, |ui| {
             let w = (ctx.content_rect().width() - 120.0).clamp(280.0, 560.0);
             ui.set_width(w);
@@ -1232,18 +1244,113 @@ fn paint_text(ui: &egui::Ui, pos: egui::Pos2, anchor: Align2, s: &str, font: Fon
     ui.painter().text(pos, anchor, s, font, color)
 }
 
-/// A section heading: plain text, hierarchy by size, weight and space.
+/// One colour partway to another (`t` from 0 to 1).
+fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let ch = |x: u8, y: u8| (f32::from(x) + (f32::from(y) - f32::from(x)) * t).round() as u8;
+    Color32::from_rgba_unmultiplied(ch(a.r(), b.r()), ch(a.g(), b.g()), ch(a.b(), b.b()), ch(a.a(), b.a()))
+}
+
+/// The bright neon ramp, pink to orange to blue: thin lines and glow only.
+fn neon(t: f32) -> Color32 {
+    if t < 0.5 {
+        mix(c::NEON_PINK, c::NEON_ORANGE, t * 2.0)
+    } else {
+        mix(c::NEON_ORANGE, c::NEON_BLUE, (t - 0.5) * 2.0)
+    }
+}
+
+/// The fill ramp under white text: the same hues at a darker stop, bridged
+/// through violet so orange never muddies into blue.
+fn grad(t: f32) -> Color32 {
+    if t < 0.38 {
+        mix(c::GRAD_PINK, c::GRAD_ORANGE, t / 0.38)
+    } else if t < 0.68 {
+        mix(c::GRAD_ORANGE, c::GRAD_VIOLET, (t - 0.38) / 0.30)
+    } else {
+        mix(c::GRAD_VIOLET, c::GRAD_BLUE, (t - 0.68) / 0.32)
+    }
+}
+
+fn alpha(color: Color32, a: u8) -> Color32 {
+    Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), a)
+}
+
+/// A hairline in the neon ramp, left to right.
+fn neon_hline(p: &egui::Painter, x0: f32, x1: f32, y: f32, width: f32) {
+    let steps = 48;
+    for i in 0..steps {
+        let t0 = i as f32 / steps as f32;
+        let t1 = (i + 1) as f32 / steps as f32;
+        p.add(egui::Shape::line_segment(
+            [pos2(x0 + (x1 - x0) * t0, y), pos2(x0 + (x1 - x0) * t1, y)],
+            Stroke::new(width, neon((t0 + t1) / 2.0)),
+        ));
+    }
+}
+
+/// A hairline in the neon ramp, top to bottom.
+fn neon_vline(p: &egui::Painter, x: f32, y0: f32, y1: f32, width: f32) {
+    let steps = 48;
+    for i in 0..steps {
+        let t0 = i as f32 / steps as f32;
+        let t1 = (i + 1) as f32 / steps as f32;
+        p.add(egui::Shape::line_segment(
+            [pos2(x, y0 + (y1 - y0) * t0), pos2(x, y0 + (y1 - y0) * t1)],
+            Stroke::new(width, neon((t0 + t1) / 2.0)),
+        ));
+    }
+}
+
+/// A soft halo around a rounded rect: two faint strokes, nothing more.
+fn neon_glow(p: &egui::Painter, rect: Rect, radius: u8, color: Color32) {
+    for (expand, a) in [(6.0, 18), (3.0, 34)] {
+        p.rect_stroke(
+            rect.expand(expand),
+            CornerRadius::same(radius + expand as u8),
+            Stroke::new(2.0, alpha(color, a)),
+            StrokeKind::Inside,
+        );
+    }
+}
+
+/// A rounded rect filled with the pink-to-blue gradient, left to right.
+fn gradient_fill(p: &egui::Painter, rect: Rect, radius: f32) {
+    let steps = 24;
+    let mut mesh = egui::Mesh::default();
+    for i in 0..=steps {
+        let t = i as f32 / steps as f32;
+        let x = rect.left() + rect.width() * t;
+        let edge = (x - rect.left()).min(rect.right() - x);
+        let inset = if edge < radius {
+            radius - (radius * radius - (radius - edge) * (radius - edge)).sqrt()
+        } else {
+            0.0
+        };
+        mesh.colored_vertex(pos2(x, rect.top() + inset), grad(t));
+        mesh.colored_vertex(pos2(x, rect.bottom() - inset), grad(t));
+    }
+    for i in 0..steps {
+        let a = (i * 2) as u32;
+        mesh.add_triangle(a, a + 1, a + 2);
+        mesh.add_triangle(a + 1, a + 3, a + 2);
+    }
+    p.add(egui::Shape::mesh(mesh));
+}
+
+/// A section heading: plain text over a short neon underline.
 fn head(ui: &mut egui::Ui, s: &str, first: bool) {
     if !first {
         ui.add_space(14.0);
     }
-    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
-    paint_text(ui, pos2(r.left(), r.center().y), Align2::LEFT_CENTER, s, semi(17.0), c::TEXT);
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
+    paint_text(ui, pos2(r.left(), r.top() + 11.0), Align2::LEFT_CENTER, s, semi(17.0), c::TEXT);
+    neon_hline(ui.painter(), r.left(), r.left() + 42.0, r.bottom() - 1.0, 2.0);
     ui.add_space(12.0);
 }
 
-/// A card: a quiet frame, the title and note stacked on the left and the
-/// control on the right, centred.
+/// A card: a dark frame with a thin blue-neon border, the title and note
+/// stacked on the left and the control on the right, centred.
 fn card(ui: &mut egui::Ui, title: &str, note: &str, enabled: bool, control: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::new()
         .fill(c::CARD)
@@ -1279,6 +1386,7 @@ fn switch_pill(p: &egui::Painter, sw: Rect, on: bool, hover: bool, down: bool, e
         p.rect_stroke(sw, radius, Stroke::new(1.0, c::BORDER), StrokeKind::Inside);
     } else if on {
         p.rect_filled(sw, radius, if down { c::ACCENT_DOWN } else if hover { c::ACCENT_HOVER } else { c::ACCENT });
+        p.rect_stroke(sw, radius, Stroke::new(1.0, c::NEON_PINK), StrokeKind::Inside);
     } else {
         p.rect_filled(sw, radius, if down { c::FIELD_DOWN } else if hover { c::FIELD_HOVER } else { c::FIELD });
         p.rect_stroke(sw, radius, Stroke::new(1.0, c::BORDER_STRONG), StrokeKind::Inside);
@@ -1340,8 +1448,8 @@ fn picker(ui: &mut egui::Ui, id: &str, values: &[String], labels: &[String], cur
     false
 }
 
-/// A button: the accent's (`primary`) or the fields' colours, with hover,
-/// pressed and keyboard-focus states and no decoration.
+/// A button: the neon gradient (`primary`) or the fields' colours, with
+/// hover, pressed and keyboard-focus states.
 fn button(ui: &mut egui::Ui, s: &str, primary: bool, min_width: f32, height: f32) -> egui::Response {
     let enabled = ui.is_enabled();
     let (fill, stroke, color) = if primary {
@@ -1359,6 +1467,10 @@ fn button(ui: &mut egui::Ui, s: &str, primary: bool, min_width: f32, height: f32
         .corner_radius(CornerRadius::same(8))
         .min_size(vec2(min_width, height));
     let r = ui.add(b);
+    if primary && enabled {
+        gradient_fill(ui.painter(), r.rect, 8.0);
+        paint_text(ui, r.rect.center(), Align2::CENTER_CENTER, s, semi(14.0), c::WHITE);
+    }
     if enabled && r.is_pointer_button_down_on() {
         ui.painter().rect_filled(r.rect, CornerRadius::same(8), Color32::from_black_alpha(36));
     } else if enabled && r.hovered() {
@@ -1371,14 +1483,14 @@ fn button(ui: &mut egui::Ui, s: &str, primary: bool, min_width: f32, height: f32
     r
 }
 
-/// A selectable chip (presets, rate, the options tabs): the selected one is a
-/// pink tint with an accent border, the rest are plain secondary buttons.
+/// A selectable chip (presets, rate, the options tabs): the selected one is
+/// a violet tint with a pink-neon border, the rest plain secondary buttons.
 fn chip_button(ui: &mut egui::Ui, s: &str, selected: bool, min_width: f32, height: f32) -> egui::Response {
     let enabled = ui.is_enabled();
     let (fill, stroke, color) = if !enabled {
         (c::FIELD_OFF, Stroke::new(1.0, c::BORDER), c::DIM)
     } else if selected {
-        (c::NAV_SEL, Stroke::new(1.0, c::ACCENT), c::TEXT)
+        (c::NAV_SEL, Stroke::new(1.0, c::NEON_PINK), c::TEXT)
     } else {
         (c::FIELD, Stroke::new(1.0, c::BORDER_STRONG), c::SUB)
     };
@@ -1414,7 +1526,7 @@ fn banner(ui: &mut egui::Ui, s: &str, warn: bool) {
                 Align2::CENTER_CENTER,
                 if warn { "\u{E7BA}" } else { "\u{E946}" },
                 icon(10.5),
-                if warn { c::WARN } else { c::SUB },
+                if warn { c::WARN } else { c::NEON_BLUE },
             );
         });
     ui.add_space(10.0);
@@ -1448,12 +1560,14 @@ impl App {
     }
 
     fn header(&mut self, ui: &mut egui::Ui) {
-        // A quiet header: the mark, the name and version on the left, the
-        // status pill and the language on the right, a hairline below.
+        // The mark, the name and version on the left, the status pill and
+        // the language on the right, a neon hairline below.
         let rect = ui.max_rect();
-        ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, c::BORDER));
+        neon_hline(ui.painter(), rect.left(), rect.right(), rect.bottom() - 0.5, 1.0);
         let mark = Rect::from_min_size(pos2(rect.left() + 24.0, rect.center().y - 15.0), vec2(30.0, 30.0));
-        ui.painter().rect_filled(mark, CornerRadius::same(8), c::ACCENT);
+        neon_glow(ui.painter(), mark, 8, c::NEON_PINK);
+        gradient_fill(ui.painter(), mark, 8.0);
+        ui.painter().rect_stroke(mark, CornerRadius::same(8), Stroke::new(1.0, alpha(c::NEON_PINK, 160)), StrokeKind::Inside);
         paint_text(ui, mark.center(), Align2::CENTER_CENTER, "B", semi(17.0), c::WHITE);
         let lx = mark.right() + 12.0;
         let brand = paint_text(ui, pos2(lx, rect.center().y - 21.0), Align2::LEFT_TOP, "BIGBIG", semi(21.0), c::TEXT);
@@ -1486,7 +1600,9 @@ impl App {
         let p = ui.painter();
         p.rect_filled(pill, CornerRadius::same(18), if !ok && resp.hovered() { c::ELEVATED } else { c::CARD });
         p.rect_stroke(pill, CornerRadius::same(18), Stroke::new(1.0, if !ok && resp.hovered() { c::BORDER_STRONG } else { c::BORDER }), StrokeKind::Inside);
-        p.circle_filled(pos2(pill.left() + 18.0, pill.center().y), 4.0, if ok { c::GOOD } else { c::BAD });
+        let dot = if ok { c::GOOD } else { c::BAD };
+        p.circle_filled(pos2(pill.left() + 18.0, pill.center().y), 7.0, alpha(dot, 42));
+        p.circle_filled(pos2(pill.left() + 18.0, pill.center().y), 4.0, dot);
         paint_text(ui, pos2(pill.left() + 28.0, pill.center().y), Align2::LEFT_CENTER, label, strong(), c::TEXT);
         if resp.has_focus() {
             p.rect_stroke(pill.shrink(2.0), CornerRadius::same(16), Stroke::new(1.5, c::FOCUS), StrokeKind::Inside);
@@ -1498,11 +1614,11 @@ impl App {
 
     fn nav(&mut self, ui: &mut egui::Ui) {
         // Plain rows: icon, label and the Ctrl shortcut as text; the chosen
-        // page is a pink tint, hover a neutral step, focus an orange ring.
+        // page glows pink on violet, hover steps blue, focus rings orange.
         let rect = ui.max_rect();
         let pitch = nav_pitch(rect.height());
         let top = rect.top() + 12.0;
-        ui.painter().vline(rect.right() - 0.5, rect.y_range(), Stroke::new(1.0, c::BORDER));
+        neon_vline(ui.painter(), rect.right() - 0.5, rect.top(), rect.bottom(), 1.0);
         for (n, (_, key, glyph)) in PAGES.iter().enumerate() {
             let item = Rect::from_min_size(pos2(rect.left() + 12.0, top + pitch * n as f32), vec2(rect.width() - 24.0, 40.0));
             let resp = ui.interact(item, ui.scope_id().with(("nav", n)), Sense::click()).on_hover_text(fmt(self.t("nav_tip"), &[&format!("Ctrl+{}", n + 1)]));
@@ -1512,9 +1628,12 @@ impl App {
             let sel = self.page == n;
             let p = ui.painter();
             if sel {
+                neon_glow(p, item, 8, c::NEON_PINK);
                 p.rect_filled(item, CornerRadius::same(8), c::NAV_SEL);
+                p.rect_stroke(item, CornerRadius::same(8), Stroke::new(1.0, c::NEON_PINK), StrokeKind::Inside);
             } else if resp.hovered() {
                 p.rect_filled(item, CornerRadius::same(8), c::NAV_HOVER);
+                p.rect_stroke(item, CornerRadius::same(8), Stroke::new(1.0, alpha(c::NEON_BLUE, 130)), StrokeKind::Inside);
             }
             if resp.has_focus() {
                 p.rect_stroke(item.shrink(1.0), CornerRadius::same(8), Stroke::new(1.5, c::FOCUS), StrokeKind::Inside);
@@ -1525,7 +1644,7 @@ impl App {
                 Align2::CENTER_CENTER,
                 &glyph.to_string(),
                 icon(12.0),
-                if sel { c::PINK_SOFT } else if resp.hovered() { c::TEXT } else { c::SUB },
+                if sel { c::NEON_PINK } else if resp.hovered() { c::NEON_BLUE } else { c::SUB },
             );
             let label_font = if sel { semi(13.5) } else { FontId::new(13.5, FontFamily::Proportional) };
             paint_text(
@@ -1549,7 +1668,7 @@ impl App {
 
     fn footer(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, _nav_w: f32) {
         let rect = ui.max_rect();
-        ui.painter().hline(rect.x_range(), rect.top() + 0.5, Stroke::new(1.0, c::BORDER));
+        neon_hline(ui.painter(), rect.left(), rect.right(), rect.top() + 0.5, 1.0);
         // While this folder's game runs, PLAY ends it instead (after a question).
         let ending = !self.running.1.is_empty();
         let play_label = if ending { self.t("end_game") } else { self.t("play") };
@@ -1563,20 +1682,31 @@ impl App {
                 let (r, resp) = ui.allocate_exact_size(vec2(play_w, 48.0), Sense::click());
                 let on = ui.is_enabled();
                 let down = resp.is_pointer_button_down_on();
-                let fill = if !on {
-                    c::OFF
-                } else if ending {
-                    if down { c::FIELD_DOWN } else if resp.hovered() { c::FIELD_HOVER } else { c::FIELD }
-                } else if down {
-                    c::ACCENT_DOWN
-                } else if resp.hovered() {
-                    c::ACCENT_HOVER
+                if on && !ending {
+                    // PLAY: the neon gradient with a soft pink halo; hover
+                    // lightens it, a press darkens it, the label stays white.
+                    neon_glow(ui.painter(), r, 10, c::NEON_PINK);
+                    gradient_fill(ui.painter(), r, 10.0);
+                    ui.painter().rect_stroke(r, CornerRadius::same(10), Stroke::new(1.0, alpha(c::NEON_PINK, 170)), StrokeKind::Inside);
+                    if down {
+                        ui.painter().rect_filled(r, CornerRadius::same(10), Color32::from_black_alpha(38));
+                    } else if resp.hovered() {
+                        ui.painter().rect_filled(r, CornerRadius::same(10), Color32::from_white_alpha(22));
+                    }
                 } else {
-                    c::ACCENT
-                };
-                ui.painter().rect_filled(r, CornerRadius::same(10), fill);
-                if ending && on {
-                    ui.painter().rect_stroke(r, CornerRadius::same(10), Stroke::new(1.0, c::BAD), StrokeKind::Inside);
+                    let fill = if !on {
+                        c::OFF
+                    } else if down {
+                        c::FIELD_DOWN
+                    } else if resp.hovered() {
+                        c::FIELD_HOVER
+                    } else {
+                        c::FIELD
+                    };
+                    ui.painter().rect_filled(r, CornerRadius::same(10), fill);
+                    if ending && on {
+                        ui.painter().rect_stroke(r, CornerRadius::same(10), Stroke::new(1.0, c::BAD), StrokeKind::Inside);
+                    }
                 }
                 if resp.has_focus() {
                     ui.painter().rect_stroke(r.expand(2.0), CornerRadius::same(12), Stroke::new(1.5, c::FOCUS), StrokeKind::Inside);
@@ -2547,8 +2677,8 @@ impl eframe::App for App {
     }
 }
 
-/// The window's icon: a dark rounded square with a pink B and a small
-/// orange lightning bolt.
+/// The window's icon: a deep blue-black rounded square with a neon-pink B,
+/// a neon-orange lightning bolt and a thin neon-blue edge.
 pub fn window_icon() -> egui::IconData {
     let n = 64usize;
     let mut rgba = vec![0u8; n * n * 4];
@@ -2595,11 +2725,13 @@ pub fn window_icon() -> egui::IconData {
                 continue;
             }
             let (cr, cg, cb) = if in_b(fx, fy) {
-                (194, 37, 92)
+                (255, 46, 154)
             } else if in_bolt(fx, fy) {
-                (255, 138, 61)
+                (255, 122, 26)
+            } else if fx < 6.0 || fx > 58.0 || fy < 6.0 || fy > 58.0 {
+                (0, 183, 255)
             } else {
-                (17, 17, 20)
+                (5, 8, 20)
             };
             let i = (y * n + x) * 4;
             rgba[i..i + 4].copy_from_slice(&[cr, cg, cb, 255]);
@@ -2637,10 +2769,11 @@ mod ui_tests {
     }
 
     #[test]
-    fn palette_keeps_pink_and_orange_distinct_and_legible() {
-        assert_ne!(c::ACCENT, c::FOCUS);
-        assert_eq!(c::FOCUS, Color32::from_rgb(255, 138, 61));
-        // White text on the primary pink clears WCAG 4.5:1.
+    fn palette_keeps_neon_pink_orange_and_blue_distinct_and_legible() {
+        assert_ne!(c::NEON_PINK, c::NEON_ORANGE);
+        assert_ne!(c::NEON_ORANGE, c::NEON_BLUE);
+        assert_ne!(c::NEON_PINK, c::NEON_BLUE);
+        assert_eq!(c::FOCUS, Color32::from_rgb(255, 122, 26));
         fn luminance(color: Color32) -> f32 {
             let lin = |v: u8| {
                 let v = f32::from(v) / 255.0;
@@ -2648,8 +2781,28 @@ mod ui_tests {
             };
             0.2126 * lin(color.r()) + 0.7152 * lin(color.g()) + 0.0722 * lin(color.b())
         }
-        let contrast = (luminance(c::WHITE) + 0.05) / (luminance(c::ACCENT) + 0.05);
-        assert!(contrast >= 4.5, "white on ACCENT is {contrast:.2}:1");
+        fn contrast(a: Color32, b: Color32) -> f32 {
+            let (hi, lo) = (luminance(a).max(luminance(b)), luminance(a).min(luminance(b)));
+            (hi + 0.05) / (lo + 0.05)
+        }
+        // Body text clears WCAG 4.5:1 on the canvas and on a card.
+        for fg in [c::TEXT, c::SUB, c::DIM] {
+            for bg in [c::BASE, c::CARD, c::NAV_SEL] {
+                assert!(contrast(fg, bg) >= 4.5, "text {fg:?} on {bg:?} is {:.2}:1", contrast(fg, bg));
+            }
+        }
+        // The bright neons clear 4.5:1 as icons and borders on the canvas.
+        for neon in [c::NEON_PINK, c::NEON_ORANGE, c::NEON_BLUE] {
+            assert!(contrast(neon, c::BASE) >= 4.5, "neon {neon:?} on BASE is {:.2}:1", contrast(neon, c::BASE));
+        }
+        // White clears 4.5:1 on every gradient stop and along the ramp.
+        for stop in [c::GRAD_PINK, c::GRAD_ORANGE, c::GRAD_VIOLET, c::GRAD_BLUE] {
+            assert!(contrast(c::WHITE, stop) >= 4.5, "white on {stop:?} is {:.2}:1", contrast(c::WHITE, stop));
+        }
+        for i in 0..=20 {
+            let at = grad(i as f32 / 20.0);
+            assert!(contrast(c::WHITE, at) >= 4.5, "white on gradient {i}/20 is {:.2}:1", contrast(c::WHITE, at));
+        }
     }
 }
 
