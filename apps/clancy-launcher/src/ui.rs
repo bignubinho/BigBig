@@ -302,6 +302,8 @@ enum Then {
     ApplyProfile(String),
     /// A built-in V3 engine preset applied (the game closed, checked again).
     ApplyPreset(String),
+    /// The last preset application undone from its backup.
+    UndoPreset(PathBuf),
     /// A configuration profile deleted.
     DeleteProfile(String),
 }
@@ -416,6 +418,10 @@ pub struct App {
     /// profiles as last listed (`None`: list again, after a change).
     profile_name: String,
     profiles: Option<Vec<String>>,
+    /// The backup of the last preset applied this session: the Undo
+    /// button beside the presets restores it (never a dead button: it
+    /// only shows while a backup exists).
+    last_preset_backup: Option<PathBuf>,
     /// Native A/B metrics comparator state (`logs\metrics-*.csv`, Suporte/Apoio).
     ab_files: Vec<PathBuf>,
     ab_a: Option<usize>,
@@ -518,6 +524,7 @@ impl App {
             old_offered: false,
             profile_name: String::new(),
             profiles: None,
+            last_preset_backup: None,
             ab_files: Vec::new(),
             ab_a: None,
             ab_b: None,
@@ -772,10 +779,18 @@ impl App {
                 if let Some(info) = paths::game_running_info() {
                     self.say(format!("{} {}", self.t("m_close_game"), info.describe()), Kind::Warning);
                 } else {
+                    let identity_before = profiles::shader_identity(self.s.get("extra"));
                     match profiles::apply(&self.root.ini(), &mut self.s, &name, &paths::stamp_now()) {
                         Ok(backup) => {
                             let done = fmt(self.t("m_profile_done"), &[&name]);
-                            self.say(format!("{done} ({})", backup.display()), Kind::Info);
+                            // A profile that moves the shader-cache identity
+                            // must not cold-start in silence.
+                            let warn = if identity_before != profiles::shader_identity(self.s.get("extra")) {
+                                format!("\n\n{}", self.t("m_preset_identity"))
+                            } else {
+                                String::new()
+                            };
+                            self.say(format!("{done} ({}){warn}", backup.display()), Kind::Info);
                         }
                         Err(e) => self.say(fmt(self.t("m_profile_failed"), &[&e.to_string()]), Kind::Warning),
                     }
@@ -786,11 +801,32 @@ impl App {
                     self.say(format!("{} {}", self.t("m_close_game"), info.describe()), Kind::Warning);
                 } else {
                     match profiles::apply_preset(&self.root.ini(), &mut self.s, &id, &paths::stamp_now()) {
-                        Ok((backup, preset)) => {
+                        Ok((backup, preset, diff)) => {
                             let name = self.t(preset.label_key).to_owned();
-                            let key = if preset.needs_prepare { "m_preset_done_prepare" } else { "m_profile_done" };
+                            let prepare = preset.needs_prepare || diff.identity_changed;
+                            let key = if prepare { "m_preset_done_prepare" } else { "m_profile_done" };
                             let done = fmt(self.t(key), &[&name]);
-                            self.say(format!("{done} ({})", backup.display()), Kind::Info);
+                            let warn = if diff.identity_changed {
+                                format!("\n\n{}", self.t("m_preset_identity"))
+                            } else {
+                                String::new()
+                            };
+                            self.last_preset_backup = Some(backup.clone());
+                            self.say(format!("{done} ({}){warn}", backup.display()), Kind::Info);
+                        }
+                        Err(e) => self.say(fmt(self.t("m_profile_failed"), &[&e.to_string()]), Kind::Warning),
+                    }
+                }
+            }
+            Then::UndoPreset(backup) => {
+                if let Some(info) = paths::game_running_info() {
+                    self.say(format!("{} {}", self.t("m_close_game"), info.describe()), Kind::Warning);
+                } else {
+                    match profiles::restore_backup(&self.root.ini(), &mut self.s, &backup, &paths::stamp_now()) {
+                        Ok(safety) => {
+                            // The undo is itself undoable from its safety backup.
+                            self.last_preset_backup = Some(safety);
+                            self.say(self.t("m_preset_undone").to_owned(), Kind::Info);
                         }
                         Err(e) => self.say(fmt(self.t("m_profile_failed"), &[&e.to_string()]), Kind::Warning),
                     }
@@ -3590,20 +3626,51 @@ impl App {
     /// field and Save, and a Delete beside each chip. What a profile
     /// carries is `crate::profiles`' whitelist; applying backs
     /// `launcher.ini` up and takes effect at the next game start.
+    /// A preset diff as dialog lines: `+` joins, `~` changes, `=` is a
+    /// manual flag kept, `-` is removed (only the two known-harmful/dead
+    /// cases), each with its count so a long list stays readable.
+    fn preset_diff_text(&self, diff: &profiles::PresetDiff) -> String {
+        let names = |items: &[String]| items.join(", ");
+        let added: Vec<String> = diff.added.iter().map(|(n, v)| format!("{n}={v}")).collect();
+        let changed: Vec<String> = diff
+            .changed
+            .iter()
+            .map(|(n, a, b)| format!("{n}: {a} -> {b}"))
+            .chain(diff.settings_changed.iter().map(|(n, a, b)| format!("{n}: {a} -> {b}")))
+            .collect();
+        let preserved: Vec<String> = diff
+            .preserved
+            .iter()
+            .map(|(n, v)| if v.is_empty() { n.clone() } else { format!("{n}={v}") })
+            .collect();
+        let removed: Vec<String> = diff.removed.iter().map(|(n, v)| format!("{n}={v}")).collect();
+        fmt(
+            self.t("m_preset_diff"),
+            &[
+                &format!("{} ({})", names(&added), added.len()),
+                &format!("{} ({})", names(&changed), changed.len()),
+                &format!("{} ({})", names(&preserved), preserved.len()),
+                &format!("{} ({})", names(&removed), removed.len()),
+            ],
+        )
+    }
+
     fn profiles_card(&mut self, ui: &mut egui::Ui, bw: f32) {
         if self.profiles.is_none() {
             self.profiles = Some(profiles::list(&self.root.ini()));
         }
         let names = self.profiles.clone().unwrap_or_default();
         let active = self.s.get("profile").to_owned();
-        let (title, note, none, save_label, delete_label, presets_title) = (
+        let (title, note, none, save_label, delete_label, presets_title, undo_label) = (
             self.t("grp_profiles"),
             self.t("profile_note"),
             self.t("profile_none"),
             self.t("b_profile_save"),
             self.t("b_profile_delete"),
             self.t("preset_title"),
+            self.t("b_preset_undo"),
         );
+        let can_undo = self.last_preset_backup.as_ref().is_some_and(|b| b.is_file());
         let preset_labels: Vec<(&'static str, String, String)> = profiles::ENGINE_PRESETS
             .iter()
             .map(|p| (p.id, self.t(p.label_key).to_owned(), self.t(p.note_key).to_owned()))
@@ -3621,6 +3688,9 @@ impl App {
                         if chip_button(ui, label, *id == active_preset, 120.0, 32.0).on_hover_text(tip).clicked() {
                             act = Some(("preset", (*id).to_owned()));
                         }
+                    }
+                    if can_undo && button(ui, undo_label, false, bw, 32.0).clicked() {
+                        act = Some(("undo", String::new()));
                     }
                 });
                 ui.add_space(8.0);
@@ -3653,12 +3723,32 @@ impl App {
                 if let Some(info) = paths::game_running_info() {
                     self.say(format!("{} {}", self.t("m_close_game"), info.describe()), Kind::Warning);
                 } else if let Some(preset) = profiles::find_preset(&id) {
+                    // The diff is shown BEFORE anything is written: what
+                    // joins, what changes, which manual flags are kept
+                    // and the (only) removals, plus the cache-epoch
+                    // warning when the shader identity moves.
+                    let diff = profiles::preset_diff(&self.s, preset);
                     let label = self.t(preset.label_key).to_owned();
-                    let ask = fmt(
-                        self.t(if preset.needs_prepare { "m_preset_apply_prepare_ask" } else { "m_preset_apply_ask" }),
+                    let prepare = preset.needs_prepare || diff.identity_changed;
+                    let mut ask = fmt(
+                        self.t(if prepare { "m_preset_apply_prepare_ask" } else { "m_preset_apply_ask" }),
                         &[&label],
                     );
+                    ask.push_str("\n\n");
+                    ask.push_str(&self.preset_diff_text(&diff));
+                    if diff.identity_changed {
+                        ask.push_str("\n\n");
+                        ask.push_str(self.t("m_preset_identity"));
+                    }
                     self.ask(ask, Kind::Question, Then::ApplyPreset(id));
+                }
+            }
+            Some(("undo", _)) => {
+                if let Some(info) = paths::game_running_info() {
+                    self.say(format!("{} {}", self.t("m_close_game"), info.describe()), Kind::Warning);
+                } else if let Some(backup) = self.last_preset_backup.clone() {
+                    let ask = fmt(self.t("m_preset_undo_ask"), &[&backup.display().to_string()]);
+                    self.ask(ask, Kind::Question, Then::UndoPreset(backup));
                 }
             }
             Some(("save", name)) => {

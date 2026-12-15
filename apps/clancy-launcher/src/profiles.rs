@@ -38,15 +38,160 @@ pub fn valid_name(name: &str) -> bool {
 
 /// Built-in V3 engine presets that tune runtime/streaming flags without ever
 /// lowering graphics quality (`texture_detail`, `upscaler`, `resolution`,
-/// saves and folders stay untouched).
+/// saves and folders stay untouched). Applying one MERGES into the player's
+/// `extra`: flags the preset manages take the preset's value, every other
+/// manual flag is preserved (see [`preset_diff`]); only the known-harmful
+/// `CLANCY_D3D12_DRED=0` and a dead `CLANCY_MIPS_VISIBLE_PRIO` without
+/// `CLANCY_MIPS_DRAIN=1` are removed, and the diff says so before applying.
 pub struct EnginePreset {
     pub id: &'static str,
     pub label_key: &'static str,
     pub note_key: &'static str,
     pub needs_prepare: bool,
+    /// Not proven one factor at a time in an A/B: labelled experimental in
+    /// the UI, never presented as a measured gain.
+    pub experimental: bool,
     pub priority: &'static str,
     pub texture_upgrades: &'static str,
     pub extra: &'static str,
+}
+
+/// The known 24-flag extra of V2.25/V2.28 (the last package measured in the
+/// world before the V3 turbo pile-up): the baseline every preset builds on.
+/// Workers/async-compute names are deliberately absent until the engine
+/// front confirms them and their values in an A/B; no preset guesses them.
+pub const BASELINE_EXTRA: &str = "CLANCY_DEFER_LISTS=1;CLANCY_FILLED_LEVELS=1;CLANCY_EARLY_TEXTURES=1;CLANCY_EARLY_AT_CREATION=1;CLANCY_GPU_DETILE=1;CLANCY_DETILE_WIDE=1;CLANCY_DETILE_SMALL=1;CLANCY_DETILE_TILE8=1;CLANCY_UPLOAD_ARENA_SHARED=1;CLANCY_UPLOAD_ARENA_AHEAD=1;CLANCY_UPLOAD_HEAP_RETAIN=1;CLANCY_HEAP_GROW_ONE=1;CLANCY_GEOMETRY_WHOLE=1;CLANCY_POOL_NATIVE=1;CLANCY_ANISOTROPY=16;CLANCY_DRAIN_CAP_MB=4;CLANCY_DRAIN_PRIO=1;CLANCY_DRAIN_BUDGET_MS=2;CLANCY_ZLIB_STORE=1;CLANCY_KEPT_MIPS_MB=2048;CLANCY_FAST_BCPACK=1;CLANCY_MIPS_PARTITION=1;CLANCY_MIPS_READ_POOL=1;CLANCY_DSTORAGE_PRIORITY=normal";
+
+/// Baseline plus the coherent drain pair: `MIPS_VISIBLE_PRIO` only acts
+/// under `MIPS_DRAIN=1` (alone it was a dead button), and `DETILE_SMALL` /
+/// `MIPS_READ_POOL` are already in the baseline.
+const STREAMING_EXTRA: &str = concat!(
+    "CLANCY_DEFER_LISTS=1;CLANCY_FILLED_LEVELS=1;CLANCY_EARLY_TEXTURES=1;CLANCY_EARLY_AT_CREATION=1;CLANCY_GPU_DETILE=1;CLANCY_DETILE_WIDE=1;CLANCY_DETILE_SMALL=1;CLANCY_DETILE_TILE8=1;CLANCY_UPLOAD_ARENA_SHARED=1;CLANCY_UPLOAD_ARENA_AHEAD=1;CLANCY_UPLOAD_HEAP_RETAIN=1;CLANCY_HEAP_GROW_ONE=1;CLANCY_GEOMETRY_WHOLE=1;CLANCY_POOL_NATIVE=1;CLANCY_ANISOTROPY=16;CLANCY_DRAIN_CAP_MB=4;CLANCY_DRAIN_PRIO=1;CLANCY_DRAIN_BUDGET_MS=2;CLANCY_ZLIB_STORE=1;CLANCY_KEPT_MIPS_MB=2048;CLANCY_FAST_BCPACK=1;CLANCY_MIPS_PARTITION=1;CLANCY_MIPS_READ_POOL=1;CLANCY_DSTORAGE_PRIORITY=normal",
+    ";CLANCY_MIPS_DRAIN=1;CLANCY_MIPS_VISIBLE_PRIO=1"
+);
+
+/// Streaming plus the unproven V3 pile, kept only as a labelled experiment.
+/// No `CLANCY_D3D12_DRED=0` (the next crash keeps its diagnosis), no
+/// workers/async guess. `SHADER_OPT`/`FAST_FP`/`HOST_FLOAT` change the
+/// shader-cache identity: applying it needs "Preparar shaders" first.
+const TURBO_EXTRA: &str = concat!(
+    "CLANCY_DEFER_LISTS=1;CLANCY_FILLED_LEVELS=1;CLANCY_EARLY_TEXTURES=1;CLANCY_EARLY_AT_CREATION=1;CLANCY_GPU_DETILE=1;CLANCY_DETILE_WIDE=1;CLANCY_DETILE_SMALL=1;CLANCY_DETILE_TILE8=1;CLANCY_UPLOAD_ARENA_SHARED=1;CLANCY_UPLOAD_ARENA_AHEAD=1;CLANCY_UPLOAD_HEAP_RETAIN=1;CLANCY_HEAP_GROW_ONE=1;CLANCY_GEOMETRY_WHOLE=1;CLANCY_POOL_NATIVE=1;CLANCY_ANISOTROPY=16;CLANCY_DRAIN_CAP_MB=4;CLANCY_DRAIN_PRIO=1;CLANCY_DRAIN_BUDGET_MS=2;CLANCY_ZLIB_STORE=1;CLANCY_KEPT_MIPS_MB=2048;CLANCY_FAST_BCPACK=1;CLANCY_MIPS_PARTITION=1;CLANCY_MIPS_READ_POOL=1;CLANCY_DSTORAGE_PRIORITY=normal",
+    ";CLANCY_MIPS_DRAIN=1;CLANCY_MIPS_VISIBLE_PRIO=1",
+    ";CLANCY_POOL_ZEROS=0;CLANCY_KEPT_LRU2=1;CLANCY_MIP_BIAS=auto-soft;CLANCY_OPT_MADE_READY=1;CLANCY_OPT_SUBMIT_COALESCE=1;CLANCY_SUBMIT_AHEAD=1;CLANCY_ALLOCATOR=mimalloc;CLANCY_HOST_FLOAT=1;CLANCY_FAST_FP=graphics;CLANCY_SHADER_OPT=31999"
+);
+
+/// `extra` keys that change the shader/pipeline cache identity (the
+/// translator's SWITCHES + LATER_SWITCHES, host-float/no-live-quads and the
+/// static sampler's anisotropy): a preset or profile that changes any of
+/// them makes the next start retranslate, so the UI warns and points at
+/// "Preparar shaders" instead of a surprise cold start.
+pub const SHADER_IDENTITY_KEYS: &[&str] = &[
+    "CLANCY_AMD_WIDEN", "CLANCY_ANISOTROPY", "CLANCY_BVH_FENCES", "CLANCY_CLAMP_HDR",
+    "CLANCY_COHERENT_VIEWS", "CLANCY_DEFER_DISCARDS", "CLANCY_F16_NATIVE", "CLANCY_FAST_FP",
+    "CLANCY_HEAP_FIRST_LANE", "CLANCY_HEAP_NONUNIFORM", "CLANCY_HOST_FLOAT", "CLANCY_HOST_WAVE",
+    "CLANCY_JOIN_EDGES", "CLANCY_LOOP_EXIT", "CLANCY_LOOP_REPORT", "CLANCY_MEMORY_40BIT",
+    "CLANCY_MESH_COUNTS", "CLANCY_MESH_EDGE_FLAGS", "CLANCY_NO_LIVE_QUADS", "CLANCY_PROMOTE_BINDINGS",
+    "CLANCY_QUAD_LIVE", "CLANCY_RT_TMIN", "CLANCY_SHADER_LOOP_LIMIT", "CLANCY_SHADER_OPT",
+    "CLANCY_WAVE32_PROGRAMS",
+];
+
+/// The shader-identity part of an `extra`, normalized (last value wins,
+/// absent stays absent), for before/after comparison.
+pub fn shader_identity(extra: &str) -> Vec<(String, String)> {
+    let (vars, _) = crate::play::parse_extra(extra);
+    SHADER_IDENTITY_KEYS
+        .iter()
+        .filter_map(|key| vars.iter().rev().find(|(n, _)| n == key).map(|(_, v)| ((*key).to_owned(), v.clone())))
+        .collect()
+}
+
+/// What applying a preset would do, computed before anything is written:
+/// the UI shows it and only then asks. Manual flags the preset does not
+/// manage are `preserved`, never silently dropped.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PresetDiff {
+    pub added: Vec<(String, String)>,
+    pub changed: Vec<(String, String, String)>,
+    pub preserved: Vec<(String, String)>,
+    pub removed: Vec<(String, String)>,
+    /// Non-`extra` choices the preset sets (`priority`, `texture_upgrades`,
+    /// `metrics`): (key, before, after), only where they differ.
+    pub settings_changed: Vec<(String, String, String)>,
+    pub identity_changed: bool,
+    pub merged_extra: String,
+}
+
+fn last_wins(vars: &[(String, String)]) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for (name, value) in vars {
+        if let Some(slot) = out.iter_mut().find(|(n, _)| n == name) {
+            slot.1 = value.clone();
+        } else {
+            out.push((name.clone(), value.clone()));
+        }
+    }
+    out
+}
+
+/// The merge of `preset` into `settings`' current `extra`, as a diff.
+/// Preset values win for the keys it manages; manual keys survive in their
+/// original order after them; rejected pieces (not `CLANCY_NAME=value`)
+/// survive verbatim too, so nothing the player typed is destroyed.
+pub fn preset_diff(settings: &Settings, preset: &EnginePreset) -> PresetDiff {
+    let (manual, rejected) = crate::play::parse_extra(settings.get("extra"));
+    let manual = last_wins(&manual);
+    let (managed, _) = crate::play::parse_extra(preset.extra);
+    let managed = last_wins(&managed);
+    let mut diff = PresetDiff::default();
+    let mut merged: Vec<(String, String)> = Vec::new();
+    for (name, value) in &managed {
+        match manual.iter().find(|(n, _)| n == name) {
+            None => diff.added.push((name.clone(), value.clone())),
+            Some((_, before)) if before != value => {
+                diff.changed.push((name.clone(), before.clone(), value.clone()));
+            }
+            Some(_) => {}
+        }
+        merged.push((name.clone(), value.clone()));
+    }
+    for (name, value) in &manual {
+        if managed.iter().any(|(n, _)| n == name) {
+            continue;
+        }
+        // The two removals, both named in the diff and undoable from the
+        // backup: DRED off (crash diagnosis) and a visible-prio with no
+        // drain to act in (a dead flag the preset must not bless).
+        let drain_on = merged.iter().any(|(n, v)| n == "CLANCY_MIPS_DRAIN" && v == "1")
+            || manual.iter().any(|(n, v)| n == "CLANCY_MIPS_DRAIN" && v == "1");
+        if (name == "CLANCY_D3D12_DRED" && value == "0")
+            || (name == "CLANCY_MIPS_VISIBLE_PRIO" && !drain_on)
+        {
+            diff.removed.push((name.clone(), value.clone()));
+            continue;
+        }
+        diff.preserved.push((name.clone(), value.clone()));
+        merged.push((name.clone(), value.clone()));
+    }
+    let mut pieces: Vec<String> = merged.iter().map(|(n, v)| format!("{n}={v}")).collect();
+    for piece in &rejected {
+        diff.preserved.push((piece.clone(), String::new()));
+        pieces.push(piece.clone());
+    }
+    diff.merged_extra = pieces.join(";");
+    diff.identity_changed =
+        shader_identity(settings.get("extra")) != shader_identity(&diff.merged_extra);
+    for (key, after) in [
+        ("priority", preset.priority),
+        ("texture_upgrades", preset.texture_upgrades),
+        // Metrics on in every preset: without the CSV no A/B is provable.
+        ("metrics", "on"),
+    ] {
+        let before = settings.get(key);
+        if before != after {
+            diff.settings_changed.push((key.to_owned(), before.to_owned(), after.to_owned()));
+        }
+    }
+    diff
 }
 
 /// Marker stored in `Settings` `profile` when one of [`ENGINE_PRESETS`] is applied.
@@ -58,27 +203,30 @@ pub const ENGINE_PRESETS: &[EnginePreset] = &[
         label_key: "preset_default",
         note_key: "preset_default_note",
         needs_prepare: false,
+        experimental: false,
         priority: "on",
         texture_upgrades: "20",
-        extra: "",
+        extra: BASELINE_EXTRA,
     },
     EnginePreset {
         id: "streaming16",
         label_key: "preset_streaming",
         note_key: "preset_streaming_note",
         needs_prepare: false,
+        experimental: false,
         priority: "on",
-        texture_upgrades: "40",
-        extra: "CLANCY_KEPT_MIPS_MB=2048;CLANCY_FAST_BCPACK=1;CLANCY_EARLY_AT_CREATION=1;CLANCY_EARLY_THREADS=4;CLANCY_DETILE_TILE8=1;CLANCY_DETILE_WIDE=1;CLANCY_MIPS_PARTITION=1;CLANCY_DSTORAGE_PRIORITY=normal;CLANCY_MIP_BIAS=auto-soft;CLANCY_KEPT_LRU2=1",
+        texture_upgrades: "20",
+        extra: STREAMING_EXTRA,
     },
     EnginePreset {
         id: "turbo_rdna4",
         label_key: "preset_turbo",
         note_key: "preset_turbo_note",
         needs_prepare: true,
+        experimental: true,
         priority: "on",
         texture_upgrades: "40",
-        extra: "CLANCY_POOL_ZEROS=0;CLANCY_KEPT_MIPS_MB=2048;CLANCY_FAST_BCPACK=1;CLANCY_EARLY_AT_CREATION=1;CLANCY_EARLY_THREADS=4;CLANCY_DETILE_TILE8=1;CLANCY_DETILE_WIDE=1;CLANCY_MIPS_PARTITION=1;CLANCY_DSTORAGE_PRIORITY=normal;CLANCY_MIP_BIAS=auto-soft;CLANCY_KEPT_LRU2=1;CLANCY_OPT_MADE_READY=1;CLANCY_OPT_SUBMIT_COALESCE=1;CLANCY_SUBMIT_AHEAD=1;CLANCY_ALLOCATOR=mimalloc;CLANCY_HOST_FLOAT=1;CLANCY_FAST_FP=graphics;CLANCY_SHADER_OPT=31999",
+        extra: TURBO_EXTRA,
     },
 ];
 
@@ -154,25 +302,58 @@ fn backup_ini(ini: &Path, stamp: &str) -> std::io::Result<PathBuf> {
 }
 
 /// Applies built-in engine preset `preset_id` over `settings` after backing up
-/// `launcher.ini`. Only runtime tuning keys (`priority`, `texture_upgrades`,
-/// `extra`, `profile`) change; visual quality (`texture_detail`), folders,
-/// language and saves remain untouched.
+/// `launcher.ini`: the preset MERGES into `extra` ([`preset_diff`]), so manual
+/// flags survive; `priority`, `texture_upgrades` and `metrics=on` are set.
+/// Visual quality (`texture_detail`), folders, language and saves remain
+/// untouched. Returns the backup (for [`restore_backup`]), the preset and
+/// the diff that was applied.
 pub fn apply_preset(
     ini: &Path,
     settings: &mut Settings,
     preset_id: &str,
     stamp: &str,
-) -> std::io::Result<(PathBuf, &'static EnginePreset)> {
+) -> std::io::Result<(PathBuf, &'static EnginePreset, PresetDiff)> {
     let preset = find_preset(preset_id).ok_or_else(|| bad_name(preset_id))?;
+    let diff = preset_diff(settings, preset);
     let backup = backup_ini(ini, stamp)?;
     let mut next = settings.clone();
     next.set("priority", preset.priority);
     next.set("texture_upgrades", preset.texture_upgrades);
-    next.set("extra", preset.extra);
+    next.set("metrics", "on");
+    next.set("extra", diff.merged_extra.clone());
     next.set("profile", &format!("{PRESET_PREFIX}{}", preset.id));
     next.save(ini)?;
     *settings = next;
-    Ok((backup, preset))
+    Ok((backup, preset, diff))
+}
+
+/// Undoes a preset/profile application: `backup` (a
+/// `launcher.ini.bak-perfil-<stamp>` beside `ini`, as [`backup_ini`] made
+/// it) is put back byte for byte, after the current `ini` is itself backed
+/// up (returned, so the undo can be undone). A backup from another folder
+/// or with another name is refused: this only ever restores our own.
+pub fn restore_backup(
+    ini: &Path,
+    settings: &mut Settings,
+    backup: &Path,
+    stamp: &str,
+) -> std::io::Result<PathBuf> {
+    let name = backup.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    if backup.parent() != ini.parent() || !name.starts_with("launcher.ini.bak-perfil-") || !backup.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("not a launcher backup beside the ini: {}", backup.display()),
+        ));
+    }
+    let safety = backup_ini(ini, stamp)?;
+    let bytes = std::fs::read(backup)?;
+    let mut tmp = ini.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(&tmp, ini)?;
+    *settings = Settings::load(ini);
+    Ok(safety)
 }
 
 /// Applies profile `name` over `settings`: the current `launcher.ini` is
@@ -304,6 +485,91 @@ mod tests {
     }
 
     #[test]
+    fn engine_presets_are_aligned_and_have_no_dead_or_harmful_flag() {
+        let count = |extra: &str| crate::play::parse_extra(extra).0.len();
+        assert_eq!(count(BASELINE_EXTRA), 24, "the known V2.25/V2.28 package");
+        for preset in ENGINE_PRESETS {
+            assert!(!preset.extra.contains("CLANCY_D3D12_DRED"), "{}", preset.id);
+            assert!(!preset.extra.contains("CLANCY_EARLY_THREADS"), "{}: workers unconfirmed", preset.id);
+            assert!(!preset.extra.contains("CLANCY_ASYNC_COMPUTE"), "{}", preset.id);
+            assert!(!preset.extra.contains("CLANCY_SUBRENDER_WORKERS"), "{}", preset.id);
+            // No dead button: visible-prio only ever with its drain.
+            if preset.extra.contains("CLANCY_MIPS_VISIBLE_PRIO") {
+                assert!(preset.extra.contains("CLANCY_MIPS_DRAIN=1"), "{}", preset.id);
+            }
+            // Every preset carries the baseline, detile-small/read-pool in it.
+            for flag in ["CLANCY_DETILE_SMALL=1", "CLANCY_MIPS_READ_POOL=1", "CLANCY_DEFER_LISTS=1"] {
+                assert!(preset.extra.contains(flag), "{} lacks {flag}", preset.id);
+            }
+        }
+        let streaming = find_preset("streaming16").unwrap();
+        assert_eq!(count(streaming.extra), 26, "baseline + drain pair, nothing else");
+        assert!(!streaming.experimental && !streaming.needs_prepare);
+        let turbo = find_preset("turbo_rdna4").unwrap();
+        assert!(turbo.experimental && turbo.needs_prepare, "turbo is labelled experimental");
+        assert!(turbo.extra.contains("CLANCY_SHADER_OPT=31999"));
+        let default = find_preset("default").unwrap();
+        assert_eq!(default.extra, BASELINE_EXTRA);
+    }
+
+    #[test]
+    fn a_preset_merges_and_never_destroys_manual_flags() {
+        let ini = scratch("merge");
+        let mut s = Settings::default();
+        // A hand-tuned extra: a manual flag, a managed key with another
+        // value, DRED off, a dead visible-prio and a rejected piece.
+        s.set(
+            "extra",
+            "CLANCY_MY_TUNING=7;CLANCY_KEPT_MIPS_MB=1024;CLANCY_D3D12_DRED=0;CLANCY_MIPS_VISIBLE_PRIO=1;bogus",
+        );
+        s.set("texture_detail", "full");
+        s.set("metrics", "off");
+        s.save(&ini).unwrap();
+
+        // "Padrao" (default) must not zero the manual tuning.
+        let diff = preset_diff(&s, find_preset("default").unwrap());
+        assert!(diff.preserved.contains(&("CLANCY_MY_TUNING".into(), "7".into())));
+        assert!(diff.preserved.iter().any(|(n, _)| n == "bogus"), "rejected piece preserved");
+        assert!(diff.changed.contains(&("CLANCY_KEPT_MIPS_MB".into(), "1024".into(), "2048".into())));
+        assert!(diff.removed.contains(&("CLANCY_D3D12_DRED".into(), "0".into())));
+        assert!(diff.removed.contains(&("CLANCY_MIPS_VISIBLE_PRIO".into(), "1".into())));
+        assert!(diff.settings_changed.contains(&("metrics".into(), "off".into(), "on".into())));
+        assert!(diff.identity_changed, "ANISOTROPY=16 joins the identity");
+
+        let (backup, preset, applied) = apply_preset(&ini, &mut s, "default", "20261214-231000").unwrap();
+        assert_eq!(applied, diff);
+        assert_eq!(preset.id, "default");
+        assert!(s.get("extra").contains("CLANCY_MY_TUNING=7"), "manual flag survived: {}", s.get("extra"));
+        assert!(s.get("extra").contains("bogus"));
+        assert!(!s.get("extra").contains("DRED"));
+        assert_eq!(s.get("metrics"), "on");
+        assert_eq!(s.get("texture_detail"), "full");
+        assert_eq!(s.get("profile"), "@preset:default");
+
+        // Undo restores the exact previous ini, and is itself undoable.
+        let safety = restore_backup(&ini, &mut s, &backup, "20261214-231100").unwrap();
+        assert!(safety.is_file());
+        assert!(s.get("extra").contains("CLANCY_D3D12_DRED=0"), "undo brought the manual extra back");
+        assert_eq!(s.get("metrics"), "off");
+        // A foreign path is refused.
+        assert!(restore_backup(&ini, &mut s, Path::new("C:\\evil\\launcher.ini.bak-perfil-x"), "20261214-231200").is_err());
+        let _ = std::fs::remove_dir_all(ini.parent().unwrap());
+    }
+
+    #[test]
+    fn shader_identity_change_is_detected_for_the_prepare_warning() {
+        let mut s = Settings::default();
+        s.set("extra", BASELINE_EXTRA);
+        // Baseline -> streaming: no identity key moves, no cold surprise.
+        assert!(!preset_diff(&s, find_preset("streaming16").unwrap()).identity_changed);
+        // Baseline -> turbo: SHADER_OPT/FAST_FP/HOST_FLOAT move the epoch.
+        assert!(preset_diff(&s, find_preset("turbo_rdna4").unwrap()).identity_changed);
+        // A manual identity flag preserved by the merge is not a change.
+        s.set("extra", &format!("{BASELINE_EXTRA};CLANCY_SHADER_OPT=31999"));
+        assert!(!preset_diff(&s, find_preset("default").unwrap()).identity_changed);
+    }
+
+    #[test]
     fn engine_presets_preserve_quality_and_folders() {
         let ini = scratch("preset");
         let mut s = Settings::default();
@@ -312,28 +578,18 @@ mod tests {
         s.set("cache_dir", "D:\\cache");
         s.set("ui_language", "pt");
         s.save(&ini).unwrap();
-
-        for preset in ENGINE_PRESETS {
-            assert!(!preset.extra.contains("CLANCY_MIPS_READ_POOL"), "{}", preset.id);
-            assert!(!preset.extra.contains("CLANCY_DETILE_SMALL"), "{}", preset.id);
-            assert!(!preset.extra.contains("CLANCY_D3D12_DRED=0"), "{}", preset.id);
-            if preset.extra.contains("CLANCY_MIPS_VISIBLE_PRIO") {
-                assert!(preset.extra.contains("CLANCY_MIPS_DRAIN=1"), "{}", preset.id);
-            }
-        }
-
-        let (backup, preset) = apply_preset(&ini, &mut s, "turbo_rdna4", "20261214-230000").unwrap();
+        let (backup, preset, diff) = apply_preset(&ini, &mut s, "turbo_rdna4", "20261214-230000").unwrap();
         assert!(backup.is_file());
-        assert!(preset.needs_prepare);
+        assert!(preset.needs_prepare && diff.identity_changed);
         assert!(s.get("extra").contains("CLANCY_SHADER_OPT=31999"));
         assert_eq!(s.get("texture_detail"), "full");
         assert_eq!(s.get("texture_upgrades"), "40");
         assert_eq!(s.get("priority"), "on");
+        assert_eq!(s.get("metrics"), "on");
         assert_eq!(s.get("game_dir"), "D:\\Games\\x");
         assert_eq!(s.get("cache_dir"), "D:\\cache");
         assert_eq!(s.get("ui_language"), "pt");
         assert_eq!(s.get("profile"), "@preset:turbo_rdna4");
-
         let _ = std::fs::remove_dir_all(ini.parent().unwrap());
     }
 }

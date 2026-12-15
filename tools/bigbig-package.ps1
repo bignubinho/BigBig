@@ -10,15 +10,18 @@
 #   powershell -File tools\bigbig-package.ps1 -VerifyOnly target\BIGBIG-V2.26.zip
 #   powershell -File tools\bigbig-package.ps1 -SelfTest
 #
-# -ExeDir holds the two built executables: a cargo build folder
-# (bigbig-launcher.exe + bigbig-game.exe, renamed into staging) or
-# a staged folder (BIGBIG.exe, bin\BigBig.exe). The build output
-# wins where both sit in one folder, so a stale BigBig.exe left by
-# an older build is never packaged;
-# docs and version come from the repo (BIGBIG_VERSION + git describe, no
-# version typed by hand). The zip and its .sha256 land in -OutDir
-# (default: <repo>\target). Deploying (copying into the install folder)
-# stays a separate step, with the game closed and a backup, as before.
+# -ExeDir holds the two built executables, either under their internal
+# build names (bigbig-launcher.exe + bigbig-game.exe, as Cargo makes them
+# in target\release) or already staged (BIGBIG.exe + bin\BigBig.exe);
+# staging renames the internal names to the packaged ones. A missing exe,
+# a swapped pair (PE subsystem: launcher GUI=2, game console=3), two
+# identical exes, or an exe older than the repo HEAD (a stale residual;
+# -AllowStaleExe overrides explicitly) all refuse. Docs and version come
+# from the repo (BIGBIG_VERSION + git describe, no version typed by hand).
+# The zip and its .sha256 are a pair: built and verified under temporary
+# names, moved into -OutDir together, and -VerifyOnly checks the pair
+# (-AllowUnpaired verifies a lone zip). Deploying (copying into the
+# install folder) stays a separate step, game closed, with a backup.
 #
 # Note: the launcher's updater installs only the two exes + VERSION,
 # BIGBIG_VERSION, LICENSE, NOTICE from the zip; README*/CHANGELOG*/
@@ -31,7 +34,9 @@ param(
     [string]$Note = '',
     [string]$VerifyOnly,
     [switch]$SelfTest,
-    [switch]$Force
+    [switch]$Force,
+    [switch]$AllowStaleExe,
+    [switch]$AllowUnpaired
 )
 $ErrorActionPreference = 'Stop'
 if (-not $RepoDir) {
@@ -81,6 +86,104 @@ function Assert-WhitelistSane {
     if ($dupes) { throw "whitelist has duplicates: $($dupes.Name -join ', ')" }
 }
 
+# The PE subsystem of an exe (2 = GUI launcher, 3 = console game), or a
+# throw where the file is not a PE at all. This is the identity check a
+# name cannot give on NTFS, where BIGBIG.exe and BigBig.exe collide.
+function Get-PeSubsystem([string]$path) {
+    $bytes = [IO.File]::ReadAllBytes($path)
+    if ($bytes.Length -lt 256 -or $bytes[0] -ne 0x4D -or $bytes[1] -ne 0x5A) {
+        throw "not a PE executable: $path"
+    }
+    $pe = [BitConverter]::ToInt32($bytes, 0x3C)
+    if ($pe -lt 0 -or $pe + 24 + 70 -gt $bytes.Length -or
+        $bytes[$pe] -ne 0x50 -or $bytes[$pe + 1] -ne 0x45) {
+        throw "not a PE executable (no PE header): $path"
+    }
+    return [BitConverter]::ToUInt16($bytes, $pe + 24 + 68)
+}
+
+function Assert-ExeIdentity([string]$launcher, [string]$game) {
+    $subLauncher = Get-PeSubsystem $launcher
+    $subGame = Get-PeSubsystem $game
+    if ($subLauncher -ne 2) { throw "launcher exe has PE subsystem $subLauncher, want 2 (GUI): $launcher" }
+    if ($subGame -ne 3) { throw "game exe has PE subsystem $subGame, want 3 (console): $game" }
+    $hLauncher = (Get-FileHash $launcher -Algorithm SHA256).Hash
+    $hGame = (Get-FileHash $game -Algorithm SHA256).Hash
+    if ($hLauncher -eq $hGame) {
+        throw "launcher and game exes are identical (NTFS name collision?): $hLauncher"
+    }
+}
+
+# The two source exes in -ExeDir: internal build names first, then an
+# already-staged pair. A flat BigBig.exe counts as the game only beside
+# bigbig-launcher.exe (beside BIGBIG.exe it would be the same NTFS file).
+function Resolve-ExeSources([string]$exeDir) {
+    if (-not (Test-Path -LiteralPath $exeDir -PathType Container)) {
+        throw "ExeDir is not a folder: $exeDir"
+    }
+    $launcherCandidates = @('bigbig-launcher.exe', 'BIGBIG.exe')
+    $launcher = $null
+    foreach ($name in $launcherCandidates) {
+        $candidate = Join-Path $exeDir $name
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) { $launcher = $candidate; break }
+    }
+    $gameCandidates = @('bigbig-game.exe', 'bin\BigBig.exe')
+    if ($launcher -and (Split-Path -Leaf $launcher) -eq 'bigbig-launcher.exe') {
+        $gameCandidates += 'BigBig.exe'
+    }
+    $game = $null
+    foreach ($name in $gameCandidates) {
+        $candidate = Join-Path $exeDir $name
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) { $game = $candidate; break }
+    }
+    if (-not $launcher -or -not $game) {
+        throw "missing executable(s) in ${exeDir}: launcher=$launcher game=$game (looked for $($launcherCandidates -join ', ') and $($gameCandidates -join ', '))"
+    }
+    if ([IO.Path]::GetFullPath($launcher) -ieq [IO.Path]::GetFullPath($game)) {
+        throw "launcher and game resolve to the same file: $launcher"
+    }
+    Assert-ExeIdentity $launcher $game
+    return @{ Launcher = $launcher; Game = $game }
+}
+
+# An exe older than the repo HEAD is a stale residual of an earlier build,
+# not this version: refuse unless -AllowStaleExe says otherwise out loud.
+function Assert-ExeFresh([string[]]$paths, [string]$repoDir, [bool]$allowStale) {
+    $headTime = $null
+    try {
+        $raw = (git -C $repoDir log -1 --format=%ct 2>$null)
+        if ($raw) { $headTime = [long]($raw.Trim()) }
+    } catch { $headTime = $null }
+    if (-not $headTime) {
+        Write-Warning "could not read HEAD time in $repoDir; exe freshness not checked"
+        return
+    }
+    foreach ($path in $paths) {
+        $mtime = [DateTimeOffset]::new((Get-Item -LiteralPath $path).LastWriteTimeUtc).ToUnixTimeSeconds()
+        if ($mtime -lt $headTime) {
+            $msg = "stale executable (older than repo HEAD): $path"
+            if ($allowStale) { Write-Warning "$msg (-AllowStaleExe given)" } else { throw "$msg; rebuild, or pass -AllowStaleExe explicitly" }
+        }
+    }
+}
+
+# A zip and its .sha256 as a pair: the sidecar exists, names this zip and
+# matches its hash. A lone zip only passes with -AllowUnpaired.
+function Test-ZipPair([string]$zip, [bool]$allowUnpaired) {
+    $sidecar = "$zip.sha256"
+    if (-not (Test-Path -LiteralPath $sidecar -PathType Leaf)) {
+        if ($allowUnpaired) { Write-Warning "no $sidecar (-AllowUnpaired given)"; return }
+        throw "zip without its .sha256 pair: $sidecar (or pass -AllowUnpaired)"
+    }
+    $parts = ((Get-Content -LiteralPath $sidecar -Raw).Trim() -split '\s+')
+    $want = $parts[0].ToLower()
+    if ($parts.Count -gt 1 -and $parts[1] -ne (Split-Path -Leaf $zip)) {
+        throw ".sha256 names $($parts[1]), not $(Split-Path -Leaf $zip): the pair is mismatched"
+    }
+    $got = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLower()
+    if ($got -ne $want) { throw "zip hash $got does not match its .sha256 $want" }
+}
+
 # A staging folder holds exactly the whitelist, each file non-empty.
 function Test-Staging([string]$stage) {
     $found = @()
@@ -95,11 +198,7 @@ function Test-Staging([string]$stage) {
     if ($extra -or $missing) {
         throw "staging is not the whitelist. extra: [$($extra -join ', ')] missing: [$($missing -join ', ')]"
     }
-    $hLauncher = (Get-FileHash (Join-Path $stage 'BIGBIG.exe') -Algorithm SHA256).Hash
-    $hGame = (Get-FileHash (Join-Path $stage 'bin\BigBig.exe') -Algorithm SHA256).Hash
-    if ($hLauncher -eq $hGame) {
-        throw "staging has identical BIGBIG.exe and bin\BigBig.exe (NTFS collision): $hLauncher"
-    }
+    Assert-ExeIdentity (Join-Path $stage 'BIGBIG.exe') (Join-Path $stage 'bin\BigBig.exe')
 }
 
 # A zip holds exactly the whitelist (folder entries aside), non-empty.
@@ -126,22 +225,17 @@ function Test-Zip([string]$zip) {
     return $found
 }
 
-# The two executables to stage from -ExeDir, as (launcher, game):
-# the renamed cargo build output where it is there, else the
-# staged names. Fail-closed: half a pair is an error naming both.
-function Resolve-ExePair([string]$exeDir) {
-    $launcher = Join-Path $exeDir 'bigbig-launcher.exe'
-    $game = Join-Path $exeDir 'bigbig-game.exe'
-    if ((Test-Path $launcher) -or (Test-Path $game)) {
-        if (-not (Test-Path $launcher)) { throw "build output incomplete: $game without bigbig-launcher.exe" }
-        if (-not (Test-Path $game)) { throw "build output incomplete: $launcher without bigbig-game.exe" }
-        return @($launcher, $game)
-    }
-    $launcher = Join-Path $exeDir 'BIGBIG.exe'
-    $game = Join-Path $exeDir 'bin\BigBig.exe'
-    if (-not (Test-Path $launcher)) { throw "no launcher in $exeDir (bigbig-launcher.exe or BIGBIG.exe)" }
-    if (-not (Test-Path $game)) { throw "no game in $exeDir (bigbig-game.exe or bin\BigBig.exe)" }
-    return @($launcher, $game)
+# A minimal PE with the given subsystem, for the self-test's fake exes.
+function New-FakeExe([string]$path, [int]$subsystem, [string]$tag) {
+    $bytes = [byte[]]::new(512)
+    $bytes[0] = 0x4D; $bytes[1] = 0x5A
+    [BitConverter]::GetBytes(128).CopyTo($bytes, 0x3C)
+    $bytes[128] = 0x50; $bytes[129] = 0x45
+    [BitConverter]::GetBytes([uint16]0x20B).CopyTo($bytes, 128 + 24)
+    [BitConverter]::GetBytes([uint16]$subsystem).CopyTo($bytes, 128 + 24 + 68)
+    $tagBytes = [Text.Encoding]::ASCII.GetBytes($tag)
+    $tagBytes.CopyTo($bytes, 300)
+    [IO.File]::WriteAllBytes($path, $bytes)
 }
 
 function Invoke-SelfTest {
@@ -151,7 +245,9 @@ function Invoke-SelfTest {
         New-Item -ItemType Directory -Force (Join-Path $stage 'bin') | Out-Null
         foreach ($entry in $script:Whitelist) {
             $path = Join-Path $stage ($entry -replace '/', '\')
-            Set-Content -Encoding ascii $path "fake $entry"
+            if ($entry -eq 'BIGBIG.exe') { New-FakeExe $path 2 'launcher' }
+            elseif ($entry -eq 'bin/BigBig.exe') { New-FakeExe $path 3 'game' }
+            else { Set-Content -Encoding ascii $path "fake $entry" }
         }
         Test-Staging $stage
         $zip = Join-Path $root 'ok.zip'
@@ -175,25 +271,52 @@ function Invoke-SelfTest {
         $refused = $false
         try { Test-Staging $stage } catch { $refused = $true }
         if (-not $refused) { throw 'selftest: identical BIGBIG.exe and bin\BigBig.exe was not refused' }
-        Set-Content -Encoding ascii (Join-Path $stage 'bin\BigBig.exe') 'fake bin/BigBig.exe'
+        New-FakeExe (Join-Path $stage 'bin\BigBig.exe') 3 'game'
         Write-Output 'selftest: binary collision refused'
 
-        # A cargo build folder resolves to the renamed output, even
-        # with a stale BigBig.exe beside it; half a pair is refused.
-        $build = Join-Path $root 'build'
-        New-Item -ItemType Directory -Force $build | Out-Null
-        Set-Content -Encoding ascii (Join-Path $build 'bigbig-launcher.exe') 'launcher'
-        Set-Content -Encoding ascii (Join-Path $build 'bigbig-game.exe') 'game'
-        Set-Content -Encoding ascii (Join-Path $build 'BigBig.exe') 'stale'
-        $pair = Resolve-ExePair $build
-        if ((Split-Path -Leaf $pair[0]) -ne 'bigbig-launcher.exe' -or (Split-Path -Leaf $pair[1]) -ne 'bigbig-game.exe') {
-            throw "selftest: build output not preferred: $($pair -join ', ')"
-        }
-        Remove-Item (Join-Path $build 'bigbig-game.exe') -Force
+        # Swapped pair: the game where the launcher belongs (and back).
+        New-FakeExe (Join-Path $stage 'BIGBIG.exe') 3 'game-as-launcher'
         $refused = $false
-        try { [void](Resolve-ExePair $build) } catch { $refused = $true }
-        if (-not $refused) { throw 'selftest: half a build pair was not refused' }
-        Write-Output 'selftest: renamed build output preferred, half pair refused'
+        try { Test-Staging $stage } catch { $refused = $true }
+        if (-not $refused) { throw 'selftest: swapped exes were not refused' }
+        New-FakeExe (Join-Path $stage 'BIGBIG.exe') 2 'launcher'
+        Write-Output 'selftest: swapped exes refused by PE subsystem'
+
+        # Internal build names resolve and rename; a missing exe refuses.
+        $build = Join-Path $root 'release'
+        New-Item -ItemType Directory -Force $build | Out-Null
+        New-FakeExe (Join-Path $build 'bigbig-launcher.exe') 2 'launcher'
+        $refused = $false
+        try { [void](Resolve-ExeSources $build) } catch { $refused = $true }
+        if (-not $refused) { throw 'selftest: missing game exe was not refused' }
+        New-FakeExe (Join-Path $build 'bigbig-game.exe') 3 'game'
+        $sources = Resolve-ExeSources $build
+        if ((Split-Path -Leaf $sources.Launcher) -ne 'bigbig-launcher.exe' -or
+            (Split-Path -Leaf $sources.Game) -ne 'bigbig-game.exe') {
+            throw 'selftest: internal build names did not resolve'
+        }
+        Write-Output 'selftest: internal names resolve, missing exe refused'
+
+        # A stale exe (older than HEAD) refuses; -AllowStaleExe is explicit.
+        (Get-Item (Join-Path $build 'bigbig-game.exe')).LastWriteTimeUtc = [DateTime]::UtcNow.AddDays(-30)
+        $refused = $false
+        try { Assert-ExeFresh @($sources.Game) $RepoDir $false } catch { $refused = $true }
+        if (-not $refused) { throw 'selftest: stale exe was not refused' }
+        Assert-ExeFresh @($sources.Game) $RepoDir $true
+        Write-Output 'selftest: stale exe refused, explicit override allowed'
+
+        # Zip + sha256 are a pair: missing or mismatched sidecar refuses.
+        $refused = $false
+        try { Test-ZipPair $zip $false } catch { $refused = $true }
+        if (-not $refused) { throw 'selftest: unpaired zip was not refused' }
+        $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+        "$hash  $(Split-Path -Leaf $zip)" | Set-Content -Encoding ascii "$zip.sha256"
+        Test-ZipPair $zip $false
+        "$('0' * 64)  $(Split-Path -Leaf $zip)" | Set-Content -Encoding ascii "$zip.sha256"
+        $refused = $false
+        try { Test-ZipPair $zip $false } catch { $refused = $true }
+        if (-not $refused) { throw 'selftest: mismatched sha256 was not refused' }
+        Write-Output 'selftest: zip+sha256 pair enforced'
 
         Remove-Item (Join-Path $stage 'NOTICE') -Force
         $refused = $false
@@ -217,12 +340,13 @@ if ($SelfTest) {
 
 if ($VerifyOnly) {
     $entries = Test-Zip $VerifyOnly
-    Write-Output "verify: $VerifyOnly holds exactly the $($entries.Count) whitelist entries"
+    Test-ZipPair $VerifyOnly ([bool]$AllowUnpaired)
+    Write-Output "verify: $VerifyOnly holds exactly the $($entries.Count) whitelist entries and its sha256 pair matches"
     $entries | ForEach-Object { Write-Output "  $_" }
     exit 0
 }
 
-if (-not $ExeDir) { throw 'give -ExeDir (a build folder with bigbig-launcher.exe + bigbig-game.exe, or a staged folder with BIGBIG.exe and bin\BigBig.exe), -VerifyOnly <zip>, or -SelfTest' }
+if (-not $ExeDir) { throw 'give -ExeDir (bigbig-launcher.exe + bigbig-game.exe, or BIGBIG.exe + bin\BigBig.exe), -VerifyOnly <zip>, or -SelfTest' }
 if (-not $OutDir) { $OutDir = Join-Path $RepoDir 'target' }
 
 $version = (Get-Content (Join-Path $RepoDir 'BIGBIG_VERSION') -Raw).Trim().Split()[0]
@@ -236,10 +360,13 @@ if (Test-Path $stage) {
     if ((Split-Path -Leaf $stage) -notlike 'release-*') { throw "refusing to clear $stage" }
     Remove-Item $stage -Recurse -Force
 }
+$sources = Resolve-ExeSources $ExeDir
+Assert-ExeFresh @($sources.Launcher, $sources.Game) $RepoDir ([bool]$AllowStaleExe)
+Write-Output "launcher exe: $($sources.Launcher)"
+Write-Output "game exe: $($sources.Game)"
 New-Item -ItemType Directory -Force (Join-Path $stage 'bin') | Out-Null
-$pair = Resolve-ExePair $ExeDir
-Copy-Item $pair[0] (Join-Path $stage 'BIGBIG.exe')
-Copy-Item $pair[1] (Join-Path $stage 'bin\BigBig.exe')
+Copy-Item -LiteralPath $sources.Launcher (Join-Path $stage 'BIGBIG.exe')
+Copy-Item -LiteralPath $sources.Game (Join-Path $stage 'bin\BigBig.exe')
 if ($describe) { "$version ($describe)" | Set-Content -Encoding ascii (Join-Path $stage 'VERSION') }
 else { $version | Set-Content -Encoding ascii (Join-Path $stage 'VERSION') }
 $version | Set-Content -Encoding ascii (Join-Path $stage 'BIGBIG_VERSION')
@@ -260,12 +387,22 @@ Test-Staging $stage
 
 $zip = Join-Path $OutDir ("BIGBIG-" + $version + '.zip')
 if ((Test-Path $zip) -and -not $Force) { throw "$zip already exists; -Force replaces it" }
-if (Test-Path $zip) { Remove-Item $zip -Force }
-Compress-Archive -Path "$stage\*" -DestinationPath $zip
-$entries = Test-Zip $zip
-$hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
-$again = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
-if ($hash -ne $again) { throw 'zip changed while hashing it' }
-"$hash  $(Split-Path -Leaf $zip)" | Set-Content -Encoding ascii "$zip.sha256"
-Write-Output "packaged: $zip ($($entries.Count) whitelist entries)"
+# Build and verify the pair under temporary names first: a failure here
+# leaves any previous zip+sha256 pair untouched, never a mismatched one.
+$tmpZip = Join-Path $OutDir (".BIGBIG-" + $version + '-' + [guid]::NewGuid().ToString('N') + '.zip')
+try {
+    Compress-Archive -Path "$stage\*" -DestinationPath $tmpZip
+    $entries = Test-Zip $tmpZip
+    $hash = (Get-FileHash $tmpZip -Algorithm SHA256).Hash.ToLower()
+    "$hash  $(Split-Path -Leaf $zip)" | Set-Content -Encoding ascii "$tmpZip.sha256"
+    # The sidecar names the final zip; check the hash against the temp file.
+    $sidecarHash = (((Get-Content -LiteralPath "$tmpZip.sha256" -Raw).Trim() -split '\s+')[0]).ToLower()
+    if ($sidecarHash -ne $hash) { throw 'temporary zip+sha256 pair does not match' }
+    Move-Item -LiteralPath $tmpZip -Destination $zip -Force
+    Move-Item -LiteralPath "$tmpZip.sha256" -Destination "$zip.sha256" -Force
+} finally {
+    Remove-Item -LiteralPath $tmpZip, "$tmpZip.sha256" -Force -ErrorAction SilentlyContinue
+}
+Test-ZipPair $zip $false
+Write-Output "packaged: $zip ($($entries.Count) whitelist entries) + $zip.sha256"
 Write-Output "zip_sha256=$hash"

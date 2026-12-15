@@ -5,7 +5,9 @@
 //! page it opens on); `--dry-run` (no window: prints what PLAY would write and start, to the
 //! console it was started from); `--update` (no window: checks the BIGBIG repository's
 //! releases and says whether a newer BIGBIG is out; never the upstream Clancy); `--get-deps` (no window:
-//! the DLLs a new folder is offered, fetched and checked).
+//! the DLLs a new folder is offered, fetched and checked); `--play` (no window: starts the game
+//! from `launcher.ini`, respecting the same blocking guards as the PLAY button; `--play-force`
+//! with it overrides only the two ask-first guards, never a hard block).
 #![windows_subsystem = "windows"]
 
 mod ab_compare;
@@ -52,7 +54,8 @@ fn main() -> eframe::Result<()> {
         std::process::exit(get_deps(&root));
     }
     if args.iter().any(|a| a == "--play") {
-        std::process::exit(play_now(&root));
+        let force = args.iter().any(|a| a == "--play-force");
+        std::process::exit(play_now(&root, force));
     }
     // A crash of the launcher itself leaves a line beside the exe, so a
     // window that vanished can be reported instead of guessed at.
@@ -147,27 +150,205 @@ fn get_deps(root: &paths::Root) -> i32 {
     i32::from(failed > 0)
 }
 
-/// `--play`: starts the game immediately using `launcher.ini` (for automation/shortcuts);
-/// 0 on launch, non-zero if layer is missing, game folder is invalid, or game already runs.
-fn play_now(root: &paths::Root) -> i32 {
-    let Some(layer) = &root.layer else {
-        eprintln!("BigBig.exe not found");
-        return 1;
-    };
-    let s = settings::Settings::load(&root.ini());
-    if paths::game_exe(s.get("game_dir")) != paths::GameExe::Ok {
-        eprintln!("game folder not set or invalid in {}", root.ini().display());
-        return 1;
+/// Why `--play` refuses, in the PLAY button's own check order. The hard
+/// blocks (no layer, no game folder, memory under the floor, the game
+/// already running) are never overridden; the ask-first guards (memory
+/// warning, Agility SDK missing) need an explicit `--play-force`, the CLI
+/// spelling of answering Yes in the window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlayBlock {
+    NoLayer,
+    GameFolder,
+    MemoryBlock,
+    MemoryWarning,
+    AgilityMissing,
+    AlreadyRunning,
+}
+
+impl PlayBlock {
+    fn code(self) -> i32 {
+        match self {
+            PlayBlock::NoLayer => 10,
+            PlayBlock::GameFolder => 11,
+            PlayBlock::MemoryBlock => 12,
+            PlayBlock::MemoryWarning => 13,
+            PlayBlock::AgilityMissing => 14,
+            PlayBlock::AlreadyRunning => 15,
+        }
     }
-    if paths::game_running_info().is_some() {
-        eprintln!("game is already running");
-        return 1;
+}
+
+#[derive(Clone, Copy, Default)]
+struct PlayFacts {
+    layer: bool,
+    game_ok: bool,
+    /// `Some(true)`: under the memory floor (hard block); `Some(false)`:
+    /// the warning PLAY asks about; `None`: fine or check off.
+    memory: Option<bool>,
+    agility: bool,
+    running: bool,
+    force: bool,
+}
+
+fn play_block(f: PlayFacts) -> Option<PlayBlock> {
+    if !f.layer {
+        return Some(PlayBlock::NoLayer);
+    }
+    if !f.game_ok {
+        return Some(PlayBlock::GameFolder);
+    }
+    match f.memory {
+        Some(true) => return Some(PlayBlock::MemoryBlock),
+        Some(false) if !f.force => return Some(PlayBlock::MemoryWarning),
+        _ => {}
+    }
+    if !f.agility && !f.force {
+        return Some(PlayBlock::AgilityMissing);
+    }
+    if f.running {
+        return Some(PlayBlock::AlreadyRunning);
+    }
+    None
+}
+
+/// A `--play` line said where it can be seen: the parent console where
+/// there is one, `logs\launcher-play.log` always, and a message box for
+/// an error with no console (a shortcut) instead of silence.
+fn play_say(root: &paths::Root, console: bool, error: bool, msg: &str) {
+    if error {
+        eprintln!("BIGBIG --play: {msg}");
+    } else {
+        println!("BIGBIG --play: {msg}");
+    }
+    let home = root.layer.as_ref().map_or_else(|| root.dir.clone(), |l| l.home.clone());
+    let logs = home.join("logs");
+    if std::fs::create_dir_all(&logs).is_ok() {
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(logs.join("launcher-play.log")) {
+            let _ = writeln!(f, "{} {}", paths::stamp_now(), msg);
+        }
+    }
+    if error && !console {
+        paths::message_box("BIGBIG", msg, true);
+    }
+}
+
+/// `--play`: starts the game immediately using `launcher.ini` (automation/
+/// shortcuts), with the PLAY button's guards. Exit 0 on launch; 10-15 for
+/// the guards above, 16 when the start itself fails. Every refusal is
+/// printed, logged and, with no console, boxed.
+fn play_now(root: &paths::Root, force: bool) -> i32 {
+    use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
+    // SAFETY: the parent's console, if it has one.
+    let console = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) } != 0;
+    let s = settings::Settings::load(&root.ini());
+    let lang = texts::Lang::from_code(s.get("ui_language")).unwrap_or(texts::Lang::Pt);
+    let memory = if s.on("memory_check") {
+        system::memory_check(lang).map(|(_, block)| block)
+    } else {
+        None
+    };
+    let running = paths::game_running_info();
+    let facts = PlayFacts {
+        layer: root.layer.is_some(),
+        game_ok: paths::game_exe(s.get("game_dir")) == paths::GameExe::Ok,
+        memory,
+        agility: play::has_agility(root.layer.as_ref()),
+        running: running.is_some(),
+        force,
+    };
+    if let Some(block) = play_block(facts) {
+        let msg = match block {
+            PlayBlock::NoLayer => "BigBig.exe not found (bin\\BigBig.exe, or bigbig-game.exe beside the launcher in a build tree)".to_owned(),
+            PlayBlock::GameFolder => format!("game folder not set or invalid in {}", root.ini().display()),
+            PlayBlock::MemoryBlock => "not enough reachable memory (RAM + page file under the floor PLAY requires); fix the page file or turn the memory check off in Tools".to_owned(),
+            PlayBlock::MemoryWarning => "reachable memory is under 40 GB; PLAY asks first in the window, --play needs --play-force to go on".to_owned(),
+            PlayBlock::AgilityMissing => "the Agility SDK (bin\\D3D12\\D3D12Core.dll) is missing; install it from the launcher or pass --play-force".to_owned(),
+            PlayBlock::AlreadyRunning => format!(
+                "the game is already running {}",
+                running.map_or_else(String::new, |i| i.describe())
+            ),
+        };
+        play_say(root, console, true, &msg);
+        return block.code();
+    }
+    let layer = root.layer.as_ref().expect("layer checked above");
+    // Rejected extra pieces and a shader-epoch change are said, not silent.
+    let (_, rejected) = play::parse_extra(s.get("extra"));
+    for piece in &rejected {
+        play_say(root, console, false, &format!("extra ignored: {piece:?} (want CLANCY_NAME=value)"));
+    }
+    if let Some(key) = play::shader_key(layer)
+        && s.get("shaders_seen") != key.version
+        && play::shaders_notice(s.get("shaders_seen"), &key)
+    {
+        play_say(
+            root,
+            console,
+            false,
+            "shader-cache identity changed (epoch): this start retranslates shaders; run Preparar shaders in the launcher first to avoid a cold start",
+        );
     }
     match play::start(&s, layer) {
-        Ok(_) => 0,
-        Err(e) => {
-            eprintln!("failed to start game: {e:#}");
-            1
+        Ok(unwritten) => {
+            if !unwritten.is_empty() {
+                play_say(root, console, false, &format!("choices not written to the game: {}", unwritten.join(", ")));
+            }
+            play_say(root, console, false, "game started");
+            0
         }
+        Err(e) => {
+            play_say(root, console, true, &format!("failed to start game: {e:#}"));
+            16
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ok() -> PlayFacts {
+        PlayFacts { layer: true, game_ok: true, memory: None, agility: true, running: false, force: false }
+    }
+
+    #[test]
+    fn play_guards_match_the_button_and_force_only_overrides_asks() {
+        assert_eq!(play_block(ok()), None);
+        assert_eq!(play_block(PlayFacts { layer: false, ..ok() }), Some(PlayBlock::NoLayer));
+        assert_eq!(play_block(PlayFacts { game_ok: false, ..ok() }), Some(PlayBlock::GameFolder));
+        // Hard memory block: force never overrides it.
+        assert_eq!(
+            play_block(PlayFacts { memory: Some(true), force: true, ..ok() }),
+            Some(PlayBlock::MemoryBlock)
+        );
+        // Ask-first guards: refused without force, allowed with it.
+        assert_eq!(play_block(PlayFacts { memory: Some(false), ..ok() }), Some(PlayBlock::MemoryWarning));
+        assert_eq!(play_block(PlayFacts { memory: Some(false), force: true, ..ok() }), None);
+        assert_eq!(play_block(PlayFacts { agility: false, ..ok() }), Some(PlayBlock::AgilityMissing));
+        assert_eq!(play_block(PlayFacts { agility: false, force: true, ..ok() }), None);
+        // Already running: hard block even with force.
+        assert_eq!(
+            play_block(PlayFacts { running: true, force: true, ..ok() }),
+            Some(PlayBlock::AlreadyRunning)
+        );
+        // Order is the button's: game folder before memory before running.
+        assert_eq!(
+            play_block(PlayFacts { game_ok: false, memory: Some(true), running: true, ..ok() }),
+            Some(PlayBlock::GameFolder)
+        );
+        let codes = [
+            PlayBlock::NoLayer,
+            PlayBlock::GameFolder,
+            PlayBlock::MemoryBlock,
+            PlayBlock::MemoryWarning,
+            PlayBlock::AgilityMissing,
+            PlayBlock::AlreadyRunning,
+        ]
+        .map(PlayBlock::code);
+        assert!(codes.iter().all(|c| *c != 0));
+        let mut sorted = codes;
+        sorted.sort_unstable();
+        assert!(sorted.windows(2).all(|w| w[0] != w[1]), "exit codes are distinct");
     }
 }
