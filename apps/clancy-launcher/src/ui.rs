@@ -55,6 +55,14 @@ mod ui_colors {
     pub const ACCENT: Color32 = Color32::from_rgb(255, 61, 127); // #FF3D7F
     pub const ACCENT_HOVER: Color32 = Color32::from_rgb(255, 92, 148);
     pub const ACCENT_DOWN: Color32 = Color32::from_rgb(230, 46, 110);
+    // Filled pink under white text is one step darker than the neon:
+    // white on #FF3D7F is 3.37:1 (large text only), so a normal-size
+    // primary label would fail WCAG AA 4.5:1. The neon stays for
+    // borders, icons, focus and selection, where it clears 4.5:1 on
+    // the canvas; these fills clear 4.5:1 under white in every state.
+    pub const ACCENT_FILL: Color32 = Color32::from_rgb(214, 51, 108); // #D6336C, 4.62:1
+    pub const ACCENT_FILL_HOVER: Color32 = Color32::from_rgb(220, 46, 107); // #DC2E6B, 4.52:1
+    pub const ACCENT_FILL_DOWN: Color32 = Color32::from_rgb(194, 37, 92); // #C2255C, 5.66:1
     pub const PINK_SOFT: Color32 = ACCENT;
     pub const NEON_PINK: Color32 = PINK_SOFT;
     pub const NEON_ORANGE: Color32 = Color32::from_rgb(255, 138, 61); // #FF8A3D
@@ -782,7 +790,11 @@ impl App {
             });
         });
         if answer.is_none() {
-            let enter = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+            // Enter answers Yes only when nothing inside the dialog holds
+            // keyboard focus: with focus on "Not now" or the technical
+            // detail header, Enter belongs to that control, not to Yes.
+            let enter = ctx.memory(|m| m.focused().is_none())
+                && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
             if enter {
                 answer = Some(true);
             } else if shown.should_close() && !shown.backdrop_response.clicked() {
@@ -2142,7 +2154,7 @@ fn switch_pill(p: &egui::Painter, sw: Rect, on: bool, hover: bool, down: bool, e
         p.rect_filled(sw, radius, c::FIELD_OFF);
         p.rect_stroke(sw, radius, Stroke::new(1.0, c::BORDER), StrokeKind::Inside);
     } else if on {
-        p.rect_filled(sw, radius, if down { c::ACCENT_DOWN } else if hover { c::ACCENT_HOVER } else { c::ACCENT });
+        p.rect_filled(sw, radius, if down { c::ACCENT_FILL_DOWN } else if hover { c::ACCENT_FILL_HOVER } else { c::ACCENT });
         p.rect_stroke(sw, radius, Stroke::new(1.0, c::ACCENT), StrokeKind::Inside);
     } else {
         p.rect_filled(sw, radius, if down { c::FIELD_DOWN } else if hover { c::FIELD_HOVER } else { c::FIELD });
@@ -2264,7 +2276,7 @@ fn picker(ui: &mut egui::Ui, id: &str, values: &[String], labels: &[String], cur
 fn button(ui: &mut egui::Ui, s: &str, primary: bool, min_width: f32, height: f32) -> egui::Response {
     let enabled = ui.is_enabled();
     let (fill, stroke, color) = if primary {
-        (if enabled { c::ACCENT } else { c::OFF }, Stroke::NONE, if enabled { c::WHITE } else { c::DIM })
+        (if enabled { c::ACCENT_FILL } else { c::OFF }, Stroke::NONE, if enabled { c::WHITE } else { c::DIM })
     } else {
         (
             if enabled { c::FIELD } else { c::FIELD_OFF },
@@ -2445,7 +2457,7 @@ impl App {
         {
             let p = ui.painter();
             let fill = if self.upd.is_some() {
-                if upd_resp.is_pointer_button_down_on() { c::ACCENT_DOWN } else if upd_resp.hovered() { c::ACCENT_HOVER } else { c::ACCENT }
+                if upd_resp.is_pointer_button_down_on() { c::ACCENT_FILL_DOWN } else if upd_resp.hovered() { c::ACCENT_FILL_HOVER } else { c::ACCENT_FILL }
             } else if upd_resp.is_pointer_button_down_on() {
                 c::FIELD_DOWN
             } else if upd_resp.hovered() {
@@ -2708,7 +2720,7 @@ impl App {
                 let on = ui.is_enabled();
                 let down = resp.is_pointer_button_down_on();
                 if on && !ending {
-                    let fill = if down { c::ACCENT_DOWN } else if resp.hovered() { c::ACCENT_HOVER } else { c::ACCENT };
+                    let fill = if down { c::ACCENT_FILL_DOWN } else if resp.hovered() { c::ACCENT_FILL_HOVER } else { c::ACCENT_FILL };
                     ui.painter().rect_filled(r, CornerRadius::same(12), fill);
                 } else {
                     let fill = if !on { c::OFF } else if down { c::FIELD_DOWN } else if resp.hovered() { c::FIELD_HOVER } else { c::FIELD };
@@ -4922,10 +4934,12 @@ mod ui_tests {
         for neon in [c::NEON_PINK, c::NEON_ORANGE, c::NEON_BLUE] {
             assert!(contrast(neon, c::BASE) >= 4.5, "neon {neon:?} on BASE is {:.2}:1", contrast(neon, c::BASE));
         }
-        // PLAY is solid pink with a large semibold white label: that is
-        // large text, clearing the 3:1 large-text floor with room.
-        assert!(contrast(c::WHITE, c::ACCENT) >= 3.0, "white PLAY label on solid pink is {:.2}:1", contrast(c::WHITE, c::ACCENT));
-        assert!(contrast(c::WHITE, c::ACCENT_DOWN) >= 3.0, "white on pressed pink");
+        // Filled pink under white text (PLAY, primary and update
+        // buttons) clears the normal-text 4.5:1 floor in every state,
+        // not just the 3:1 large-text floor PLAY alone would need.
+        for fill in [c::ACCENT_FILL, c::ACCENT_FILL_HOVER, c::ACCENT_FILL_DOWN] {
+            assert!(contrast(c::WHITE, fill) >= 4.5, "white on filled pink {fill:?} is {:.2}:1", contrast(c::WHITE, fill));
+        }
     }
 }
 
