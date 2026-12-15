@@ -179,6 +179,26 @@ const RUNTIME_ONLY: &[&str] = &[
     "CLANCY_ALLOCATOR",
     "CLANCY_FG_BACKEND",
     "CLANCY_UPSCALER_SCALE",
+    // The launcher's title/post settings: resolution, texture detail,
+    // HDR output, the upscaler and frame generation change what the
+    // title asks for (a different ask is a different title pipeline
+    // key) and how finished frames are presented or generated, never
+    // how a given title pipeline is described on the host. In the
+    // identity, changing FSR mode, resolution or texture detail in
+    // the launcher cooled the whole warm manifest (~88k pipelines
+    // redescribed) for nothing. Not CLANCY_NO_MODS (a mod DLL can
+    // replace shaders in process), CLANCY_SHADER_REPLACE (the
+    // replacements are a description input, hashed in `Parts`),
+    // CLANCY_GAME_DIR (the title itself) or CLANCY_RT_OMM (it sets a
+    // ray-tracing pipeline flag, `translation_settings`): those stay.
+    "CLANCY_RESOLUTION",
+    "CLANCY_TEXTURE_DETAIL",
+    "CLANCY_HDR",
+    "CLANCY_HDR_PAPER_WHITE",
+    "CLANCY_HDR_MAX_NITS",
+    "CLANCY_UPSCALER",
+    "CLANCY_FRAME_GENERATION",
+    "CLANCY_FRAME_GENERATOR",
     // The perf_flags optimizations (default-on and opt-in alike): upload,
     // copy, mirror, list and residency paths, not descriptions. Not
     // CLANCY_SECONDARY_BIAS or CLANCY_ANISOTROPY: they sum into a sampler
@@ -285,8 +305,6 @@ const RUNTIME_ONLY: &[&str] = &[
     // Window, monitor, frame generation, the upscaler's version, language,
     // input and capture: the launcher sets them and none reaches a
     // pipeline's description, so changing one must not cool the manifest.
-    // Not CLANCY_RESOLUTION / CLANCY_TEXTURE_DETAIL / CLANCY_HDR /
-    // CLANCY_UPSCALER / CLANCY_FRAME_GENERATION: title settings, kept.
     "CLANCY_DISPLAY_MODE",
     "CLANCY_DISPLAY_SIZE",
     "CLANCY_MONITOR",
@@ -1110,8 +1128,9 @@ mod tests {
     /// rest (and this test holds it there). The other
     /// exclusions are translation/title inputs: fast float and host float
     /// change translation, mods can replace shaders, skipping pipelines is
-    /// kept conservative, and the title's own display/texture settings
-    /// change what the title asks for.
+    /// kept conservative, the shader replacements and the game folder are
+    /// what descriptions are made from, and opacity micromaps set a
+    /// ray-tracing pipeline flag.
     #[test]
     fn perf_flags_are_runtime_only_except_the_named_exclusions() {
         const EXCLUDED: &[&str] = &["CLANCY_SECONDARY_BIAS", "CLANCY_ANISOTROPY"];
@@ -1129,10 +1148,9 @@ mod tests {
             "CLANCY_HOST_FLOAT",
             "CLANCY_NO_MODS",
             "CLANCY_SKIP_PIPELINES",
-            "CLANCY_TEXTURE_DETAIL",
-            "CLANCY_RESOLUTION",
-                    "CLANCY_SHADER_REPLACE",
+            "CLANCY_SHADER_REPLACE",
             "CLANCY_GAME_DIR",
+            "CLANCY_RT_OMM",
         ] {
             assert!(affects_blobs(OsStr::new(input)), "{input} is left out of the identity");
             assert!(!RUNTIME_ONLY.contains(&input), "{input} is listed as runtime-only");
@@ -1141,6 +1159,30 @@ mod tests {
         let mut seen = std::collections::HashSet::new();
         for knob in RUNTIME_ONLY.iter().copied() {
             assert!(seen.insert(knob), "{knob} is listed twice");
+        }
+    }
+
+    /// The launcher's title/post settings (resolution, texture detail,
+    /// HDR output, upscaler and frame generation): they change what the
+    /// title asks for and how frames are presented, never how a given
+    /// title pipeline is described on the host, so toggling one must
+    /// keep the warm manifest instead of cooling ~88k pipelines.
+    #[test]
+    fn launcher_title_and_post_settings_keep_the_warm_manifest() {
+        for knob in [
+            "CLANCY_RESOLUTION",
+            "CLANCY_TEXTURE_DETAIL",
+            "CLANCY_HDR",
+            "CLANCY_HDR_PAPER_WHITE",
+            "CLANCY_HDR_MAX_NITS",
+            "CLANCY_UPSCALER",
+            "CLANCY_FRAME_GENERATION",
+            "CLANCY_FRAME_GENERATOR",
+            "CLANCY_D3D12_DRED",
+            "CLANCY_ALLOCATOR",
+            "CLANCY_FG_BACKEND",
+        ] {
+            assert!(!affects_blobs(OsStr::new(knob)), "{knob} cools the warm manifest");
         }
     }
 
