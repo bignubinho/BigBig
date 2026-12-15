@@ -720,9 +720,18 @@ struct MipGroup {
 /// group (opened at its first op, in queue order), and a `Shows`
 /// closes it, so the handle's next op opens another.
 fn group_ops(metas: &[OpMeta]) -> Vec<MipGroup> {
+    group_by(metas.len(), |at| metas[at])
+}
+
+/// [`group_ops`] over metadata read by index, so the drain groups the
+/// queue it holds without first copying every op's metadata into a
+/// vector of its own (one allocation and one pass less under the
+/// queue's lock, per submission).
+fn group_by(len: usize, meta: impl Fn(usize) -> OpMeta) -> Vec<MipGroup> {
     let mut groups: Vec<MipGroup> = Vec::new();
     let mut open: HashMap<u64, usize> = HashMap::new();
-    for (at, meta) in metas.iter().enumerate() {
+    for at in 0..len {
+        let meta = meta(at);
         let group = *open.entry(meta.handle).or_insert_with(|| {
             groups.push(MipGroup {
                 handle: meta.handle,
@@ -743,18 +752,21 @@ fn group_ops(metas: &[OpMeta]) -> Vec<MipGroup> {
     groups
 }
 
-/// Which groups a bounded drain takes, in recording order: only the
-/// first group of each handle is eligible (a later group waits for
-/// a later drain however urgent, so a handle's groups record in
-/// order); the eligible head always goes (progress, as
-/// `crate::texevents::drain_cap_allows`); the rest follow
-/// visible-first when `visible_prio` is set, then earliest-deadline
-/// first under `deadline` (`crate::texevents::upload_deadline`, size
-/// breaking ties), smallest first under `prio`, else FIFO. Taking
-/// stops once the bytes taken reach `cap` (0: no cap, every eligible
-/// group goes). What is not taken keeps its queue order and frame, so
-/// its deadline only comes closer: with the head always taken, nothing
-/// waits for ever.
+/// Which groups a bounded drain takes, in recording order. A
+/// handle's groups record in order: a later group becomes eligible
+/// only once its handle's earlier group is taken, in a later round
+/// of the same drain -- so with cap/budget to spare every group
+/// goes in one drain (completude), and no handle's later change
+/// jumps another handle's first group (anti-starvation: each
+/// round's eligible head always goes first, then visible-first
+/// when `visible_prio` is set, then earliest-deadline first under
+/// `deadline` (`crate::texevents::upload_deadline`, size breaking
+/// ties), smallest first under `prio`, else FIFO). Taking stops
+/// once the bytes taken reach `cap` (0: no cap, every group goes;
+/// a time budget is spent recording, in `Host::mips_send`). What
+/// is not taken keeps its queue order and frame, so its deadline
+/// only comes closer: with the head always taken, nothing waits
+/// for ever.
 fn select_groups(
     groups: &[MipGroup],
     cap: u64,
@@ -762,15 +774,33 @@ fn select_groups(
     prio: bool,
     visible_prio: bool,
 ) -> Vec<usize> {
-    let mut seen: BTreeSet<u64> = BTreeSet::new();
-    let eligible: Vec<usize> = groups
-        .iter()
-        .enumerate()
-        .filter(|(_, group)| seen.insert(group.handle))
-        .map(|(at, _)| at)
-        .collect();
-    let ordered = if deadline || prio || visible_prio {
-        crate::texevents::drain_order_by(eligible, |_| false, |&at| {
+    let mut taken = Vec::new();
+    let mut taken_bytes = 0u64;
+    if !(deadline || prio || visible_prio) {
+        for (at, group) in groups.iter().enumerate() {
+            if !crate::texevents::drain_cap_allows(cap, taken_bytes) {
+                break;
+            }
+            taken_bytes = taken_bytes.saturating_add(group.bytes);
+            taken.push(at);
+        }
+        return taken;
+    }
+    let mut gone = vec![false; groups.len()];
+    loop {
+        // This round's eligible groups: the first not yet taken of
+        // each handle, in queue order.
+        let mut seen: BTreeSet<u64> = BTreeSet::new();
+        let eligible: Vec<usize> = groups
+            .iter()
+            .enumerate()
+            .filter(|(at, group)| !gone[*at] && seen.insert(group.handle))
+            .map(|(at, _)| at)
+            .collect();
+        if eligible.is_empty() {
+            return taken;
+        }
+        let ordered = crate::texevents::drain_order_by(eligible, |_| false, |&at| {
             let vis_rank = u8::from(visible_prio && !groups[at].visible);
             if deadline {
                 (
@@ -783,20 +813,16 @@ fn select_groups(
             } else {
                 (vis_rank, 0, 0)
             }
-        })
-    } else {
-        eligible
-    };
-    let mut taken = Vec::new();
-    let mut taken_bytes = 0u64;
-    for at in ordered {
-        if !crate::texevents::drain_cap_allows(cap, taken_bytes) {
-            break;
+        });
+        for at in ordered {
+            if !crate::texevents::drain_cap_allows(cap, taken_bytes) {
+                return taken;
+            }
+            taken_bytes = taken_bytes.saturating_add(groups[at].bytes);
+            gone[at] = true;
+            taken.push(at);
         }
-        taken_bytes = taken_bytes.saturating_add(groups[at].bytes);
-        taken.push(at);
     }
-    taken
 }
 
 fn should_bypass_drain_select(cap: u64, budget: std::time::Duration) -> bool {
@@ -1031,14 +1057,20 @@ pub(crate) fn take() -> Vec<Vec<QueuedOp>> {
         return vec![std::mem::take(&mut *queued)];
     }
     let visible_prio = crate::perf_flags::mips_visible_prio();
+    // The visible set is asked with no queue lock held (it takes the
+    // descriptor registry's); the handles are snapshotted under the
+    // lock, sorted and deduped in place. A handle queued meanwhile
+    // is not in the set and counts invisible this drain, as before.
     let visible_set = if visible_prio {
         let handles: Vec<u64> = {
             let queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
             if queued.is_empty() {
                 return Vec::new();
             }
-            let unique: BTreeSet<u64> = queued.iter().map(|q| q.handle).collect();
-            unique.into_iter().collect()
+            let mut handles: Vec<u64> = queued.iter().map(|q| q.handle).collect();
+            handles.sort_unstable();
+            handles.dedup();
+            handles
         };
         crate::texevents::visible_handles(&handles)
     } else {
@@ -1048,17 +1080,16 @@ pub(crate) fn take() -> Vec<Vec<QueuedOp>> {
     if queued.is_empty() {
         return Vec::new();
     }
-    let metas: Vec<OpMeta> = queued
-        .iter()
-        .map(|q| OpMeta {
+    let mut groups = group_by(queued.len(), |at| {
+        let q = &queued[at];
+        OpMeta {
             handle: q.handle,
             frame: q.frame,
             bytes: q.bytes,
             ready: q.ready,
             shows: matches!(q.op, Op::Shows { .. }),
-        })
-        .collect();
-    let mut groups = group_ops(&metas);
+        }
+    });
     if visible_prio && !visible_set.is_empty() {
         for group in &mut groups {
             group.visible = visible_set.contains(&group.handle);
@@ -4225,18 +4256,48 @@ mod mips_drain_tests {
     }
 
     #[test]
-    fn only_the_first_group_of_a_handle_is_eligible() {
-        // The second group of handle 1 is the smallest and would
-        // fit, but it waits: its handle's first group goes first,
-        // in this drain or a later one.
+    fn later_groups_of_a_handle_go_when_the_cap_has_room() {
+        // Completude: with room under the cap, a handle's second
+        // group records in the same drain, behind its first (and,
+        // under an ordering, behind the other handles' first groups:
+        // no handle's later change jumps another handle's head).
+        // Before, only the first group of each handle was eligible,
+        // so a second change waited a whole submission however much
+        // cap/budget was left.
         let groups = group_ops(&[
             group(1, 0, 900, false),
             group(1, 1, 10, true),
             group(2, 1, 10, false),
         ]);
-        assert_eq!(select_groups(&groups, 10_000, false, true, false), [0, 2]);
-        assert_eq!(select_groups(&groups, 10_000, true, false, false), [0, 2]);
-        assert_eq!(select_groups(&groups, 0, false, false, false), [0, 2]);
+        assert_eq!(select_groups(&groups, 10_000, false, true, false), [0, 2, 1]);
+        assert_eq!(select_groups(&groups, 10_000, true, false, false), [0, 2, 1]);
+        // No cap (a time budget alone bounds the drain, spent
+        // recording): every group goes, in queue order.
+        assert_eq!(select_groups(&groups, 0, false, false, false), [0, 1, 2]);
+        assert_eq!(select_groups(&groups, 0, false, true, true), [0, 2, 1]);
+        // A cap spent by the first groups still defers the rest:
+        // 900 + 10 reaches 905, so the second group of handle 1
+        // waits for the next drain, in queue order.
+        assert_eq!(select_groups(&groups, 905, false, true, false), [0, 2]);
+    }
+
+    #[test]
+    fn visible_later_group_does_not_starve_invisible_heads() {
+        // Anti-starvation with visible_prio: the visible handle's
+        // second group goes only after every handle's first group,
+        // so a stream of visible changes cannot keep an invisible
+        // head waiting drain after drain.
+        let mut groups = group_ops(&[
+            group(1, 0, 10, false),
+            group(1, 1, 10, true),
+            group(2, 1, 10, false),
+            group(3, 1, 10, false),
+        ]);
+        groups[0].visible = true;
+        groups[1].visible = true;
+        assert_eq!(select_groups(&groups, 0, false, false, true), [0, 2, 3, 1]);
+        // Under a cap of 25 the invisible heads still go before it.
+        assert_eq!(select_groups(&groups, 25, false, false, true), [0, 2, 3]);
     }
 
     #[test]
