@@ -6,6 +6,9 @@ pub(super) type Info = (usize, usize, u64, u64, u64, usize);
 pub(super) enum Runs {
     Direct(usize),
     Indexed(Vec<Vec<usize>>),
+    /// One run of disjoint segments `(index, skip, len)`
+    /// (`CLANCY_COPY_TRIM`): each destination byte written once.
+    Trimmed(Vec<(usize, u64, u64)>),
 }
 
 // If already in emission order and disjoint, the input itself is the sole run.
@@ -30,8 +33,22 @@ pub(super) fn prepare(
     info: impl Fn(usize) -> Info,
     fallback: impl FnOnce() -> Vec<Vec<usize>>,
 ) -> Runs {
+    prepare_trim(n, info, fallback, || None)
+}
+
+/// [`prepare`] with the copy-trim planner offered first for a
+/// non-linear batch: `trim` returning segments makes one trimmed
+/// run; `None` (flag off, or fail-closed) is the old planner.
+pub(super) fn prepare_trim(
+    n: usize,
+    info: impl Fn(usize) -> Info,
+    fallback: impl FnOnce() -> Vec<Vec<usize>>,
+    trim: impl FnOnce() -> Option<Vec<(usize, u64, u64)>>,
+) -> Runs {
     if linear(n, &info) {
         Runs::Direct(n)
+    } else if let Some(segments) = trim().filter(|s| !s.is_empty()) {
+        Runs::Trimmed(segments)
     } else {
         Runs::Indexed(fallback())
     }
@@ -42,18 +59,26 @@ impl Runs {
         match self {
             Self::Direct(_) => 1,
             Self::Indexed(r) => r.len(),
+            Self::Trimmed(_) => 1,
         }
     }
+    /// `copy(index, skip, len)`: `skip` is 0 except for trimmed
+    /// segments, where it offsets both destination and source.
     pub(super) fn emit(
         &mut self,
         k: usize,
         info: impl Fn(usize) -> Info,
         batch: bool,
-        copy: impl FnMut(usize, u64),
+        mut copy: impl FnMut(usize, u64, u64),
     ) {
         match self {
             Self::Direct(n) => send(0..*n, info, batch, copy),
             Self::Indexed(r) => emit(&mut r[k], info, batch, copy),
+            Self::Trimmed(segments) => {
+                for &(i, skip, len) in segments.iter() {
+                    copy(i, skip, len);
+                }
+            }
         }
     }
 }
@@ -62,7 +87,7 @@ fn emit(
     run: &mut [usize],
     info: impl Fn(usize) -> Info,
     batch: bool,
-    copy: impl FnMut(usize, u64),
+    copy: impl FnMut(usize, u64, u64),
 ) {
     if batch && run.len() > 2 {
         run.sort_unstable_by_key(|&i| {
@@ -79,11 +104,11 @@ fn send(
     indices: impl Iterator<Item = usize>,
     info: impl Fn(usize) -> Info,
     batch: bool,
-    mut copy: impl FnMut(usize, u64),
+    mut copy: impl FnMut(usize, u64, u64),
 ) {
     if !batch {
         for i in indices {
-            copy(i, info(i).4)
+            copy(i, 0, info(i).4)
         }
         return;
     }
@@ -100,18 +125,18 @@ fn send(
         {
             current.4 = total;
         } else {
-            copy(first, len);
+            copy(first, 0, len);
             first = i;
             current = next;
         }
     }
-    copy(first, current.4);
+    copy(first, 0, current.4);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn sequence(v: &[Info], fast: bool, batch: bool) -> Vec<Vec<(usize, u64)>> {
+    fn sequence(v: &[Info], fast: bool, batch: bool) -> Vec<Vec<(usize, u64, u64)>> {
         let fallback = || super::super::copy_runs_core(v.len(), |i| (v[i].0, v[i].2, v[i].4));
         let mut p = if fast {
             prepare(v.len(), |i| v[i], fallback)
@@ -121,7 +146,7 @@ mod tests {
         (0..p.len())
             .map(|k| {
                 let mut ops = vec![];
-                p.emit(k, |i| v[i], batch, |i, n| ops.push((i, n)));
+                p.emit(k, |i| v[i], batch, |i, skip, n| ops.push((i, skip, n)));
                 ops
             })
             .collect()
@@ -136,7 +161,7 @@ mod tests {
             (2, 1, 0, 0, 4, 0),
         ];
         assert!(linear(v.len(), &|i| v[i]));
-        assert_eq!(sequence(&v, true, true), [vec![(0, 8), (2, 4), (3, 4)]]);
+        assert_eq!(sequence(&v, true, true), [vec![(0, 0, 8), (2, 0, 4), (3, 0, 4)]]);
         assert_eq!(sequence(&v, true, false), sequence(&v, false, false));
         for bad in [
             (1, 1, 3, 4, 4, 0),

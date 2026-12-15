@@ -712,6 +712,9 @@ struct MipGroup {
     bytes: u64,
     ready: bool,
     visible: bool,
+    /// Live descriptor slots showing the handle, capped at 8
+    /// (expected-texture boost tie-break; 0 unless asked).
+    slots: u32,
     /// Indices into the queue the group was cut from, in queue order.
     ops: Vec<usize>,
 }
@@ -739,6 +742,7 @@ fn group_by(len: usize, meta: impl Fn(usize) -> OpMeta) -> Vec<MipGroup> {
                 bytes: 0,
                 ready: meta.ready,
                 visible: false,
+                slots: 0,
                 ops: Vec::new(),
             });
             groups.len() - 1
@@ -767,6 +771,24 @@ fn group_by(len: usize, meta: impl Fn(usize) -> OpMeta) -> Vec<MipGroup> {
 /// is not taken keeps its queue order and frame, so its deadline
 /// only comes closer: with the head always taken, nothing waits
 /// for ever.
+/// Expected-texture boost tier (`CLANCY_MIPS_EXPECTED_BOOST`):
+/// a visible placeholder (texture on screen, first copy still
+/// coming) outranks a visible refill, which outranks an invisible
+/// first copy, which outranks the rest; anything waiting 32+
+/// frames escalates to the top tier so nothing starves behind
+/// fresh placeholders while driving.
+fn expected_tier(group: &MipGroup, now_frame: u64) -> u8 {
+    if now_frame.saturating_sub(group.frame) >= 32 {
+        return 0;
+    }
+    match (group.visible, group.ready) {
+        (true, false) => 0,
+        (true, true) => 1,
+        (false, false) => 2,
+        (false, true) => 3,
+    }
+}
+
 fn select_groups(
     groups: &[MipGroup],
     cap: u64,
@@ -774,9 +796,21 @@ fn select_groups(
     prio: bool,
     visible_prio: bool,
 ) -> Vec<usize> {
+    select_groups_boost(groups, cap, deadline, prio, visible_prio, false, 0)
+}
+
+fn select_groups_boost(
+    groups: &[MipGroup],
+    cap: u64,
+    deadline: bool,
+    prio: bool,
+    visible_prio: bool,
+    expected_boost: bool,
+    now_frame: u64,
+) -> Vec<usize> {
     let mut taken = Vec::new();
     let mut taken_bytes = 0u64;
-    if !(deadline || prio || visible_prio) {
+    if !(deadline || prio || visible_prio || expected_boost) {
         for (at, group) in groups.iter().enumerate() {
             if !crate::texevents::drain_cap_allows(cap, taken_bytes) {
                 break;
@@ -801,17 +835,27 @@ fn select_groups(
             return taken;
         }
         let ordered = crate::texevents::drain_order_by(eligible, |_| false, |&at| {
-            let vis_rank = u8::from(visible_prio && !groups[at].visible);
+            // Boost tiers replace the binary visible rank; more live
+            // slots showing the handle wins inside a tier.
+            let (rank, slots) = if expected_boost {
+                (
+                    expected_tier(&groups[at], now_frame),
+                    std::cmp::Reverse(groups[at].slots.min(8)),
+                )
+            } else {
+                (u8::from(visible_prio && !groups[at].visible), std::cmp::Reverse(0))
+            };
             if deadline {
                 (
-                    vis_rank,
+                    rank,
+                    slots,
                     crate::texevents::upload_deadline(groups[at].frame, groups[at].ready),
                     groups[at].bytes,
                 )
             } else if prio {
-                (vis_rank, groups[at].bytes, 0)
+                (rank, slots, groups[at].bytes, 0)
             } else {
-                (vis_rank, 0, 0)
+                (rank, slots, 0, 0)
             }
         });
         for at in ordered {
@@ -1057,11 +1101,12 @@ pub(crate) fn take() -> Vec<Vec<QueuedOp>> {
         return vec![std::mem::take(&mut *queued)];
     }
     let visible_prio = crate::perf_flags::mips_visible_prio();
+    let expected_boost = crate::perf_flags::mips_expected_boost();
     // The visible set is asked with no queue lock held (it takes the
     // descriptor registry's); the handles are snapshotted under the
     // lock, sorted and deduped in place. A handle queued meanwhile
     // is not in the set and counts invisible this drain, as before.
-    let visible_set = if visible_prio {
+    let visible_set = if visible_prio || expected_boost {
         let handles: Vec<u64> = {
             let queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
             if queued.is_empty() {
@@ -1072,9 +1117,18 @@ pub(crate) fn take() -> Vec<Vec<QueuedOp>> {
             handles.dedup();
             handles
         };
-        crate::texevents::visible_handles(&handles)
+        if expected_boost {
+            crate::texevents::expected_handles(&handles)
+                .into_iter()
+                .collect::<std::collections::BTreeMap<u64, u32>>()
+        } else {
+            crate::texevents::visible_handles(&handles)
+                .into_iter()
+                .map(|h| (h, 1))
+                .collect()
+        }
     } else {
-        BTreeSet::new()
+        std::collections::BTreeMap::new()
     };
     let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
     if queued.is_empty() {
@@ -1090,22 +1144,29 @@ pub(crate) fn take() -> Vec<Vec<QueuedOp>> {
             shows: matches!(q.op, Op::Shows { .. }),
         }
     });
-    if visible_prio && !visible_set.is_empty() {
+    if (visible_prio || expected_boost) && !visible_set.is_empty() {
         for group in &mut groups {
-            group.visible = visible_set.contains(&group.handle);
+            if let Some(&slots) = visible_set.get(&group.handle) {
+                group.visible = true;
+                group.slots = slots;
+            }
         }
     }
     let cap = crate::perf_flags::drain_cap_effective();
     let budget = crate::perf_flags::drain_budget();
-    let taken = if should_bypass_drain_select(cap, budget) {
+    // The boost orders recording even uncapped (where visible_prio
+    // alone bypasses); everything else keeps the bypass.
+    let taken = if should_bypass_drain_select(cap, budget) && !expected_boost {
         (0..groups.len()).collect()
     } else {
-        select_groups(
+        select_groups_boost(
             &groups,
             cap,
             crate::perf_flags::drain_deadline(),
             crate::perf_flags::drain_prio(),
             visible_prio,
+            expected_boost,
+            crate::frame::current(),
         )
     };
     if crate::perf_flags::tex_age() {
@@ -4268,7 +4329,7 @@ mod read_pool_tests {
 
 #[cfg(test)]
 mod mips_drain_tests {
-    use super::{OpMeta, front_first, group_ops, select_groups};
+    use super::{OpMeta, front_first, group_ops, select_groups, select_groups_boost};
 
     fn meta(handle: u64, frame: u64, bytes: u64, ready: bool, shows: bool) -> OpMeta {
         OpMeta { handle, frame, bytes, ready, shows }
@@ -4460,6 +4521,45 @@ mod mips_drain_tests {
         assert_eq!(select_groups(&groups, 90, true, false, true), [0, 2]);
         // Without visible_prio, invisible earlier-deadline handle 2 wins.
         assert_eq!(select_groups(&groups, 90, true, false, false), [0, 1]);
+    }
+
+    #[test]
+    fn expected_boost_tiers_placeholder_first_and_escalates_age() {
+        // Head (invisible refill) still goes first; then visible
+        // placeholder beats visible refill beats invisible first copy.
+        let mut groups = group_ops(&[
+            group(1, 100, 100, true),
+            group(2, 100, 10, true),
+            group(3, 100, 10, false),
+            group(4, 100, 10, true),
+            group(5, 100, 10, false),
+        ]);
+        groups[2].visible = true;
+        groups[2].slots = 1;
+        groups[3].visible = true;
+        groups[3].slots = 8;
+        assert_eq!(
+            select_groups_boost(&groups, 0, false, false, false, true, 100),
+            [0, 2, 3, 4, 1]
+        );
+        // Slot count breaks a tier tie: 8 slots before 1.
+        groups[1].visible = true;
+        groups[1].ready = false;
+        groups[1].slots = 8;
+        assert_eq!(
+            select_groups_boost(&groups, 0, false, false, false, true, 100),
+            [0, 1, 2, 3, 4]
+        );
+        // Age escalation: an invisible refill queued at frame 0 is
+        // top tier at frame 100 and jumps fresh placeholders.
+        let mut aged = group_ops(&[group(1, 100, 100, true), group(2, 0, 10, true), group(3, 100, 10, false)]);
+        aged[2].visible = true;
+        assert_eq!(
+            select_groups_boost(&aged, 0, false, false, false, true, 100),
+            [0, 1, 2]
+        );
+        // Boost off: plain FIFO, exactly as before.
+        assert_eq!(select_groups(&groups, 0, false, false, false), [0, 1, 2, 3, 4]);
     }
 
     #[test]

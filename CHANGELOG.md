@@ -11,6 +11,40 @@ Base: Clancy oficial v1.8.3, fork lado a lado, oficial intacto como rollback.
 Hardware de medição: RX 9070 16 GB + Ryzen 5 5600 + 32 GB DDR4-3200,
 2560×1440. Meta: tudo no full, 35 fps nativos, sem gráfico feio.
 
+## V3.4 — Patch grande da madrugada: descriptor, boost de textura esperada, copy trim, idade DirectStorage e probe LICM
+- **Descriptor (correção do crash V3.2):** recusa de slot dinâmico
+  agora faz reclaim + retry 1× por frame (settle com try_lock, poll
+  limitado de 2 ms), circuit breaker após 64 recusas/frame e log com
+  `used/free/largest_run/kind/retire_pending/fence_lag`.
+  `CLANCY_DYNAMIC_RECLAIM=0` desliga (opt-out; correção ligada por
+  padrão, runtime-only).
+- **Boost de textura esperada (opt-in):** `CLANCY_MIPS_EXPECTED_BOOST=1`
+  (exige `CLANCY_MIPS_DRAIN=1`): tiers placeholder visível > refill
+  visível > primeira cópia invisível > resto, desempate por slots
+  vivos (teto 8) e escalação por idade ≥32 frames; ordena mesmo sem
+  cap/budget. Ideia do Mangrove/VIr, reimplementada. Default OFF.
+- **Copy trim (opt-in):** `CLANCY_COPY_TRIM=1`: cópias da copy queue
+  planejadas como segmentos disjuntos (cada byte escrito uma vez
+  pela última cópia), colapsando sobreposição parcial num run só sem
+  barrier; fail-closed ao planner antigo em aliasing/span vazio/
+  explosão de segmentos. Ideia do larp-amd-enhanced. Default OFF.
+- **DirectStorage (vodka 0.7.4):** `CLANCY_DS_STATS=1` agora mostra a
+  idade do pedido mais velho ainda esperando por classe (a metade
+  censurada); `CLANCY_DS_AGE_BOOST_MS=250` (opt-in) dá teto de idade:
+  frente esperando além do teto vence o próximo start. Default OFF.
+  EcoQoS desligado e prioridade já existiam; shard de texevents e
+  pular CRC rejeitados sem contador provando custo.
+- **Shader:** bit LICM `65536` é probe (`CLANCY_SHADER_OPT=76031`):
+  conta cadeias puras invariantes em loops naturais
+  (`licm_candidates` no resumo de tradução) e não move nada — DXIL
+  idêntico; o passe que move só entra se o probe mostrar candidatos
+  nos programas quentes. Wave32 seletivo já existia
+  (`CLANCY_WAVE32_PROGRAMS=<hash16>,...`, só compute declara
+  WaveSize) e entra na escada A/B. Default segue 10495.
+- Nenhum ganho de fps declarado: tudo A/B um fator por vez, mesma
+  rota, sem Frame Generation/vsync, metrics on. Créditos das ideias:
+  vodka, Mangrove/VIr e larp-amd-enhanced (GPL, NOTICE preservado).
+
 ## V3.3 — Itens da auditoria integral (Claude): detile seguro, drain adaptativo opt-in, TTL de heap e provas
 - **Detile GPU:** a descrição do pipeline de detile recebe a root
   signature por clone com drop manual balanceado (sem

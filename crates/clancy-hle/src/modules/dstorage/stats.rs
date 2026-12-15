@@ -80,6 +80,17 @@ mod on {
         pub(crate) fn now() -> Stamp {
             Stamp(ds_stats().then(Instant::now))
         }
+
+        /// A stamp kept also when `also` (the age boost) needs the
+        /// waiting age even with the counters off.
+        pub(crate) fn now_if(also: bool) -> Stamp {
+            Stamp((ds_stats() || also).then(Instant::now))
+        }
+
+        /// Milliseconds since the stamp; none when none was kept.
+        pub(crate) fn age_ms(&self) -> Option<u64> {
+            self.0.map(|t| t.elapsed().as_millis() as u64)
+        }
     }
 
     const PHASES: usize = 5;
@@ -343,7 +354,7 @@ mod on {
         }
         drop(interval);
         let seconds = since.elapsed().as_secs_f64();
-        let (waiting, running, workers) = super::super::depth_now();
+        let (waiting, running, workers, oldest_ms) = super::super::depth_now();
         let bytes: [u64; KINDS] = std::array::from_fn(|k| take(&BYTES[k]));
         let name = |k: usize| match k {
             0 => "plain".to_string(),
@@ -402,11 +413,13 @@ mod on {
         );
         say!(
             "dstorage waits: in the queue {}; Submit to status entry {}; queue now {waiting} waiting, {running} \
-             running, most waiting after a Submit {}; staging refusals {}",
+             running, most waiting after a Submit {}; staging refusals {}; oldest still waiting by class \
+             (low/normal/high/realtime) {} ms",
             spread(&QUEUE_US),
             spread(&STATUS_US),
             take(&DEPTH),
-            take(&REFUSED)
+            take(&REFUSED),
+            oldest_ms.map(|ms| ms.to_string()).join("/")
         );
         let running_now = RUNNING.load(Relaxed);
         let running_peak = RUNNING_PEAK.swap(running_now, Relaxed);

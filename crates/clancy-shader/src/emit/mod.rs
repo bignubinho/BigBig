@@ -126,7 +126,7 @@ pub use f16native::{
     F16Native, f16_native, f16_native_live, f16_native_setting,
     program_lines as f16_native_programs, summary as f16_native_summary,
 };
-pub use bitcode::opt::scan_rewrites;
+pub use bitcode::opt::{licm_candidates, scan_rewrites};
 pub use omm::{rt_omm, rt_omm_bake_enabled, rt_omm_refused};
 pub use lower::rayquery::{rt_no_hits, rt_tmin};
 
@@ -244,9 +244,10 @@ pub const PROMOTE_READ_VERSION: u32 = 1;
 /// prove a switch was on and matched nothing.
 pub fn translation_switch_summary() -> String {
     format!(
-        "shader translation summary: shader_opt={} scan_rewrites={} f16_native={}          promote_bindings={} no_live_quads={} rt_no_hits={} rt_tmin={}",
+        "shader translation summary: shader_opt={} scan_rewrites={} licm_candidates={} f16_native={}          promote_bindings={} no_live_quads={} rt_no_hits={} rt_tmin={}",
         shader_opt(),
         scan_rewrites(),
+        licm_candidates(),
         f16_native_summary().unwrap_or_else(|| "off".to_owned()),
         promote_bindings_requested(),
         no_live_quads_key().unwrap_or_else(|| "off".to_owned()),
@@ -285,6 +286,7 @@ mod promote_bindings_parse_tests {
         for field in [
             "shader_opt=",
             "scan_rewrites=",
+            "licm_candidates=",
             "f16_native=",
             "promote_bindings=",
             "no_live_quads=",
@@ -2793,9 +2795,9 @@ mod tests {
 
     #[test]
     fn shader_opt_default_excludes_idioms_and_wide_but_numbers_select_them() {
-        use crate::emit::bitcode::opt::{ALL, DEDUP_BARRIERS, IDIOMS, SCAN, SELECTABLE, WIDE};
+        use crate::emit::bitcode::opt::{ALL, DEDUP_BARRIERS, IDIOMS, LICM, SCAN, SELECTABLE, WIDE};
         assert_eq!(ALL, 10495);
-        assert_eq!(SELECTABLE, 64767);
+        assert_eq!(SELECTABLE, 130303);
         assert_eq!(parse_shader_opt(None), ALL);
         assert_eq!(parse_shader_opt(Some("junk")), ALL);
         assert_eq!(parse_shader_opt(Some("10495")), ALL);
@@ -2804,7 +2806,8 @@ mod tests {
         assert_eq!(parse_shader_opt(Some("15615")), ALL | IDIOMS | WIDE);
         assert_eq!(parse_shader_opt(Some("26879")), ALL | DEDUP_BARRIERS);
         assert_eq!(parse_shader_opt(Some("43263")), ALL | SCAN);
-        assert_eq!(parse_shader_opt(Some("64767")), SELECTABLE);
+        assert_eq!(parse_shader_opt(Some("76031")), ALL | LICM);
+        assert_eq!(parse_shader_opt(Some("130303")), SELECTABLE);
         assert_eq!(parse_shader_opt(Some("1024")), IDIOMS);
         assert_eq!(parse_shader_opt(Some("0x1000")), WIDE);
         assert_eq!(parse_shader_opt(Some("0")), 0);

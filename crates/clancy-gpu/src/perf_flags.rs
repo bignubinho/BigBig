@@ -52,10 +52,13 @@ pub(crate) const FLAGS: &[&str] = &[
     "CLANCY_DETILE_BATCH_SMALL",
     "CLANCY_MIPS_COPY_QUEUE",
     "CLANCY_MIPS_VISIBLE_PRIO",
+    "CLANCY_MIPS_EXPECTED_BOOST",
+    "CLANCY_COPY_TRIM",
     "CLANCY_PREP_TIMES",
     "CLANCY_DRAIN_CAP_MB",
     "CLANCY_DRAIN_CAP_ADAPTIVE",
     "CLANCY_UPLOAD_HEAP_TTL_MS",
+    "CLANCY_DYNAMIC_RECLAIM",
     "CLANCY_DRAIN_PRIO",
     "CLANCY_DRAIN_BUDGET_MS",
     "CLANCY_DETILE_STATS",
@@ -684,6 +687,34 @@ pub(crate) fn mips_visible_prio() -> bool {
     env_flag(&ON, "CLANCY_MIPS_VISIBLE_PRIO", "visible mip groups prioritized in bounded drain", false)
 }
 
+/// Expected-texture boost (`CLANCY_MIPS_EXPECTED_BOOST=1`, opt-in,
+/// V3.4, after the Mangrove/VIr idea): under `CLANCY_MIPS_DRAIN`,
+/// mip groups are tiered -- visible placeholder first, then visible
+/// refill, then invisible first copy, then the rest -- with slot
+/// count and a 32-frame age escalation breaking ties, and the order
+/// applies even without a cap/budget (recording order), where
+/// `CLANCY_MIPS_VISIBLE_PRIO` alone is inert. Head-of-queue
+/// anti-starvation and per-handle order stay. Runtime-only.
+#[inline]
+pub(crate) fn mips_expected_boost() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_flag(&ON, "CLANCY_MIPS_EXPECTED_BOOST", "perf: expected-texture boost tiers in mip drain (CLANCY_MIPS_EXPECTED_BOOST)", false)
+}
+
+/// Partial-overlap copy trim (`CLANCY_COPY_TRIM=1`, opt-in, V3.4,
+/// after the larp-amd-enhanced `copy_trim` idea): copy-queue copies
+/// are planned as disjoint segments, each destination byte written
+/// once by the last copy covering it, so partially overlapping
+/// copies collapse into one run instead of extra runs/barriers with
+/// dead bytes. Fail-closed to the old planner on empty/overflowing
+/// spans, source==destination aliasing or segment explosion.
+/// Runtime-only in the warm manifest.
+#[inline]
+pub(crate) fn copy_trim() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_flag(&ON, "CLANCY_COPY_TRIM", "perf: partial-overlap copy trim on the copy queue (CLANCY_COPY_TRIM)", false)
+}
+
 /// Mip read buffers from a pool of reused blocks (`crate::mips`
 /// `Memory::for_read`), opt-in (`CLANCY_MIPS_READ_POOL=1` or `on`;
 /// ported from larp 4.7 `LARP_MIPS_READ_POOL`, where it is on by
@@ -872,6 +903,18 @@ pub(crate) fn drain_cap_effective() -> u64 {
         return base;
     }
     adaptive_cap(base, DRAIN_EMA_MS_X1000.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Dynamic descriptor slot reclaim (`CLANCY_DYNAMIC_RECLAIM`, on by
+/// default, `=0` turns it off, V3.4): on the first refused take of a
+/// frame, the flights in the air are settled so finished lists give
+/// their slots back and the take is retried once, before the draw or
+/// dispatch is dropped fail-closed. A crash correction, not a perf
+/// knob: the opt-out exists for an A/B of the settle's hitch on the
+/// interior-to-world return. Runtime-only in the manifest.
+pub(crate) fn dynamic_reclaim() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_flag(&ON, "CLANCY_DYNAMIC_RECLAIM", "dynamic descriptor slots: reclaim finished lists and retry once before refusing (CLANCY_DYNAMIC_RECLAIM)", true)
 }
 
 /// How long an empty retained upload heap may sit idle before the

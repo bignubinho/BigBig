@@ -376,6 +376,73 @@ fn copy_runs(copies: &[CopyRef<'_>]) -> Vec<Vec<usize>> {
     })
 }
 
+/// Copy-trim planner (`CLANCY_COPY_TRIM`, V3.4): disjoint segments
+/// `(index, skip, len)` covering exactly the bytes the batch's last
+/// writer of each destination byte writes, so partially overlapping
+/// copies collapse into one run with no dead bytes and no barrier
+/// between runs. Reverse scan: a copy keeps only the parts of its
+/// span no later copy covers. Fail-closed (`None`, the old planner)
+/// on small batches, empty/overflowing spans, source==destination
+/// aliasing (a trimmed segment could read bytes an earlier segment
+/// wrote), or segment explosion past `n + 64`.
+fn copy_trim_segments(copies: &[CopyRef<'_>]) -> Option<Vec<(usize, u64, u64)>> {
+    copy_trim_core(copies.len(), |i| {
+        let c = &copies[i];
+        (c.to.as_raw() as usize, c.from.as_raw() as usize, c.at, c.len)
+    })
+}
+
+fn copy_trim_core(
+    n: usize,
+    get: impl Fn(usize) -> (usize, usize, u64, u64),
+) -> Option<Vec<(usize, u64, u64)>> {
+    if n < 16 {
+        return None;
+    }
+    let mut covered: FastMap<usize, Spans> = FastMap::default();
+    let mut scratch: Vec<u64> = Vec::new();
+    let mut segments: Vec<(usize, u64, u64)> = Vec::new();
+    for i in (0..n).rev() {
+        let (dst, src, at, len) = get(i);
+        if len == 0 || dst == src {
+            return None;
+        }
+        let end = at.checked_add(len)?;
+        let spans = covered.entry(dst).or_default();
+        let mut cur = at;
+        for (&s, &e) in spans.0.range(..end) {
+            if e <= cur {
+                continue;
+            }
+            if s > cur {
+                segments.push((i, cur - at, s.min(end) - cur));
+            }
+            cur = cur.max(e);
+            if cur >= end {
+                break;
+            }
+        }
+        if cur < end {
+            segments.push((i, cur - at, end - cur));
+        }
+        if segments.len() > n + 64 {
+            return None;
+        }
+        spans.add(at, end, &mut scratch);
+    }
+    if segments.is_empty() {
+        return None;
+    }
+    // Destination order, so the single run reads like the batch's
+    // other runs; segments are disjoint, so order cannot change
+    // the bytes that land.
+    segments.sort_unstable_by_key(|&(i, skip, _)| {
+        let (dst, _, at, _) = get(i);
+        (dst, at + skip, i)
+    });
+    Some(segments)
+}
+
 #[derive(Default)]
 struct GenSpans {
     gen_id: u32,
@@ -609,6 +676,45 @@ fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec
 #[cfg(test)]
 mod copy_runs_tests {
     use super::*;
+
+    #[test]
+    fn copy_trim_keeps_only_last_writer_bytes() {
+        // 16 copies, dst 1: copy 0 writes [0,100), copies 1..16
+        // rewrite [40,56) in slices; only [0,40) and [56,100) of
+        // copy 0 survive, as two segments.
+        let mut batch: Vec<(usize, usize, u64, u64)> = vec![(1, 9, 0, 100)];
+        for k in 0..15u64 {
+            batch.push((1, 9, 40 + k, 2));
+        }
+        let segments = copy_trim_core(batch.len(), |i| batch[i]).expect("trim plans");
+        let first: Vec<_> = segments.iter().filter(|s| s.0 == 0).copied().collect();
+        assert_eq!(first, [(0, 0, 40), (0, 56, 44)]);
+        // Byte model: applying segments in order lands the same
+        // final byte owner as applying every copy in order.
+        let mut want = [usize::MAX; 100];
+        for (i, &(_, _, at, len)) in batch.iter().enumerate() {
+            for b in at..at + len {
+                want[b as usize] = i;
+            }
+        }
+        let mut got = [usize::MAX; 100];
+        for &(i, skip, len) in &segments {
+            let at = batch[i].2 + skip;
+            for b in at..at + len {
+                assert_eq!(got[b as usize], usize::MAX, "segment writes a byte twice");
+                got[b as usize] = i;
+            }
+        }
+        assert_eq!(got, want);
+        // Fail-closed: aliasing, empty span, small batch.
+        let mut alias = batch.clone();
+        alias[3].1 = 1;
+        assert!(copy_trim_core(alias.len(), |i| alias[i]).is_none());
+        let mut empty = batch.clone();
+        empty[3].3 = 0;
+        assert!(copy_trim_core(empty.len(), |i| empty[i]).is_none());
+        assert!(copy_trim_core(15, |i| batch[i]).is_none());
+    }
 
     #[test]
     fn repeated_copy_spans_keep_the_last_input_index() {
@@ -7071,6 +7177,25 @@ pub(crate) fn settle_for_suspend() {
     settle_now(WHY_SYNC);
 }
 
+/// Settles the flights in the air so their lists land and give their
+/// dynamic descriptor slots back, before a refused take is retried
+/// once (`descriptor::host::HostHeap::dynamic`, V3.4). The submission
+/// lock is only tried: a submission running on another thread (or this
+/// one, inside a submission) skips the settle instead of deadlocking
+/// on it, and the refusal's circuit breaker bounds the cost either way.
+pub(crate) fn settle_for_descriptor_slots() {
+    if !late() {
+        return;
+    }
+    let Some(host) = host() else {
+        return;
+    };
+    let Ok(mut submitted) = host.submitted.try_lock() else {
+        return;
+    };
+    host.settle(&mut submitted, WHY_SYNC);
+}
+
 /// For tests: marks the line as being landed (a settle then waits), or
 /// done and tells the waiters, as the thread that lands flights does. The
 /// line is the process's: a settle in another test running meanwhile waits
@@ -8702,17 +8827,20 @@ impl Host {
             (c.to.as_raw() as usize, c.from.as_raw() as usize, c.at, c.offset, c.len, c.class as usize)
         };
         crate::record_stats::requested(copies.len());
-        let mut runs = copy_stream::prepare(copies.len(), info, || copy_runs(copies));
+        let mut runs = copy_stream::prepare_trim(copies.len(), info, || copy_runs(copies), || {
+            crate::perf_flags::copy_trim().then(|| copy_trim_segments(copies)).flatten()
+        });
         let count = runs.len();
         if count == 0 {
             return;
         }
         let mut emit_run = |list: &ID3D12GraphicsCommandList, k: usize, local: &mut [u64; 2 * COPY_CLASSES]| {
-            runs.emit(k, info, opt, |i, len| {
+            runs.emit(k, info, opt, |i, skip, len| {
                 let c = &copies[i];
                 // SAFETY: the list is open and the caller keeps both buffers alive.
-                // Emission joins only contiguous ranges in the same pair of buffers.
-                unsafe { list.CopyBufferRegion(c.to, c.at, c.from, c.offset, len) };
+                // Emission joins only contiguous ranges in the same pair of buffers;
+                // a trimmed segment offsets destination and source together.
+                unsafe { list.CopyBufferRegion(c.to, c.at + skip, c.from, c.offset + skip, len) };
                 local[2 * c.class as usize] += 1;
                 local[2 * c.class as usize + 1] += len;
             });

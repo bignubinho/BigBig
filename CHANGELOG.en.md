@@ -12,6 +12,40 @@ rollback. Measurement hardware: RX 9070 16 GB + Ryzen 5 5600 + 32 GB
 DDR4-3200, 2560×1440. Goal: everything on full, 35 native fps, no ugly
 picture.
 
+## V3.4 — Overnight big patch: descriptor, expected-texture boost, copy trim, DirectStorage age and LICM probe
+- **Descriptor (V3.2 crash fix):** a dynamic-slot refusal now does
+  one reclaim + retry per frame (try_lock settle, 2 ms bounded
+  poll), a circuit breaker after 64 refusals/frame, and a log line
+  with `used/free/largest_run/kind/retire_pending/fence_lag`.
+  `CLANCY_DYNAMIC_RECLAIM=0` opts out (fix on by default,
+  runtime-only).
+- **Expected-texture boost (opt-in):** `CLANCY_MIPS_EXPECTED_BOOST=1`
+  (needs `CLANCY_MIPS_DRAIN=1`): visible placeholder > visible
+  refill > invisible first copy > rest, live-slot tie-break
+  (capped at 8) and 32-frame age escalation; orders recording even
+  uncapped. Mangrove/VIr idea, reimplemented. Default OFF.
+- **Copy trim (opt-in):** `CLANCY_COPY_TRIM=1`: copy-queue copies
+  planned as disjoint segments (each byte written once by its last
+  copy), collapsing partial overlap into one run with no barrier;
+  fail-closed to the old planner on aliasing/empty spans/segment
+  explosion. larp-amd-enhanced idea. Default OFF.
+- **DirectStorage (vodka 0.7.4):** `CLANCY_DS_STATS=1` now shows the
+  oldest still-waiting request age per class (the censored half);
+  `CLANCY_DS_AGE_BOOST_MS=250` (opt-in) caps waiting age: a front
+  past the ceiling wins the next start. Default OFF. EcoQoS-off and
+  priority guardrails already existed; texevents sharding and CRC
+  skipping rejected without a counter proving the cost.
+- **Shader:** LICM bit `65536` is a probe (`CLANCY_SHADER_OPT=76031`):
+  it counts pure loop-invariant chains in natural loops
+  (`licm_candidates` in the translation summary) and moves nothing
+  — identical DXIL; the moving pass only lands if the probe shows
+  candidates in hot programs. Selective Wave32 already existed
+  (`CLANCY_WAVE32_PROGRAMS=<hash16>,...`, compute only declares
+  WaveSize) and joins the A/B ladder. Default stays 10495.
+- No fps gain claimed: everything is a one-factor A/B, same route,
+  no Frame Generation/vsync, metrics on. Idea credits: vodka,
+  Mangrove/VIr and larp-amd-enhanced (GPL, NOTICE preserved).
+
 ## V3.3 — Integral-audit items (Claude): safe detile, opt-in adaptive drain, heap TTL and proofs
 - **GPU detile:** the detile pipeline description takes the root
   signature by clone with a balanced manual drop (no

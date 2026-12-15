@@ -3426,6 +3426,28 @@ pub(crate) fn visible_handles(handles: &[u64]) -> BTreeSet<u64> {
     })
 }
 
+/// Like [`visible_handles`], with how many live slots show each
+/// handle (capped at 8: past that, more slots say nothing new),
+/// for the expected-texture boost's tie-break
+/// (`CLANCY_MIPS_EXPECTED_BOOST`, `crate::mips`).
+pub(crate) fn expected_handles(
+    handles: &[u64],
+) -> std::collections::BTreeMap<u64, u32> {
+    if handles.is_empty() {
+        return std::collections::BTreeMap::new();
+    }
+    with_registry(|r| {
+        handles
+            .iter()
+            .copied()
+            .filter_map(|h| {
+                let n = r.by_address.get(&h).map_or(0, |v| v.len());
+                (n > 0).then_some((h, n.min(8) as u32))
+            })
+            .collect()
+    })
+}
+
 /// `len` bytes of the upload memory the registry's copies are cut from: the
 /// buffer, the offset in it, where the CPU writes them (`crate::mips`).
 pub(crate) fn upload_memory(len: u64) -> Option<(ID3D12Resource, u64, *mut u8)> {

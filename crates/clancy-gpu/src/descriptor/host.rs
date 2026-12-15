@@ -117,6 +117,16 @@ pub(crate) struct HostHeap {
     /// whole ring under the lock every taker needs. (A free run that lies
     /// across the place the search starts from is seen by neither.)
     too_long: std::sync::atomic::AtomicU32,
+    /// Dynamic-slot refusal circuit breaker (V3.4, the interior-to-world
+    /// crash: 70,656 refusals in 0.84 s): the frame refusals are counted
+    /// in, how many that frame saw, the free count when the breaker
+    /// opened, and the frame (and millisecond) the one reclaim-and-retry
+    /// already ran in (`u64::MAX`: none yet).
+    refusal_frame: std::sync::atomic::AtomicU64,
+    refusals_frame: std::sync::atomic::AtomicU32,
+    refusal_free_at_open: std::sync::atomic::AtomicU32,
+    reclaim_frame: std::sync::atomic::AtomicU64,
+    reclaim_ms: std::sync::atomic::AtomicU64,
     /// View heaps: the bytes per element of the buffer view at each title
     /// slot, for shaders that pick a buffer by an index they compute
     /// (`clancy_shader::emit::SLOT_STRIDES`): an upload buffer of
@@ -695,6 +705,11 @@ impl HostHeap {
             chunks: [const { Mutex::new((0, 0)) }; CHUNKS],
             free: std::sync::atomic::AtomicU32::new(dynamic.saturating_sub(fixed)),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
+            refusal_frame: std::sync::atomic::AtomicU64::new(u64::MAX),
+            refusals_frame: std::sync::atomic::AtomicU32::new(0),
+            refusal_free_at_open: std::sync::atomic::AtomicU32::new(0),
+            reclaim_frame: std::sync::atomic::AtomicU64::new(u64::MAX),
+            reclaim_ms: std::sync::atomic::AtomicU64::new(0),
             strides_held: if strides.is_some() && crate::perf_flags::opt_view_mirror() {
                 let len = (count as usize).min(clancy_shader::emit::SLOT_STRIDES_COUNT as usize);
                 (0..len).map(|_| std::sync::atomic::AtomicU32::new(0)).collect()
@@ -1192,6 +1207,62 @@ fn free_run(taken: &[bool], next: usize, n: usize) -> Option<usize> {
     None
 }
 
+/// Refusals in one frame past which dynamic takes are refused without
+/// the search ([`breaker_refuses_fast`]).
+const DYNAMIC_REFUSAL_BREAKER: u32 = 64;
+
+/// The longest run of free slots in `taken` (the ring does not wrap).
+fn largest_free_run(taken: &[bool]) -> u32 {
+    let (mut run, mut largest) = (0u32, 0u32);
+    for &slot in taken {
+        run = if slot { 0 } else { run + 1 };
+        largest = largest.max(run);
+    }
+    largest
+}
+
+/// Why a take of `n` found no run, from the ring's state: `saturated`
+/// (fewer free than asked: pinned by lists not yet given back, or
+/// leaked), `fragmented` (free enough in total, no run long enough),
+/// or `pinned` (a run stands in the snapshot but the search refused:
+/// it was taken under the lock, or `too_long` still bars it).
+fn refusal_kind(free: u32, largest_run: u32, n: u32) -> &'static str {
+    if free < n {
+        "saturated"
+    } else if largest_run < n {
+        "fragmented"
+    } else {
+        "pinned"
+    }
+}
+
+/// Whether the circuit breaker refuses a take of `n` at once, with no
+/// search: it opened this frame ([`DYNAMIC_REFUSAL_BREAKER`] refusals)
+/// and the free count has not moved since (a release, or another take,
+/// reopens it for one search). A single slot with one free is always
+/// searched: the fallback take of one is what keeps a fragmented ring
+/// drawing.
+fn breaker_refuses_fast(
+    frame: u64,
+    refusal_frame: u64,
+    refusals_frame: u32,
+    free: u32,
+    free_at_open: u32,
+    n: u32,
+) -> bool {
+    frame == refusal_frame
+        && refusals_frame >= DYNAMIC_REFUSAL_BREAKER
+        && free == free_at_open
+        && (n > 1 || free < n)
+}
+
+/// Whether the reclaim-and-retry is due: once a frame, and again after
+/// 250 ms if the frame count stands still (a loading screen that
+/// records without a frame wait ending).
+fn reclaim_due(frame: u64, last_frame: u64, now_ms: u64, last_ms: u64) -> bool {
+    frame != last_frame || now_ms >= last_ms.saturating_add(250)
+}
+
 impl HostHeap {
     fn alloc_slots(&self, slots: &mut (u32, Vec<bool>), n: u32) -> Option<u32> {
         let (next, taken) = slots;
@@ -1228,7 +1299,17 @@ impl HostHeap {
     }
 
     /// `n` consecutive free dynamic slots (view heaps only), taken until
-    /// [`HostHeap::release`]: the first's index.
+    /// [`HostHeap::release`]: the first's index. None is fail-closed:
+    /// every caller drops the draw or dispatch that asked (a table list
+    /// that cannot be built, a root UAV, the memory directory), never
+    /// binds a slot it did not take. On the first refusal of a frame the
+    /// finished lists are reclaimed and the take retried once
+    /// ([`HostHeap::reclaim_dynamic`]); past
+    /// [`DYNAMIC_REFUSAL_BREAKER`] refusals in one frame a circuit
+    /// breaker refuses without the search until slots are given back or
+    /// the frame moves, so an exhausted ring cannot turn into tens of
+    /// thousands of ring walks under the lock (V3.4: 70,656 refusals in
+    /// 0.84 s on the interior-to-world return, then device-removed).
     pub(crate) fn dynamic(&self, n: u32) -> Option<u32> {
         let _zone = clancy_tracy::zone_fine!("tables: take dynamic slots");
         if self.sampler || n == 0 || n > self.dynamic {
@@ -1238,8 +1319,44 @@ impl HostHeap {
         let started = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicAsked, 1);
+        let frame = crate::frame::current();
+        let found = if breaker_refuses_fast(
+            frame,
+            self.refusal_frame.load(std::sync::atomic::Ordering::Relaxed),
+            self.refusals_frame.load(std::sync::atomic::Ordering::Relaxed),
+            self.free.load(std::sync::atomic::Ordering::Relaxed),
+            self.refusal_free_at_open.load(std::sync::atomic::Ordering::Relaxed),
+            n,
+        ) {
+            None
+        } else {
+            match self.try_dynamic(n) {
+                Some(first) => Some(first),
+                None if crate::perf_flags::dynamic_reclaim() && self.claim_reclaim(frame) => {
+                    self.reclaim_dynamic(n);
+                    self.try_dynamic(n)
+                }
+                None => None,
+            }
+        };
+        let Some(first) = found else {
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::DynamicNs, started.elapsed().as_nanos() as u64);
+            return self.refuse_dynamic(n, frame);
+        };
+        #[cfg(feature = "diagnostics")]
+        {
+            crate::copystat::add(crate::copystat::C::DynamicNs, started.elapsed().as_nanos() as u64);
+            drawstat::free_left(self.free.load(std::sync::atomic::Ordering::Relaxed));
+        }
+        Some(self.dynamic_base + first)
+    }
+
+    /// One take of `n` dynamic slots, no refusal handling
+    /// ([`HostHeap::dynamic`]): the first's index in the ring.
+    fn try_dynamic(&self, n: u32) -> Option<u32> {
         let chunk = dynamic_chunk().min(self.dynamic);
-        let found = if chunk > 0 && n < chunk {
+        if chunk > 0 && n < chunk {
             let mut own = self.chunks[chunk_index()].lock().unwrap_or_else(|e| e.into_inner());
             if let Some(first) = bump_chunk(&mut own, n) {
                 Some(first)
@@ -1261,27 +1378,113 @@ impl HostHeap {
         } else {
             let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
             self.alloc_slots(&mut guard, n)
-        };
-        let Some(first) = found else {
-            static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-            let failures = REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-            if dynamic_refusal_due(failures) {
-                tracing::warn!(n, failures, "dynamic descriptor slots: no free run, what asked for it is not made");
-            }
-            #[cfg(feature = "diagnostics")]
-            {
-                use crate::copystat::{C, add};
-                add(C::DynamicRefused, 1);
-                add(C::DynamicNs, started.elapsed().as_nanos() as u64);
-            }
-            return None;
-        };
-        #[cfg(feature = "diagnostics")]
-        {
-            crate::copystat::add(crate::copystat::C::DynamicNs, started.elapsed().as_nanos() as u64);
-            drawstat::free_left(self.free.load(std::sync::atomic::Ordering::Relaxed));
         }
-        Some(self.dynamic_base + first)
+    }
+
+    /// Whether this thread runs the frame's one reclaim-and-retry
+    /// ([`reclaim_due`]).
+    fn claim_reclaim(&self, frame: u64) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        let now_ms = crate::host::now_ms();
+        loop {
+            let last = self.reclaim_frame.load(Relaxed);
+            if !reclaim_due(frame, last, now_ms, self.reclaim_ms.load(Relaxed)) {
+                return false;
+            }
+            if self.reclaim_frame.compare_exchange(last, frame, Relaxed, Relaxed).is_ok() {
+                self.reclaim_ms.store(now_ms, Relaxed);
+                return true;
+            }
+        }
+    }
+
+    /// Before refusing a take: the submissions in the air are settled
+    /// so their lists land and give their dynamic slots back (the
+    /// lander recycles them off-thread, so the free count is polled
+    /// briefly, bounded), and ended staged views are swept. No heap
+    /// lock is held here. Once a frame at most ([`HostHeap::claim_reclaim`]);
+    /// `CLANCY_DYNAMIC_RECLAIM=0` turns it off.
+    fn reclaim_dynamic(&self, n: u32) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let free_before = self.free.load(Relaxed);
+        crate::host::settle_for_descriptor_slots();
+        super::stage::sweep();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(2);
+        while self.free.load(Relaxed) < n
+            && self.free.load(Relaxed) <= free_before
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_micros(200));
+        }
+        tracing::info!(
+            n,
+            free_before,
+            free_after = self.free.load(Relaxed),
+            "dynamic descriptor slots: finished lists reclaimed before refusing, retrying once"
+        );
+    }
+
+    /// The ring's state for a refusal line: slots used, free, and the
+    /// longest free run (what separates a saturated ring from a
+    /// fragmented one).
+    fn dynamic_snapshot(&self) -> (u32, u32, u32) {
+        let free = self.free.load(std::sync::atomic::Ordering::Relaxed);
+        let largest = {
+            let guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+            largest_free_run(&guard.1)
+        };
+        (self.dynamic.saturating_sub(free), free, largest)
+    }
+
+    /// A refused take, counted: the first refusal and every 1024th warn
+    /// with the ring's state, the breaker opening is said at info once
+    /// a frame. Always None (fail-closed, [`HostHeap::dynamic`]).
+    fn refuse_dynamic(&self, n: u32, frame: u64) -> Option<u32> {
+        use std::sync::atomic::Ordering::Relaxed;
+        static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let failures = REFUSED.fetch_add(1, Relaxed) + 1;
+        if self.refusal_frame.load(Relaxed) != frame {
+            self.refusal_frame.store(frame, Relaxed);
+            self.refusals_frame.store(0, Relaxed);
+        }
+        let refused_frame = self.refusals_frame.fetch_add(1, Relaxed) + 1;
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::DynamicRefused, 1);
+        if refused_frame == DYNAMIC_REFUSAL_BREAKER {
+            let (used, free, largest_run) = self.dynamic_snapshot();
+            self.refusal_free_at_open.store(free, Relaxed);
+            let (started, finished) = crate::host::submissions();
+            tracing::info!(
+                n,
+                failures,
+                refused_frame,
+                used,
+                free,
+                largest_run,
+                kind = refusal_kind(free, largest_run, n),
+                retire_pending = crate::host::retired_waiting(),
+                fence_lag = started.saturating_sub(finished),
+                "dynamic descriptor slots: circuit breaker open for this frame, further takes refused \
+                 without a search until slots are given back or the frame moves (draws dropped, fail-closed)"
+            );
+        }
+        if dynamic_refusal_due(failures) {
+            let (used, free, largest_run) = self.dynamic_snapshot();
+            let (started, finished) = crate::host::submissions();
+            tracing::warn!(
+                n,
+                failures,
+                refused_frame,
+                used,
+                free,
+                largest_run,
+                kind = refusal_kind(free, largest_run, n),
+                retire_pending = crate::host::retired_waiting(),
+                fence_lag = started.saturating_sub(finished),
+                "dynamic descriptor slots: no free run, what asked for it is not made (draw or dispatch dropped, fail-closed)"
+            );
+        }
+        None
     }
 
     /// Where the `size` bytes at title address `address` (a table's
@@ -4732,6 +4935,67 @@ mod tests {
         assert!(dynamic_refusal_due(1024));
         assert!(!dynamic_refusal_due(1025));
         assert!(dynamic_refusal_due(2048));
+    }
+
+    #[test]
+    fn largest_free_run_and_refusal_kind_classify_the_ring() {
+        assert_eq!(largest_free_run(&[]), 0);
+        assert_eq!(largest_free_run(&[true; 8]), 0);
+        assert_eq!(largest_free_run(&[false; 8]), 8);
+        // Free in total, no run of 16: the crash's shape if fragmented.
+        let mut taken = vec![true; 64];
+        taken[0..8].fill(false);
+        taken[16..24].fill(false);
+        taken[32..40].fill(false);
+        assert_eq!(largest_free_run(&taken), 8);
+        assert_eq!(refusal_kind(24, 8, 16), "fragmented");
+        assert_eq!(refusal_kind(3, 3, 16), "saturated");
+        assert_eq!(refusal_kind(0, 0, 1), "saturated");
+        assert_eq!(refusal_kind(64, 32, 16), "pinned");
+    }
+
+    #[test]
+    fn the_breaker_refuses_fast_only_while_nothing_moves() {
+        let b = DYNAMIC_REFUSAL_BREAKER;
+        // Not open yet, or another frame: searched as ever.
+        assert!(!breaker_refuses_fast(7, 7, b - 1, 0, 0, 16));
+        assert!(!breaker_refuses_fast(8, 7, b + 100, 0, 0, 16));
+        // Open, free unmoved: refused without the search.
+        assert!(breaker_refuses_fast(7, 7, b, 0, 0, 16));
+        assert!(breaker_refuses_fast(7, 7, b + 1000, 12, 12, 16));
+        // Slots given back (or taken): one search again.
+        assert!(!breaker_refuses_fast(7, 7, b, 16, 0, 16));
+        assert!(!breaker_refuses_fast(7, 7, b, 4, 12, 16));
+        // The single-slot fallback is searched while one slot is free,
+        // refused fast when none is.
+        assert!(!breaker_refuses_fast(7, 7, b, 1, 1, 1));
+        assert!(breaker_refuses_fast(7, 7, b, 0, 0, 1));
+    }
+
+    #[test]
+    fn reclaim_runs_once_a_frame_or_after_a_still_quarter_second() {
+        assert!(reclaim_due(7, 6, 1_000, 1_000), "a new frame");
+        assert!(!reclaim_due(7, 7, 1_100, 1_000), "same frame, just ran");
+        assert!(reclaim_due(7, 7, 1_250, 1_000), "frame stood still 250 ms");
+        assert!(reclaim_due(0, u64::MAX, 0, 0), "never ran");
+    }
+
+    #[test]
+    fn a_fragmented_ring_refuses_sixteen_and_still_gives_one() {
+        // The allocator under the breaker: runs of 8 free, 24 in total.
+        let mut taken = vec![true; 64];
+        taken[0..8].fill(false);
+        taken[16..24].fill(false);
+        taken[32..40].fill(false);
+        assert_eq!(free_run(&taken, 0, 16), None);
+        assert_eq!(free_run(&taken, 0, 8), Some(0));
+        assert_eq!(free_run(&taken, 0, 1), Some(0));
+        // A run across the search start is found; the ring never wraps.
+        let mut taken = vec![true; 16];
+        taken[12..16].fill(false);
+        taken[0..4].fill(false);
+        assert_eq!(free_run(&taken, 12, 4), Some(12));
+        assert_eq!(free_run(&taken, 0, 8), None, "no wrap past the end");
     }
 
     /// Typed buffer views of integer formats are marked in the table of

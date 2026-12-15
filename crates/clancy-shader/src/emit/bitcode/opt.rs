@@ -121,6 +121,23 @@ pub const DEDUP_BARRIERS: u32 = 16384;
 /// selected by number (`CLANCY_SHADER_OPT=43263` is the default mask
 /// plus this), and gated on [`FOLD`] inside [`Module::optimise`].
 pub const SCAN: u32 = 32768;
+/// Loop-invariant code motion probe (V3.4, after the
+/// larp-amd-enhanced LICM/descriptor-hoisting idea): counts pure
+/// instructions inside natural loops whose operands are all
+/// defined outside the loop (or by another candidate) -- the
+/// chains a real LICM pass could hoist to a preheader. Probe
+/// only: it moves nothing, so the DXIL is byte-identical with the
+/// bit on or off; the count in the translation summary decides
+/// whether the moving pass is worth its VGPR risk. Default off:
+/// not in [`ALL`], selected by number (`CLANCY_SHADER_OPT=76031`
+/// is the default mask plus this).
+pub const LICM: u32 = 65536;
+/// Loop-invariant candidates counted this run ([`LICM`]'s probe).
+static LICM_CANDIDATES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Loop-invariant candidates counted so far this run.
+pub fn licm_candidates() -> u64 {
+    LICM_CANDIDATES.load(std::sync::atomic::Ordering::Relaxed)
+}
 /// Interval-scan loops rewritten this run ([`SCAN`]'s match count, for
 /// the A/B log; the first rewrite also prints one line).
 static SCAN_REWRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -142,12 +159,13 @@ pub const MODULE: u32 = DEAD
     | WIDE
     | DOM_LOADS
     | DEDUP_BARRIERS
-    | SCAN;
+    | SCAN
+    | LICM;
 /// The default mask (`CLANCY_SHADER_OPT` unset): every pass except the
 /// default-off [`IDIOMS`], [`WIDE`], [`DEDUP_BARRIERS`] and [`SCAN`],
 /// which are selected by number for A/B measurement. Numerically
 /// 10495, as before those bits existed.
-pub const ALL: u32 = (MODULE & !(IDIOMS | WIDE | DEDUP_BARRIERS | SCAN)) | FIRST;
+pub const ALL: u32 = (MODULE & !(IDIOMS | WIDE | DEDUP_BARRIERS | SCAN | LICM)) | FIRST;
 /// Every selectable bit, default-off ones included: a numeric
 /// `CLANCY_SHADER_OPT` is masked with this, so 1024, 4096, 16384 and
 /// 32768 can be named even though they are not in the default [`ALL`].
@@ -572,6 +590,16 @@ impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: the default
     /// mask; [`IDIOMS`]/[`WIDE`] only when named).
     pub(crate) fn optimise(&mut self, passes: u32) {
+        if passes & LICM != 0 && !self.blocks.is_empty() {
+            let found = self.licm_probe();
+            if found > 0
+                && LICM_CANDIDATES.fetch_add(found, std::sync::atomic::Ordering::Relaxed) == 0
+            {
+                eprintln!(
+                    "licm probe (CLANCY_SHADER_OPT bit 65536): {found} loop-invariant                      candidate(s) in one module; nothing moved"
+                );
+            }
+        }
         // Whole-quad derivatives first, while block identity is still the
         // lowering's: `whole_quad` names blocks as the lowerer proved
         // them, and the merge rounds below may coalesce blocks into one
@@ -783,6 +811,97 @@ impl Module {
             }
         }
         seen
+    }
+
+    /// [`LICM`] probe: pure instructions in natural loops whose
+    /// operands are all defined outside the loop or by another
+    /// candidate (chains count whole). Whitelist only -- no
+    /// `Reads` speculation, no lane/quad ops, no
+    /// `createHandleFromHeap` (the historical amdxc64 crash), no
+    /// phis. Moves nothing.
+    fn licm_probe(&self) -> u64 {
+        let tree = self.dominator_tree();
+        let dominates = |a: usize, mut b: usize| loop {
+            if a == b {
+                return true;
+            }
+            if tree.idom[b] == b {
+                return false;
+            }
+            b = tree.idom[b];
+        };
+        // Which block defines each instruction.
+        let mut def_block = vec![usize::MAX; self.insts.len()];
+        for (b, block) in self.blocks.iter().enumerate() {
+            for &i in block.phis.iter().chain(&block.body) {
+                def_block[i as usize] = b;
+            }
+        }
+        let effects = self.effects();
+        let pure = |i: u32| match &self.insts[i as usize].op {
+            Op::Bin(..) | Op::Cast(..) | Op::Cmp(..) | Op::Select(..)
+            | Op::Extract(..) | Op::Gep(..) => true,
+            Op::Call(f, _) => {
+                effects[*f as usize] == Effect::Pure
+                    && !self.funcs[*f as usize].name.contains("createHandleFromHeap")
+            }
+            _ => false,
+        };
+        let mut counted: HashSet<u32> = HashSet::new();
+        // Back edges: b -> s where s dominates b; the natural loop
+        // is s plus everything reaching b without passing s.
+        for b in 0..self.blocks.len() {
+            for &s in successors(self.blocks[b].term).iter() {
+                if !dominates(s, b) {
+                    continue;
+                }
+                let mut in_loop = vec![false; self.blocks.len()];
+                in_loop[s] = true;
+                let mut stack = vec![b];
+                while let Some(x) = stack.pop() {
+                    if in_loop[x] {
+                        continue;
+                    }
+                    in_loop[x] = true;
+                    stack.extend(tree.preds[x].iter().copied());
+                }
+                // Fixpoint: a candidate's operands are constants,
+                // defined outside the loop, or candidates themselves.
+                let mut candidates: HashSet<u32> = HashSet::new();
+                loop {
+                    let mut grew = false;
+                    for (blk, block) in self.blocks.iter().enumerate() {
+                        if !in_loop[blk] {
+                            continue;
+                        }
+                        for &i in &block.body {
+                            if candidates.contains(&i) || !pure(i) {
+                                continue;
+                            }
+                            let mut invariant = true;
+                            for_each_operand(&self.insts[i as usize].op, |v| {
+                                if let V::Inst(d) = v
+                                    && def_block[d as usize] != usize::MAX
+                                    && in_loop[def_block[d as usize]]
+                                    && !candidates.contains(&d)
+                                {
+                                    invariant = false;
+                                }
+                            });
+                            if invariant {
+                                candidates.insert(i);
+                                grew = true;
+                            }
+                        }
+                    }
+                    if !grew {
+                        break;
+                    }
+                }
+                counted.extend(candidates);
+            }
+        }
+        counted.len() as u64
     }
 
     fn dominator_tree(&self) -> Tree {
@@ -8332,6 +8451,31 @@ mod tests {
         assert_eq!(ALL & SCAN, 0);
         assert_ne!(SELECTABLE & SCAN, 0);
         assert_ne!(MODULE & SCAN, 0);
+    }
+
+    #[test]
+    fn licm_probe_counts_invariant_chain_and_moves_nothing() {
+        let mut k = kit();
+        let i32t = k.m.int(32);
+        let (k0, k1, k2) = (k.m.i32(0), k.m.i32(1), k.m.i32(2));
+        let x = k.m.call(k.b, k.reads, vec![k0, k0]);
+        let head = k.m.new_block();
+        let exit = k.m.new_block();
+        k.m.terminate(k.b, Term::Br(head));
+        let idx = k.m.phi(head, i32t);
+        // Invariant chain: both count. The idx-dependent add does not.
+        let inv = k.m.bin(head, Bin::Add, x, k1);
+        let inv2 = k.m.bin(head, Bin::Mul, inv, k2);
+        let dep = k.m.bin(head, Bin::Add, idx, inv2);
+        let next = k.m.bin(head, Bin::Add, idx, k1);
+        let more = k.m.cmp(head, pred::IULT, next, k2);
+        k.m.terminate(head, Term::CondBr(more, head, exit));
+        k.m.set_phi(idx, vec![(k0, k.b), (next, head)]);
+        k.m.call(exit, k.writes, vec![k0, dep]);
+        k.m.terminate(exit, Term::Ret);
+        assert_eq!(k.m.licm_probe(), 2);
+        assert_eq!(ALL, 10495, "LICM probe stays out of the default mask");
+        assert_ne!(SELECTABLE & LICM, 0);
     }
 
     #[test]

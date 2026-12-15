@@ -690,9 +690,9 @@ pub fn use_cache(dir: std::path::PathBuf) {
 
 /// Requests waiting for a worker and running, over every queue, and
 /// the workers there are to run them (the stats report's line).
-fn depth_now() -> (usize, usize, usize) {
+fn depth_now() -> (usize, usize, usize, [u64; PRIORITY_CLASSES]) {
     let Some(scheduler) = scheduler() else {
-        return (0, 0, 0);
+        return (0, 0, 0, [0; PRIORITY_CLASSES]);
     };
     let workers = scheduler.workers_started.load(Ordering::Acquire);
     let lanes = scheduler.lock();
@@ -700,7 +700,53 @@ fn depth_now() -> (usize, usize, usize) {
         .lanes
         .values()
         .fold((0, 0), |(w, r), l| (w + l.reads.len(), r + l.running.len()));
-    (waiting, running, workers)
+    // The age of the oldest request still waiting, per class: the
+    // censored half `DS_STATS` queue waits never showed (a class
+    // starving under sustained realtime load only appears here).
+    let mut oldest_ms = [0u64; PRIORITY_CLASSES];
+    for lane in lanes.lanes.values() {
+        if let Some((_, _, stamp, _)) = lane.reads.front()
+            && let Some(age) = stamp.age_ms()
+        {
+            oldest_ms[lane.class] = oldest_ms[lane.class].max(age);
+        }
+    }
+    (waiting, running, workers, oldest_ms)
+}
+
+/// Age ceiling for a waiting DirectStorage request
+/// (`CLANCY_DS_AGE_BOOST_MS`, opt-in, V3.4, after vodka 0.7.4's
+/// fast-driving starvation fix): a lane front waiting at least
+/// this long wins the next start ahead of virtual time, so a low
+/// class cannot wait unboundedly behind realtime streaming while
+/// driving. 0/unset: off, the weighted order exactly as before.
+/// Staging fit and head-of-line bypass still apply to the winner.
+fn ds_age_boost_ms() -> u64 {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        let ms = std::env::var("CLANCY_DS_AGE_BOOST_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(0)
+            .min(60_000);
+        if ms > 0 {
+            tracing::info!(ms, "dstorage: age boost ceiling (CLANCY_DS_AGE_BOOST_MS)");
+        }
+        ms
+    })
+}
+
+/// Which waiting front the age boost picks: the oldest at or past
+/// `threshold_ms` (ties: lowest sequence), by `(age_ms, seq)`.
+fn age_boost_pick(candidates: &[(u64, u64)], threshold_ms: u64) -> Option<u64> {
+    if threshold_ms == 0 {
+        return None;
+    }
+    candidates
+        .iter()
+        .filter(|&&(age, _)| age >= threshold_ms)
+        .max_by_key(|&&(age, seq)| (age, std::cmp::Reverse(seq)))
+        .map(|&(_, seq)| seq)
 }
 
 /// A worker: runs the next read of the most deserving queue.
@@ -787,14 +833,40 @@ impl Lanes {
         let key = |l: &Lane, seq: u64| (clock[l.class], l.class, l.clock, seq);
         let fits = |bytes: u64| staged == 0 || staged.saturating_add(bytes) <= staging;
 
-        let (_, winner_id, winner_seq, winner_staging) = self
-            .lanes
-            .iter()
-            .filter_map(|(&id, l)| {
-                let (seq, req, _, _) = l.reads.front()?;
-                Some((key(l, *seq), id, *seq, staging_bytes(req)))
-            })
-            .min_by_key(|&(k, _, _, _)| k)?;
+        let (_, winner_id, winner_seq, winner_staging) = {
+            // Age boost first: a front past the ceiling wins ahead
+            // of virtual time (staging/bypass below still apply).
+            let boost = ds_age_boost_ms();
+            let aged = (boost > 0).then(|| {
+                let candidates: Vec<(u64, u64)> = self
+                    .lanes
+                    .values()
+                    .filter_map(|l| {
+                        let (seq, _, stamp, _) = l.reads.front()?;
+                        Some((stamp.age_ms()?, *seq))
+                    })
+                    .collect();
+                age_boost_pick(&candidates, boost)
+            }).flatten();
+            match aged {
+                Some(seq) => self
+                    .lanes
+                    .iter()
+                    .filter_map(|(&id, l)| {
+                        let (s, req, _, _) = l.reads.front()?;
+                        (*s == seq).then_some((key(l, *s), id, *s, staging_bytes(req)))
+                    })
+                    .next()?,
+                None => self
+                    .lanes
+                    .iter()
+                    .filter_map(|(&id, l)| {
+                        let (seq, req, _, _) = l.reads.front()?;
+                        Some((key(l, *seq), id, *seq, staging_bytes(req)))
+                    })
+                    .min_by_key(|&(k, _, _, _)| k)?,
+            }
+        };
 
         let id = if fits(winner_staging) {
             if self.blocked.is_some_and(|b| b.seq == winner_seq) {
@@ -895,7 +967,7 @@ impl Lanes {
         if lane.reads.is_empty() {
             lane.clock = lane.clock.max(self.lane_now[class]);
         }
-        let now = Stamp::now();
+        let now = Stamp::now_if(ds_age_boost_ms() > 0);
         for command in lane.unsubmitted.drain(..) {
             let seq = self.next_seq;
             self.next_seq += 1;
@@ -2326,6 +2398,15 @@ mod queue_tests {
             .unsubmitted
             .push(Command::Read(QueuedRequest::new(test_req(source_size, 0)), None));
         lanes.submit(id);
+    }
+
+    #[test]
+    fn ds_age_boost_picks_oldest_past_ceiling() {
+        assert_eq!(super::age_boost_pick(&[(10, 1), (500, 2), (900, 3)], 0), None);
+        assert_eq!(super::age_boost_pick(&[(10, 1), (500, 2)], 1000), None);
+        assert_eq!(super::age_boost_pick(&[(10, 1), (500, 2), (900, 3)], 250), Some(3));
+        // Tie on age: the earlier submission wins.
+        assert_eq!(super::age_boost_pick(&[(900, 5), (900, 2)], 250), Some(2));
     }
 
     #[test]
