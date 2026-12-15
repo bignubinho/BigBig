@@ -4602,7 +4602,7 @@ pub(crate) fn take() -> Option<Drained> {
         filled_watch();
     }
     let snap = with_queue(|q| (q.uploads.len(), q.mirrors.len(), q.unbind.len(), q.remakes.len()));
-    let cap = crate::perf_flags::drain_cap_bytes();
+    let cap = crate::perf_flags::drain_cap_effective();
     let budget = crate::perf_flags::drain_budget();
     let tex_age = crate::perf_flags::tex_age();
     let age_now = if tex_age { crate::frame::current() } else { 0 };
@@ -4791,6 +4791,9 @@ pub(crate) fn take() -> Option<Drained> {
     prep_us(10, Some(began));
     #[cfg(not(feature = "diagnostics"))]
     prep_us(10, began);
+    // The adaptive drain cap's sample (`CLANCY_DRAIN_CAP_ADAPTIVE`):
+    // how long this drain spent reading, for the next one's cap.
+    crate::perf_flags::note_drain_sample(drain_began.elapsed(), read_bytes);
     Some(Drained { unbind, uploads, mirrors, remakes })
 }
 

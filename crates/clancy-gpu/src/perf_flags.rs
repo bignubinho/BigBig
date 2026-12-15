@@ -54,6 +54,8 @@ pub(crate) const FLAGS: &[&str] = &[
     "CLANCY_MIPS_VISIBLE_PRIO",
     "CLANCY_PREP_TIMES",
     "CLANCY_DRAIN_CAP_MB",
+    "CLANCY_DRAIN_CAP_ADAPTIVE",
+    "CLANCY_UPLOAD_HEAP_TTL_MS",
     "CLANCY_DRAIN_PRIO",
     "CLANCY_DRAIN_BUDGET_MS",
     "CLANCY_DETILE_STATS",
@@ -810,6 +812,94 @@ pub(crate) fn drain_cap_bytes() -> u64 {
     })
 }
 
+/// Adaptive drain cap (`CLANCY_DRAIN_CAP_ADAPTIVE=1`, opt-in, V3.3):
+/// with a `CLANCY_DRAIN_CAP_MB` base set, the effective cap follows
+/// how long the events drain actually takes (an EMA of its read
+/// time, fed by `crate::texevents::take`): a drain that finishes
+/// fast may take twice the base (placeholders end sooner), one that
+/// runs long takes half (the hitch is bounded first), clamped to
+/// 1..=16 MiB. Without a base cap there is nothing to adapt and the
+/// drain stays uncapped, exactly as before. Runtime-only in the
+/// manifest, like the cap itself: an A/B does not cool it. The gain
+/// is NOT QUANTIFIABLE WITHOUT BENCHMARK: A/B it one factor at a
+/// time against the fixed cap on the same route.
+pub(crate) fn drain_cap_adaptive() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_flag(&ON, "CLANCY_DRAIN_CAP_ADAPTIVE", "perf: adaptive drain byte cap (CLANCY_DRAIN_CAP_ADAPTIVE)", false)
+}
+
+/// The events drain's read time, EMA in thousandths of a millisecond
+/// (0 = no sample yet), for [`drain_cap_adaptive`].
+static DRAIN_EMA_MS_X1000: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// One events-drain sample for the adaptive cap: only drains that
+/// read something count, and only with the flag on.
+pub(crate) fn note_drain_sample(elapsed: std::time::Duration, read_bytes: u64) {
+    if read_bytes == 0 || !drain_cap_adaptive() {
+        return;
+    }
+    let sample = (elapsed.as_secs_f64() * 1_000_000.0) as u64;
+    let _ = DRAIN_EMA_MS_X1000.fetch_update(
+        std::sync::atomic::Ordering::Relaxed,
+        std::sync::atomic::Ordering::Relaxed,
+        |ema| Some(if ema == 0 { sample } else { ema - ema / 4 + sample / 4 }),
+    );
+}
+
+/// The adaptive cap for a base cap and a drain EMA: fast drains
+/// (under 1 ms) double it, slow ones (over 4 ms) halve it, clamped
+/// to 1..=16 MiB; no sample or a middle EMA keeps the base.
+fn adaptive_cap(base: u64, ema_ms_x1000: u64) -> u64 {
+    const MIB: u64 = 1 << 20;
+    if base == 0 || ema_ms_x1000 == 0 {
+        return base;
+    }
+    if ema_ms_x1000 < 1_000 {
+        base.saturating_mul(2).min(16 * MIB).max(base)
+    } else if ema_ms_x1000 > 4_000 {
+        (base / 2).max(MIB).min(base)
+    } else {
+        base
+    }
+}
+
+/// The cap a drain takes under right now: the fixed
+/// `CLANCY_DRAIN_CAP_MB` base, adapted when
+/// `CLANCY_DRAIN_CAP_ADAPTIVE` is on.
+pub(crate) fn drain_cap_effective() -> u64 {
+    let base = drain_cap_bytes();
+    if base == 0 || !drain_cap_adaptive() {
+        return base;
+    }
+    adaptive_cap(base, DRAIN_EMA_MS_X1000.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// How long an empty retained upload heap may sit idle before the
+/// sweep lets it go (`CLANCY_UPLOAD_HEAP_TTL_MS=<n>`, V3.3): the
+/// retain already had a fixed 10 s idle trim under
+/// `CLANCY_UPLOAD_HEAP_RETAIN` (plus an immediate trim under memory
+/// pressure); this only makes that TTL tunable for an A/B. Absent,
+/// garbage or 0 keeps the 10 s default; capped at 10 minutes so a
+/// typo cannot pin the reserve for a session. Runtime-only.
+pub(crate) fn upload_heap_ttl_ms() -> u64 {
+    static TTL: OnceLock<u64> = OnceLock::new();
+    *TTL.get_or_init(|| {
+        let ttl = parse_upload_heap_ttl_ms(std::env::var("CLANCY_UPLOAD_HEAP_TTL_MS").ok().as_deref());
+        tracing::info!(ttl_ms = ttl, "perf: retained upload heap idle TTL (CLANCY_UPLOAD_HEAP_TTL_MS)");
+        ttl
+    })
+}
+
+/// `CLANCY_UPLOAD_HEAP_TTL_MS`'s value: whole milliseconds in
+/// 1..=600_000, else the 10 s default.
+fn parse_upload_heap_ttl_ms(value: Option<&str>) -> u64 {
+    value
+        .map(str::trim)
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&ms| (1..=600_000).contains(&ms))
+        .unwrap_or(10_000)
+}
+
 /// `CLANCY_DRAIN_CAP_MB`'s value in bytes: a whole number of MiB, else 0.
 fn parse_drain_cap_mb(value: Option<&str>) -> u64 {
     value
@@ -970,6 +1060,34 @@ mod tests {
         }
         for v in ["1", "1 ", " on ", "ON", "true", "yes"] {
             assert!(flag_in("CLANCY_TEST", Some(OsStr::new(v)), false), "{v:?}");
+        }
+    }
+
+    #[test]
+    fn adaptive_drain_cap_follows_drain_time_within_clamps() {
+        const MIB: u64 = 1 << 20;
+        // No base cap: nothing to adapt, still uncapped.
+        assert_eq!(super::adaptive_cap(0, 100), 0);
+        // No sample yet: the base stands.
+        assert_eq!(super::adaptive_cap(4 * MIB, 0), 4 * MIB);
+        // Fast drain: double, clamped at 16 MiB, never below base.
+        assert_eq!(super::adaptive_cap(4 * MIB, 500), 8 * MIB);
+        assert_eq!(super::adaptive_cap(12 * MIB, 500), 16 * MIB);
+        assert_eq!(super::adaptive_cap(32 * MIB, 500), 32 * MIB);
+        // Slow drain: half, clamped at 1 MiB, never above base.
+        assert_eq!(super::adaptive_cap(4 * MIB, 9_000), 2 * MIB);
+        assert_eq!(super::adaptive_cap(MIB, 9_000), MIB);
+        // Middle EMA: the base stands.
+        assert_eq!(super::adaptive_cap(4 * MIB, 2_000), 4 * MIB);
+    }
+
+    #[test]
+    fn upload_heap_ttl_parses_or_keeps_the_10s_default() {
+        assert_eq!(super::parse_upload_heap_ttl_ms(None), 10_000);
+        assert_eq!(super::parse_upload_heap_ttl_ms(Some("30000")), 30_000);
+        assert_eq!(super::parse_upload_heap_ttl_ms(Some(" 5000 ")), 5_000);
+        for bad in ["0", "-1", "abc", "600001", ""] {
+            assert_eq!(super::parse_upload_heap_ttl_ms(Some(bad)), 10_000, "{bad:?}");
         }
     }
 

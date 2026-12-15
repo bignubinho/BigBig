@@ -1309,6 +1309,29 @@ mod tests {
     use super::{NvidiaShadowPolicy, nvidia_shadow_policy};
 
     #[test]
+    fn folder_identity_follows_file_contents_not_only_names() {
+        // The warm manifest's replacement identity hashes every
+        // file's bytes, not only its path: recompiling a replacement
+        // in place (same name, new bytes) must change the identity,
+        // and identical contents must keep it.
+        let dir = std::env::temp_dir().join(format!(
+            "bigbig-folder-identity-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("abcd1234.ps.dxil");
+        std::fs::write(&file, b"first build").unwrap();
+        let first = super::folder_identity(&dir);
+        assert_eq!(first, super::folder_identity(&dir));
+        std::fs::write(&file, b"second build, same name").unwrap();
+        assert_ne!(first, super::folder_identity(&dir));
+        std::fs::write(&file, b"first build").unwrap();
+        assert_eq!(first, super::folder_identity(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn replacement_folder_is_looked_for_beside_the_exe_then_in_both_build_tree_layouts() {
         use std::path::Path;
         let repo = Path::new("repo");

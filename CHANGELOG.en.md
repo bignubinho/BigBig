@@ -12,6 +12,31 @@ rollback. Measurement hardware: RX 9070 16 GB + Ryzen 5 5600 + 32 GB
 DDR4-3200, 2560×1440. Goal: everything on full, 35 native fps, no ugly
 picture.
 
+## V3.3 — Integral-audit items (Claude): safe detile, opt-in adaptive drain, heap TTL and proofs
+- **GPU detile:** the detile pipeline description takes the root
+  signature by clone with a balanced manual drop (no
+  `transmute_copy`, no reference leaked into the `ManuallyDrop`); the
+  scratch-pool lock recovers from poison with a log warning and the
+  creating counter clamped (a panic under the lock no longer refuses
+  arenas forever); `Prepared`'s lifetime is documented end to end
+  (segment held by the Arc, `buffers`/`gpu_holds` retain the raw
+  upload and arena through submission — no fence in `Drop`).
+- **Adaptive drain (opt-in):** `CLANCY_DRAIN_CAP_ADAPTIVE=1`, with the
+  `CLANCY_DRAIN_CAP_MB` base cap, follows the drain's measured read
+  time (EMA): a fast drain takes twice the cap, a slow one half,
+  clamped to 1–16 MiB. Runtime-only (an A/B does not cool the
+  manifest). Default OFF; gain NOT QUANTIFIABLE WITHOUT BENCHMARK.
+- **Retained heaps:** the retained upload heaps' idle TTL (already
+  10 s plus an immediate trim under pressure) is now tunable:
+  `CLANCY_UPLOAD_HEAP_TTL_MS` (default 10000, runtime-only).
+- **Proofs that already held, now tested:** the shader-replacement
+  identity hashes every file's bytes (recompiling in place changes
+  the manifest identity), proven by a new test.
+- **A/Bs prepared, nothing switched on blind:** `CLANCY_KEPT_LRU2=1`,
+  `CLANCY_SHADER_OPT=15615` (default + IDIOMS + WIDE; needs Prepare
+  shaders and measuring the second launch) and the adaptive drain are
+  one-factor A/Bs, same route, without Frame Generation/vsync,
+  metrics on. No fps gain claimed.
 ## V3.2 — Full V3 audit fix: canonical cache, NO_LIVE_QUADS on AMD, sanitized RT, streaming and launcher
 - **First launch (read this):** on AMD, `CLANCY_NO_LIVE_QUADS` now
   takes the 5 known programs by default and the translator sources

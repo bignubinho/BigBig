@@ -11,6 +11,31 @@ Base: Clancy oficial v1.8.3, fork lado a lado, oficial intacto como rollback.
 Hardware de medição: RX 9070 16 GB + Ryzen 5 5600 + 32 GB DDR4-3200,
 2560×1440. Meta: tudo no full, 35 fps nativos, sem gráfico feio.
 
+## V3.3 — Itens da auditoria integral (Claude): detile seguro, drain adaptativo opt-in, TTL de heap e provas
+- **Detile GPU:** a descrição do pipeline de detile recebe a root
+  signature por clone com drop manual balanceado (sem
+  `transmute_copy`, sem vazar referência no `ManuallyDrop`); o lock
+  do pool de scratch recupera de poison com aviso no log e o contador
+  de criações clampado (um panic sob o lock não recusa arena para
+  sempre); o lifetime do `Prepared` está documentado ponta a ponta
+  (segmento segurado pelo Arc, `buffers`/`gpu_holds` retêm raw e
+  arena até a submissão — sem fence no `Drop`).
+- **Drain adaptativo (opt-in):** `CLANCY_DRAIN_CAP_ADAPTIVE=1`, com o
+  cap base de `CLANCY_DRAIN_CAP_MB`, segue o tempo medido do drain
+  (EMA): drain rápido toma o dobro do cap, drain lento a metade,
+  clamp 1–16 MiB. Runtime-only (A/B não esfria o manifest). Default
+  OFF; ganho NÃO QUANTIFICÁVEL SEM BENCHMARK.
+- **Heap retida:** o TTL ocioso das upload heaps retidas (já era 10 s
+  + trim imediato sob pressão) virou tunável:
+  `CLANCY_UPLOAD_HEAP_TTL_MS` (default 10000, runtime-only).
+- **Provas que já existiam, agora com teste:** a identidade das
+  shader replacements hasheia os bytes de cada arquivo (recompilar no
+  lugar muda a identidade do manifest), provado por teste novo.
+- **A/B preparados, nada ligado às cegas:** `CLANCY_KEPT_LRU2=1`,
+  `CLANCY_SHADER_OPT=15615` (default + IDIOMS + WIDE; exige Preparar
+  shaders e medir a segunda abertura) e o drain adaptativo são A/B um
+  fator por vez, mesma rota, sem Frame Generation/vsync, metrics on.
+  Nenhum ganho de fps declarado.
 ## V3.2 — Correção integral da auditoria V3: cache canônico, NO_LIVE_QUADS em AMD, RT saneado, streaming e launcher
 - **Primeira abertura (leia antes):** em AMD, `CLANCY_NO_LIVE_QUADS` agora
   liga por padrão os 5 programas conhecidos e as fontes do tradutor

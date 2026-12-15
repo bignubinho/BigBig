@@ -133,6 +133,11 @@ const RUNTIME_ONLY: &[&str] = &[
     "CLANCY_UPLOAD_ARENA_SHARED",
     "CLANCY_UPLOAD_ARENA_AHEAD",
     "CLANCY_UPLOAD_HEAP_RETAIN",
+    // V3.3: the adaptive drain cap and the retained-heap idle TTL
+    // change when bytes move and how long an empty heap waits,
+    // never a pipeline description.
+    "CLANCY_DRAIN_CAP_ADAPTIVE",
+    "CLANCY_UPLOAD_HEAP_TTL_MS",
     "CLANCY_HEAP_GROW_ONE",
     "CLANCY_POOL_NATIVE",
     "CLANCY_MIPS_READ_POOL",

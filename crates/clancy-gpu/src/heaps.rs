@@ -512,11 +512,17 @@ fn release(kind: usize, released: Option<Heap>) {
 /// stated in bytes so a larger `CLANCY_HEAP_MB` cannot multiply it.
 const UPLOAD_RETAIN_BYTES: u64 = 8 * (128 << 20);
 /// An empty upload heap past the second is let go after this long idle
-/// ([`second`]); under memory pressure all of them go at once.
+/// ([`second`]); under memory pressure all of them go at once. The
+/// idle TTL is tunable with `CLANCY_UPLOAD_HEAP_TTL_MS` (V3.3); this
+/// is its default.
 const UPLOAD_IDLE_MS: u64 = 10_000;
 
 fn trim_upload(empty: usize, since: Option<u64>, now: u64, pressure: bool) -> bool {
-    pressure || (empty > 2 && since.is_some_and(|t| now.saturating_sub(t) >= UPLOAD_IDLE_MS))
+    trim_upload_ttl(empty, since, now, pressure, crate::perf_flags::upload_heap_ttl_ms())
+}
+
+fn trim_upload_ttl(empty: usize, since: Option<u64>, now: u64, pressure: bool, ttl_ms: u64) -> bool {
+    pressure || (empty > 2 && since.is_some_and(|t| now.saturating_sub(t) >= ttl_ms))
 }
 
 /// Whether the retained upload heaps are under pressure: the card's
@@ -863,6 +869,14 @@ mod spare_tests {
         // The cap is bytes: eight 128 MiB heaps, two at CLANCY_HEAP_MB=512.
         assert_eq!(UPLOAD_RETAIN_BYTES, 8 * (128 << 20));
         assert_eq!(UPLOAD_RETAIN_BYTES / (512 << 20), 2);
+        // The idle TTL is tunable (CLANCY_UPLOAD_HEAP_TTL_MS): a
+        // shorter TTL trims sooner, a longer one holds the reserve,
+        // and pressure still trims at once whatever the TTL.
+        use super::trim_upload_ttl;
+        assert!(trim_upload_ttl(3, Some(20), 20 + 5_000, false, 5_000));
+        assert!(!trim_upload_ttl(3, Some(20), 20 + 5_000, false, 60_000));
+        assert!(trim_upload_ttl(1, Some(20), 20, true, 60_000));
+        assert!(!trim_upload_ttl(2, Some(20), 20 + 60_000, false, 5_000));
     }
 
     #[test]

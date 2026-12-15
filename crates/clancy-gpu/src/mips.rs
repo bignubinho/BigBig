@@ -1095,7 +1095,7 @@ pub(crate) fn take() -> Vec<Vec<QueuedOp>> {
             group.visible = visible_set.contains(&group.handle);
         }
     }
-    let cap = crate::perf_flags::drain_cap_bytes();
+    let cap = crate::perf_flags::drain_cap_effective();
     let budget = crate::perf_flags::drain_budget();
     let taken = if should_bypass_drain_select(cap, budget) {
         (0..groups.len()).collect()

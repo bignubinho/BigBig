@@ -180,6 +180,30 @@ impl<T> ScratchPool<T> {
 
 static SCRATCH: Mutex<ScratchPool<ID3D12Resource>> = Mutex::new(ScratchPool::new());
 
+/// Locks a scratch pool, recovering from poison with a warning and an
+/// invariant repair instead of silently: a panic while the lock was
+/// held can leave `creating` counting a creation that will never
+/// finish (the increment and the decrement both happen under this
+/// lock), which would refuse every later arena for the rest of the
+/// run. On poison the counter is clamped to what the pool can still
+/// be creating, so the pool keeps working and the log says why.
+fn lock_scratch<T>(scratch: &Mutex<ScratchPool<T>>) -> std::sync::MutexGuard<'_, ScratchPool<T>> {
+    match scratch.lock() {
+        Ok(pool) => pool,
+        Err(poisoned) => {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(
+                    "GPU detile scratch pool lock was poisoned by a panic; recovering with the creating counter clamped"
+                );
+            });
+            let mut pool = poisoned.into_inner();
+            pool.creating = pool.creating.min(pool.arenas.len());
+            pool
+        }
+    }
+}
+
 fn output_buffer(
     bytes: u64,
     config: ScratchConfig,
@@ -198,7 +222,7 @@ fn output_buffer_in<T: Clone>(
     if len == 0 || len > config.arena_bytes {
         return None;
     }
-    let mut pool = scratch.lock().unwrap_or_else(|e| e.into_inner());
+    let mut pool = lock_scratch(scratch);
     for arena in &pool.arenas {
         // The pool is the only owner once all submitted work has retired.
         // Only this lock can hand out a new reservation on an idle arena.
@@ -220,8 +244,8 @@ fn output_buffer_in<T: Clone>(
     pool.creating += 1;
     drop(pool);
     let buffer = make(config.arena_bytes);
-    let mut pool = scratch.lock().unwrap_or_else(|e| e.into_inner());
-    pool.creating -= 1;
+    let mut pool = lock_scratch(scratch);
+    pool.creating = pool.creating.saturating_sub(1);
     let arena = Arc::new(Scratch {
         buffer: buffer?,
         bytes: config.arena_bytes,
@@ -266,14 +290,22 @@ fn make_pass_for(device: &ID3D12Device) -> windows::core::Result<Pass> {
     // SAFETY: the descriptions and compiled bytes live through their calls.
     unsafe {
         let code = crate::host::compile(&*shader, s!("main"), s!("cs_5_1"))?;
-        let pipeline = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-            pRootSignature: std::mem::transmute_copy(&root),
+        // The desc's root signature is a `ManuallyDrop<Option<..>>`:
+        // hand it a clone (one AddRef) and drop that clone by hand
+        // after the call (one Release), instead of a `transmute_copy`
+        // of the pointer. A bare clone left in the `ManuallyDrop`
+        // would leak the reference; the manual drop balances it.
+        let mut desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())),
             CS: D3D12_SHADER_BYTECODE {
                 pShaderBytecode: code.as_ptr().cast(),
                 BytecodeLength: code.len(),
             },
             ..Default::default()
-        })?;
+        };
+        let pipeline = device.CreateComputePipelineState(&desc);
+        std::mem::ManuallyDrop::drop(&mut desc.pRootSignature);
+        let pipeline = pipeline?;
         Ok(Pass { root, pipeline, tile8 })
     }
 }
@@ -288,6 +320,20 @@ pub(crate) fn enabled() -> bool {
 }
 
 /// The source upload and scratch output must live until the mip send finishes.
+///
+/// Lifetime, end to end (audited V3.3): a reservation's segment is
+/// held by this value's `_scratch` Arc, so `output_buffer_in` never
+/// hands the same segment out twice while a `Prepared` (or a clone)
+/// lives -- an arena is only rewound to offset 0 when the pool is
+/// its sole owner. When the send records the op, `Host::mips_send`'s
+/// `gpu_batch` clones `raw` into its `buffers` and
+/// `(output, scratch_hold())` into its `gpu_holds`, which the caller
+/// retains through the submission, so the dispatch and the copy read
+/// live resources even if every `Prepared` is dropped right after
+/// recording. No fence wait in `Drop` is needed: reuse of a segment
+/// is ordered after the submission that used it on the same queue,
+/// and the Arc hold is what keeps the segment out of circulation
+/// until then.
 #[derive(Clone)]
 pub(crate) struct Prepared {
     pub raw: ID3D12Resource,
@@ -920,6 +966,24 @@ mod tests {
         assert!(!Arc::ptr_eq(&second.2, &reused.2));
         assert!(reserve(SCRATCH_BYTES + 1).is_none());
         assert!(reserve(u64::MAX).is_none());
+    }
+
+    #[test]
+    fn scratch_pool_recovers_from_poison_with_creating_clamped() {
+        let pool = Mutex::new(ScratchPool::<u64>::new());
+        // Poison the lock the way a panic under it would, leaving a
+        // creating count no finished creation will ever decrement.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut held = pool.lock().unwrap();
+            held.creating = 7;
+            panic!("poison the scratch pool");
+        }));
+        assert!(pool.is_poisoned());
+        // The next reservation recovers instead of refusing forever:
+        // creating is clamped to the arenas the pool actually holds.
+        let made = output_buffer_in(&pool, 512, NARROW_SCRATCH, Some).unwrap();
+        assert_eq!(made.1, 0);
+        assert_eq!(lock_scratch(&pool).creating, 0);
     }
 
     #[test]
