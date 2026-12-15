@@ -75,23 +75,43 @@ pub fn display_version_of(version: &str) -> String {
     }
 }
 
+/// The layer executable of a build tree (`target\\release`): the
+/// renamed build output `bigbig-game.exe` beside
+/// `bigbig-launcher.exe` (the NTFS collision fix: `BIGBIG.exe` and
+/// `bin\\BigBig.exe` cannot be staged from one folder). A
+/// `BigBig.exe` there is taken only beside a differently named
+/// launcher (a manually renamed game); beside the build output it
+/// is a stale file from an older build and is never run, and it is
+/// never the launcher itself.
+fn build_tree_exe(dir: &Path, self_name: Option<&str>) -> Option<PathBuf> {
+    let game = dir.join("bigbig-game.exe");
+    if game.is_file() {
+        return Some(game);
+    }
+    let legacy = dir.join("BigBig.exe");
+    let own = self_name.is_some_and(|name| name.eq_ignore_ascii_case("BigBig.exe"));
+    (legacy.is_file() && !own).then_some(legacy)
+}
+
 impl Root {
     pub fn find() -> Root {
-        let dir = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)).unwrap_or_else(|| PathBuf::from("."));
-        Root::at(&dir)
+        let exe = std::env::current_exe().ok();
+        let dir = exe.as_deref().and_then(|e| e.parent().map(Path::to_path_buf)).unwrap_or_else(|| PathBuf::from("."));
+        let self_name = exe.as_deref().and_then(|e| e.file_name()).map(|n| n.to_string_lossy().into_owned());
+        Root::at(&dir, self_name.as_deref())
     }
 
-    pub fn at(dir: &Path) -> Root {
+    pub fn at(dir: &Path, self_name: Option<&str>) -> Root {
         let packaged_exe = dir.join("bin").join("BigBig.exe");
         let (layer, packaged) = if packaged_exe.is_file() {
             (Some(Layer { exe: packaged_exe, bin: dir.join("bin"), replace: None, home: dir.to_path_buf() }), true)
-        } else if dir.join("BigBig.exe").is_file() {
-            // A build tree: the launcher beside clancy.exe in target\release.
+        } else if let Some(exe) = build_tree_exe(dir, self_name) {
+            // A build tree: the launcher beside the game in target\release.
             let target = dir.parent().unwrap_or(dir);
             let replace = target.join("shader-replace");
             (
                 Some(Layer {
-                    exe: dir.join("BigBig.exe"),
+                    exe,
                     bin: dir.to_path_buf(),
                     replace: replace.is_dir().then_some(replace),
                     home: target.join("play"),
@@ -873,6 +893,33 @@ mod tests {
         assert_eq!(display_version_of("V2.1"), "V2.1");
         assert_eq!(display_version_of("v1.8.3"), "1.8.3");
     }
+    #[test]
+    fn a_build_tree_finds_the_renamed_game_not_a_stale_exe() {
+        // Cargo builds bigbig-launcher.exe + bigbig-game.exe (the
+        // NTFS collision fix); a BigBig.exe left in target\\release
+        // by an older build must never be run as the layer.
+        let dir = std::env::temp_dir().join(format!("clancy-build-tree-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(build_tree_exe(&dir, Some("bigbig-launcher.exe")), None);
+        std::fs::write(dir.join("BigBig.exe"), b"stale").unwrap();
+        // Beside a differently named launcher a manually renamed
+        // game is still found...
+        assert_eq!(
+            build_tree_exe(&dir, Some("bigbig-launcher.exe")),
+            Some(dir.join("BigBig.exe"))
+        );
+        // ...but never when it is the launcher itself.
+        assert_eq!(build_tree_exe(&dir, Some("BIGBIG.exe")), None);
+        // The renamed build output wins over the stale file.
+        std::fs::write(dir.join("bigbig-game.exe"), b"game").unwrap();
+        assert_eq!(
+            build_tree_exe(&dir, Some("bigbig-launcher.exe")),
+            Some(dir.join("bigbig-game.exe"))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn bytes_and_thousands() {
         assert_eq!(format_bytes(512), "512 bytes");
