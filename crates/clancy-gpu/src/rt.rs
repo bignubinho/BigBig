@@ -4557,11 +4557,35 @@ void main(uint3 id : SV_DispatchThreadID) {
 }
 ";
 
+/// Whether an instance's 3x4 transform may go into the top level:
+/// every element finite and the 3x3 not flattened (its determinant
+/// over 1e-6 of the row lengths' product, so a small or mirrored
+/// scale is sound and a zero axis, a zero row or two rows alike is
+/// not). The title can hand the build a transform with NaN/Inf or a
+/// zero scale (upstream 1.9.1 masks those instances: on AMD they
+/// are a device-removed in interiors). The Rust mirror of the rule
+/// [`INSTANCES`] applies on the card; keep the two in step.
+fn instance_transform_ok(t: &[f32; 12]) -> bool {
+    if !t.iter().all(|v| v.is_finite()) {
+        return false;
+    }
+    let (r0, r1, r2) = (&t[0..3], &t[4..7], &t[8..11]);
+    let det = r0[0] * (r1[1] * r2[2] - r1[2] * r2[1])
+        - r0[1] * (r1[0] * r2[2] - r1[2] * r2[0])
+        + r0[2] * (r1[0] * r2[1] - r1[1] * r2[0]);
+    let norm = |r: &[f32]| (r[0] * r[0] + r[1] * r[1] + r[2] * r[2]).sqrt();
+    det.abs() > 1e-6 * norm(r0) * norm(r1) * norm(r2)
+}
+
 /// The title's instance descriptions (64 bytes, the bottom level's title address at +56) with
 /// that address replaced by its host structure's, found in the table of (title, host) pairs
 /// sorted by title address, and with the flags byte (+55) cut to the four D3D12 instance flags
 /// (the title's `rt_instance_flags_to_d3d12` can set 0xC0 there, which is no D3D12 flag). An instance whose structure is not there gets mask 0 and no
-/// structure (it stays in its place, so instance indices do not move), and is counted.
+/// structure (it stays in its place, so instance indices do not move), and is counted in the
+/// misses buffer's first dword. An instance whose transform is not
+/// [`instance_transform_ok`] (non-finite or flattened) likewise gets
+/// mask 0, counted in the second dword, so no ray meets it and the
+/// build never sees the invalid transform as a live instance.
 ///
 /// Beside the table, a dword an entry (t2), the pool
 /// offset of the entry's copy or [`NONE`]; instance i's goes to dword i of the instance array
@@ -4586,6 +4610,25 @@ void main(uint3 id : SV_DispatchThreadID) {
     uint4 d3 = src.Load4(at + 48u);
     // Of the flags byte only the four D3D12 instance flags: the title's can hold 0xC0.
     d3.y &= 0x0FFFFFFFu;
+    // A non-finite or flattened transform is masked out (mask byte
+    // cleared, counted): rays skip it and the build is not handed a
+    // live instance with an invalid transform. The Rust mirror is
+    // `instance_transform_ok`; keep the two in step.
+    {
+        bool finite = all((d0 & 0x7F800000u) != 0x7F800000u)
+            && all((d1 & 0x7F800000u) != 0x7F800000u)
+            && all((d2 & 0x7F800000u) != 0x7F800000u);
+        float3 r0 = asfloat(d0.xyz);
+        float3 r1 = asfloat(d1.xyz);
+        float3 r2 = asfloat(d2.xyz);
+        float det = dot(r0, cross(r1, r2));
+        float rows = length(r0) * length(r1) * length(r2);
+        if (!finite || !(abs(det) > 1e-6 * rows)) {
+            d3.x &= 0x00FFFFFFu;
+            uint was;
+            misses.InterlockedAdd(4, 1u, was);
+        }
+    }
     uint2 blas = d3.zw;
     uint copy = 4294967295u;
     if (blas.x != 0u || blas.y != 0u) {
@@ -5458,6 +5501,7 @@ pub(crate) fn report(frames: f64) {
     let delta: Vec<u32> = now.iter().zip(last.iter()).map(|(n, l)| n.wrapping_sub(*l)).collect();
     *last = now;
     let misses = delta[clancy_shader::emit::sites::RT_COUNTS as usize];
+    let masked = delta[clancy_shader::emit::sites::RT_COUNTS as usize + 1];
     let leaves: Vec<u64> = LEAVES[0].iter().map(|v| v.swap(0, Ordering::Relaxed)).collect();
     let all: Vec<u64> = LEAVES[1].iter().map(|v| v.load(Ordering::Relaxed)).collect();
     let lp = |k: usize| format!("{:.1} ({})", leaves[k] as f64 / frames, all[k]);
@@ -5465,7 +5509,7 @@ pub(crate) fn report(frames: f64) {
         "  host ray tracing (tier {}.{}), per frame: builds {:.2}, updates {:.2}, top-level builds \
          {:.2} (the table of the bottom levels made again {:.2} times), rehydrates {:.2}, copies {:.2}, rehydrates in the range of the structure they replace {:.2}, packed index buffers decoded {:.2}, quantised \
          (format 16) geometries decoded {:.2} with {:.0} vertices; updates without a structure (full builds) {:.2}, \
-         copies without a source {:.2}; refused: {}; instances naming no host structure {:.1}; structures alive \
+         copies without a source {:.2}; refused: {}; instances naming no host structure {:.1}, masked for an invalid transform {:.1}; structures alive \
          {alive} ({tops} top levels), {:.1} MB; the layer's scratch (rehydrates) at most {:.1} MB a call; frees {:.2} of a structure, {:.2} \
          of other memory; no buffer {:.2}, not one of our lists {:.2}; rehydrated leaves' opaque bit against \
          their geometry's flag, per frame (since the start): structures read {}, leaves {}, opaque {}, differing \
@@ -5487,6 +5531,7 @@ pub(crate) fn report(frames: f64) {
         per(C_COPY_WITHOUT),
         if refused.is_empty() { "none".to_owned() } else { refused.join(", ") },
         f64::from(misses) / frames,
+        f64::from(masked) / frames,
         bytes as f64 / (1 << 20) as f64,
         SCRATCH_MOST.load(Ordering::Relaxed) as f64 / (1 << 20) as f64,
         per(C_FREED),
@@ -6387,5 +6432,71 @@ mod omm_link_tests {
         assert_ne!(with_omm, base);
         assert!(!update_compatible((false, true, 0x05, base), false, 0x25, with_omm));
         assert!(update_compatible((false, true, 0x05, with_omm), false, 0x25, with_omm));
+    }
+}
+
+#[cfg(test)]
+mod instance_transform_tests {
+    use super::{INSTANCES, instance_transform_ok};
+
+    const IDENTITY: [f32; 12] = [
+        1.0, 0.0, 0.0, 10.0, //
+        0.0, 1.0, 0.0, 20.0, //
+        0.0, 0.0, 1.0, 30.0,
+    ];
+
+    #[test]
+    fn a_sound_transform_is_kept() {
+        assert!(instance_transform_ok(&IDENTITY));
+        // Small and mirrored scales are sound: the test is relative.
+        let mut small = IDENTITY;
+        small[0] = 0.001;
+        small[5] = 0.001;
+        small[10] = 0.001;
+        assert!(instance_transform_ok(&small));
+        let mut mirrored = IDENTITY;
+        mirrored[0] = -1.0;
+        assert!(instance_transform_ok(&mirrored));
+        // A far translation alone is not invalid.
+        let mut far = IDENTITY;
+        far[3] = 1.0e6;
+        assert!(instance_transform_ok(&far));
+    }
+
+    #[test]
+    fn a_non_finite_or_flattened_transform_is_masked() {
+        for at in [0, 5, 10, 3, 11] {
+            for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                let mut t = IDENTITY;
+                t[at] = bad;
+                assert!(!instance_transform_ok(&t), "element {at} = {bad}");
+            }
+        }
+        // Flattened: a zero axis, a zero row, two rows alike.
+        let mut flat = IDENTITY;
+        flat[10] = 0.0;
+        assert!(!instance_transform_ok(&flat));
+        let mut zero_row = IDENTITY;
+        zero_row[4] = 0.0;
+        zero_row[5] = 0.0;
+        zero_row[6] = 0.0;
+        assert!(!instance_transform_ok(&zero_row));
+        let mut alike = IDENTITY;
+        alike[4] = 1.0;
+        alike[5] = 0.0;
+        assert!(!instance_transform_ok(&alike));
+        assert!(!instance_transform_ok(&[0.0; 12]));
+    }
+
+    #[test]
+    fn the_instances_pass_masks_what_the_mirror_rejects() {
+        // The shader and the Rust mirror carry the same rule: a
+        // non-finite element (exponent all ones) or a flattened
+        // 3x3 (relative determinant) clears the instance mask byte
+        // (the top byte of the fourth dword's first word) and
+        // counts in the misses buffer's second dword.
+        assert!(INSTANCES.contains("0x7F800000u"));
+        assert!(INSTANCES.contains("d3.x &= 0x00FFFFFFu;"));
+        assert!(INSTANCES.contains("misses.InterlockedAdd(4, 1u, was);"));
     }
 }

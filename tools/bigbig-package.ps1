@@ -10,7 +10,11 @@
 #   powershell -File tools\bigbig-package.ps1 -VerifyOnly target\BIGBIG-V2.26.zip
 #   powershell -File tools\bigbig-package.ps1 -SelfTest
 #
-# -ExeDir holds the two built executables (BIGBIG.exe, bin\BigBig.exe);
+# -ExeDir holds the two built executables: a cargo build folder
+# (bigbig-launcher.exe + bigbig-game.exe, renamed into staging) or
+# a staged folder (BIGBIG.exe, bin\BigBig.exe). The build output
+# wins where both sit in one folder, so a stale BigBig.exe left by
+# an older build is never packaged;
 # docs and version come from the repo (BIGBIG_VERSION + git describe, no
 # version typed by hand). The zip and its .sha256 land in -OutDir
 # (default: <repo>\target). Deploying (copying into the install folder)
@@ -122,6 +126,24 @@ function Test-Zip([string]$zip) {
     return $found
 }
 
+# The two executables to stage from -ExeDir, as (launcher, game):
+# the renamed cargo build output where it is there, else the
+# staged names. Fail-closed: half a pair is an error naming both.
+function Resolve-ExePair([string]$exeDir) {
+    $launcher = Join-Path $exeDir 'bigbig-launcher.exe'
+    $game = Join-Path $exeDir 'bigbig-game.exe'
+    if ((Test-Path $launcher) -or (Test-Path $game)) {
+        if (-not (Test-Path $launcher)) { throw "build output incomplete: $game without bigbig-launcher.exe" }
+        if (-not (Test-Path $game)) { throw "build output incomplete: $launcher without bigbig-game.exe" }
+        return @($launcher, $game)
+    }
+    $launcher = Join-Path $exeDir 'BIGBIG.exe'
+    $game = Join-Path $exeDir 'bin\BigBig.exe'
+    if (-not (Test-Path $launcher)) { throw "no launcher in $exeDir (bigbig-launcher.exe or BIGBIG.exe)" }
+    if (-not (Test-Path $game)) { throw "no game in $exeDir (bigbig-game.exe or bin\BigBig.exe)" }
+    return @($launcher, $game)
+}
+
 function Invoke-SelfTest {
     $root = Join-Path ([IO.Path]::GetTempPath()) ("bigbig-package-test-" + [guid]::NewGuid().ToString('N'))
     try {
@@ -156,6 +178,23 @@ function Invoke-SelfTest {
         Set-Content -Encoding ascii (Join-Path $stage 'bin\BigBig.exe') 'fake bin/BigBig.exe'
         Write-Output 'selftest: binary collision refused'
 
+        # A cargo build folder resolves to the renamed output, even
+        # with a stale BigBig.exe beside it; half a pair is refused.
+        $build = Join-Path $root 'build'
+        New-Item -ItemType Directory -Force $build | Out-Null
+        Set-Content -Encoding ascii (Join-Path $build 'bigbig-launcher.exe') 'launcher'
+        Set-Content -Encoding ascii (Join-Path $build 'bigbig-game.exe') 'game'
+        Set-Content -Encoding ascii (Join-Path $build 'BigBig.exe') 'stale'
+        $pair = Resolve-ExePair $build
+        if ((Split-Path -Leaf $pair[0]) -ne 'bigbig-launcher.exe' -or (Split-Path -Leaf $pair[1]) -ne 'bigbig-game.exe') {
+            throw "selftest: build output not preferred: $($pair -join ', ')"
+        }
+        Remove-Item (Join-Path $build 'bigbig-game.exe') -Force
+        $refused = $false
+        try { [void](Resolve-ExePair $build) } catch { $refused = $true }
+        if (-not $refused) { throw 'selftest: half a build pair was not refused' }
+        Write-Output 'selftest: renamed build output preferred, half pair refused'
+
         Remove-Item (Join-Path $stage 'NOTICE') -Force
         $refused = $false
         try { Test-Staging $stage } catch { $refused = $true }
@@ -183,7 +222,7 @@ if ($VerifyOnly) {
     exit 0
 }
 
-if (-not $ExeDir) { throw 'give -ExeDir (the folder with BIGBIG.exe and bin\BigBig.exe), -VerifyOnly <zip>, or -SelfTest' }
+if (-not $ExeDir) { throw 'give -ExeDir (a build folder with bigbig-launcher.exe + bigbig-game.exe, or a staged folder with BIGBIG.exe and bin\BigBig.exe), -VerifyOnly <zip>, or -SelfTest' }
 if (-not $OutDir) { $OutDir = Join-Path $RepoDir 'target' }
 
 $version = (Get-Content (Join-Path $RepoDir 'BIGBIG_VERSION') -Raw).Trim().Split()[0]
@@ -198,8 +237,9 @@ if (Test-Path $stage) {
     Remove-Item $stage -Recurse -Force
 }
 New-Item -ItemType Directory -Force (Join-Path $stage 'bin') | Out-Null
-Copy-Item (Join-Path $ExeDir 'BIGBIG.exe') (Join-Path $stage 'BIGBIG.exe')
-Copy-Item (Join-Path $ExeDir 'bin\BigBig.exe') (Join-Path $stage 'bin\BigBig.exe')
+$pair = Resolve-ExePair $ExeDir
+Copy-Item $pair[0] (Join-Path $stage 'BIGBIG.exe')
+Copy-Item $pair[1] (Join-Path $stage 'bin\BigBig.exe')
 if ($describe) { "$version ($describe)" | Set-Content -Encoding ascii (Join-Path $stage 'VERSION') }
 else { $version | Set-Content -Encoding ascii (Join-Path $stage 'VERSION') }
 $version | Set-Content -Encoding ascii (Join-Path $stage 'BIGBIG_VERSION')

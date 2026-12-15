@@ -160,7 +160,7 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     let seeks = seek_penalty(&file);
     tracing::debug!(path = name, iid = iid_text(iid), seek_penalty = ?seeks, "dstorage: file opened");
     let id = store::FileId::of(&name, &file);
-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File::new(file, seeks, id));
+    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File::new(file, seeks, id, name));
     put(out, file)
 }
 
@@ -293,6 +293,9 @@ static FACTORY_VTABLE: Methods<16> = Methods([
 // Files.
 
 struct File {
+    /// The path the title opened it by, for failure reports: a
+    /// request's own name is the title's label, not the file.
+    name: String,
     file: std::fs::File,
     /// Handles the workers read through, reopened from `file` and given
     /// back after each read. A synchronous handle runs one read at a time,
@@ -318,9 +321,9 @@ fn side_by_side_reads() -> bool {
 impl File {
     /// `seeks`: whether the drive under `file` pays for seeks (`None`: the
     /// host can't tell). Reads go side by side only where it's known not to.
-    fn new(file: std::fs::File, seeks: Option<bool>, id: Option<store::FileId>) -> Self {
+    fn new(file: std::fs::File, seeks: Option<bool>, id: Option<store::FileId>, name: String) -> Self {
         let side_by_side = seeks == Some(false) && side_by_side_reads();
-        File { file, readers: Mutex::new(Vec::new()), no_readers: AtomicBool::new(!side_by_side), id }
+        File { name, file, readers: Mutex::new(Vec::new()), no_readers: AtomicBool::new(!side_by_side), id }
     }
 
     /// A handle of its own for one read: a returned one, else `file`
@@ -1292,9 +1295,41 @@ fn failure_hint(hr: HRESULT) -> Option<&'static str> {
     }
 }
 
-/// Says why a request failed; its result.
+/// The file a request reads, by the path the title opened it
+/// with (empty for a memory source).
+fn file_name(request: &Request) -> &str {
+    if request.options & MEMORY_SOURCE != 0 || request.source.is_null() {
+        return "";
+    }
+    // SAFETY: a file object we created; `QueuedRequest` holds a
+    // reference on it until the request finishes.
+    &unsafe { &*request.source.cast::<Instance<File>>() }.state.name
+}
+
+/// How long a failed file read keeps being retried (upstream
+/// 1.9.1: about six seconds, the file reopened each time, before
+/// the request fails).
+const READ_RETRY_WINDOW: std::time::Duration = std::time::Duration::from_secs(6);
+
+/// The wait before retry `attempt` (0-based) of a failed read,
+/// `elapsed` already waited: doubling from 100 ms to a 1 s cap,
+/// none once the next wait would pass [`READ_RETRY_WINDOW`]. Pure.
+fn retry_delay(attempt: u32, elapsed: std::time::Duration) -> Option<std::time::Duration> {
+    let delay = std::time::Duration::from_millis((100u64 << attempt.min(4)).min(1000));
+    (elapsed + delay <= READ_RETRY_WINDOW).then_some(delay)
+}
+
+/// Whether a read error (its Win32 code) may pass on a retry:
+/// sharing/lock and device errors may; end-of-file and invalid
+/// data are what they are. Pure.
+fn read_retryable(code: Option<i32>) -> bool {
+    !matches!(code, None | Some(38) | Some(13))
+}
+
+/// Says why a request failed, naming its file; its result.
 fn fail(request: &Request, hr: HRESULT, why: &str) -> HRESULT {
     tracing::warn!(
+        file = file_name(request),
         options = format_args!("{:#x}", request.options),
         offset = request.offset,
         source_size = request.source_size,
@@ -1394,7 +1429,15 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
     let mut kept = None;
     stats::timed(Phase::Write, || {
         into_destination(request, into, size, |out| {
-            let n = unpack(request, bc, tables, &source, out)?;
+            let n = match unpack(request, bc, tables, &source, out) {
+                Ok(n) => n,
+                // Damaged data is reread once (upstream 1.9.1).
+                Err(INVALID_DATA) if request.options & MEMORY_SOURCE == 0 => {
+                    let again = unpacked_source(request, bc)?;
+                    unpack(request, bc, tables, &again, out)?
+                }
+                Err(hr) => return Err(hr),
+            };
             if let Some(wanted) = &wanted {
                 kept = stats::timed(Phase::Store, || wanted.keep(&out[..n]));
             }
@@ -1432,7 +1475,17 @@ fn unpacked_source(request: &Request, bc: u8) -> Result<Cow<'static, [u8]>, HRES
     let source = read_source(request).map_err(|hr| fail(request, hr, "reading the source"))?;
     if bc != 0 && request.options & ZLIB != 0 {
         let mut packed = vec![0; request.intermediate_size as usize];
-        let n = inflate(&source, &mut packed).map_err(|hr| fail(request, hr, "zlib"))?;
+        let n = match inflate(&source, &mut packed) {
+            Ok(n) => n,
+            // Damaged data is reread once (upstream 1.9.1): the
+            // bytes may have been torn by a file being replaced.
+            Err(INVALID_DATA) if request.options & MEMORY_SOURCE == 0 => {
+                let again = read_source(request)
+                    .map_err(|hr| fail(request, hr, "rereading the damaged source"))?;
+                inflate(&again, &mut packed).map_err(|hr| fail(request, hr, "zlib"))?
+            }
+            Err(hr) => return Err(fail(request, hr, "zlib")),
+        };
         packed.truncate(n);
         return Ok(Cow::Owned(packed));
     }
@@ -1685,27 +1738,58 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         out.copy_from_slice(unsafe { std::slice::from_raw_parts(request.source.cast(), out.len()) });
         return Ok(());
     }
-    let _permit = file_read_limit().map(FileReadLimit::acquire);
     // SAFETY: a file object we created; `QueuedRequest` holds a reference on
     // it until the request finishes.
     let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
-    let reader = state.reader();
-    let file = reader.as_ref().unwrap_or(&state.file);
-    let mut done = 0;
-    let read = loop {
-        if done == out.len() {
-            break Ok(());
+    let mut attempt = 0u32;
+    let mut waited = std::time::Duration::ZERO;
+    loop {
+        let read = {
+            let _permit = file_read_limit().map(FileReadLimit::acquire);
+            // A fresh handle each attempt: the file is reopened for
+            // a retry, and a handle that failed is dropped, never
+            // pooled for the next read.
+            let reader = state.reader();
+            let file = reader.as_ref().unwrap_or(&state.file);
+            let mut done = 0;
+            let read = loop {
+                if done == out.len() {
+                    break Ok(());
+                }
+                match file.seek_read(&mut out[done..], request.offset + done as u64) {
+                    Ok(0) => break Err((END_OF_FILE, None)),
+                    Ok(n) => done += n,
+                    Err(error) => break Err((from_win32(&error), Some(error))),
+                }
+            };
+            // Kept for the next read unless the handle itself
+            // failed (an end-of-file is the request's, not its).
+            if !matches!(read, Err((_, Some(_))))
+                && let Some(reader) = reader
+            {
+                state.readers.lock().unwrap_or_else(|e| e.into_inner()).push(reader);
+            }
+            read
+        };
+        match read {
+            Ok(()) => return Ok(()),
+            Err((hr, error)) => {
+                let retryable = error.as_ref().is_some_and(|e| read_retryable(e.raw_os_error()));
+                let Some(delay) = retryable.then(|| retry_delay(attempt, waited)).flatten() else {
+                    return Err(hr);
+                };
+                tracing::warn!(
+                    file = state.name,
+                    attempt = attempt + 1,
+                    error = ?error,
+                    "dstorage: reading a file failed; retrying for up to ~6 s with the file reopened"
+                );
+                std::thread::sleep(delay);
+                waited += delay;
+                attempt += 1;
+            }
         }
-        match file.seek_read(&mut out[done..], request.offset + done as u64) {
-            Ok(0) => break Err(END_OF_FILE),
-            Ok(n) => done += n,
-            Err(error) => break Err(from_win32(&error)),
-        }
-    };
-    if let Some(reader) = reader {
-        state.readers.lock().unwrap_or_else(|e| e.into_inner()).push(reader);
     }
-    read
 }
 
 /// Runs `fill` on the destination's first `len` bytes; `fill` returns how
@@ -1825,6 +1909,31 @@ mod queue_tests {
     use super::*;
 
     #[test]
+    fn a_failed_read_retries_for_about_six_seconds_then_gives_up() {
+        // Upstream 1.9.1: a read that fails is tried again for
+        // ~6 s (the file reopened each time) before the request
+        // fails; a damaged compressed source is reread once.
+        let mut elapsed = std::time::Duration::ZERO;
+        let mut attempt = 0;
+        while let Some(delay) = retry_delay(attempt, elapsed) {
+            assert!(delay <= std::time::Duration::from_secs(1));
+            elapsed += delay;
+            attempt += 1;
+            assert!(attempt < 32, "the retry window never ends");
+        }
+        assert!(elapsed >= std::time::Duration::from_millis(5_500), "{elapsed:?}");
+        assert!(elapsed <= std::time::Duration::from_secs(6), "{elapsed:?}");
+        assert_eq!(retry_delay(0, std::time::Duration::from_secs(6)), None);
+        // End-of-file and invalid data are not transient read
+        // errors; sharing/lock and device errors are.
+        assert!(!read_retryable(Some(38))); // ERROR_HANDLE_EOF
+        assert!(!read_retryable(Some(13))); // ERROR_INVALID_DATA
+        assert!(read_retryable(Some(32))); // ERROR_SHARING_VIOLATION
+        assert!(read_retryable(Some(1117))); // ERROR_IO_DEVICE
+        assert!(!read_retryable(None));
+    }
+
+    #[test]
     fn invalid_source_errors_include_a_repair_hint() {
         assert!(failure_hint(INVALID_DATA).is_some_and(|hint| {
             hint.contains("compressed source") && hint.contains("verify its game files")
@@ -1893,6 +2002,7 @@ mod queue_tests {
         let bytes: Vec<u8> = (0..64u8).collect();
         std::fs::write(&path, &bytes).unwrap();
         let state = File {
+            name: path.display().to_string(),
             file: std::fs::File::open(&path).unwrap(),
             readers: Mutex::new(Vec::new()),
             no_readers: AtomicBool::new(false),
@@ -1933,7 +2043,7 @@ mod queue_tests {
         let bytes: Vec<u8> = (0..64u8).collect();
         std::fs::write(&path, &bytes).unwrap();
         for (seeks, side_by_side) in [(Some(false), true), (Some(true), false), (None, false)] {
-            let state = File::new(std::fs::File::open(&path).unwrap(), seeks, None);
+            let state = File::new(std::fs::File::open(&path).unwrap(), seeks, None, path.display().to_string());
             assert_eq!(state.reader().is_some(), side_by_side, "{seeks:?}");
             let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), state);
             let request = Request {
@@ -1973,6 +2083,7 @@ mod queue_tests {
         let bytes: Vec<u8> = (0..64u8).collect();
         std::fs::write(&path, &bytes).unwrap();
         let state = File {
+            name: path.display().to_string(),
             file: std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap(),
             readers: Mutex::new(Vec::new()),
             no_readers: AtomicBool::new(false),
@@ -2696,7 +2807,7 @@ mod queue_tests {
     fn a_past_eof_file_read_fails_without_allocating_source_size() {
         let path = std::env::temp_dir().join(format!("clancy-dstorage-eof-{}.bin", std::process::id()));
         std::fs::write(&path, b"hello").unwrap();
-        let state = File::new(std::fs::File::open(&path).unwrap(), None, None);
+        let state = File::new(std::fs::File::open(&path).unwrap(), None, None, path.display().to_string());
         let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), state);
         let request = Request {
             options: 0,

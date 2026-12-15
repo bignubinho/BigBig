@@ -145,7 +145,10 @@ const REFUSED: usize = 7;
 /// before one was ([`reuse`]).
 const REUSED: usize = 8;
 const SETTLED: usize = 9;
-const COUNTS: usize = 10;
+/// Spare heaps released because no needed layout heap could use
+/// one ([`no_spare_serves`], [`drop_spares`]).
+const SPARES_DROPPED: usize = 10;
+const COUNTS: usize = 11;
 static COUNT: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 /// Of the layout made last: members, the bytes of a host copy each, the
 /// heaps' bytes.
@@ -242,6 +245,37 @@ fn best_spare(spares: &[(u64, u64, D3D12_HEAP_FLAGS)], desc: &D3D12_HEAP_DESC) -
         })
         .min_by_key(|(_, (size, ..))| *size)
         .map(|(i, _)| i)
+}
+
+/// Whether no spare fits any of the heaps a layout needs: the old
+/// layout's heaps then serve nothing and are released instead of
+/// sitting beside the new layout's on the card (upstream 1.9.1's
+/// 4-5 fps after an options change was the old render-target heap
+/// kept beside the new one). No spares is not this case: nothing
+/// to release. Pure.
+fn no_spare_serves(
+    spares: &[(u64, u64, D3D12_HEAP_FLAGS)],
+    needed: &[D3D12_HEAP_DESC],
+) -> bool {
+    !spares.is_empty()
+        && needed.iter().all(|desc| best_spare(spares, desc).is_none())
+}
+
+/// Releases every spare heap, counted and said: `why` names the
+/// layout that could use none of them.
+fn drop_spares(spares: &mut Vec<ID3D12Heap>, why: &str) {
+    if spares.is_empty() {
+        return;
+    }
+    // SAFETY: plain queries of live heaps.
+    let bytes: u64 = spares.iter().map(|h| unsafe { h.GetDesc() }.SizeInBytes).sum();
+    COUNT[SPARES_DROPPED].fetch_add(spares.len() as u64, Relaxed);
+    tracing::info!(
+        heaps = spares.len(),
+        mb = bytes >> 20,
+        "alias pool: spare heaps of let-go layouts released ({why})"
+    );
+    spares.clear();
 }
 
 /// The title made `object`, of host description `desc`, at `[address,
@@ -639,6 +673,9 @@ fn lay_out(
             crate::cardmem::APART_SLACK >> 20,
         );
         if apart {
+            // Members with memory of their own use no layout heap:
+            // spares kept beside them only hold card memory.
+            drop_spares(spares, "the new layout is apart");
             return Ok(Layout { apart: true, range, placement, heaps: Vec::new(), places: HashMap::new() });
         }
     }
@@ -647,17 +684,39 @@ fn lay_out(
     } else {
         [D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES, D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS]
     };
+    let needed: Vec<D3D12_HEAP_DESC> = placed
+        .iter()
+        .enumerate()
+        .map(|(n, there)| {
+            let top = there.iter().map(|p| p.1).max().unwrap_or(0).max(PAGE as u64).next_multiple_of(PAGE as u64);
+            let alignment = there.iter().map(|p| ones[p.2].alignment).max().unwrap_or(PAGE as u64);
+            D3D12_HEAP_DESC {
+                SizeInBytes: top.next_multiple_of(alignment),
+                Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                Alignment: alignment,
+                Flags: flags[n],
+            }
+        })
+        .collect();
+    // Spares no needed heap can use are released before the new
+    // heaps are made, not kept beside them.
+    {
+        // SAFETY: plain queries of live heaps.
+        let of_spares: Vec<(u64, u64, D3D12_HEAP_FLAGS)> = spares
+            .iter()
+            .map(|h| {
+                let d = unsafe { h.GetDesc() };
+                (d.SizeInBytes, d.Alignment, d.Flags)
+            })
+            .collect();
+        if no_spare_serves(&of_spares, &needed) {
+            drop_spares(spares, "no spare fits the new layout");
+        }
+    }
     let mut heaps: Vec<ID3D12Heap> = Vec::new();
     let mut held = 0u64;
-    for (n, there) in placed.iter().enumerate() {
-        let top = there.iter().map(|p| p.1).max().unwrap_or(0).max(PAGE as u64).next_multiple_of(PAGE as u64);
-        let alignment = there.iter().map(|p| ones[p.2].alignment).max().unwrap_or(PAGE as u64);
-        let desc = D3D12_HEAP_DESC {
-            SizeInBytes: top.next_multiple_of(alignment),
-            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
-            Alignment: alignment,
-            Flags: flags[n],
-        };
+    for (n, desc) in needed.iter().enumerate() {
+        let desc = *desc;
         // A spare heap of a let-go layout large enough ([`reuse`]): no
         // memory more, and counted already.
         let of_spares: Vec<(u64, u64, D3D12_HEAP_FLAGS)> = spares
@@ -892,5 +951,29 @@ mod tests {
         assert_eq!(best_spare(&spares, &want(100 << 20, 4 << 20, any)), None);
         // Another kind's flags: only its own.
         assert_eq!(best_spare(&spares, &want(100 << 20, 64 << 10, rt)), Some(2));
+    }
+
+    #[test]
+    fn spares_that_serve_no_needed_heap_are_dropped() {
+        let rt = D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES;
+        let any = D3D12_HEAP_FLAG_NONE;
+        let spares = [(820 << 20, 64 << 10, any), (2000 << 20, 64 << 10, rt)];
+        let want = |size: u64, alignment: u64, flags| D3D12_HEAP_DESC {
+            SizeInBytes: size,
+            Alignment: alignment,
+            Flags: flags,
+            ..Default::default()
+        };
+        // One needed heap a spare fits: the spares stay for it.
+        assert!(!no_spare_serves(&spares, &[want(800 << 20, 64 << 10, any)]));
+        assert!(!no_spare_serves(&spares, &[want(1900 << 20, 64 << 10, rt)]));
+        // No needed heap any spare fits (too small, wrong kind, or
+        // alignment): the old heaps are released instead of sitting
+        // beside the new layout's (the 4-5 fps after an options
+        // change, upstream 1.9.1).
+        assert!(no_spare_serves(&spares, &[want(900 << 20, 64 << 10, any)]));
+        assert!(no_spare_serves(&spares, &[want(100 << 20, 4 << 20, any)]));
+        assert!(no_spare_serves(&spares, &[]));
+        assert!(!no_spare_serves(&[], &[want(800 << 20, 64 << 10, any)]));
     }
 }
