@@ -53,8 +53,6 @@ mod ui_colors {
     pub const DIM: Color32 = Color32::from_rgb(147, 161, 181); // #93A1B5, the muted floor
     pub const WHITE: Color32 = Color32::from_rgb(255, 255, 255);
     pub const ACCENT: Color32 = Color32::from_rgb(255, 61, 127); // #FF3D7F
-    pub const ACCENT_HOVER: Color32 = Color32::from_rgb(255, 92, 148);
-    pub const ACCENT_DOWN: Color32 = Color32::from_rgb(230, 46, 110);
     // Filled pink under white text is one step darker than the neon:
     // white on #FF3D7F is 3.37:1 (large text only), so a normal-size
     // primary label would fail WCAG AA 4.5:1. The neon stays for
