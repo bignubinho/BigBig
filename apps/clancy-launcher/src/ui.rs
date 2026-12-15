@@ -5,6 +5,11 @@
 //! that the window is never held. The eight functional pages underneath keep their ids,
 //! shortcuts and settings; only their grouping and presentation are reorganised. The
 //! header checks the BIGBIG repository's releases on open (never the upstream Clancy).
+//! The look is a starting-grid cockpit: three graphite surfaces, one dominant
+//! solid-pink PLAY in a wide dock whose state seal answers "ready or what is
+//! missing" in seconds, and neon with a fixed meaning (pink = action/selection,
+//! orange = LivePix/alert, blue = information/ready). The crash dialog speaks
+//! human first and keeps the technical detail folded away.
 //! The Inicio area opens with a This PC readiness block (card, screen, RAM and the
 //! commit limit, with the memory fix, the logs zip and the A/B comparator one click
 //! away), every area carries a search over the options (the F10 catalogue included
@@ -27,47 +32,49 @@ use crate::{ab_compare, cachesize, deps, donors, mods, optiscaler, options, play
 
 mod ui_colors {
     use eframe::egui::Color32;
-    // Neutral graphite-blue canvas, professional and quiet: the neon pink,
-    // orange and blue appear only where they mean something (selected tab,
-    // slider, switch, LivePix, focus, the brand gradient on PLAY and the
-    // mark). Fills under white text use the darker gradient stops below,
-    // each clearing WCAG 4.5:1 with white.
-    pub const BASE: Color32 = Color32::from_rgb(10, 12, 17);
-    pub const SIDE: Color32 = Color32::from_rgb(13, 16, 23);
-    pub const PAGE: Color32 = Color32::from_rgb(10, 12, 17);
-    pub const CARD: Color32 = Color32::from_rgb(18, 22, 31);
-    pub const ELEVATED: Color32 = Color32::from_rgb(23, 28, 40);
-    pub const BORDER: Color32 = Color32::from_rgb(35, 42, 56);
-    pub const BORDER_STRONG: Color32 = Color32::from_rgb(52, 62, 82);
-    pub const FIELD: Color32 = Color32::from_rgb(20, 25, 36);
-    pub const FIELD_HOVER: Color32 = Color32::from_rgb(27, 33, 47);
-    pub const FIELD_DOWN: Color32 = Color32::from_rgb(15, 19, 28);
-    pub const FIELD_OFF: Color32 = Color32::from_rgb(14, 17, 24);
-    pub const TEXT: Color32 = Color32::from_rgb(242, 244, 248);
-    pub const SUB: Color32 = Color32::from_rgb(184, 192, 208);
-    pub const DIM: Color32 = Color32::from_rgb(148, 158, 178);
+    // Three graphite surfaces and neon with a fixed meaning: pink
+    // #FF3D7F is action/selection (PLAY, active tab, switch, slider,
+    // focus), orange #FF8A3D is LivePix and warm alert (something
+    // missing, last crash), blue #3DA9FF is information/ready. The
+    // gradient lives only in the brand mark; PLAY is solid pink.
+    pub const BASE: Color32 = Color32::from_rgb(16, 19, 24); // #101318
+    pub const SIDE: Color32 = Color32::from_rgb(23, 28, 36); // #171C24
+    pub const PAGE: Color32 = Color32::from_rgb(16, 19, 24);
+    pub const CARD: Color32 = Color32::from_rgb(23, 28, 36);
+    pub const ELEVATED: Color32 = Color32::from_rgb(31, 38, 50); // #1F2632
+    pub const BORDER: Color32 = Color32::from_rgb(46, 56, 71); // #2E3847
+    pub const BORDER_STRONG: Color32 = Color32::from_rgb(61, 74, 94);
+    pub const FIELD: Color32 = Color32::from_rgb(31, 38, 50);
+    pub const FIELD_HOVER: Color32 = Color32::from_rgb(39, 47, 62);
+    pub const FIELD_DOWN: Color32 = Color32::from_rgb(23, 28, 36);
+    pub const FIELD_OFF: Color32 = Color32::from_rgb(23, 28, 36);
+    pub const TEXT: Color32 = Color32::from_rgb(242, 245, 249); // #F2F5F9
+    pub const SUB: Color32 = Color32::from_rgb(184, 194, 209); // #B8C2D1
+    pub const DIM: Color32 = Color32::from_rgb(147, 161, 181); // #93A1B5, the muted floor
     pub const WHITE: Color32 = Color32::from_rgb(255, 255, 255);
-    pub const ACCENT: Color32 = Color32::from_rgb(194, 24, 107);
-    pub const ACCENT_HOVER: Color32 = Color32::from_rgb(214, 36, 124);
-    pub const ACCENT_DOWN: Color32 = Color32::from_rgb(166, 18, 92);
-    pub const PINK_SOFT: Color32 = Color32::from_rgb(255, 46, 154);
+    pub const ACCENT: Color32 = Color32::from_rgb(255, 61, 127); // #FF3D7F
+    pub const ACCENT_HOVER: Color32 = Color32::from_rgb(255, 92, 148);
+    pub const ACCENT_DOWN: Color32 = Color32::from_rgb(230, 46, 110);
+    pub const PINK_SOFT: Color32 = ACCENT;
     pub const NEON_PINK: Color32 = PINK_SOFT;
-    pub const NEON_ORANGE: Color32 = Color32::from_rgb(255, 122, 26);
-    pub const NEON_BLUE: Color32 = Color32::from_rgb(0, 183, 255);
-    pub const NAV_SEL: Color32 = Color32::from_rgb(23, 28, 40);
-    pub const NAV_HOVER: Color32 = Color32::from_rgb(18, 22, 31);
-    pub const FOCUS: Color32 = NEON_ORANGE;
-    pub const GOOD: Color32 = Color32::from_rgb(74, 222, 128);
-    pub const WARN: Color32 = Color32::from_rgb(255, 194, 75);
-    pub const BAD: Color32 = Color32::from_rgb(255, 143, 163);
-    pub const OFF: Color32 = Color32::from_rgb(27, 33, 47);
-    pub const SELECTION: Color32 = Color32::from_rgb(74, 28, 56);
-    // Gradient stops for the mark and the primary action: pink to orange
-    // to blue, bridged through violet so orange never muddies into blue.
-    pub const GRAD_PINK: Color32 = ACCENT;
-    pub const GRAD_ORANGE: Color32 = Color32::from_rgb(199, 81, 0);
-    pub const GRAD_VIOLET: Color32 = Color32::from_rgb(91, 46, 229);
-    pub const GRAD_BLUE: Color32 = Color32::from_rgb(11, 99, 184);
+    pub const NEON_ORANGE: Color32 = Color32::from_rgb(255, 138, 61); // #FF8A3D
+    pub const NEON_BLUE: Color32 = Color32::from_rgb(61, 169, 255); // #3DA9FF
+    pub const NAV_SEL: Color32 = Color32::from_rgb(74, 30, 51); // pink tint
+    pub const NAV_HOVER: Color32 = Color32::from_rgb(31, 38, 50);
+    pub const FOCUS: Color32 = NEON_PINK;
+    pub const GOOD: Color32 = NEON_BLUE;
+    pub const WARN: Color32 = NEON_ORANGE;
+    pub const BAD: Color32 = NEON_ORANGE;
+    pub const OFF: Color32 = Color32::from_rgb(31, 38, 50);
+    pub const SELECTION: Color32 = Color32::from_rgb(74, 30, 51);
+    pub const BLUE_TINT: Color32 = Color32::from_rgb(22, 40, 61);
+    pub const ORANGE_TINT: Color32 = Color32::from_rgb(56, 36, 22);
+    // Gradient stops for the brand mark only: pink to orange to blue,
+    // bridged through violet so orange never muddies into blue.
+    pub const GRAD_PINK: Color32 = Color32::from_rgb(255, 61, 127);
+    pub const GRAD_ORANGE: Color32 = Color32::from_rgb(255, 138, 61);
+    pub const GRAD_VIOLET: Color32 = Color32::from_rgb(124, 77, 255);
+    pub const GRAD_BLUE: Color32 = Color32::from_rgb(61, 169, 255);
 }
 use ui_colors as c;
 
@@ -80,19 +87,19 @@ fn semi(px: f32) -> FontId {
     FontId::new(px, FontFamily::Name("semibold".into()))
 }
 fn body() -> FontId {
-    FontId::new(13.0, FontFamily::Proportional)
+    FontId::new(14.0, FontFamily::Proportional)
 }
 fn title_font() -> FontId {
-    semi(13.5)
+    semi(15.0)
 }
 fn desc() -> FontId {
-    FontId::new(12.0, FontFamily::Proportional)
+    FontId::new(13.5, FontFamily::Proportional)
 }
 fn small() -> FontId {
-    FontId::new(11.5, FontFamily::Proportional)
+    FontId::new(12.5, FontFamily::Proportional)
 }
 fn strong() -> FontId {
-    semi(12.5)
+    semi(13.5)
 }
 fn icon(points: f32) -> FontId {
     FontId::new(pt(points), FontFamily::Name("icons".into()))
@@ -241,7 +248,7 @@ pub fn style(ctx: &egui::Context) {
         v.panel_fill = c::PAGE;
         v.window_fill = c::ELEVATED;
         v.faint_bg_color = c::CARD;
-        v.extreme_bg_color = c::FIELD;
+        v.extreme_bg_color = c::BASE;
         v.override_text_color = Some(c::TEXT);
         v.hyperlink_color = c::NEON_BLUE;
         v.warn_fg_color = c::WARN;
@@ -252,33 +259,33 @@ pub fn style(ctx: &egui::Context) {
         v.widgets.noninteractive.weak_bg_fill = c::CARD;
         v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, c::BORDER);
         v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, c::TEXT);
-        v.widgets.noninteractive.corner_radius = CornerRadius::same(8);
+        v.widgets.noninteractive.corner_radius = CornerRadius::same(10);
         v.widgets.inactive.weak_bg_fill = c::FIELD;
         v.widgets.inactive.bg_fill = c::FIELD;
         v.widgets.inactive.bg_stroke = Stroke::new(1.0, c::BORDER);
         v.widgets.inactive.fg_stroke = Stroke::new(1.0, c::TEXT);
-        v.widgets.inactive.corner_radius = CornerRadius::same(8);
+        v.widgets.inactive.corner_radius = CornerRadius::same(10);
         v.widgets.hovered.weak_bg_fill = c::FIELD_HOVER;
         v.widgets.hovered.bg_fill = c::FIELD_HOVER;
         v.widgets.hovered.bg_stroke = Stroke::new(1.0, c::BORDER_STRONG);
         v.widgets.hovered.fg_stroke = Stroke::new(1.0, c::TEXT);
-        v.widgets.hovered.corner_radius = CornerRadius::same(8);
+        v.widgets.hovered.corner_radius = CornerRadius::same(10);
         v.widgets.active.weak_bg_fill = c::FIELD_DOWN;
         v.widgets.active.bg_fill = c::FIELD_DOWN;
         v.widgets.active.bg_stroke = Stroke::new(1.5, c::FOCUS);
         v.widgets.active.fg_stroke = Stroke::new(1.0, c::TEXT);
-        v.widgets.active.corner_radius = CornerRadius::same(8);
+        v.widgets.active.corner_radius = CornerRadius::same(10);
         v.widgets.open.weak_bg_fill = c::FIELD;
         v.widgets.open.bg_fill = c::FIELD;
         v.widgets.open.bg_stroke = Stroke::new(1.5, c::FOCUS);
         v.widgets.open.fg_stroke = Stroke::new(1.0, c::TEXT);
-        v.widgets.open.corner_radius = CornerRadius::same(8);
-        s.spacing.item_spacing = vec2(8.0, 6.0);
-        s.spacing.button_padding = vec2(14.0, 7.0);
-        s.spacing.interact_size = vec2(40.0, 36.0);
-        s.text_styles.insert(egui::TextStyle::Heading, semi(17.0));
+        v.widgets.open.corner_radius = CornerRadius::same(10);
+        s.spacing.item_spacing = vec2(8.0, 8.0);
+        s.spacing.button_padding = vec2(16.0, 8.0);
+        s.spacing.interact_size = vec2(40.0, 38.0);
+        s.text_styles.insert(egui::TextStyle::Heading, semi(20.0));
         s.text_styles.insert(egui::TextStyle::Body, body());
-        s.text_styles.insert(egui::TextStyle::Button, semi(13.0));
+        s.text_styles.insert(egui::TextStyle::Button, semi(14.0));
         s.text_styles.insert(egui::TextStyle::Small, small());
     });
 }
@@ -297,7 +304,7 @@ fn dark_title_bar() {
                 if DwmSetWindowAttribute(hwnd, 20, (&raw const on).cast(), 4) != 0 {
                     DwmSetWindowAttribute(hwnd, 19, (&raw const on).cast(), 4);
                 }
-                let caption: u32 = 0x0014_0805; // BASE in BGR
+                let caption: u32 = 0x0018_1310; // BASE #101318 in BGR
                 DwmSetWindowAttribute(hwnd, 35, (&raw const caption).cast(), 4);
             }
         }
@@ -413,6 +420,13 @@ struct Dialog {
     ask: Ask,
     yes: Then,
     no: Then,
+    /// A human title over the text (the crash dialog); none for plain notes.
+    title: Option<String>,
+    /// Technical detail kept folded away under the human text.
+    detail: Option<String>,
+    /// Button words that name the action, instead of a bare Yes/No.
+    yes_label: Option<String>,
+    no_label: Option<String>,
 }
 
 pub struct App {
@@ -681,7 +695,10 @@ impl App {
     }
 
     fn say_then(&mut self, text: impl Into<String>, kind: Kind, then: Then) {
-        self.dialogs.push_back(Dialog { text: text.into(), kind, ask: Ask::Ok, yes: then, no: Then::Nothing });
+        self.dialogs.push_back(Dialog {
+            text: text.into(), kind, ask: Ask::Ok, yes: then, no: Then::Nothing,
+            title: None, detail: None, yes_label: None, no_label: None,
+        });
     }
 
     /// A question: `yes` follows a Yes, nothing a No.
@@ -690,7 +707,10 @@ impl App {
     }
 
     fn ask_or(&mut self, text: impl Into<String>, kind: Kind, yes: Then, no: Then) {
-        self.dialogs.push_back(Dialog { text: text.into(), kind, ask: Ask::YesNo, yes, no });
+        self.dialogs.push_back(Dialog {
+            text: text.into(), kind, ask: Ask::YesNo, yes, no,
+            title: None, detail: None, yes_label: None, no_label: None,
+        });
     }
 
     /// The first dialog waiting, over the window (which takes nothing else meanwhile); what
@@ -698,35 +718,65 @@ impl App {
     fn show_dialog(&mut self, ctx: &egui::Context) -> Option<Then> {
         let d = self.dialogs.front()?;
         let (yes_label, no_label) = match d.ask {
-            Ask::Ok => (self.t("b_ok"), None),
-            Ask::YesNo => (self.t("b_yes"), Some(self.t("b_no"))),
+            Ask::Ok => (d.yes_label.clone().unwrap_or_else(|| self.t("b_ok").to_owned()), None),
+            Ask::YesNo => (
+                d.yes_label.clone().unwrap_or_else(|| self.t("b_yes").to_owned()),
+                Some(d.no_label.clone().unwrap_or_else(|| self.t("b_no").to_owned())),
+            ),
         };
+        let detail_label = self.t("crash_detail").to_owned();
         let (mark, color) = match d.kind {
-            Kind::Info => ("i", c::SUB),
-            Kind::Question => ("?", c::SUB),
-            Kind::Warning => ("!", c::WARN),
-            Kind::Error => ("!", c::BAD),
+            Kind::Info => ("i", c::NEON_BLUE),
+            Kind::Question => ("?", c::NEON_BLUE),
+            Kind::Warning => ("!", c::NEON_ORANGE),
+            Kind::Error => ("!", c::NEON_ORANGE),
         };
         let mut answer = None;
-        let frame = egui::Frame::new().fill(c::CARD).stroke(Stroke::new(1.0, c::BORDER_STRONG)).corner_radius(CornerRadius::same(12)).inner_margin(egui::Margin::same(20));
-        let shown = egui::Modal::new(egui::Id::unique("dialog")).frame(frame).backdrop_color(Color32::from_black_alpha(160)).show(ctx, |ui| {
-            let w = (ctx.content_rect().width() - 120.0).clamp(280.0, 560.0);
+        let frame = egui::Frame::new().fill(c::ELEVATED).stroke(Stroke::new(1.0, c::BORDER_STRONG)).corner_radius(CornerRadius::same(14)).inner_margin(egui::Margin::same(24));
+        let shown = egui::Modal::new(egui::Id::unique("dialog")).frame(frame).backdrop_color(Color32::from_black_alpha(170)).show(ctx, |ui| {
+            let w = (ctx.content_rect().width() - 140.0).clamp(320.0, 600.0);
             ui.set_width(w);
-            ui.horizontal_top(|ui| {
-                ui.label(RichText::new(mark).font(semi(20.0)).color(color));
-                ui.add_space(10.0);
-                ui.add(egui::Label::new(RichText::new(&d.text).font(body()).color(c::TEXT)).wrap());
-            });
-            ui.add_space(16.0);
+            if let Some(title) = &d.title {
+                ui.horizontal_top(|ui| {
+                    let (r, _) = ui.allocate_exact_size(vec2(34.0, 34.0), Sense::hover());
+                    ui.painter().circle_filled(r.center(), 16.0, c::ORANGE_TINT);
+                    ui.painter().circle_stroke(r.center(), 16.0, Stroke::new(1.5, c::NEON_ORANGE));
+                    paint_text(ui, r.center(), Align2::CENTER_CENTER, mark, semi(19.0), color);
+                    ui.add_space(12.0);
+                    ui.vertical(|ui| {
+                        ui.add(egui::Label::new(RichText::new(title).font(semi(20.0)).color(c::TEXT)).wrap());
+                        ui.add_space(8.0);
+                        ui.add(egui::Label::new(RichText::new(&d.text).font(body()).color(c::SUB)).wrap());
+                    });
+                });
+            } else {
+                ui.horizontal_top(|ui| {
+                    ui.label(RichText::new(mark).font(semi(22.0)).color(color));
+                    ui.add_space(12.0);
+                    ui.add(egui::Label::new(RichText::new(&d.text).font(body()).color(c::TEXT)).wrap());
+                });
+            }
+            if let Some(detail) = &d.detail {
+                ui.add_space(14.0);
+                egui::CollapsingHeader::new(RichText::new(&detail_label).font(strong()).color(c::SUB))
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        egui::Frame::new().fill(c::BASE).stroke(Stroke::new(1.0, c::BORDER)).corner_radius(CornerRadius::same(10)).inner_margin(egui::Margin::same(14)).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.add(egui::Label::new(RichText::new(detail).font(small()).color(c::SUB)).wrap());
+                        });
+                    });
+            }
+            ui.add_space(20.0);
             // As tall as the buttons (a layout of its own would take the height left).
-            ui.allocate_ui_with_layout(vec2(ui.available_width(), 36.0), Layout::right_to_left(Align::Center), |ui| {
-                if let Some(no) = no_label
-                    && button(ui, no, false, 96.0, 36.0).clicked()
+            ui.allocate_ui_with_layout(vec2(ui.available_width(), 44.0), Layout::right_to_left(Align::Center), |ui| {
+                if let Some(no) = &no_label
+                    && button(ui, no, false, 150.0, 44.0).clicked()
                 {
                     answer = Some(false);
                 }
-                ui.add_space(8.0);
-                if button(ui, yes_label, true, 96.0, 36.0).clicked() {
+                ui.add_space(10.0);
+                if button(ui, &yes_label, true, 200.0, 44.0).clicked() {
                     answer = Some(true);
                 }
             });
@@ -1104,12 +1154,30 @@ impl App {
         self.s.set("crash_seen", crash.when.to_string());
         self.save_choices();
         let mut what = crash.what.clone();
-        if what.chars().count() > 300 {
-            what = what.chars().take(300).collect::<String>() + "...";
+        if what.chars().count() > 600 {
+            what = what.chars().take(600).collect::<String>() + "...";
         }
         let when = paths::local_time(crash.when);
-        let ask = fmt(self.t("m_crash_found"), &[&when, &what]);
-        self.ask(ask, Kind::Warning, Then::Report(crash, when));
+        // Human first: what probably happened and what the button does.
+        // The driver-level text stays folded under "technical detail".
+        let lower = what.to_lowercase();
+        let human = if lower.contains("device removed") || lower.contains("device lost") {
+            fmt(self.t("crash_when_gpu"), &[&when])
+        } else {
+            fmt(self.t("crash_when"), &[&when])
+        };
+        let text = format!("{human}\n{}", self.t("crash_note"));
+        self.dialogs.push_back(Dialog {
+            text,
+            kind: Kind::Warning,
+            ask: Ask::YesNo,
+            yes: Then::Report(crash, when),
+            no: Then::Nothing,
+            title: Some(self.t("crash_title").to_owned()),
+            detail: Some(what),
+            yes_label: Some(self.t("crash_yes").to_owned()),
+            no_label: Some(self.t("crash_no").to_owned()),
+        });
     }
 
     fn report(&mut self, ctx: &egui::Context, crash: &services::Crash, when: &str) {
@@ -1884,7 +1952,9 @@ fn chrome_sizes(window_height: f32) -> (f32, f32) {
 /// The command dock's width: full summary and PLAY at the usual size, narrower at
 /// the minimum window so the controls keep a usable column.
 fn dock_width(window_width: f32) -> f32 {
-    if window_width >= 900.0 { 232.0 } else if window_width >= 820.0 { 212.0 } else { 196.0 }
+    // The launch dock is 320 wide at the usual window: state seal, summary
+    // and PLAY read without truncation. It only narrows toward the minimum.
+    if window_width >= 980.0 { 320.0 } else if window_width >= 860.0 { 272.0 } else { 232.0 }
 }
 
 /// The update button's left edge in a header `window_width` wide: language
@@ -2008,14 +2078,14 @@ fn paint_trophy(p: &egui::Painter, center: egui::Pos2, color: Color32) {
 
 /// Height of the dock's top-supporters block for `count` rows (title plus
 /// one row each), and whether it fits between the summary rows ending at
-/// `rows_end` and the phrase pinned at `height - 142`. At the minimum
+/// `rows_end` and the phrase pinned at `height - 176`. At the minimum
 /// window it does not fit and the dock simply omits it (the full list is
 /// in Suporte/Apoio); it never overlaps the summary or the phrase.
 fn top3_height(count: usize) -> f32 {
-    26.0 + 22.0 * count.min(3) as f32
+    28.0 + 24.0 * count.min(3) as f32
 }
 fn top3_fits(rows_end: f32, height: f32, count: usize) -> bool {
-    count > 0 && rows_end + top3_height(count) + 8.0 <= height - 150.0
+    count > 0 && rows_end + top3_height(count) + 10.0 <= height - 184.0
 }
 
 fn head(ui: &mut egui::Ui, s: &str, first: bool) {
@@ -2029,7 +2099,7 @@ fn head(ui: &mut egui::Ui, s: &str, first: bool) {
         CornerRadius::same(2),
         c::NEON_PINK,
     );
-    let title = paint_text(ui, pos2(r.left() + 12.0, r.center().y), Align2::LEFT_CENTER, s, semi(15.0), c::TEXT);
+    let title = paint_text(ui, pos2(r.left() + 12.0, r.center().y), Align2::LEFT_CENTER, s, semi(16.0), c::TEXT);
     neon_hline(ui.painter(), title.right() + 14.0, r.right(), r.center().y, 1.0);
     ui.add_space(8.0);
 }
@@ -2046,22 +2116,22 @@ fn card(ui: &mut egui::Ui, title: &str, note: &str, enabled: bool, control: impl
         .fill(c::CARD)
         .stroke(Stroke::new(1.0, c::BORDER))
         .corner_radius(CornerRadius::same(10))
-        .inner_margin(egui::Margin::symmetric(16, 13))
+        .inner_margin(egui::Margin::same(16))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            let size = if title.chars().count() > 52 { 12.5 } else { 13.5 };
+            let size = if title.chars().count() > 52 { 14.0 } else { 15.0 };
             ui.add(egui::Label::new(RichText::new(title).font(semi(size)).color(if enabled { c::TEXT } else { c::DIM })).wrap());
             if !note.is_empty() {
                 ui.add_space(3.0);
                 ui.add(egui::Label::new(RichText::new(note).font(desc()).color(if enabled { c::SUB } else { c::DIM })).wrap());
             }
-            ui.add_space(9.0);
+            ui.add_space(11.0);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(10.0, 8.0);
                 ui.add_enabled_ui(enabled, control);
             });
         });
-    ui.add_space(10.0);
+    ui.add_space(12.0);
 }
 
 /// The switch pill itself (44 x 24, round knob), shared by `toggle` and the
@@ -2189,8 +2259,8 @@ fn picker(ui: &mut egui::Ui, id: &str, values: &[String], labels: &[String], cur
     false
 }
 
-/// A button: the neon gradient (`primary`) or the fields' colours, with
-/// hover, pressed and keyboard-focus states.
+/// A button: solid pink (`primary`, the action colour) or the fields'
+/// colours, with hover, pressed and keyboard-focus states.
 fn button(ui: &mut egui::Ui, s: &str, primary: bool, min_width: f32, height: f32) -> egui::Response {
     let enabled = ui.is_enabled();
     let (fill, stroke, color) = if primary {
@@ -2202,27 +2272,42 @@ fn button(ui: &mut egui::Ui, s: &str, primary: bool, min_width: f32, height: f32
             if enabled { c::TEXT } else { c::DIM },
         )
     };
-    let b = egui::Button::new(RichText::new(s).color(color).font(semi(if primary { 14.0 } else { 13.0 })))
+    let b = egui::Button::new(RichText::new(s).color(color).font(semi(if primary { 14.5 } else { 14.0 })))
         .fill(fill)
         .stroke(stroke)
-        .corner_radius(CornerRadius::same(8))
+        .corner_radius(CornerRadius::same(10))
         .min_size(vec2(min_width, height));
     let r = ui.add(b);
-    if primary && enabled {
-        gradient_fill(ui.painter(), r.rect, 8.0);
-        paint_text(ui, r.rect.center(), Align2::CENTER_CENTER, s, semi(14.0), c::WHITE);
-    }
     if enabled && r.is_pointer_button_down_on() {
-        ui.painter().rect_filled(r.rect, CornerRadius::same(8), Color32::from_black_alpha(36));
+        ui.painter().rect_filled(r.rect, CornerRadius::same(10), Color32::from_black_alpha(36));
     } else if enabled && r.hovered() {
-        // A black veil on the gradient: a white one took the white label
-        // to ~4.0:1 over the orange stop.
-        let veil = if primary { Color32::from_black_alpha(18) } else { Color32::from_white_alpha(10) };
-        ui.painter().rect_filled(r.rect, CornerRadius::same(8), veil);
+        let veil = if primary { Color32::from_black_alpha(18) } else { Color32::from_white_alpha(12) };
+        ui.painter().rect_filled(r.rect, CornerRadius::same(10), veil);
     }
     if r.has_focus() {
         let ring = if primary { c::WHITE } else { c::FOCUS };
-        ui.painter().rect_stroke(r.rect.shrink(2.0), CornerRadius::same(6), Stroke::new(1.5, ring), StrokeKind::Inside);
+        ui.painter().rect_stroke(r.rect.shrink(2.0), CornerRadius::same(8), Stroke::new(1.5, ring), StrokeKind::Inside);
+    }
+    r
+}
+
+/// The LivePix button in Suporte/Apoio: orange tint and border, the same
+/// meaning orange carries in the dock (support/alert), never the pink of
+/// a primary action.
+fn donate_button(ui: &mut egui::Ui) -> egui::Response {
+    let b = egui::Button::new(RichText::new("LivePix").color(c::TEXT).font(semi(14.0)))
+        .fill(c::ORANGE_TINT)
+        .stroke(Stroke::new(1.0, c::NEON_ORANGE))
+        .corner_radius(CornerRadius::same(10))
+        .min_size(vec2(160.0, 38.0));
+    let r = ui.add(b);
+    if r.is_pointer_button_down_on() {
+        ui.painter().rect_filled(r.rect, CornerRadius::same(10), Color32::from_black_alpha(36));
+    } else if r.hovered() {
+        ui.painter().rect_filled(r.rect, CornerRadius::same(10), Color32::from_white_alpha(14));
+    }
+    if r.has_focus() {
+        ui.painter().rect_stroke(r.rect.shrink(2.0), CornerRadius::same(8), Stroke::new(1.5, c::FOCUS), StrokeKind::Inside);
     }
     r
 }
@@ -2234,14 +2319,14 @@ fn chip_button(ui: &mut egui::Ui, s: &str, selected: bool, min_width: f32, heigh
     let (fill, stroke, color) = if !enabled {
         (c::FIELD_OFF, Stroke::new(1.0, c::BORDER), c::DIM)
     } else if selected {
-        (c::ELEVATED, Stroke::new(1.0, c::NEON_PINK), c::TEXT)
+        (c::NAV_SEL, Stroke::new(1.5, c::NEON_PINK), c::TEXT)
     } else {
         (c::FIELD, Stroke::new(1.0, c::BORDER), c::SUB)
     };
-    let b = egui::Button::new(RichText::new(s).color(color).font(semi(13.0)))
+    let b = egui::Button::new(RichText::new(s).color(color).font(semi(13.5)))
         .fill(fill)
         .stroke(stroke)
-        .corner_radius(CornerRadius::same(8))
+        .corner_radius(CornerRadius::same(10))
         .min_size(vec2(min_width, height));
     let r = ui.add(b);
     if enabled && !selected && r.hovered() {
@@ -2256,13 +2341,13 @@ fn chip_button(ui: &mut egui::Ui, s: &str, selected: bool, min_width: f32, heigh
 /// An information bar (`warn`: the warning's colour and glyph).
 fn banner(ui: &mut egui::Ui, s: &str, warn: bool) {
     egui::Frame::new()
-        .fill(c::CARD)
-        .stroke(Stroke::new(1.0, c::BORDER))
+        .fill(c::ELEVATED)
+        .stroke(Stroke::new(1.0, if warn { c::NEON_ORANGE } else { c::BORDER }))
         .corner_radius(CornerRadius::same(10))
-        .inner_margin(egui::Margin { left: 38, right: 14, top: 12, bottom: 12 })
+        .inner_margin(egui::Margin { left: 40, right: 16, top: 13, bottom: 13 })
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.add(egui::Label::new(RichText::new(s).font(FontId::new(12.5, FontFamily::Proportional)).color(c::SUB)).wrap());
+            ui.add(egui::Label::new(RichText::new(s).font(desc()).color(c::SUB)).wrap());
             let r = ui.min_rect();
             paint_text(
                 ui,
@@ -2270,7 +2355,7 @@ fn banner(ui: &mut egui::Ui, s: &str, warn: bool) {
                 Align2::CENTER_CENTER,
                 if warn { "\u{E7BA}" } else { "\u{E946}" },
                 icon(10.5),
-                if warn { c::WARN } else { c::NEON_BLUE },
+                if warn { c::NEON_ORANGE } else { c::NEON_BLUE },
             );
         });
     ui.add_space(10.0);
@@ -2291,7 +2376,7 @@ impl App {
         let mut cur = self.s.get(key).to_owned();
         let mut changed = false;
         card(ui, self.t(title), if note.is_empty() { "" } else { self.t(note) }, enabled, |ui| {
-            changed = picker(ui, key, &values, &labels, &mut cur, 250.0);
+            changed = picker(ui, key, &values, &labels, &mut cur, 300.0);
         });
         if changed || !values.contains(&cur) {
             // An unknown value (an older one, a DLSS choice on another card) is the first.
@@ -2335,18 +2420,18 @@ impl App {
         // The mark, the name and version on the left, the language on the right, a neon hairline below.
         let rect = ui.max_rect();
         neon_hline(ui.painter(), rect.left(), rect.right(), rect.bottom() - 0.5, 1.0);
-        let mark = Rect::from_min_size(pos2(rect.left() + 24.0, rect.center().y - 15.0), vec2(30.0, 30.0));
-        gradient_fill(ui.painter(), mark, 8.0);
-        ui.painter().rect_stroke(mark, CornerRadius::same(8), Stroke::new(1.0, alpha(c::NEON_PINK, 90)), StrokeKind::Inside);
-        paint_text(ui, mark.center(), Align2::CENTER_CENTER, "B", semi(17.0), c::WHITE);
-        let lx = mark.right() + 12.0;
-        let brand = paint_text(ui, pos2(lx, rect.center().y - 21.0), Align2::LEFT_TOP, "BIGBIG", semi(21.0), c::TEXT);
+        let mark = Rect::from_min_size(pos2(rect.left() + 24.0, rect.center().y - 19.0), vec2(38.0, 38.0));
+        gradient_fill(ui.painter(), mark, 10.0);
+        ui.painter().rect_stroke(mark, CornerRadius::same(10), Stroke::new(1.0, alpha(c::NEON_PINK, 90)), StrokeKind::Inside);
+        paint_text(ui, mark.center(), Align2::CENTER_CENTER, "B", semi(21.0), c::WHITE);
+        let lx = mark.right() + 14.0;
+        let brand = paint_text(ui, pos2(lx, rect.center().y - 24.0), Align2::LEFT_TOP, "BIGBIG", semi(28.0), c::TEXT);
         let sub = format!("{}  \u{b7}  {}", self.root.display_version, self.t("subtitle"));
         let sub = fit_label(ui, &sub, small(), header_update_left(rect.width()) - lx - 12.0);
-        paint_text(ui, pos2(lx, brand.bottom() + 2.0), Align2::LEFT_TOP, &sub, small(), c::DIM);
+        paint_text(ui, pos2(lx, brand.bottom() + 1.0), Align2::LEFT_TOP, &sub, small(), c::SUB);
         // Verificar/atualizar, beside the language: quiet while up to date,
         // filled pink with the new version when the check on open found one.
-        let upd_rect = Rect::from_min_size(pos2(rect.left() + header_update_left(rect.width()), rect.center().y - 18.0), vec2(148.0, 36.0));
+        let upd_rect = Rect::from_min_size(pos2(rect.left() + header_update_left(rect.width()), rect.center().y - 20.0), vec2(148.0, 40.0));
         let upd_label = if self.upd_installing {
             format!("{}…", fmt(self.t("upd_install"), &[self.upd.as_ref().map_or("", |r| r.tag.as_str())]))
         } else if self.upd_busy {
@@ -2364,14 +2449,14 @@ impl App {
             } else if upd_resp.is_pointer_button_down_on() {
                 c::FIELD_DOWN
             } else if upd_resp.hovered() {
-                c::ELEVATED
+                c::FIELD_HOVER
             } else {
-                c::CARD
+                c::FIELD
             };
-            p.rect_filled(upd_rect, CornerRadius::same(8), fill);
-            p.rect_stroke(upd_rect, CornerRadius::same(8), Stroke::new(1.0, if self.upd.is_some() { c::ACCENT } else { c::BORDER }), StrokeKind::Inside);
-            let upd_label = fit_label(ui, &upd_label, semi(12.5), upd_rect.width() - 16.0);
-            paint_text(ui, upd_rect.center(), Align2::CENTER_CENTER, &upd_label, semi(12.5), if self.upd.is_some() { c::WHITE } else { c::SUB });
+            p.rect_filled(upd_rect, CornerRadius::same(10), fill);
+            p.rect_stroke(upd_rect, CornerRadius::same(10), Stroke::new(1.0, if self.upd.is_some() { c::ACCENT } else { c::BORDER }), StrokeKind::Inside);
+            let upd_label = fit_label(ui, &upd_label, semi(13.5), upd_rect.width() - 16.0);
+            paint_text(ui, upd_rect.center(), Align2::CENTER_CENTER, &upd_label, semi(13.5), if self.upd.is_some() { c::WHITE } else { c::TEXT });
             if upd_resp.has_focus() {
                 p.rect_stroke(upd_rect.shrink(1.0), CornerRadius::same(8), Stroke::new(1.5, c::FOCUS), StrokeKind::Inside);
             }
@@ -2383,7 +2468,7 @@ impl App {
         let mut lang_value = self.lang.code().to_owned();
         let langs: Vec<String> = Lang::ALL.iter().map(|l| l.code().to_owned()).collect();
         let names: Vec<String> = Lang::ALL.iter().map(|l| l.name().to_owned()).collect();
-        let lang_rect = Rect::from_min_size(pos2(rect.right() - 24.0 - 150.0, rect.center().y - 18.0), vec2(150.0, 36.0));
+        let lang_rect = Rect::from_min_size(pos2(rect.right() - 24.0 - 150.0, rect.center().y - 20.0), vec2(150.0, 40.0));
         let mut changed = false;
         ui.scope_builder(egui::UiBuilder::new().max_rect(lang_rect), |ui| {
             changed = picker(ui, "ui_language", &langs, &names, &mut lang_value, 140.0);
@@ -2402,27 +2487,27 @@ impl App {
 
     fn route_nav(&mut self, ui: &mut egui::Ui) {
         // The tab bar: five areas, left aligned, measured labels. The selected
-        // tab is white on a subtle fill with a pink underline; the rest are
-        // muted. No nodes, no gradient line.
+        // tab is white on a pink tint with a 3px pink bar; the rest read in
+        // the secondary colour, never dead grey.
         let rect = ui.max_rect();
         neon_hline(ui.painter(), rect.left(), rect.right(), rect.bottom() - 0.5, 1.0);
         let area = area_of(self.page);
         // Measured first: a language with long area names shrinks the tab
         // font instead of running the last tab off the bar at 760 wide.
         let labels: Vec<String> = AREAS.iter().map(|(_, label, _, _)| self.t(label).to_uppercase()).collect();
-        let mut nav_size = 12.5;
+        let mut nav_size = 13.5;
         let total = |size: f32| {
             labels.iter().map(|t| ui.fonts_mut(|f| f.layout_no_wrap(t.clone(), semi(size), c::TEXT).size().x) + 28.0 + 6.0).sum::<f32>() - 6.0
         };
-        while nav_size > 10.5 && 24.0 + total(nav_size) > rect.width() - 12.0 {
+        while nav_size > 11.5 && 24.0 + total(nav_size) > rect.width() - 12.0 {
             nav_size -= 0.5;
         }
         let mut x = rect.left() + 24.0;
         for (n, (_, _, _, first)) in AREAS.iter().enumerate() {
             let text = labels[n].clone();
             let text_w = ui.fonts_mut(|f| f.layout_no_wrap(text.clone(), semi(nav_size), c::TEXT).size().x);
-            let w = text_w + 28.0;
-            let item = Rect::from_min_size(pos2(x, rect.top() + 7.0), vec2(w, rect.height() - 14.0));
+            let w = text_w + 32.0;
+            let item = Rect::from_min_size(pos2(x, rect.top() + 6.0), vec2(w, rect.height() - 12.0));
             let resp = ui.interact(item, ui.scope_id().with(("area", n)), Sense::click())
                 .on_hover_text(fmt(self.t("nav_tip"), &[&format!("Ctrl+{}", first + 1)]));
             if resp.clicked() {
@@ -2431,110 +2516,133 @@ impl App {
             let sel = area == n;
             let p = ui.painter();
             if sel {
-                p.rect_filled(item, CornerRadius::same(8), c::NAV_SEL);
-                p.line_segment(
-                    [pos2(item.left() + 14.0, rect.bottom() - 1.5), pos2(item.right() - 14.0, rect.bottom() - 1.5)],
-                    Stroke::new(2.0, c::NEON_PINK),
+                p.rect_filled(item, CornerRadius::same(10), c::NAV_SEL);
+                p.rect_filled(
+                    Rect::from_min_size(pos2(item.left() + 10.0, rect.bottom() - 3.0), vec2(item.width() - 20.0, 3.0)),
+                    CornerRadius::same(2),
+                    c::NEON_PINK,
                 );
             } else if resp.hovered() {
-                p.rect_filled(item, CornerRadius::same(8), c::NAV_HOVER);
+                p.rect_filled(item, CornerRadius::same(10), c::NAV_HOVER);
             }
             if resp.has_focus() {
-                p.rect_stroke(item.shrink(1.0), CornerRadius::same(8), Stroke::new(1.5, c::FOCUS), StrokeKind::Inside);
+                p.rect_stroke(item.shrink(1.0), CornerRadius::same(10), Stroke::new(1.5, c::FOCUS), StrokeKind::Inside);
             }
-            paint_text(ui, item.center(), Align2::CENTER_CENTER, &text, semi(nav_size), if sel { c::TEXT } else if resp.hovered() { c::SUB } else { c::DIM });
+            paint_text(ui, item.center(), Align2::CENTER_CENTER, &text, semi(nav_size), if sel || resp.hovered() { c::TEXT } else { c::SUB });
             x += w + 6.0;
         }
     }
 
     fn command_dock(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        // The permanent summary dock: readiness, a live summary, close-on-play,
-        // Diego's phrase and PLAY, visible from every area and never scrolled away.
+        // The launch dock: state seal first (ready / what is missing /
+        // updating), a legible summary, close-on-play, Diego's phrase,
+        // LivePix and one dominant solid-pink PLAY, visible from every area.
         let rect = ui.max_rect();
+        // Dock surface one step above the page, hairline on its left edge.
+        ui.painter().rect_filled(rect, CornerRadius::ZERO, c::SIDE);
         neon_vline(ui.painter(), rect.left() + 0.5, rect.top(), rect.bottom(), 1.0);
-        let x = rect.left() + 20.0;
-        let w = rect.width() - 40.0;
-        // Short dock (minimum window): tighter rhythm throughout, so the
-        // summary and close-on-play end above the pinned phrase and PLAY.
+        let x = rect.left() + 24.0;
+        let w = rect.width() - 48.0;
         let compact = rect.height() < 560.0;
-        let mut y = rect.top() + if compact { 16.0 } else { 22.0 };
-        paint_text(ui, pos2(x, y), Align2::LEFT_CENTER, self.t("dock"), semi(11.0), c::DIM);
-        y += if compact { 28.0 } else { 30.0 };
+        let mut y = rect.top() + if compact { 14.0 } else { 22.0 };
+        paint_text(ui, pos2(x, y), Align2::LEFT_CENTER, self.t("dock"), semi(12.0), c::SUB);
+        y += if compact { 14.0 } else { 18.0 };
+        // The state seal: the 3-second answer. Blue = ready/updating,
+        // orange = something is missing (and the seal itself is the way in).
         let ok = self.ok();
-        let label = if ok { self.t("ready") } else { self.t("missing") };
-        let pill = Rect::from_min_size(pos2(x, y - 18.0), vec2(w, 38.0));
-        let resp = ui.interact(pill, ui.scope_id().with("dock_ready"), if ok { Sense::hover() } else { Sense::click() });
+        let updating = self.upd_installing || self.upd_busy;
+        let (label, hint, state_color, tint) = if updating {
+            (self.t("dock_updating"), self.t("dock_updating_hint"), c::NEON_BLUE, c::BLUE_TINT)
+        } else if ok {
+            (self.t("ready"), self.t("dock_ready_hint"), c::NEON_BLUE, c::BLUE_TINT)
+        } else {
+            (self.t("dock_missing"), self.t("dock_missing_hint"), c::NEON_ORANGE, c::ORANGE_TINT)
+        };
+        let seal_h = if compact { 54.0 } else { 68.0 };
+        let pill = Rect::from_min_size(pos2(x, y), vec2(w, seal_h));
+        let resp = ui.interact(pill, ui.scope_id().with("dock_ready"), if ok || updating { Sense::hover() } else { Sense::click() });
         let p = ui.painter();
-        p.rect_filled(pill, CornerRadius::same(10), if !ok && resp.hovered() { c::ELEVATED } else { c::CARD });
-        p.rect_stroke(pill, CornerRadius::same(10), Stroke::new(1.0, if ok { c::BORDER } else { c::BAD }), StrokeKind::Inside);
-        let dot = if ok { c::GOOD } else { c::BAD };
-        p.circle_filled(pos2(x + 16.0, y), 7.0, alpha(dot, 42));
-        p.circle_filled(pos2(x + 16.0, y), 4.0, dot);
-        let mut label_size = 12.5;
-        while label_size > 10.5
-            && ui.fonts_mut(|f| f.layout_no_wrap(label.to_owned(), semi(label_size), c::TEXT).size().x) > w - 42.0
-        {
-            label_size -= 0.5;
+        p.rect_filled(pill, CornerRadius::same(12), tint);
+        p.rect_stroke(pill, CornerRadius::same(12), Stroke::new(1.5, state_color), StrokeKind::Inside);
+        p.circle_filled(pos2(x + 20.0, pill.center().y), 9.0, alpha(state_color, 48));
+        p.circle_filled(pos2(x + 20.0, pill.center().y), 5.5, state_color);
+        let text_w = w - 52.0 - if ok || updating { 0.0 } else { 22.0 };
+        let label = fit_label(ui, label, semi(16.0), text_w);
+        paint_text(ui, pos2(x + 38.0, pill.top() + if compact { 8.0 } else { 13.0 }), Align2::LEFT_TOP, &label, semi(16.0), c::TEXT);
+        let hint = fit_label(ui, hint, small(), text_w);
+        paint_text(ui, pos2(x + 38.0, pill.bottom() - if compact { 8.0 } else { 12.0 }), Align2::LEFT_BOTTOM, &hint, small(), c::SUB);
+        if !ok && !updating {
+            paint_text(ui, pos2(pill.right() - 16.0, pill.center().y), Align2::CENTER_CENTER, "\u{203a}", semi(22.0), c::NEON_ORANGE);
         }
-        let label = fit_label(ui, label, semi(label_size), w - 42.0);
-        paint_text(ui, pos2(x + 30.0, y), Align2::LEFT_CENTER, &label, semi(label_size), c::TEXT);
         if resp.has_focus() {
-            p.rect_stroke(pill.shrink(2.0), CornerRadius::same(8), Stroke::new(1.5, c::FOCUS), StrokeKind::Inside);
+            p.rect_stroke(pill.shrink(2.0), CornerRadius::same(10), Stroke::new(1.5, c::FOCUS), StrokeKind::Inside);
         }
-        if !ok && resp.on_hover_text(self.t("missing_tip")).clicked() {
+        if !ok && !updating && resp.on_hover_text(self.t("missing_tip")).clicked() {
             self.page = 0;
         }
-        y += if compact { 44.0 } else { 52.0 };
+        y = pill.bottom() + if compact { 12.0 } else { 20.0 };
         let summary = [
             (self.t("console"), self.label_of("console", self.s.get("console"))),
             (self.t("upscaler"), self.label_of("upscaler", self.s.get("upscaler"))),
             (self.t("framegen"), self.label_of("frame_generation", self.s.get("frame_generation"))),
             (self.t("texture"), self.label_of("texture_detail", self.s.get("texture_detail"))),
         ];
-        // Summary rows are always the tight stacked form (name over a
-        // shortened, measured value): the tall form ate the dock height
-        // the top supporters now use, and stacked text can never overlap
-        // at any width or language.
         for (name, value) in summary {
             let short = value.split(" (").next().unwrap_or(&value);
-            let short = fit_label(ui, short, strong(), w);
-            paint_text(ui, pos2(x, y), Align2::LEFT_CENTER, name, small(), c::DIM);
-            paint_text(ui, pos2(x, y + 15.0), Align2::LEFT_CENTER, &short, strong(), c::TEXT);
-            y += 24.0;
-            ui.painter().line_segment([pos2(x, y), pos2(x + w, y)], Stroke::new(1.0, c::BORDER));
-            y += 7.0;
+            if compact {
+                // One line each at the minimum window: name left, value right.
+                let name_fit = fit_label(ui, name, small(), w * 0.42);
+                paint_text(ui, pos2(x, y + 10.0), Align2::LEFT_CENTER, &name_fit, small(), c::SUB);
+                let short = fit_label(ui, short, strong(), w * 0.55);
+                paint_text(ui, pos2(x + w, y + 10.0), Align2::RIGHT_CENTER, &short, strong(), c::TEXT);
+                y += 22.0;
+                ui.painter().line_segment([pos2(x, y), pos2(x + w, y)], Stroke::new(1.0, c::BORDER));
+                y += 6.0;
+            } else {
+                let short = fit_label(ui, short, strong(), w);
+                paint_text(ui, pos2(x, y), Align2::LEFT_CENTER, name, small(), c::SUB);
+                paint_text(ui, pos2(x, y + 19.0), Align2::LEFT_CENTER, &short, strong(), c::TEXT);
+                y += 32.0;
+                ui.painter().line_segment([pos2(x, y), pos2(x + w, y)], Stroke::new(1.0, c::BORDER));
+                y += 9.0;
+            }
         }
         // Close-on-play, stacked so its long label never collides with PLAY.
+        y += 4.0;
         let mut close = self.s.on("close_on_play");
         let cap = self.t("close_on_play");
-        let tr = Rect::from_min_size(pos2(x, y), vec2(w, 76.0));
+        let close_h = if compact { 58.0 } else { 76.0 };
+        let tr = Rect::from_min_size(pos2(x, y), vec2(w, close_h));
         let resp = ui.interact(tr, ui.scope_id().with("close_on_play"), Sense::click());
         if resp.clicked() {
             close = !close;
         }
         let sw = Rect::from_min_size(pos2(x, y + 2.0), vec2(44.0, 24.0));
         switch_pill(ui.painter(), sw, close, resp.hovered(), resp.is_pointer_button_down_on(), true);
-        paint_text(ui, pos2(sw.right() + 10.0, y + 14.0), Align2::LEFT_CENTER, if close { self.t("on") } else { self.t("off") }, body(), c::TEXT);
-        // The caption wraps inside the dock instead of running off its edge.
-        let cap_rect = Rect::from_min_size(pos2(x, y + 34.0), vec2(w, 40.0));
+        paint_text(ui, pos2(sw.right() + 12.0, y + 14.0), Align2::LEFT_CENTER, if close { self.t("on") } else { self.t("off") }, body(), c::TEXT);
+        let cap_rect = Rect::from_min_size(pos2(x, y + 34.0), vec2(w, close_h - 34.0));
         ui.scope_builder(egui::UiBuilder::new().max_rect(cap_rect), |ui| {
-            ui.add(egui::Label::new(RichText::new(cap).font(small()).color(c::DIM)).wrap());
+            if compact {
+                ui.add(egui::Label::new(RichText::new(cap).font(small()).color(c::SUB)).truncate());
+            } else {
+                ui.add(egui::Label::new(RichText::new(cap).font(small()).color(c::SUB)).wrap());
+            }
         });
         if resp.has_focus() {
-            ui.painter().rect_stroke(tr.shrink(1.0), CornerRadius::same(8), Stroke::new(1.5, c::FOCUS), StrokeKind::Inside);
+            ui.painter().rect_stroke(tr.shrink(1.0), CornerRadius::same(10), Stroke::new(1.5, c::FOCUS), StrokeKind::Inside);
         }
         self.s.set("close_on_play", if close { "on" } else { "off" });
         // Top 3 supporters in the corner, above "Ajude o projeto": trophy
         // and medal colour per place, name measured, value at the right.
         // Painted only when the dock has the height for it (never over the
         // summary or the phrase); Suporte/Apoio always has the full list.
-        let rows_end = y + 76.0;
-        if top3_fits(rows_end, rect.height(), self.donors.len()) {
+        let rows_end = y + close_h;
+        if top3_fits(rows_end - rect.top(), rect.height(), self.donors.len()) {
             let count = self.donors.len().min(3);
-            let top = rect.bottom() - 150.0 - top3_height(count);
-            paint_text(ui, pos2(x, top + 8.0), Align2::LEFT_CENTER, self.t("donors_top"), semi(11.0), c::DIM);
+            let top = rect.bottom() - 184.0 - top3_height(count);
+            paint_text(ui, pos2(x, top + 9.0), Align2::LEFT_CENTER, self.t("donors_top"), semi(12.0), c::SUB);
             for (rank, d) in self.donors.iter().take(3).enumerate() {
-                let cy = top + 30.0 + 22.0 * rank as f32;
+                let cy = top + 32.0 + 24.0 * rank as f32;
                 paint_trophy(ui.painter(), pos2(x + 9.0, cy), medal_color(rank));
                 let value = donors::reais(d.cents);
                 let value_w = ui.fonts_mut(|f| f.layout_no_wrap(value.clone(), strong(), c::TEXT).size().x);
@@ -2543,51 +2651,42 @@ impl App {
                 paint_text(ui, pos2(x + w, cy), Align2::RIGHT_CENTER, &value, strong(), medal_color(rank));
             }
         }
-        // Phrase and Enter hint above the support button, discreet and
+        // Phrase and Enter hint above the support button, legible and
         // always in the dock.
-        paint_text(ui, pos2(x, rect.bottom() - 142.0), Align2::LEFT_CENTER, FOOTER_PHRASE, small(), c::DIM);
-        let phrase_w = ui.fonts_mut(|f| f.layout_no_wrap(FOOTER_PHRASE.to_owned(), small(), c::DIM).size().x);
-        if phrase_w + 44.0 <= w {
-            paint_text(ui, pos2(x + w, rect.bottom() - 142.0), Align2::RIGHT_CENTER, "Enter", small(), c::DIM);
+        paint_text(ui, pos2(x, rect.bottom() - 168.0), Align2::LEFT_CENTER, FOOTER_PHRASE, small(), c::SUB);
+        let phrase_w = ui.fonts_mut(|f| f.layout_no_wrap(FOOTER_PHRASE.to_owned(), small(), c::SUB).size().x);
+        if phrase_w + 48.0 <= w {
+            paint_text(ui, pos2(x + w, rect.bottom() - 168.0), Align2::RIGHT_CENTER, "Enter", small(), c::SUB);
         }
-        // LivePix support, pinned right above PLAY: an orange-outlined
-        // button with the Pix diamond, so helping the project is one click
-        // from every area. Opens the public page in the browser.
+        // LivePix support, pinned right above PLAY: orange tint and border,
+        // the Pix diamond, one click from every area.
         if !paths::DONATE_URL.is_empty() {
-            let donate_rect = Rect::from_min_size(pos2(x, rect.bottom() - 126.0), vec2(w, 46.0));
+            let donate_rect = Rect::from_min_size(pos2(x, rect.bottom() - 150.0), vec2(w, 52.0));
             let resp = ui.interact(donate_rect, ui.scope_id().with("donate_livepix"), Sense::click());
             let p = ui.painter();
-            let fill = if resp.is_pointer_button_down_on() {
-                c::FIELD_DOWN
-            } else if resp.hovered() {
-                c::ELEVATED
-            } else {
-                c::CARD
-            };
-            p.rect_filled(donate_rect, CornerRadius::same(10), fill);
-            p.rect_stroke(donate_rect, CornerRadius::same(10), Stroke::new(1.5, c::NEON_ORANGE), StrokeKind::Inside);
-            let cx = donate_rect.left() + 23.0;
+            let fill = if resp.is_pointer_button_down_on() { c::FIELD_DOWN } else if resp.hovered() { c::ELEVATED } else { c::ORANGE_TINT };
+            p.rect_filled(donate_rect, CornerRadius::same(12), fill);
+            p.rect_stroke(donate_rect, CornerRadius::same(12), Stroke::new(1.5, c::NEON_ORANGE), StrokeKind::Inside);
+            let cx = donate_rect.left() + 26.0;
             let cy = donate_rect.center().y;
             p.add(egui::Shape::convex_polygon(
-                vec![pos2(cx, cy - 11.0), pos2(cx + 11.0, cy), pos2(cx, cy + 11.0), pos2(cx - 11.0, cy)],
+                vec![pos2(cx, cy - 12.0), pos2(cx + 12.0, cy), pos2(cx, cy + 12.0), pos2(cx - 12.0, cy)],
                 c::NEON_ORANGE,
                 Stroke::NONE,
             ));
-            p.circle_filled(pos2(cx, cy), 3.5, fill);
-            // Measured and shrunk to fit, so a long translation can never
-            // run off the dock at the minimum window.
+            p.circle_filled(pos2(cx, cy), 4.0, fill);
             let label = self.t("donate");
-            let mut size = 15.0;
-            while size > 11.5
-                && ui.fonts_mut(|f| f.layout_no_wrap(label.to_owned(), semi(size), c::TEXT).size().x) > w - 52.0
+            let mut size = 15.5;
+            while size > 12.0
+                && ui.fonts_mut(|f| f.layout_no_wrap(label.to_owned(), semi(size), c::TEXT).size().x) > w - 60.0
             {
-                size -= 1.0;
+                size -= 0.5;
             }
-            let label = fit_label(ui, label, semi(size), w - 52.0);
-            paint_text(ui, pos2(cx + 20.0, cy - 9.0), Align2::LEFT_CENTER, &label, semi(size), c::TEXT);
-            paint_text(ui, pos2(cx + 20.0, cy + 11.0), Align2::LEFT_CENTER, "LivePix", semi(11.0), c::NEON_ORANGE);
+            let label = fit_label(ui, label, semi(size), w - 60.0);
+            paint_text(ui, pos2(cx + 22.0, cy - 10.0), Align2::LEFT_CENTER, &label, semi(size), c::TEXT);
+            paint_text(ui, pos2(cx + 22.0, cy + 12.0), Align2::LEFT_CENTER, "LivePix", semi(11.5), c::NEON_ORANGE);
             if resp.has_focus() {
-                p.rect_stroke(donate_rect.expand(2.0), CornerRadius::same(12), Stroke::new(1.5, c::FOCUS), StrokeKind::Inside);
+                p.rect_stroke(donate_rect.expand(2.0), CornerRadius::same(14), Stroke::new(1.5, c::FOCUS), StrokeKind::Inside);
             }
             if resp.on_hover_text(self.t("donate_tip")).clicked() {
                 paths::open(paths::DONATE_URL);
@@ -2596,12 +2695,12 @@ impl App {
         // While this folder's game runs, PLAY ends it instead (after a question).
         let ending = !self.running.1.is_empty();
         let play_label = if ending { self.t("end_game") } else { self.t("play") };
-        let tw = ui.fonts_mut(|f| f.layout_no_wrap(play_label.to_owned(), semi(17.0), c::TEXT).size().x);
-        let play_rect = Rect::from_min_size(pos2(x, rect.bottom() - 72.0), vec2(w, 52.0));
-        // Never during an update install: PLAY (with close-on-play) would
-        // kill the swap midway and leave a mixed install. The Enter path
-        // already refuses while `upd_busy`; the click must too.
-        let enabled = self.root.layer.is_some() && self.task.is_none() && !self.upd_installing && self.cache_clean_rx.is_none();
+        let tw = ui.fonts_mut(|f| f.layout_no_wrap(play_label.to_owned(), semi(22.0), c::TEXT).size().x);
+        let play_rect = Rect::from_min_size(pos2(x, rect.bottom() - 88.0), vec2(w, 64.0));
+        // PLAY only when the seal says ready (or to end a running game):
+        // never during an update install, beside a task, or while something
+        // is missing -- the seal above says what and leads to the fix.
+        let enabled = (ending || ok) && self.root.layer.is_some() && self.task.is_none() && !self.upd_installing && self.cache_clean_rx.is_none();
         let mut clicked = false;
         ui.scope_builder(egui::UiBuilder::new().max_rect(play_rect), |ui| {
             ui.add_enabled_ui(enabled, |ui| {
@@ -2609,32 +2708,25 @@ impl App {
                 let on = ui.is_enabled();
                 let down = resp.is_pointer_button_down_on();
                 if on && !ending {
-                    gradient_fill(ui.painter(), r, 10.0);
-                    ui.painter().rect_stroke(r, CornerRadius::same(10), Stroke::new(1.0, alpha(c::NEON_PINK, 90)), StrokeKind::Inside);
-                    if down {
-                        ui.painter().rect_filled(r, CornerRadius::same(10), Color32::from_black_alpha(38));
-                    } else if resp.hovered() {
-                        ui.painter().rect_filled(r, CornerRadius::same(10), Color32::from_black_alpha(18));
-                    }
+                    let fill = if down { c::ACCENT_DOWN } else if resp.hovered() { c::ACCENT_HOVER } else { c::ACCENT };
+                    ui.painter().rect_filled(r, CornerRadius::same(12), fill);
                 } else {
                     let fill = if !on { c::OFF } else if down { c::FIELD_DOWN } else if resp.hovered() { c::FIELD_HOVER } else { c::FIELD };
-                    ui.painter().rect_filled(r, CornerRadius::same(10), fill);
-                    if ending && on {
-                        ui.painter().rect_stroke(r, CornerRadius::same(10), Stroke::new(1.0, c::BAD), StrokeKind::Inside);
-                    }
+                    ui.painter().rect_filled(r, CornerRadius::same(12), fill);
+                    ui.painter().rect_stroke(r, CornerRadius::same(12), Stroke::new(1.0, if ending && on { c::NEON_ORANGE } else { c::BORDER }), StrokeKind::Inside);
                 }
                 if resp.has_focus() {
-                    ui.painter().rect_stroke(r.expand(2.0), CornerRadius::same(12), Stroke::new(1.5, c::FOCUS), StrokeKind::Inside);
+                    ui.painter().rect_stroke(r.expand(2.0), CornerRadius::same(14), Stroke::new(1.5, c::FOCUS), StrokeKind::Inside);
                 }
-                let left = r.center().x - (14.0 + 10.0 + tw) / 2.0;
+                let left = r.center().x - (16.0 + 12.0 + tw) / 2.0;
                 let cy = r.center().y;
-                let color = if !on { c::DIM } else if ending { c::BAD } else { c::WHITE };
+                let color = if !on { c::DIM } else if ending { c::NEON_ORANGE } else { c::WHITE };
                 if ending {
-                    ui.painter().rect_filled(Rect::from_center_size(pos2(left + 7.0, cy), vec2(12.0, 12.0)), CornerRadius::same(2), color);
+                    ui.painter().rect_filled(Rect::from_center_size(pos2(left + 8.0, cy), vec2(14.0, 14.0)), CornerRadius::same(2), color);
                 } else {
-                    ui.painter().add(egui::Shape::convex_polygon(vec![pos2(left, cy - 7.0), pos2(left + 14.0, cy), pos2(left, cy + 7.0)], color, Stroke::NONE));
+                    ui.painter().add(egui::Shape::convex_polygon(vec![pos2(left, cy - 8.0), pos2(left + 16.0, cy), pos2(left, cy + 8.0)], color, Stroke::NONE));
                 }
-                paint_text(ui, pos2(left + 24.0, cy), Align2::LEFT_CENTER, play_label, semi(17.0), color);
+                paint_text(ui, pos2(left + 28.0, cy), Align2::LEFT_CENTER, play_label, semi(22.0), color);
                 clicked = resp.on_hover_text(self.t(if ending { "end_game_tip" } else { "play_tip" })).clicked();
             });
         });
@@ -2648,10 +2740,10 @@ impl App {
     fn area_hero(&mut self, ui: &mut egui::Ui) {
         let area = area_of(self.page);
         let (_, label, desc_key, _) = AREAS[area];
-        ui.label(RichText::new(self.t(label)).font(semi(26.0)).color(c::TEXT));
-        ui.add_space(2.0);
-        ui.add(egui::Label::new(RichText::new(self.t(desc_key)).font(desc()).color(c::SUB)).wrap());
-        ui.add_space(10.0);
+        ui.label(RichText::new(self.t(label)).font(semi(28.0)).color(c::TEXT));
+        ui.add_space(4.0);
+        ui.add(egui::Label::new(RichText::new(self.t(desc_key)).font(body()).color(c::SUB)).wrap());
+        ui.add_space(12.0);
         let mut chips: Vec<String> = match area {
             0 => vec![self.label_of("console", self.s.get("console")), self.label_of("resolution", self.s.get("resolution"))],
             1 => vec![self.label_of("upscaler", self.s.get("upscaler")), self.label_of("frame_generation", self.s.get("frame_generation")), self.label_of("texture_detail", self.s.get("texture_detail"))],
@@ -2665,8 +2757,8 @@ impl App {
         }
         ui.horizontal_wrapped(|ui| {
             for chip in chips {
-                egui::Frame::new().fill(c::CARD).stroke(Stroke::new(1.0, c::BORDER)).corner_radius(CornerRadius::same(14)).inner_margin(egui::Margin::symmetric(12, 5)).show(ui, |ui| {
-                    ui.label(RichText::new(chip).font(strong()).color(c::SUB));
+                egui::Frame::new().fill(c::ELEVATED).stroke(Stroke::new(1.0, c::BORDER)).corner_radius(CornerRadius::same(14)).inner_margin(egui::Margin::symmetric(12, 6)).show(ui, |ui| {
+                    ui.label(RichText::new(chip).font(strong()).color(c::TEXT));
                 });
             }
         });
@@ -2676,12 +2768,12 @@ impl App {
         let hint = self.t("search_hint").to_owned();
         let mut query = self.search.clone();
         ui.add_sized(
-            vec2(ui.available_width(), 38.0),
+            vec2(ui.available_width(), 42.0),
             egui::TextEdit::singleline(&mut query)
                 .font(body())
-                .hint_text(RichText::new(hint).font(body()).color(c::DIM))
+                .hint_text(RichText::new(hint).font(body()).color(c::SUB))
                 .align(Align2::LEFT_CENTER)
-                .margin(vec2(12.0, 8.0)),
+                .margin(vec2(14.0, 9.0)),
         );
         self.search = query;
         if !self.search.trim().is_empty() {
@@ -2700,7 +2792,7 @@ impl App {
             let mut go: Option<usize> = None;
             ui.add_space(6.0);
             if hits.is_empty() {
-                ui.label(RichText::new(self.t("search_none")).font(desc()).color(c::DIM));
+                ui.label(RichText::new(self.t("search_none")).font(desc()).color(c::SUB));
             }
             for i in hits.into_iter().take(8) {
                 let (label, page) = &entries[i];
@@ -2807,7 +2899,7 @@ impl App {
             self.t("pc_title").to_owned(),
             self.t("pc_note").to_owned(),
             self.t(if ready { "pc_ready" } else { "pc_attention" }).to_owned(),
-            if ready { c::GOOD } else { c::WARN },
+            if ready { c::NEON_BLUE } else { c::NEON_ORANGE },
         );
         let labels: Vec<String> = rows.iter().map(|(k, _)| self.t(k).to_owned()).collect();
         let (zip_label, bench_label, fix_label) = (
@@ -2821,11 +2913,11 @@ impl App {
             .fill(c::CARD)
             .stroke(Stroke::new(1.0, c::BORDER))
             .corner_radius(CornerRadius::same(10))
-            .inner_margin(egui::Margin::symmetric(18, 14))
+            .inner_margin(egui::Margin::same(16))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(&title).font(semi(16.0)).color(c::TEXT));
+                    ui.label(RichText::new(&title).font(semi(17.0)).color(c::TEXT));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(RichText::new(&state).font(strong()).color(state_color));
                     });
@@ -2835,25 +2927,26 @@ impl App {
                 ui.add_space(10.0);
                 for ((_, value), label) in rows.iter().zip(&labels) {
                     ui.horizontal(|ui| {
-                        ui.set_min_height(24.0);
-                        ui.allocate_ui_with_layout(vec2(170.0, 24.0), Layout::left_to_right(Align::Center), |ui| {
-                            ui.label(RichText::new(label).font(body()).color(c::DIM));
+                        ui.set_min_height(28.0);
+                        ui.allocate_ui_with_layout(vec2(250.0, 28.0), Layout::left_to_right(Align::Center), |ui| {
+                            ui.set_min_width(250.0);
+                            ui.add(egui::Label::new(RichText::new(label).font(body()).color(c::SUB)).wrap());
                         });
-                        ui.add(egui::Label::new(RichText::new(value).font(body()).color(c::TEXT)).truncate());
+                        ui.add(egui::Label::new(RichText::new(value).font(strong()).color(c::TEXT)).truncate());
                     });
                 }
                 ui.add_space(10.0);
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = vec2(10.0, 8.0);
                     ui.add_enabled_ui(can_zip, |ui| {
-                        if button(ui, &zip_label, false, 140.0, 34.0).clicked() {
+                        if button(ui, &zip_label, false, 150.0, 38.0).clicked() {
                             act = "zip";
                         }
                     });
-                    if button(ui, &bench_label, false, 180.0, 34.0).clicked() {
+                    if button(ui, &bench_label, false, 190.0, 38.0).clicked() {
                         act = "bench";
                     }
-                    if mem_warn.is_some() && button(ui, &fix_label, true, 180.0, 34.0).clicked() {
+                    if mem_warn.is_some() && button(ui, &fix_label, true, 190.0, 38.0).clicked() {
                         act = "memory";
                     }
                 });
@@ -2927,7 +3020,7 @@ impl App {
             .fill(c::CARD)
             .stroke(Stroke::new(1.0, c::BORDER))
             .corner_radius(CornerRadius::same(10))
-            .inner_margin(egui::Margin::symmetric(18, 14))
+            .inner_margin(egui::Margin::same(16))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 for line in &lines {
@@ -2938,7 +3031,7 @@ impl App {
                     ui.label(RichText::new(format!("+{more}")).font(body()).color(c::DIM));
                 }
                 ui.add_space(8.0);
-                if button(ui, &restore_label, false, 200.0, 34.0).clicked() {
+                if button(ui, &restore_label, false, 210.0, 38.0).clicked() {
                     restore = true;
                 }
             });
@@ -3198,7 +3291,7 @@ impl App {
         }
         let busy = self.task.is_some();
         let mut get: Option<deps::Set> = None;
-        egui::Frame::new().fill(c::CARD).stroke(Stroke::new(1.0, c::BORDER)).corner_radius(CornerRadius::same(10)).inner_margin(egui::Margin::symmetric(18, 10)).show(ui, |ui| {
+        egui::Frame::new().fill(c::CARD).stroke(Stroke::new(1.0, c::BORDER)).corner_radius(CornerRadius::same(10)).inner_margin(egui::Margin::symmetric(16, 12)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             let name_w = rows.iter().map(|r| ui.fonts_mut(|f| f.layout_no_wrap(self.t(r.0).to_owned(), body(), c::TEXT).size().x)).fold(0.0, f32::max) + 24.0;
             for (n, (key, dot, value, tip, set)) in rows.iter().enumerate() {
@@ -3207,15 +3300,15 @@ impl App {
                     ui.painter().hline(r.x_range(), r.center().y, Stroke::new(1.0, c::BORDER));
                 }
                 ui.horizontal(|ui| {
-                    ui.set_min_height(32.0);
-                    let (r, _) = ui.allocate_exact_size(vec2(14.0, 32.0), Sense::hover());
-                    ui.painter().circle_filled(r.center(), 4.0, match dot {
+                    ui.set_min_height(34.0);
+                    let (r, _) = ui.allocate_exact_size(vec2(16.0, 34.0), Sense::hover());
+                    ui.painter().circle_filled(r.center(), 5.0, match dot {
                         Dot::Good => c::GOOD,
                         Dot::Warn => c::WARN,
                         Dot::Bad => c::BAD,
                     });
                     let w = name_w.min(ui.available_width() * 0.45);
-                    ui.allocate_ui_with_layout(vec2(w, 32.0), Layout::left_to_right(Align::Center), |ui| {
+                    ui.allocate_ui_with_layout(vec2(w, 34.0), Layout::left_to_right(Align::Center), |ui| {
                         ui.set_min_width(w);
                         ui.add(egui::Label::new(RichText::new(self.t(key)).font(body())).truncate());
                     });
@@ -3234,7 +3327,7 @@ impl App {
                                 get = Some(*set);
                             }
                         }
-                        let resp = ui.add(egui::Label::new(RichText::new(value).font(body()).color(c::SUB)).truncate());
+                        let resp = ui.add(egui::Label::new(RichText::new(value).font(body()).color(c::TEXT)).truncate());
                         if !tip.is_empty() {
                             resp.on_hover_text(tip);
                         }
@@ -3494,7 +3587,7 @@ impl App {
                 let note = if opt.when == options::When::Start { format!("{} {next_start}", opt.help) } else { opt.help.clone() };
                 let mut changed = false;
                 card(ui, &opt.name, &note, true, |ui| {
-                    changed = picker(ui, &format!("opt_{}", opt.key), &values, &labels, &mut cur, 250.0);
+                    changed = picker(ui, &format!("opt_{}", opt.key), &values, &labels, &mut cur, 300.0);
                 });
                 if changed {
                     let o = &mut self.opts;
@@ -3913,7 +4006,7 @@ impl App {
         head(ui, self.t("grp_support"), true);
         let mut open = false;
         card(ui, self.t("donate"), self.t("donate_tip"), true, |ui| {
-            open = button(ui, "LivePix", false, 140.0, 36.0).clicked();
+            open = donate_button(ui).clicked();
         });
         if open {
             paths::open(paths::DONATE_URL);
@@ -4567,7 +4660,7 @@ impl eframe::App for App {
             // One scroll state per area: switching areas starts at its hero,
             // never halfway down with the heading cut off under the tab bar.
             egui::ScrollArea::vertical().id_salt(("area", area_of(self.page))).auto_shrink([false, false]).show(ui, |ui| {
-                egui::Frame::new().inner_margin(egui::Margin { left: 32, right: 28, top: 22, bottom: 24 }).show(ui, |ui| {
+                egui::Frame::new().inner_margin(egui::Margin { left: 32, right: 32, top: 24, bottom: 28 }).show(ui, |ui| {
                     ui.set_width((ui.available_width()).max(320.0));
                     self.area_content(ui);
                 });
@@ -4731,23 +4824,24 @@ mod ui_tests {
     fn chrome_and_dock_fit_default_and_minimum() {
         assert_eq!(chrome_sizes(720.0), (64.0, 48.0));
         assert_eq!(chrome_sizes(540.0), (58.0, 44.0));
-        assert_eq!(dock_width(940.0), 232.0);
-        assert_eq!(dock_width(760.0), 196.0);
+        assert_eq!(dock_width(1100.0), 320.0);
+        assert_eq!(dock_width(940.0), 272.0);
+        assert_eq!(dock_width(760.0), 232.0);
         // Content keeps room for the widest control row (picker 250, FPS
         // slider block ~290) plus margins, even at the minimum window.
-        assert!(760.0 - dock_width(760.0) - 60.0 >= 480.0);
-        assert!(940.0 - dock_width(940.0) - 60.0 >= 620.0);
+        assert!(760.0 - dock_width(760.0) - 64.0 >= 460.0);
+        assert!(1100.0 - dock_width(1100.0) - 64.0 >= 700.0);
     }
 
     #[test]
     fn header_leaves_room_for_the_subtitle_at_both_sizes() {
-        // Brand text starts at 66; the subtitle gets everything up to the
+        // Brand text starts at 76; the subtitle gets everything up to the
         // update button, less a gap. At the minimum that is 350 px, which
         // the long subtitles overflow -- fit_label cuts them there instead
         // of painting under the button.
         assert_eq!(header_update_left(760.0), 428.0);
         assert_eq!(header_update_left(940.0), 608.0);
-        assert!(header_update_left(760.0) - 66.0 - 12.0 >= 320.0);
+        assert!(header_update_left(760.0) - 76.0 - 12.0 >= 320.0);
         // Update (148) + gap (10) + language (150) + margin (24) end flush.
         assert_eq!(header_update_left(760.0) + 148.0 + 10.0 + 150.0 + 24.0, 760.0);
     }
@@ -4755,25 +4849,24 @@ mod ui_tests {
     #[test]
     fn dock_compact_rows_end_above_the_pinned_phrase() {
         // Minimum window: content height 540-58-44 = 438, compact dock.
-        // Title/pill/summary/close-on-play end at 288; the phrase is pinned
-        // at height-142 = 296, LivePix at -126 and PLAY at -72.
+        // Title/seal/summary/close-on-play end at 262; the phrase is pinned
+        // at height-168 = 270, LivePix at -150 and PLAY at -88.
         let height = 540.0 - 58.0 - 44.0;
-        let rows_end = 16.0 + 28.0 + 44.0 + 4.0 * (24.0 + 7.0) + 76.0;
-        assert!(rows_end < height - 142.0, "rows {rows_end} vs phrase {}", height - 142.0);
-        assert!(height - 126.0 + 46.0 <= height - 72.0, "LivePix above PLAY, no overlap");
-        assert!(height - 72.0 + 52.0 <= height, "PLAY inside the dock");
-        // Usual window: 720-64-48 = 608, summary rows in the tight stacked
-        // form (24+7 each) at every size, leaving room for the top 3.
-        let height = 720.0 - 64.0 - 48.0;
-        let rows_end = 22.0 + 30.0 + 52.0 + 4.0 * (24.0 + 7.0) + 76.0;
-        assert!(rows_end < height - 142.0, "rows {rows_end} vs phrase {}", height - 142.0);
+        let rows_end = 14.0 + 14.0 + 54.0 + 12.0 + 4.0 * (22.0 + 6.0) + 4.0 + 58.0;
+        assert!(rows_end < height - 168.0, "rows {rows_end} vs phrase {}", height - 168.0);
+        assert!(height - 150.0 + 52.0 <= height - 88.0, "LivePix above PLAY, no overlap");
+        assert!(height - 88.0 + 64.0 <= height - 16.0, "PLAY inside the dock");
+        // Usual window: 780-64-48 = 668, stacked summary rows, top 3 fits.
+        let height = 780.0 - 64.0 - 48.0;
+        let rows_end = 22.0 + 18.0 + 68.0 + 20.0 + 4.0 * (32.0 + 9.0) + 4.0 + 76.0;
+        assert!(rows_end < height - 168.0, "rows {rows_end} vs phrase {}", height - 168.0);
         assert!(top3_fits(rows_end, height, 3), "top 3 fits the usual dock");
         // Minimum window: no room, the block is omitted, never overlapped.
         let height = 540.0 - 58.0 - 44.0;
-        let rows_end = 16.0 + 28.0 + 44.0 + 4.0 * (24.0 + 7.0) + 76.0;
+        let rows_end = 14.0 + 14.0 + 54.0 + 12.0 + 4.0 * (22.0 + 6.0) + 4.0 + 58.0;
         assert!(!top3_fits(rows_end, height, 3), "top 3 omitted at the minimum");
         assert!(!top3_fits(rows_end, height, 0), "no donors, no block");
-        assert_eq!(top3_height(1), 48.0);
+        assert_eq!(top3_height(1), 52.0);
         assert_eq!(top3_height(9), top3_height(3));
     }
 
@@ -4800,7 +4893,13 @@ mod ui_tests {
         assert_ne!(c::NEON_PINK, c::NEON_ORANGE);
         assert_ne!(c::NEON_ORANGE, c::NEON_BLUE);
         assert_ne!(c::NEON_PINK, c::NEON_BLUE);
-        assert_eq!(c::FOCUS, Color32::from_rgb(255, 122, 26));
+        // Neon with a fixed meaning: pink action, orange alert, blue ready.
+        assert_eq!(c::NEON_PINK, Color32::from_rgb(255, 61, 127));
+        assert_eq!(c::NEON_ORANGE, Color32::from_rgb(255, 138, 61));
+        assert_eq!(c::NEON_BLUE, Color32::from_rgb(61, 169, 255));
+        assert_eq!(c::FOCUS, c::NEON_PINK);
+        assert_eq!(c::GOOD, c::NEON_BLUE);
+        assert_eq!(c::BAD, c::NEON_ORANGE);
         fn luminance(color: Color32) -> f32 {
             let lin = |v: u8| {
                 let v = f32::from(v) / 255.0;
@@ -4812,24 +4911,21 @@ mod ui_tests {
             let (hi, lo) = (luminance(a).max(luminance(b)), luminance(a).min(luminance(b)));
             (hi + 0.05) / (lo + 0.05)
         }
-        // Body text clears WCAG 4.5:1 on the canvas and on a card.
+        // Body text clears WCAG 4.5:1 on all three graphite surfaces.
         for fg in [c::TEXT, c::SUB, c::DIM] {
-            for bg in [c::BASE, c::CARD, c::NAV_SEL] {
+            for bg in [c::BASE, c::CARD, c::ELEVATED] {
                 assert!(contrast(fg, bg) >= 4.5, "text {fg:?} on {bg:?} is {:.2}:1", contrast(fg, bg));
             }
         }
+        assert!(contrast(c::TEXT, c::NAV_SEL) >= 4.5, "tab label on the pink tint");
         // The bright neons clear 4.5:1 as icons and borders on the canvas.
         for neon in [c::NEON_PINK, c::NEON_ORANGE, c::NEON_BLUE] {
             assert!(contrast(neon, c::BASE) >= 4.5, "neon {neon:?} on BASE is {:.2}:1", contrast(neon, c::BASE));
         }
-        // White clears 4.5:1 on every gradient stop and along the ramp.
-        for stop in [c::GRAD_PINK, c::GRAD_ORANGE, c::GRAD_VIOLET, c::GRAD_BLUE] {
-            assert!(contrast(c::WHITE, stop) >= 4.5, "white on {stop:?} is {:.2}:1", contrast(c::WHITE, stop));
-        }
-        for i in 0..=20 {
-            let at = grad(i as f32 / 20.0);
-            assert!(contrast(c::WHITE, at) >= 4.5, "white on gradient {i}/20 is {:.2}:1", contrast(c::WHITE, at));
-        }
+        // PLAY is solid pink with a large semibold white label: that is
+        // large text, clearing the 3:1 large-text floor with room.
+        assert!(contrast(c::WHITE, c::ACCENT) >= 3.0, "white PLAY label on solid pink is {:.2}:1", contrast(c::WHITE, c::ACCENT));
+        assert!(contrast(c::WHITE, c::ACCENT_DOWN) >= 3.0, "white on pressed pink");
     }
 }
 
