@@ -12,6 +12,21 @@ rollback. Measurement hardware: RX 9070 16 GB + Ryzen 5 5600 + 32 GB
 DDR4-3200, 2560×1440. Goal: everything on full, 35 native fps, no ugly
 picture.
 
+## V3.11 - Zer0/larp-amd mining: equivalents checked, opt-in probes
+- Checked mechanism by mechanism: DRED, residency priorities, fed GPU
+  upload (GPU_UPLOAD/ReBAR confirmed), texheap and perf_flags already
+  existed in BIGBIG, several on by default. Async resident and allocator
+  fast search are the only real ports, gated on measurement.
+- `CLANCY_RESIDENCY_PROBE=1` (opt-in, counters only): committed read-only
+  creations timed plus tier counts every 30 s. Async-resident gate:
+  >= 0.5 ms/frame median while driving.
+- `CLANCY_TEXHEAP_PROBE=1` (opt-in, counters only): D3D12MA placement
+  time plus free space trapped in heaps every 30 s. Fast-search gate.
+- `minezer0-ab.ps1` ladder: baseline pins DRED=1/residency=1; cells
+  dred-off, residency-off/probe, texheap-probe/16, heap-coalesce-off,
+  fed-off, card-times, one factor at a time with restore.
+- No tuning switched on, no gain claimed without a same-route benchmark.
+
 ## V3.10 - FPS guardrails and probes (all opt-in, no tuning switched on)
 - **Mip bias (guardrail, no default change):** there was no extra layer
   bias to remove -- the title already sums the upscaler bias (word 12)

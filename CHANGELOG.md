@@ -11,6 +11,21 @@ Base: Clancy oficial v1.8.3, fork lado a lado, oficial intacto como rollback.
 Hardware de medição: RX 9070 16 GB + Ryzen 5 5600 + 32 GB DDR4-3200,
 2560×1440. Meta: tudo no full, 35 fps nativos, sem gráfico feio.
 
+## V3.11 - mineracao Zer0/larp-amd: equivalentes conferidos, probes opt-in
+- Conferido mecanismo a mecanismo: DRED, residency priorities, fed GPU
+  upload (GPU_UPLOAD/ReBAR confirmado), texheap e perf_flags ja existiam
+  no BIGBIG, varios ligados por padrao. Async resident e fast search do
+  allocator sao os unicos portes reais, e entram atras de gate medido.
+- `CLANCY_RESIDENCY_PROBE=1` (opt-in, so contadores): criacoes committed
+  read-only cronometradas + contagens por tier a cada 30 s. Gate do async
+  resident: >= 0,5 ms/frame mediano dirigindo.
+- `CLANCY_TEXHEAP_PROBE=1` (opt-in, so contadores): tempo de colocacao
+  D3D12MA + livre preso nos heaps a cada 30 s. Gate do fast search.
+- Escada `minezer0-ab.ps1`: baseline fixa DRED=1/residency=1; celulas
+  dred-off, residency-off/probe, texheap-probe/16, heap-coalesce-off,
+  fed-off, card-times, um fator por vez com restore.
+- Nenhum tuning ligado, nenhum ganho declarado sem benchmark mesma rota.
+
 ## V3.10 - guardrails e probes de FPS (tudo opt-in, nenhum tuning ligado)
 - **Mip bias (guardrail, sem mudar default):** nao havia bias extra da
   camada para remover -- o titulo ja soma o bias do upscaler (palavra 12)

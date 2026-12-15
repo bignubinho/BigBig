@@ -39,6 +39,7 @@
 
 use std::ffi::c_void;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DESC, D3D12_RESOURCE_STATES, ID3D12Resource};
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
@@ -159,6 +160,7 @@ pub(crate) fn texture(
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
     let grow = crate::cardmem::may_grow(block());
+    let probe_started = probe_on().then(std::time::Instant::now);
     // SAFETY: the allocator and the device are live; `desc` is a whole
     // description the caller holds; the out pointers are ours.
     let made = unsafe {
@@ -174,6 +176,9 @@ pub(crate) fn texture(
             &mut saved,
         )
     };
+    if let Some(started) = probe_started {
+        placed_probe(started.elapsed().as_micros() as u64, made.is_ok() && !texture.is_null());
+    }
     if made.is_err() || texture.is_null() {
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
@@ -198,6 +203,57 @@ pub(crate) fn texture(
     crate::made::at("texture placed in a heap", bytes);
     // SAFETY: a reference the call gave us.
     Some(unsafe { ID3D12Resource::from_raw(texture) })
+}
+
+/// `CLANCY_TEXHEAP_PROBE=1` (opt-in, counters only; the fast-search
+/// gate from the larp-Zer0-AMD / larp-amd 4.7.3 mining): time each
+/// D3D12MA placement, so narrowing the TLSF search is ported only if
+/// placement actually costs. Off: no clock is read.
+fn probe_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = clancy_core::switch::on("CLANCY_TEXHEAP_PROBE");
+        if on {
+            tracing::info!("texheap probe: counters only, no behaviour change (CLANCY_TEXHEAP_PROBE)");
+        }
+        on
+    })
+}
+
+/// Placements under the probe: count, total us, max us, failures.
+static PLACED_PROBE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static PLACED_LAST: AtomicU64 = AtomicU64::new(0);
+
+fn placed_probe(micros: u64, ok: bool) {
+    PLACED_PROBE[0].fetch_add(1, Ordering::Relaxed);
+    PLACED_PROBE[1].fetch_add(micros, Ordering::Relaxed);
+    PLACED_PROBE[2].fetch_max(micros, Ordering::Relaxed);
+    if !ok {
+        PLACED_PROBE[3].fetch_add(1, Ordering::Relaxed);
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let last = PLACED_LAST.load(Ordering::Relaxed);
+    if last == 0 {
+        let _ = PLACED_LAST.compare_exchange(0, now, Ordering::Relaxed, Ordering::Relaxed);
+    } else if now.saturating_sub(last) >= 30
+        && PLACED_LAST
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        let count = PLACED_PROBE[0].swap(0, Ordering::Relaxed);
+        let micros = PLACED_PROBE[1].swap(0, Ordering::Relaxed);
+        let max = PLACED_PROBE[2].swap(0, Ordering::Relaxed);
+        let failures = PLACED_PROBE[3].swap(0, Ordering::Relaxed);
+        let mean_us = if count == 0 { 0.0 } else { micros as f64 / count as f64 };
+        let trapped = bytes().map_or(0, |[heaps, taken]| heaps.saturating_sub(taken) >> 20);
+        tracing::info!(
+            "texheap probe (CLANCY_TEXHEAP_PROBE): placements {count} in {}s, mean {mean_us:.1} us,              max {max} us, failures {failures}, free trapped in heaps {trapped} MB, block {} MB",
+            now - last,
+            block() >> 20
+        );
+    }
 }
 
 /// The bytes of the heaps on the card and, of them, those in pieces taken

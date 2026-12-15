@@ -2590,7 +2590,15 @@ fn host_texture(
         };
         made.map(|()| texture)
     };
+    let probe_started = (crate::residency::probe_on()
+        && crate::residency::for_texture_flags(d.flags).is_none())
+    .then(std::time::Instant::now);
     let mut made = make(&casts);
+    if let Some(started) = probe_started {
+        if matches!(made, Ok(Some(_))) && !pooled.get() {
+            crate::residency::committed_readonly(started.elapsed().as_micros() as u64);
+        }
+    }
     if !casts.is_empty() && !matches!(made, Ok(Some(_))) {
         crate::formatviews::add(crate::formatviews::N::Failed, 1);
         static SAID: std::sync::Once = std::sync::Once::new();

@@ -79,6 +79,72 @@ impl Priority {
 /// Applied residency priority calls by tier (`[Critical, Elevated, Low]`) plus failures.
 static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
+/// `CLANCY_RESIDENCY_PROBE=1` (opt-in, counters only; mined from the
+/// larp-Zer0-AMD / larp-amd 4.7.3 residency discussion, where the tiers
+/// themselves already existed here): committed read-only texture
+/// creations timed, so the async-resident gate (>= 0.5 ms/frame median
+/// driving) is decided by a number instead of a port. Off: no clock is
+/// read on the creation path and no line is printed.
+pub(crate) fn probe_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = clancy_core::switch::on("CLANCY_RESIDENCY_PROBE");
+        if on {
+            tracing::info!("residency probe: counters only, no behaviour change (CLANCY_RESIDENCY_PROBE)");
+        }
+        on
+    })
+}
+
+/// Committed read-only creations under the probe: count, total us, max us.
+static COMMITTED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static PROBE_LAST: AtomicU64 = AtomicU64::new(0);
+
+/// Mean and per-second cost of a probe window; pure, for the test.
+const fn probe_rates(count: u64, micros: u64, window_secs: u64) -> (f64, f64) {
+    let mean_us = if count == 0 { 0.0 } else { micros as f64 / count as f64 };
+    let ms_per_sec = if window_secs == 0 {
+        0.0
+    } else {
+        micros as f64 / 1000.0 / window_secs as f64
+    };
+    (mean_us, ms_per_sec)
+}
+
+/// One committed read-only texture creation, timed by the caller only
+/// when [`probe_on`]. Prints a summary at most every 30 s.
+pub(crate) fn committed_readonly(micros: u64) {
+    COMMITTED[0].fetch_add(1, Ordering::Relaxed);
+    COMMITTED[1].fetch_add(micros, Ordering::Relaxed);
+    COMMITTED[2].fetch_max(micros, Ordering::Relaxed);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let last = PROBE_LAST.load(Ordering::Relaxed);
+    if now.saturating_sub(last) >= 30
+        && PROBE_LAST
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        && last != 0
+    {
+        let count = COMMITTED[0].swap(0, Ordering::Relaxed);
+        let micros = COMMITTED[1].swap(0, Ordering::Relaxed);
+        let max = COMMITTED[2].swap(0, Ordering::Relaxed);
+        let (mean_us, ms_per_sec) = probe_rates(count, micros, now - last);
+        let tiers = counts();
+        tracing::info!(
+            "residency probe (CLANCY_RESIDENCY_PROBE): committed read-only textures {count} in {}s,              mean {mean_us:.1} us, max {max} us, {ms_per_sec:.2} ms/s of creation; residency tiers              critical {} elevated {} low {} failures {} (cumulative)",
+            now - last,
+            tiers[0],
+            tiers[1],
+            tiers[2],
+            tiers[3]
+        );
+    } else if last == 0 {
+        let _ = PROBE_LAST.compare_exchange(0, now, Ordering::Relaxed, Ordering::Relaxed);
+    }
+}
+
 /// Cleared once if the runtime reports `ID3D12Device1` / `SetResidencyPriority` unsupported.
 static SUPPORTED: AtomicBool = AtomicBool::new(true);
 
@@ -193,7 +259,6 @@ fn set_pageable(device: &ID3D12Device, pageable: &ID3D12Pageable, priority: Prio
     }
 }
 
-#[cfg(test)]
 pub(crate) fn counts() -> [u64; 4] {
     [
         COUNTS[0].load(Ordering::Relaxed),
@@ -219,7 +284,16 @@ mod tests {
     };
     use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 
-    use super::{Priority, counts, for_texture_flags, set_heap, set_resource};
+    use super::{Priority, counts, for_texture_flags, probe_rates, set_heap, set_resource};
+
+    #[test]
+    fn probe_rates_mean_and_per_second() {
+        assert_eq!(probe_rates(0, 0, 30), (0.0, 0.0));
+        let (mean, per_sec) = probe_rates(100, 50_000, 10);
+        assert!((mean - 500.0).abs() < f64::EPSILON);
+        assert!((per_sec - 5.0).abs() < f64::EPSILON);
+        assert_eq!(probe_rates(10, 1000, 0).1, 0.0);
+    }
 
     /// The one parser, with residency's default (on).
     fn flag_on(value: Option<&OsStr>) -> bool {
