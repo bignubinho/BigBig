@@ -84,6 +84,55 @@ mod ui_colors {
 }
 use ui_colors as c;
 
+/// Motion with a job (ui-animation): state feedback only, never decoration.
+/// Routine UI stays under 300ms; hover is instant (high frequency), the
+/// switch knob and the tab indicator travel briefly so the eye can follow
+/// the state change. Press feedback is immediate (fill change at 0ms).
+mod motion {
+    /// Switch knob travel / tab indicator settle.
+    pub const STATE: f32 = 0.16;
+    /// Ease-out cubic: fast start, soft landing (never ease-in for UI,
+    /// which lags the user's action and reads as sluggish).
+    pub fn ease_out(t: f32) -> f32 {
+        let t = t.clamp(0.0, 1.0);
+        1.0 - (1.0 - t).powi(3)
+    }
+    /// Windows' own "animate controls" switch (SPI_GETCLIENTAREAANIMATION):
+    /// off means the user asked for reduced motion, so state changes land
+    /// instantly instead of travelling. Read once; the launcher is short
+    /// lived and the setting changes in Windows, not here.
+    pub fn reduced() -> bool {
+        use std::sync::OnceLock;
+        static REDUCED: OnceLock<bool> = OnceLock::new();
+        *REDUCED.get_or_init(|| {
+            #[cfg(windows)]
+            {
+                use windows_sys::Win32::UI::WindowsAndMessaging::{
+                    SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW,
+                };
+                let mut enabled: i32 = 1;
+                let ok = unsafe {
+                    SystemParametersInfoW(
+                        SPI_GETCLIENTAREAANIMATION,
+                        0,
+                        &mut enabled as *mut i32 as *mut core::ffi::c_void,
+                        0,
+                    )
+                };
+                ok != 0 && enabled == 0
+            }
+            #[cfg(not(windows))]
+            {
+                false
+            }
+        })
+    }
+    /// Duration for a state travel, honouring reduced motion.
+    pub fn state_secs() -> f32 {
+        if reduced() { 0.0 } else { STATE }
+    }
+}
+
 /// Point sizes of `launcher.ps1` as pixels at 96 DPI (egui scales by the screen's own).
 fn pt(points: f32) -> f32 {
     points * 96.0 / 72.0
@@ -2145,8 +2194,11 @@ fn card(ui: &mut egui::Ui, title: &str, note: &str, enabled: bool, control: impl
 }
 
 /// The switch pill itself (44 x 24, round knob), shared by `toggle` and the
-/// footer's close-on-play switch.
-fn switch_pill(p: &egui::Painter, sw: Rect, on: bool, hover: bool, down: bool, enabled: bool) {
+/// footer's close-on-play switch. The knob travels for 160ms ease-out so
+/// the eye follows the state; the fill and the On/Off word answer at once,
+/// and reduced motion (Windows animation off) lands it instantly.
+fn switch_pill(ui: &egui::Ui, id: egui::Id, sw: Rect, on: bool, hover: bool, down: bool, enabled: bool) {
+    let p = ui.painter();
     let radius = CornerRadius::same(12);
     if !enabled {
         p.rect_filled(sw, radius, c::FIELD_OFF);
@@ -2167,7 +2219,8 @@ fn switch_pill(p: &egui::Painter, sw: Rect, on: bool, hover: bool, down: bool, e
     } else {
         c::SUB
     };
-    let cx = if on { sw.right() - 12.0 } else { sw.left() + 12.0 };
+    let t = motion::ease_out(ui.ctx().animate_bool_with_time(id.with("knob"), on, motion::state_secs()));
+    let cx = sw.left() + 12.0 + t * (sw.width() - 24.0);
     p.circle_filled(pos2(cx, sw.center().y), 9.0, knob);
 }
 
@@ -2237,7 +2290,7 @@ fn toggle(ui: &mut egui::Ui, value: &mut bool, on: &str, off: &str) -> bool {
         changed = true;
     }
     let sw = Rect::from_min_size(pos2(rect.right() - 44.0, rect.center().y - 12.0), vec2(44.0, 24.0));
-    switch_pill(ui.painter(), sw, *value, resp.hovered(), resp.is_pointer_button_down_on(), enabled);
+    switch_pill(ui, resp.id, sw, *value, resp.hovered(), resp.is_pointer_button_down_on(), enabled);
     let color = if !enabled {
         c::DIM
     } else if *value {
@@ -2524,11 +2577,21 @@ impl App {
                 self.page = *first;
             }
             let sel = area == n;
+            // Selection settles in (tint fades, bar grows from the centre)
+            // so a tab change reads as movement, not a teleport; hover is
+            // instant, as high-frequency feedback must be.
+            let t = motion::ease_out(
+                ui.ctx().animate_bool_with_time(resp.id.with("sel"), sel, motion::state_secs()),
+            );
             let p = ui.painter();
-            if sel {
-                p.rect_filled(item, CornerRadius::same(10), c::NAV_SEL);
+            if t > 0.0 {
+                p.rect_filled(item, CornerRadius::same(10), alpha(c::NAV_SEL, (255.0 * t) as u8));
+                let bar_w = (item.width() - 20.0) * t;
                 p.rect_filled(
-                    Rect::from_min_size(pos2(item.left() + 10.0, rect.bottom() - 3.0), vec2(item.width() - 20.0, 3.0)),
+                    Rect::from_min_size(
+                        pos2(item.center().x - bar_w / 2.0, rect.bottom() - 3.0),
+                        vec2(bar_w, 3.0),
+                    ),
                     CornerRadius::same(2),
                     c::NEON_PINK,
                 );
@@ -2628,7 +2691,7 @@ impl App {
             close = !close;
         }
         let sw = Rect::from_min_size(pos2(x, y + 2.0), vec2(44.0, 24.0));
-        switch_pill(ui.painter(), sw, close, resp.hovered(), resp.is_pointer_button_down_on(), true);
+        switch_pill(ui, resp.id, sw, close, resp.hovered(), resp.is_pointer_button_down_on(), true);
         paint_text(ui, pos2(sw.right() + 12.0, y + 14.0), Align2::LEFT_CENTER, if close { self.t("on") } else { self.t("off") }, body(), c::TEXT);
         let cap_rect = Rect::from_min_size(pos2(x, y + 34.0), vec2(w, close_h - 34.0));
         ui.scope_builder(egui::UiBuilder::new().max_rect(cap_rect), |ui| {
@@ -2719,7 +2782,10 @@ impl App {
                 let down = resp.is_pointer_button_down_on();
                 if on && !ending {
                     let fill = if down { c::ACCENT_FILL_DOWN } else if resp.hovered() { c::ACCENT_FILL_HOVER } else { c::ACCENT_FILL };
-                    ui.painter().rect_filled(r, CornerRadius::same(12), fill);
+                    // Press feedback at 0ms: the surface dips 1.5px, the
+                    // label and layout never move.
+                    let surface = if down { r.shrink(1.5) } else { r };
+                    ui.painter().rect_filled(surface, CornerRadius::same(12), fill);
                 } else {
                     let fill = if !on { c::OFF } else if down { c::FIELD_DOWN } else if resp.hovered() { c::FIELD_HOVER } else { c::FIELD };
                     ui.painter().rect_filled(r, CornerRadius::same(12), fill);
@@ -4938,6 +5004,27 @@ mod ui_tests {
         for fill in [c::ACCENT_FILL, c::ACCENT_FILL_HOVER, c::ACCENT_FILL_DOWN] {
             assert!(contrast(c::WHITE, fill) >= 4.5, "white on filled pink {fill:?} is {:.2}:1", contrast(c::WHITE, fill));
         }
+    }
+}
+
+#[cfg(test)]
+mod motion_tests {
+    use super::motion;
+
+    #[test]
+    fn ease_out_lands_soft_and_never_overshoots() {
+        assert_eq!(motion::ease_out(0.0), 0.0);
+        assert_eq!(motion::ease_out(1.0), 1.0);
+        // Fast start (ease-out, not ease-in): past halfway by mid-time.
+        assert!(motion::ease_out(0.5) > 0.8);
+        let mut prev = 0.0;
+        for i in 0..=20 {
+            let v = motion::ease_out(i as f32 / 20.0);
+            assert!((0.0..=1.0).contains(&v) && v >= prev);
+            prev = v;
+        }
+        // Routine UI travel stays under the 300ms ceiling.
+        assert!(motion::STATE < 0.3);
     }
 }
 
