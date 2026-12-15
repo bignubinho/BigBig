@@ -91,6 +91,11 @@ function Test-Staging([string]$stage) {
     if ($extra -or $missing) {
         throw "staging is not the whitelist. extra: [$($extra -join ', ')] missing: [$($missing -join ', ')]"
     }
+    $hLauncher = (Get-FileHash (Join-Path $stage 'BIGBIG.exe') -Algorithm SHA256).Hash
+    $hGame = (Get-FileHash (Join-Path $stage 'bin\BigBig.exe') -Algorithm SHA256).Hash
+    if ($hLauncher -eq $hGame) {
+        throw "staging has identical BIGBIG.exe and bin\BigBig.exe (NTFS collision): $hLauncher"
+    }
 }
 
 # A zip holds exactly the whitelist (folder entries aside), non-empty.
@@ -144,6 +149,13 @@ function Invoke-SelfTest {
         Write-Output 'selftest: launcher.ini refused in staging and in zip'
 
         Remove-Item (Join-Path $stage 'launcher.ini') -Force
+        Copy-Item (Join-Path $stage 'BIGBIG.exe') (Join-Path $stage 'bin\BigBig.exe') -Force
+        $refused = $false
+        try { Test-Staging $stage } catch { $refused = $true }
+        if (-not $refused) { throw 'selftest: identical BIGBIG.exe and bin\BigBig.exe was not refused' }
+        Set-Content -Encoding ascii (Join-Path $stage 'bin\BigBig.exe') 'fake bin/BigBig.exe'
+        Write-Output 'selftest: binary collision refused'
+
         Remove-Item (Join-Path $stage 'NOTICE') -Force
         $refused = $false
         try { Test-Staging $stage } catch { $refused = $true }

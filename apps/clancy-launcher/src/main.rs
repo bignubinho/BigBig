@@ -51,6 +51,9 @@ fn main() -> eframe::Result<()> {
     if args.iter().any(|a| a == "--get-deps") {
         std::process::exit(get_deps(&root));
     }
+    if args.iter().any(|a| a == "--play") {
+        std::process::exit(play_now(&root));
+    }
     // A crash of the launcher itself leaves a line beside the exe, so a
     // window that vanished can be reported instead of guessed at.
     let crash_log = root.dir.join("launcher-crash.log");
@@ -142,4 +145,29 @@ fn get_deps(root: &paths::Root) -> i32 {
         }
     }
     i32::from(failed > 0)
+}
+
+/// `--play`: starts the game immediately using `launcher.ini` (for automation/shortcuts);
+/// 0 on launch, non-zero if layer is missing, game folder is invalid, or game already runs.
+fn play_now(root: &paths::Root) -> i32 {
+    let Some(layer) = &root.layer else {
+        eprintln!("BigBig.exe not found");
+        return 1;
+    };
+    let s = settings::Settings::load(&root.ini());
+    if paths::game_exe(s.get("game_dir")) != paths::GameExe::Ok {
+        eprintln!("game folder not set or invalid in {}", root.ini().display());
+        return 1;
+    }
+    if paths::game_running_info().is_some() {
+        eprintln!("game is already running");
+        return 1;
+    }
+    match play::start(&s, layer) {
+        Ok(_) => 0,
+        Err(e) => {
+            eprintln!("failed to start game: {e:#}");
+            1
+        }
+    }
 }
