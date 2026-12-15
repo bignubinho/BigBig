@@ -68,7 +68,7 @@ mod on {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     use std::time::Instant;
 
-    use super::super::{BCPACK, MEMORY_SOURCE, Request, ZLIB, store};
+    use super::super::{BCPACK, LANDING_QUEUE_CAP, MEMORY_SOURCE, Request, ZLIB, store};
     use super::{Phase, Served, ds_stats};
 
     /// When a request or status entry was submitted; nothing kept while
@@ -119,9 +119,78 @@ mod on {
     static HOL_BYPASSES: AtomicU64 = AtomicU64::new(0);
     static STAGED_PEAK: AtomicU64 = AtomicU64::new(0);
     static STAGING: AtomicU64 = AtomicU64::new(0);
-    /// Workers running a request now and the most at once.
-    static RUNNING: AtomicU64 = AtomicU64::new(0);
-    static RUNNING_PEAK: AtomicU64 = AtomicU64::new(0);
+    /// I/O workers executing, landing jobs queued/running, and inline
+    /// fallbacks because the landing queue was full (V3.7: one mixed
+    /// RUNNING counted I/O + landing together and read as I/O
+    /// saturation when the landing pool was the saturated side).
+    struct Saturation {
+        io: AtomicU64,
+        io_peak: AtomicU64,
+        queued: AtomicU64,
+        queued_peak: AtomicU64,
+        landing: AtomicU64,
+        full: AtomicU64,
+    }
+    impl Saturation {
+        const fn new() -> Saturation {
+            Saturation {
+                io: AtomicU64::new(0),
+                io_peak: AtomicU64::new(0),
+                queued: AtomicU64::new(0),
+                queued_peak: AtomicU64::new(0),
+                landing: AtomicU64::new(0),
+                full: AtomicU64::new(0),
+            }
+        }
+        fn io_started(&self) {
+            let io = self.io.fetch_add(1, Relaxed) + 1;
+            self.io_peak.fetch_max(io, Relaxed);
+        }
+        /// Handoff under the landing lock, after the push and before
+        /// the wake: a landing pop must never decrement first.
+        fn handed_to_landing(&self) {
+            self.io.fetch_sub(1, Relaxed);
+            let queued = self.queued.fetch_add(1, Relaxed) + 1;
+            self.queued_peak.fetch_max(queued, Relaxed);
+        }
+        fn landing_started(&self) {
+            self.queued.fetch_sub(1, Relaxed);
+            self.landing.fetch_add(1, Relaxed);
+        }
+        fn leave(&self, from_landing: bool) {
+            if from_landing {
+                self.landing.fetch_sub(1, Relaxed);
+            } else {
+                self.io.fetch_sub(1, Relaxed);
+            }
+        }
+        fn landing_full(&self) {
+            self.full.fetch_add(1, Relaxed);
+        }
+        /// (io, io peak, queued, queued peak, landing, full fallbacks);
+        /// peaks restart from the current value, fallbacks are taken.
+        fn report(&self) -> (u64, u64, u64, u64, u64, u64) {
+            let io = self.io.load(Relaxed);
+            let queued = self.queued.load(Relaxed);
+            (
+                io,
+                self.io_peak.swap(io, Relaxed),
+                queued,
+                self.queued_peak.swap(queued, Relaxed),
+                self.landing.load(Relaxed),
+                take(&self.full),
+            )
+        }
+        #[cfg(test)]
+        fn snapshot(&self) -> (u64, u64, u64) {
+            (
+                self.io.load(Relaxed),
+                self.queued.load(Relaxed),
+                self.landing.load(Relaxed),
+            )
+        }
+    }
+    static SATURATION: Saturation = Saturation::new();
     /// Full-queue waits of the title: how many, their microseconds in
     /// all and the worst one.
     static QUEUE_FULL: AtomicU64 = AtomicU64::new(0);
@@ -171,13 +240,78 @@ mod on {
         result
     }
 
+    /// Nanoseconds charged to each phase of one executed request,
+    /// captured on the I/O worker that ran it and carried to whoever
+    /// finishes it (the same worker inline, or a landing worker: V3.6
+    /// moved `finished` across threads, the thread-local charge did
+    /// not move, so mip time leaked into the next inline request).
+    #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+    pub(crate) struct Spent([u64; PHASES]);
+
+    impl Spent {
+        fn credit(&self, sums: &[AtomicU64; PHASES]) {
+            for (sum, ns) in sums.iter().zip(self.0) {
+                sum.fetch_add(ns, Relaxed);
+            }
+        }
+    }
+
+    fn take_spent_inner() -> Spent {
+        boundary(None);
+        Spent(SPENT.replace([0; PHASES]))
+    }
+
+    /// Takes this worker's charged phases for the request it just
+    /// executed, clearing them so the next request on this thread
+    /// starts from zero. Call once, top level, after `execute` --
+    /// never inside `timed` (it would close the outer phase).
+    pub(crate) fn take_spent() -> Spent {
+        if ds_stats() {
+            take_spent_inner()
+        } else {
+            Spent::default()
+        }
+    }
+
+    /// Which served bucket a request's phases credit; failed requests
+    /// are counted, not timed (their capture still zeroed the origin).
+    fn phase_credit(served: Served, spent: Spent) -> Option<(usize, Spent)> {
+        match served {
+            Served::Plain => Some((0, spent)),
+            Served::Decoded => Some((1, spent)),
+            Served::Stored => Some((2, spent)),
+            Served::Failed => None,
+        }
+    }
+
+    /// An executed job was handed to the landing pool (call under the
+    /// landing lock, after the push, before the wake).
+    pub(crate) fn handed_to_landing() {
+        if ds_stats() {
+            SATURATION.handed_to_landing();
+        }
+    }
+
+    /// A landing worker popped a job and is landing it.
+    pub(crate) fn landing_started() {
+        if ds_stats() {
+            SATURATION.landing_started();
+        }
+    }
+
+    /// A buffer job landed inline only because the queue was full.
+    pub(crate) fn landing_full() {
+        if ds_stats() {
+            SATURATION.landing_full();
+        }
+    }
+
     /// A worker takes a request submitted at `queued`.
     pub(crate) fn started(queued: Stamp) {
         if !ds_stats() {
             return;
         }
-        let running = RUNNING.fetch_add(1, Relaxed) + 1;
-        RUNNING_PEAK.fetch_max(running, Relaxed);
+        SATURATION.io_started();
         if let Some(queued) = queued.0 {
             push(&QUEUE_US, queued.elapsed().as_micros());
         }
@@ -190,13 +324,13 @@ mod on {
             .push(us.min(u128::from(u32::MAX)) as u32);
     }
 
-    /// A worker has run `request`.
-    pub(crate) fn finished(request: &Request, served: Served) {
+    /// A worker has run `request`; `spent` was captured on the I/O
+    /// worker that executed it (see [`take_spent`]), `from_landing`
+    /// says which running counter this finish leaves.
+    pub(crate) fn finished(request: &Request, served: Served, spent: Spent, from_landing: bool) {
         if !ds_stats() {
             return;
         }
-        boundary(None);
-        let spent = SPENT.replace([0; PHASES]);
         let options = request.options;
         let bc = ((options & BCPACK) >> 1) as usize;
         let kind = match (options & ZLIB != 0, bc) {
@@ -211,23 +345,16 @@ mod on {
         let size = (bytes.saturating_sub(1).max(1).ilog2().saturating_sub(10) as usize / 2).min(SIZES - 1);
         BY_SIZE[size].fetch_add(1, Relaxed);
         SOURCES[usize::from(options & MEMORY_SOURCE != 0)].fetch_add(1, Relaxed);
-        let served = match served {
-            Served::Plain => 0,
-            Served::Decoded => 1,
-            Served::Stored => 2,
-            Served::Failed => {
-                FAILED.fetch_add(1, Relaxed);
-                RUNNING.fetch_sub(1, Relaxed);
-                maybe_report();
-                return;
-            }
+        let Some((served, spent)) = phase_credit(served, spent) else {
+            FAILED.fetch_add(1, Relaxed);
+            SATURATION.leave(from_landing);
+            maybe_report();
+            return;
         };
         SERVED_N[served].fetch_add(1, Relaxed);
         SERVED_BYTES[served].fetch_add(bytes, Relaxed);
-        for (sum, ns) in PHASE_NS[served].iter().zip(spent) {
-            sum.fetch_add(ns, Relaxed);
-        }
-        RUNNING.fetch_sub(1, Relaxed);
+        spent.credit(&PHASE_NS[served]);
+        SATURATION.leave(from_landing);
         maybe_report();
     }
 
@@ -354,7 +481,7 @@ mod on {
         }
         drop(interval);
         let seconds = since.elapsed().as_secs_f64();
-        let (waiting, running, workers, oldest_ms) = super::super::depth_now();
+        let (waiting, running, workers, landing_workers, oldest_ms) = super::super::depth_now();
         let bytes: [u64; KINDS] = std::array::from_fn(|k| take(&BYTES[k]));
         let name = |k: usize| match k {
             0 => "plain".to_string(),
@@ -413,7 +540,7 @@ mod on {
         );
         say!(
             "dstorage waits: in the queue {}; Submit to status entry {}; queue now {waiting} waiting, {running} \
-             running, most waiting after a Submit {}; staging refusals {}; oldest still waiting by class \
+             in flight, most waiting after a Submit {}; staging refusals {}; oldest still waiting by class \
              (low/normal/high/realtime) {} ms",
             spread(&QUEUE_US),
             spread(&STATUS_US),
@@ -421,10 +548,11 @@ mod on {
             take(&REFUSED),
             oldest_ms.map(|ms| ms.to_string()).join("/")
         );
-        let running_now = RUNNING.load(Relaxed);
-        let running_peak = RUNNING_PEAK.swap(running_now, Relaxed);
+        let (io_now, io_peak, queued_now, queued_peak, landing_now, full) = SATURATION.report();
         say!(
-            "dstorage saturation: running now {running_now} of {workers} workers, most running {running_peak}; \
+            "dstorage saturation: io running now {io_now} of {workers} workers, most {io_peak}; \
+             landing queued {queued_now} (peak {queued_peak}/{LANDING_QUEUE_CAP}, full fallbacks {full}), \
+             landing running {landing_now} of {landing_workers}; \
              peak staged {:.1} MB of {:.1} MB staging, head-of-line bypasses {}; \
              full-queue waits {} ({:.1} ms in all, worst {:.1} ms)",
             mb(take(&STAGED_PEAK)),
@@ -435,5 +563,58 @@ mod on {
             take(&QUEUE_FULL_WORST_US) as f64 / 1e3
         );
         store::report();
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn captured_spent_never_leaks_into_the_next_request() {
+            // The V3.6 bug: a mip request's Store charge stayed on the
+            // I/O thread and credited the next inline (plain) request.
+            let mut charged = [0; PHASES];
+            charged[Phase::Store as usize] = 123;
+            SPENT.set(charged);
+            let mip = take_spent_inner();
+            assert_eq!(mip.0[Phase::Store as usize], 123);
+            assert_eq!(SPENT.get(), [0; PHASES], "capture zeroes the origin");
+            let mut next = [0; PHASES];
+            next[Phase::Read as usize] = 7;
+            SPENT.set(next);
+            let plain = take_spent_inner();
+            assert_eq!(plain.0[Phase::Store as usize], 0, "no Store inherited");
+            assert_eq!(plain.0[Phase::Read as usize], 7);
+            // Credit lands in each request's own bucket.
+            let (bucket, spent) = phase_credit(Served::Stored, mip).unwrap();
+            assert_eq!(bucket, 2);
+            let sums: [AtomicU64; PHASES] = [const { AtomicU64::new(0) }; PHASES];
+            spent.credit(&sums);
+            assert_eq!(sums[Phase::Store as usize].load(Relaxed), 123);
+            assert!(phase_credit(Served::Failed, plain).is_none(), "failed: counted, not timed");
+        }
+
+        #[test]
+        fn saturation_separates_io_from_landing() {
+            let s = Saturation::new();
+            s.io_started();
+            s.io_started();
+            assert_eq!(s.snapshot(), (2, 0, 0));
+            s.handed_to_landing();
+            assert_eq!(s.snapshot(), (1, 1, 0));
+            s.landing_started();
+            assert_eq!(s.snapshot(), (1, 0, 1));
+            s.leave(true);
+            assert_eq!(s.snapshot(), (1, 0, 0));
+            s.leave(false);
+            assert_eq!(s.snapshot(), (0, 0, 0));
+            for _ in 0..LANDING_QUEUE_CAP {
+                s.io_started();
+                s.handed_to_landing();
+            }
+            assert_eq!(s.snapshot(), (0, LANDING_QUEUE_CAP as u64, 0));
+            let (_, _, queued, queued_peak, _, _) = s.report();
+            assert_eq!((queued, queued_peak), (LANDING_QUEUE_CAP as u64, LANDING_QUEUE_CAP as u64));
+        }
     }
 }

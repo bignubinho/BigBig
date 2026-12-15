@@ -12,6 +12,28 @@ rollback. Measurement hardware: RX 9070 16 GB + Ryzen 5 5600 + 32 GB
 DDR4-3200, 2560×1440. Goal: everything on full, 35 native fps, no ugly
 picture.
 
+## V3.7 — Neon live: zlib-store out, joinwake on, honest stats
+- **DirectStorage (measured P0):** `CLANCY_ZLIB_STORE=1` left the
+  presets and the config (presets remove a manual copy in the
+  diff): 93-97% of requests are zlib (mesh/terrain/animation) and
+  the store cost 2.3-4.4 ms/request against 0.53-0.57 ms of
+  read+inflate, queueing 656 ms to 2.28 s. The store stays for
+  BCPack (textures).
+- **Joinwake (measured P0):** `CLANCY_JOINWAKE=report` proved
+  2,600-3,777 main-thread stalls per 30 s with the MUST BE ZERO
+  counters at 0; presets and config promote it to `=1`.
+- **Detile batch:** `CLANCY_DETILE_BATCH_STATE=1` +
+  `CLANCY_DETILE_BATCH_SMALL=1` in the active config/V37 profile
+  and the turbo preset (experimental), against landing pressure
+  and 2.4-5.0 ms on-GPU; non-experimental presets get no unmeasured
+  flag. Drain stays 12 MiB (8 only in A/B if on-GPU > 2 ms).
+- **Stats (V3.6 bug):** phase time was thread-local while
+  `finished` moved to the landing pool: texture time leaked into
+  the next plain request and RUNNING mixed I/O + landing. `Spent`
+  now travels with the job, and saturation separates io / landing
+  queued (peak/cap 64, full-queue fallbacks) / landing running.
+- No fps gain claimed without a same-route benchmark.
+
 ## V3.6 — Neon forensic: texture/render/animation (DirectStorage + drain)
 - **DirectStorage (P0):** workers 4 below-normal → 6 at normal
   priority on ≤12-thread CPUs (the one queue feeding textures,

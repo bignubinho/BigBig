@@ -495,6 +495,9 @@ struct Scheduler {
 struct LandingJob {
     job: Job,
     result: Result<Served, HRESULT>,
+    /// Phase time charged on the I/O worker that executed the read;
+    /// `finished` runs here, on the landing worker (V3.7).
+    spent: stats::Spent,
 }
 
 // SAFETY: as for `Job`.
@@ -509,8 +512,26 @@ const LANDING_QUEUE_CAP: usize = 64;
 /// destinations actually detile (`Title`/`Refused` landings are
 /// no-ops), only when a landing worker started, and only while
 /// the bounded queue has room.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Landing {
+    Pool,
+    Inline,
+    /// Buffer with a landing worker, but the bounded queue is full:
+    /// inline backpressure, counted apart from the normal inline.
+    InlineFull,
+}
+
+fn landing_decision(is_buffer: bool, landing_started: usize, queued: usize) -> Landing {
+    match (is_buffer, landing_started > 0, queued < LANDING_QUEUE_CAP) {
+        (true, true, true) => Landing::Pool,
+        (true, true, false) => Landing::InlineFull,
+        _ => Landing::Inline,
+    }
+}
+
+#[cfg(test)]
 fn needs_landing(is_buffer: bool, landing_started: usize, queued: usize) -> bool {
-    is_buffer && landing_started > 0 && queued < LANDING_QUEUE_CAP
+    landing_decision(is_buffer, landing_started, queued) == Landing::Pool
 }
 
 /// Landing workers (`CLANCY_DSTORAGE_LANDED_WORKERS`, default 2,
@@ -761,9 +782,9 @@ pub fn use_cache(dir: std::path::PathBuf) {
 
 /// Requests waiting for a worker and running, over every queue, and
 /// the workers there are to run them (the stats report's line).
-fn depth_now() -> (usize, usize, usize, [u64; PRIORITY_CLASSES]) {
+fn depth_now() -> (usize, usize, usize, usize, [u64; PRIORITY_CLASSES]) {
     let Some(scheduler) = scheduler() else {
-        return (0, 0, 0, [0; PRIORITY_CLASSES]);
+        return (0, 0, 0, 0, [0; PRIORITY_CLASSES]);
     };
     let workers = scheduler.workers_started.load(Ordering::Acquire);
     let lanes = scheduler.lock();
@@ -782,7 +803,8 @@ fn depth_now() -> (usize, usize, usize, [u64; PRIORITY_CLASSES]) {
             oldest_ms[lane.class] = oldest_ms[lane.class].max(age);
         }
     }
-    (waiting, running, workers, oldest_ms)
+    let landing_workers = scheduler.landing_started.load(Ordering::Acquire);
+    (waiting, running, workers, landing_workers, oldest_ms)
 }
 
 /// Age ceiling for a waiting DirectStorage request
@@ -851,6 +873,9 @@ fn work(scheduler: &'static Scheduler) {
         drop(lanes);
         stats::started(job.queued);
         let result = execute(&job.request, job.into.as_ref());
+        // Capture the phase charge on this I/O worker before any
+        // handoff: `finished` may run on a landing worker (V3.7).
+        let spent = stats::take_spent();
         // Release source staging budget before synchronous mip landing so another
         // queued read can enter staging without waiting on GPU upload scheduling.
         if matches!(job.into, Some(Destination::Buffer(_))) && job.staging > 0 {
@@ -875,22 +900,29 @@ fn work(scheduler: &'static Scheduler) {
                 .landing
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if needs_landing(
+            match landing_decision(
                 matches!(job.into, Some(Destination::Buffer(_))),
                 scheduler.landing_started.load(Ordering::Acquire),
                 landing.len(),
             ) {
-                landing.push_back(LandingJob { job, result });
-                drop(landing);
-                scheduler.landing_work.notify_one();
-                lanes = scheduler.lock();
-                continue;
+                Landing::Pool => {
+                    landing.push_back(LandingJob { job, result, spent });
+                    // Under the lock, after the push, before the wake:
+                    // a landing pop must never decrement first.
+                    stats::handed_to_landing();
+                    drop(landing);
+                    scheduler.landing_work.notify_one();
+                    lanes = scheduler.lock();
+                    continue;
+                }
+                Landing::InlineFull => stats::landing_full(),
+                Landing::Inline => {}
             }
         }
         if let Some(into) = job.into.take() {
             clancy_gpu::mips::landed(into, result.is_ok());
         }
-        finish_job(scheduler, &mut job, result);
+        finish_job(scheduler, &mut job, result, spent, false);
         lanes = scheduler.lock();
     }
 }
@@ -899,8 +931,19 @@ fn work(scheduler: &'static Scheduler) {
 /// `Lanes::finish` (status entries) under the scheduler lock, waking
 /// staging-starved workers and `close` waiters. Shared by the I/O
 /// worker (inline) and the landing worker (after `mips::landed`).
-fn finish_job(scheduler: &'static Scheduler, job: &mut Job, result: Result<Served, HRESULT>) {
-    stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
+fn finish_job(
+    scheduler: &'static Scheduler,
+    job: &mut Job,
+    result: Result<Served, HRESULT>,
+    spent: stats::Spent,
+    from_landing: bool,
+) {
+    stats::finished(
+        &job.request,
+        *result.as_ref().unwrap_or(&Served::Failed),
+        spent,
+        from_landing,
+    );
     // Release the file handle before taking the scheduler lock and before
     // `Lanes::finish` publishes status completion.
     job.request.release_file();
@@ -948,11 +991,12 @@ fn land(scheduler: &'static Scheduler) {
             );
             continue;
         };
+        stats::landing_started();
         drop(landing);
         if let Some(into) = item.job.into.take() {
             clancy_gpu::mips::landed(into, item.result.is_ok());
         }
-        finish_job(scheduler, &mut item.job, item.result);
+        finish_job(scheduler, &mut item.job, item.result, item.spent, true);
     }
 }
 
@@ -2597,6 +2641,13 @@ mod queue_tests {
         assert_eq!(super::landed_workers(Some("0")), 0);
         assert_eq!(super::landed_workers(Some("9")), 4);
         assert_eq!(super::landed_workers(Some("x")), 2);
+        // Full queue with a worker is its own counted fallback; the
+        // kill-switch (no worker) and non-buffer are plain inline.
+        use super::Landing;
+        assert_eq!(super::landing_decision(true, 2, 0), Landing::Pool);
+        assert_eq!(super::landing_decision(true, 2, super::LANDING_QUEUE_CAP), Landing::InlineFull);
+        assert_eq!(super::landing_decision(true, 0, super::LANDING_QUEUE_CAP), Landing::Inline);
+        assert_eq!(super::landing_decision(false, 2, super::LANDING_QUEUE_CAP), Landing::Inline);
     }
 
     #[test]

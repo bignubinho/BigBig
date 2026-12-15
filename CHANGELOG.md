@@ -11,6 +11,27 @@ Base: Clancy oficial v1.8.3, fork lado a lado, oficial intacto como rollback.
 Hardware de medição: RX 9070 16 GB + Ryzen 5 5600 + 32 GB DDR4-3200,
 2560×1440. Meta: tudo no full, 35 fps nativos, sem gráfico feio.
 
+## V3.7 — Neon ao vivo: zlib-store fora, joinwake ligado, stats honesto
+- **DirectStorage (P0 medido):** `CLANCY_ZLIB_STORE=1` saiu dos
+  presets e da config (preset remove a flag manual no diff): 93-97%
+  dos pedidos sao zlib (malha/terreno/animacao) e o store custava
+  2,3-4,4 ms/pedido contra 0,53-0,57 ms de leitura+inflate, com fila
+  de 656 ms a 2,28 s. O store continua para BCPack (textura).
+- **Joinwake (P0 medido):** `CLANCY_JOINWAKE=report` provou
+  2.600-3.777 stalls da main thread a cada 30 s com os contadores
+  MUST BE ZERO em 0; presets e config promovem para `=1`.
+- **Detile batch:** `CLANCY_DETILE_BATCH_STATE=1` +
+  `CLANCY_DETILE_BATCH_SMALL=1` na config ativa/perfil V37 e no
+  preset turbo (experimental), para aliviar o landing e o
+  on-GPU de 2,4-5,0 ms; presets nao-experimentais nao ganham flag
+  nao medida. Drain segue 12 MiB (8 so em A/B se on-GPU > 2 ms).
+- **Stats (bug V3.6):** o tempo de fase era thread-local e o
+  `finished` migrou para o landing: tempo de textura vazava para o
+  proximo pedido plain e o RUNNING misturava I/O + landing. Agora o
+  `Spent` viaja no job, e a saturacao separa io / landing queued
+  (pico/teto 64, fallbacks por fila cheia) / landing running.
+- Nenhum ganho de fps declarado sem benchmark na mesma rota.
+
 ## V3.6 — Neon forense: textura/render/animação (DirectStorage + drain)
 - **DirectStorage (P0):** workers 4 below-normal → 6 em prioridade
   normal em CPU ≤12 threads (a fila única de textura/geometria/
