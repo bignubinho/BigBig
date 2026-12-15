@@ -5,7 +5,8 @@
 //! The query of a site without a candidate body, under the instruction's lane guard:
 //!
 //! ```text
-//! ray valid (no NaN among t min, t max, origin, direction; max(t min, 0) <= t max):
+//! ray valid (origin and direction finite, direction not zero, no NaN t min/t max,
+//! max(t min, 0) finite and <= t max; t max may be +inf, an unbounded ray):
 //!     q = AllocateRayQuery(flags); TraceRayInline(q, structure, flags, mask, ray)
 //!     while Proceed(q) {}      (triangles only, all opaque: no candidate to look at)
 //!     hit = CommittedStatus(q) == triangle
@@ -209,8 +210,10 @@ impl<'a> Lower<'a> {
         })
     }
 
-    /// Whether the ray is valid (every input ordered, `max(tmin, 0.0) <= tmax`), along with
-    /// non-negative `tmin` so `0.0 <= TMin <= TMax` holds unconditionally (in `self.cur`).
+    /// Whether the ray is valid ([`emit_ray_valid`]: finite origin and
+    /// direction, a direction, `max(tmin, 0.0)` finite and `<= tmax`),
+    /// along with non-negative `tmin` so `0.0 <= TMin <= TMax` holds
+    /// unconditionally (in `self.cur`).
     fn ray_valid(&mut self, tmin: V, clamp_tmin: bool, tmax: V, origin: [V; 3], direction: [V; 3]) -> (V, V) {
         emit_ray_valid(&mut self.s, self.cur, tmin, clamp_tmin, tmax, origin, direction)
     }
@@ -590,7 +593,7 @@ pub fn rt_tmin() -> f32 {
     })
 }
 
-fn parse_rt_tmin(value: Option<&str>) -> f32 {
+pub(crate) fn parse_rt_tmin(value: Option<&str>) -> f32 {
     value
         .and_then(|v| v.trim().parse::<f32>().ok())
         .filter(|t| t.is_finite() && *t >= 0.0)
@@ -600,12 +603,47 @@ fn parse_rt_tmin(value: Option<&str>) -> f32 {
 #[cfg(test)]
 thread_local! {
     static TEST_RT_TMIN: std::cell::Cell<Option<f32>> = const { std::cell::Cell::new(None) };
+    static TEST_RT_NO_HITS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-/// Emits DXIL ray-validity checks (`origin`, `direction` ordered, and when `clamp_tmin`
-/// is set `tmin` ordered and `select(tmin > floor, tmin, floor) <= tmax`; otherwise
-/// `tmin <= tmax` directly, floored by `CLANCY_RT_TMIN` when non-zero) in block `c`,
-/// returning `(valid, non_negative_tmin)`.
+/// `CLANCY_RT_NO_HITS=1` (off by default): a diagnostic that keeps every
+/// ray out of the trace, so every query misses and the image is wrong on
+/// purpose. It isolates a device-removed: if the fault goes with it, the
+/// trace (or what it reads) is the suspect; if it stays, it is not. In
+/// `LATER_SWITCHES`, so unset it leaves every kept translation's identity
+/// as it was, and set it keys its own.
+pub fn rt_no_hits() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_RT_NO_HITS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_rt_no_hits(std::env::var("CLANCY_RT_NO_HITS").ok().as_deref()))
+}
+
+/// `CLANCY_RT_NO_HITS`'s value: the plain on values only.
+pub(crate) fn parse_rt_no_hits(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"))
+}
+
+/// Emits DXIL ray-validity checks in block `c`, returning
+/// `(valid, non_negative_tmin)`. A ray traces only where all of these hold,
+/// so an invalid ray is a miss, never a `TraceRayInline` the driver must
+/// survive (the AMD interior device-removed class upstream 1.9.1 keeps out
+/// of the trace):
+///
+/// - `origin` and `direction` finite component by component (no NaN, no
+///   infinity: the ordered comparisons against +-inf reject both);
+/// - `direction` not the zero vector (a directionless ray; `-0.0` counts
+///   as zero, a denormal component is a direction);
+/// - when `clamp_tmin` is set, `tmin` ordered and
+///   `select(tmin > floor, tmin, floor) <= tmax`; otherwise `tmin <= tmax`
+///   directly, floored by `CLANCY_RT_TMIN` when non-zero;
+/// - the clamped `tmin` finite (`+inf` tmin never traces; `-inf` clamps to
+///   the floor as before). `tmax` may be `+inf`: an unbounded ray is a
+///   valid DXR ray, and a NaN `tmax` already fails the ordered `<=`.
+///
+/// With `CLANCY_RT_NO_HITS` no ray is valid.
 fn emit_ray_valid(
     s: &mut crate::emit::shader::Shader,
     c: usize,
@@ -634,9 +672,31 @@ fn emit_ray_valid(
     } else {
         (s.m.cmp(c, pred::OLE, tmin, tmax), tmin)
     };
+    let pos_inf = s.m.f32(f32::INFINITY.to_bits());
+    let neg_inf = s.m.f32(f32::NEG_INFINITY.to_bits());
     for &v in origin.iter().chain(&direction) {
-        let ordered = s.m.cmp(c, pred::ORD, v, v);
-        valid = s.m.bin(c, Bin::And, valid, ordered);
+        let below = s.m.cmp(c, pred::OLT, v, pos_inf);
+        let above = s.m.cmp(c, pred::OGT, v, neg_inf);
+        let finite = s.m.bin(c, Bin::And, below, above);
+        valid = s.m.bin(c, Bin::And, valid, finite);
+    }
+    // A direction: some component with a magnitude bit set. By bits, not
+    // by float comparison: a denormal component is a direction, and a
+    // flush-to-zero driver would read it as zero in an fcmp.
+    let magnitude = s.m.i32(0x7fff_ffff);
+    let zero = s.m.i32(0);
+    let mut directed = s.m.bool(false);
+    for &d in &direction {
+        let bits = s.m.cast(c, Cast::Bitcast, d, s.t.i32);
+        let abs = s.m.bin(c, Bin::And, bits, magnitude);
+        let nonzero = s.m.cmp(c, pred::NE, abs, zero);
+        directed = s.m.bin(c, Bin::Or, directed, nonzero);
+    }
+    valid = s.m.bin(c, Bin::And, valid, directed);
+    let tmin_finite = s.m.cmp(c, pred::OLT, clamped_tmin, pos_inf);
+    valid = s.m.bin(c, Bin::And, valid, tmin_finite);
+    if rt_no_hits() {
+        valid = s.m.bool(false);
     }
     (valid, clamped_tmin)
 }
@@ -720,6 +780,39 @@ mod tests {
             promoted_candidates: Vec::new(),
         };
         (host, ops)
+    }
+
+    #[test]
+    fn rt_no_hits_parses_plain_on_values_only() {
+        for on in ["1", "true", "on", " On ", "TRUE"] {
+            assert!(parse_rt_no_hits(Some(on)), "{on:?}");
+        }
+        for off in [None, Some(""), Some("0"), Some("off"), Some("false"), Some("yes"), Some("2")] {
+            assert!(!parse_rt_no_hits(off), "{off:?}");
+        }
+    }
+
+    /// With `CLANCY_RT_NO_HITS` the emitted validity is the constant false:
+    /// no ray reaches the trace, whatever its inputs. Without it validity
+    /// is the computed finite/direction test, neither constant.
+    #[test]
+    fn rt_no_hits_keeps_every_ray_out_of_the_trace() {
+        let validity = |no_hits: bool| {
+            TEST_RT_NO_HITS.set(Some(no_hits));
+            let mut s = Shader::new(false);
+            let b = s.entry;
+            let one = s.m.f32(1.0f32.to_bits());
+            let zero = s.m.f32(0);
+            let (valid, _) = emit_ray_valid(&mut s, b, zero, true, one, [zero; 3], [zero, zero, one]);
+            let constants = (s.m.bool(false), s.m.bool(true));
+            TEST_RT_NO_HITS.set(None);
+            (valid, constants)
+        };
+        let (valid, (fls, _)) = validity(true);
+        assert_eq!(valid, fls, "rt_no_hits: validity is constant false");
+        let (valid, (fls, tru)) = validity(false);
+        assert_ne!(valid, fls);
+        assert_ne!(valid, tru);
     }
 
     #[test]
@@ -1040,12 +1133,13 @@ mod tests {
                 ExpectTmin::Exact(0),
             ),
             (
-                // `FMax(0.0, +inf) = +inf` and `ole(+inf, +inf)` is true, so `(+inf, +inf)`
-                // stays valid with `TMin = TMax = +inf`.
-                "pos_inf_tmin_pos_inf_tmax",
+                // An infinite ray is kept out of the trace (AMD device-removed
+                // class, upstream 1.9.1): +inf tmin never traces, even with
+                // tmax +inf. A finite tmin with tmax +inf stays valid below.
+                "pos_inf_tmin_pos_inf_tmax_rejected",
                 ray_case(f32::INFINITY, f32::INFINITY, [0.0; 3], [0.0, 0.0, 1.0]),
-                Some(1),
-                ExpectTmin::Exact(f32::INFINITY.to_bits()),
+                Some(0),
+                ExpectTmin::Any,
             ),
             (
                 "positive_tmin_preserved",
@@ -1088,6 +1182,48 @@ mod tests {
                 ray_case(0.5, 1.0, [0.0; 3], [0.0, 0.0, f32::NAN]),
                 Some(0),
                 ExpectTmin::Any,
+            ),
+            (
+                "inf_origin_x_rejected",
+                ray_case(0.5, 1.0, [f32::INFINITY, 0.0, 0.0], [0.0, 0.0, 1.0]),
+                Some(0),
+                ExpectTmin::Any,
+            ),
+            (
+                "neg_inf_origin_y_rejected",
+                ray_case(0.5, 1.0, [0.0, f32::NEG_INFINITY, 0.0], [0.0, 0.0, 1.0]),
+                Some(0),
+                ExpectTmin::Any,
+            ),
+            (
+                "inf_direction_z_rejected",
+                ray_case(0.5, 1.0, [0.0; 3], [0.0, 0.0, f32::INFINITY]),
+                Some(0),
+                ExpectTmin::Any,
+            ),
+            (
+                "neg_inf_direction_x_rejected",
+                ray_case(0.5, 1.0, [0.0; 3], [f32::NEG_INFINITY, 0.0, 1.0]),
+                Some(0),
+                ExpectTmin::Any,
+            ),
+            (
+                "zero_direction_rejected",
+                ray_case(0.5, 1.0, [0.0; 3], [0.0, 0.0, 0.0]),
+                Some(0),
+                ExpectTmin::Any,
+            ),
+            (
+                "neg_zero_direction_rejected",
+                ray_case(0.5, 1.0, [0.0; 3], [f32::from_bits(0x8000_0000); 3]),
+                Some(0),
+                ExpectTmin::Any,
+            ),
+            (
+                "tiny_direction_still_valid",
+                ray_case(0.5, 1.0, [0.0; 3], [f32::from_bits(1), 0.0, 0.0]),
+                Some(1),
+                ExpectTmin::Exact(0.5f32.to_bits()),
             ),
         ];
 

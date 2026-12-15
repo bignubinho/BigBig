@@ -128,7 +128,7 @@ pub use f16native::{
 };
 pub use bitcode::opt::scan_rewrites;
 pub use omm::{rt_omm, rt_omm_bake_enabled, rt_omm_refused};
-pub use lower::rayquery::rt_tmin;
+pub use lower::rayquery::{rt_no_hits, rt_tmin};
 
 use crate::dxbc::{Container, FourCC};
 use crate::native::{HwStage, NativeProgram, RootType};
@@ -234,6 +234,27 @@ pub(crate) fn without_promote_bindings<R>(f: impl FnOnce() -> R) -> R {
 /// with the switch unset every key is as it was.
 pub const PROMOTE_READ_VERSION: u32 = 1;
 
+/// One line naming the translation switches and counters an A/B log must
+/// prove, for the host to log at INFO once pipelines are made (this crate
+/// writes no log of its own): the clean-up mask, the interval-scan
+/// rewrites it made, the f16 narrowing summary (`off` where the switch is
+/// off), whether promoted bindings were asked for, the no-live-quads
+/// programs taken, and the RT diagnostics. Always the whole line, zeros
+/// included: a summary that only appears when a counter is non-zero cannot
+/// prove a switch was on and matched nothing.
+pub fn translation_switch_summary() -> String {
+    format!(
+        "shader translation summary: shader_opt={} scan_rewrites={} f16_native={}          promote_bindings={} no_live_quads={} rt_no_hits={} rt_tmin={}",
+        shader_opt(),
+        scan_rewrites(),
+        f16_native_summary().unwrap_or_else(|| "off".to_owned()),
+        promote_bindings_requested(),
+        no_live_quads_key().unwrap_or_else(|| "off".to_owned()),
+        rt_no_hits(),
+        rt_tmin(),
+    )
+}
+
 /// `CLANCY_PROMOTE_BINDINGS`'s value: the plain on values only. Anything
 /// else, including another switch's scope words, is off.
 fn parse_promote_bindings(value: &str) -> bool {
@@ -255,6 +276,22 @@ mod promote_bindings_parse_tests {
     fn off_and_junk_values() {
         for off in ["", "0", "false", "off", "graphics", "all", "yes", "2"] {
             assert!(!parse(off), "{off}");
+        }
+    }
+
+    #[test]
+    fn the_translation_switch_summary_names_every_counter() {
+        let line = super::translation_switch_summary();
+        for field in [
+            "shader_opt=",
+            "scan_rewrites=",
+            "f16_native=",
+            "promote_bindings=",
+            "no_live_quads=",
+            "rt_no_hits=",
+            "rt_tmin=",
+        ] {
+            assert!(line.contains(field), "{field} missing from {line}");
         }
     }
 }
@@ -964,11 +1001,15 @@ pub fn differs_by_diagnostics(container: &[u8]) -> bool {
 /// The other form is the one a program falls back to when the first does not translate:
 /// a killed lane is no quad partner past the kill, so derivatives at the edge of an
 /// alpha-tested surface can differ.
-/// Five known pixel shaders that historically caused device-removed
-/// (`0x887A0006`) on AMD drivers with live quads (`CLANCY_NO_LIVE_QUADS=reports`).
-/// Note: `ByHost` leaves these **off by default** (returns `false`) because AMD's
-/// shader compiler takes dramatically longer on cold builds with kill-exits enabled;
-/// testers must opt in via `CLANCY_NO_LIVE_QUADS=reports` or explicit hashes.
+/// The five known pixel shaders that historically caused device-removed
+/// (`0x887A0006`) on AMD drivers with live quads. Unset (`ByHost`) they are
+/// taken on an AMD host under Windows -- the safe form is the default where
+/// the fault was reported, and no other vendor's translation changes. The
+/// cost is AMD's driver compiler, which is very slow on this form: each of
+/// the five is in thousands of pipelines, so the first start after the
+/// identity changes (a release, or toggling this switch) is a long cold
+/// compile; `CLANCY_NO_LIVE_QUADS=0` is the explicit opt-out back to the
+/// fast, faulting form, and `reports` names the same five on any host.
 const DEFAULT_NO_LIVE_QUADS: [u64; 5] = [
     0x35df_f737_5942_8365,
     0x43fc_2af1_f709_20f1,
@@ -979,8 +1020,9 @@ const DEFAULT_NO_LIVE_QUADS: [u64; 5] = [
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum NoLiveQuads {
-    /// Not set, or not readable: every such program on an AMD host under Windows, none on another
-    /// (nor under Wine, [`live_quads_host`]).
+    /// Not set, or not readable: the five named programs
+    /// ([`DEFAULT_NO_LIVE_QUADS`]) on an AMD host under Windows, none on
+    /// another (nor under Wine, [`live_quads_host`]).
     ByHost,
     /// `0`, `off`, `none`, `false`, `no`.
     None,
@@ -1013,7 +1055,7 @@ fn read_no_live_quads(value: Option<&str>) -> (NoLiveQuads, Vec<String>) {
     if NO_LIVE_QUADS_ALL.contains(&word.as_str()) {
         return (NoLiveQuads::All, Vec::new());
     }
-    // The three programs device-removed reports named on AMD (off by default: see `takes`).
+    // The five programs device-removed reports named on AMD (the AMD default: see `takes`).
     if word == "reports" {
         return (NoLiveQuads::Named(DEFAULT_NO_LIVE_QUADS.to_vec()), Vec::new());
     }
@@ -1049,15 +1091,14 @@ impl NoLiveQuads {
     /// Whether the pixel program `hash` is translated with its killed lanes leaving at the kill.
     fn takes(&self, host_amd: bool, hash: u64) -> bool {
         match self {
-            // Off by default: the form makes AMD's driver compiler very slow, and each of the
-            // three programs is in thousands of pipelines. On an RX 7800 XT the first start after
-            // a translation change made 3,000 of 94,000 pipelines in 9 minutes with them, all in
-            // about 3 minutes without. Testers name them (`all`, or hashes).
-            NoLiveQuads::ByHost => {
-                let _ = host_amd;
-                let _ = hash;
-                false
-            }
+            // The five named programs on an AMD host under Windows, none
+            // elsewhere. This was off by default for compile speed (on an
+            // RX 7800 XT the first start after a translation change made
+            // 3,000 of 94,000 pipelines in 9 minutes with them, all in about
+            // 3 minutes without), which left the reported device-removed
+            // class unprotected on exactly the cards that reported it; the
+            // cold compile is paid once per identity and `0` opts out.
+            NoLiveQuads::ByHost => host_amd && DEFAULT_NO_LIVE_QUADS.binary_search(&hash).is_ok(),
             NoLiveQuads::None => false,
             NoLiveQuads::All => true,
             NoLiveQuads::Named(named) => named.binary_search(&hash).is_ok(),
@@ -1068,10 +1109,13 @@ impl NoLiveQuads {
     /// the hosts and runs it changes nothing for stay as they were.
     fn key(&self, host_amd: bool) -> Option<String> {
         match self {
-            NoLiveQuads::ByHost => {
-                let _ = host_amd;
-                None
-            }
+            NoLiveQuads::ByHost => host_amd.then(|| {
+                DEFAULT_NO_LIVE_QUADS
+                    .iter()
+                    .map(|h| format!("{h:016x}"))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            }),
             NoLiveQuads::None => None,
             NoLiveQuads::All => Some("all".to_owned()),
             NoLiveQuads::Named(named) => {
@@ -2068,15 +2112,18 @@ mod no_live_quads_tests {
     const B: u64 = 0x43fc_2af1_f709_20f1;
 
     #[test]
-    fn unset_takes_none_and_reports_takes_the_three_named_programs() {
+    fn unset_takes_the_five_named_programs_on_amd_only() {
         assert!(DEFAULT_NO_LIVE_QUADS.windows(2).all(|w| w[0] < w[1]), "the list is searched: keep it in order");
         for unset in [None, Some(""), Some("  ")] {
             let asked = parse_no_live_quads(unset);
             assert_eq!(asked, NoLiveQuads::ByHost);
             for program in DEFAULT_NO_LIVE_QUADS {
-                assert!(!asked.takes(true, program) && !asked.takes(false, program));
+                assert!(asked.takes(true, program), "AMD default takes {program:016x}");
+                assert!(!asked.takes(false, program), "other vendors unchanged");
             }
-            assert_eq!(asked.key(true), None);
+            assert!(!asked.takes(true, A + 1), "only the five named programs");
+            assert_eq!(asked.key(false), None);
+            assert_eq!(asked.key(true), parse_no_live_quads(Some("reports")).key(true));
         }
         let asked = parse_no_live_quads(Some(" Reports "));
         for program in DEFAULT_NO_LIVE_QUADS {
@@ -2158,9 +2205,9 @@ mod no_live_quads_tests {
         assert_eq!(key(None, false), None);
         assert_eq!(key(Some("0"), false), None);
         assert_eq!(key(Some("0"), true), None);
-        // Unset is off on every host (as before the switch); `reports` is its list, keyed as that
-        // list asked for is; `all` is another key.
-        assert_eq!(key(None, true), None);
+        // Unset is the five named programs on an AMD host, keyed as `reports`
+        // asked for is, and nothing on another vendor; `all` is another key.
+        assert_eq!(key(None, true), key(Some("reports"), true));
         assert_eq!(key(Some("reports"), true).as_deref(), Some("35dff73759428365,43fc2af1f70920f1,59b1ba494f18c894,b37565055f2f7d3b,c10e7d95d8266d2a"));
         assert_eq!(key(Some("c10e7d95d8266d2a,b37565055f2f7d3b,59b1ba494f18c894,43fc2af1f70920f1,35dff73759428365"), false), key(Some("reports"), true));
         assert_eq!(key(Some("ALL"), false).as_deref(), Some("all"));
