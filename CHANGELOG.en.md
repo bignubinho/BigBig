@@ -12,6 +12,46 @@ rollback. Measurement hardware: RX 9070 16 GB + Ryzen 5 5600 + 32 GB
 DDR4-3200, 2560×1440. Goal: everything on full, 35 native fps, no ugly
 picture.
 
+## V3.2 — Full V3 audit fix: canonical cache, NO_LIVE_QUADS on AMD, sanitized RT, streaming and launcher
+- **First launch (read this):** on AMD, `CLANCY_NO_LIVE_QUADS` now
+  takes the 5 known programs by default and the translator sources
+  changed: the first launch compiles pipelines cold (it can take many
+  minutes). Use **Prepare shaders** in the launcher before playing or
+  measuring. Behaviour rollback: `CLANCY_NO_LIVE_QUADS=0` in extra
+  (back to the fast form that faulted; it does not restore the old
+  cache identity).
+- **Cache/manifest:** the canonical key covers every translator switch
+  (+ `HOST_FLOAT`/`NO_LIVE_QUADS`/`RT_NO_HITS`): a default, explicit
+  off or synonym value no longer cools translations or the manifest;
+  the manifest `blob_env` uses the same canonical form for every
+  `CLANCY_*`. Resolution, upscaler, frame generation, HDR and texture
+  detail are now runtime-only in the manifest (changing them no longer
+  cools it; the reclassification can cool it once in this update).
+- **RT (selective Clancy 1.9.1 pieces):** a ray with infinite/NaN
+  origin or direction, or a zero direction, does not trace (it
+  misses); a TLAS instance with an invalid/flattened transform is
+  masked; `CLANCY_RT_NO_HITS=1` is an opt-in diagnostic (wrong image
+  on purpose, to isolate AMD interior device-removed faults).
+- **Streaming/workers:** the mip drain completes later groups of a
+  handle when cap/budget allow (no starvation); recording threads
+  default to 5 on CPUs up to 12 threads (the title's async compute
+  stays on; `CLANCY_SUBRENDER_WORKERS=8` restores the old default);
+  opt-in `CLANCY_KEPT_AUTO=1` raises the kept-mips cap to ~3.1–4 GiB
+  on a 16 GB card; poolheap drops old heaps when no layout serves
+  (graphics-option changes); DirectStorage retries for ~6 s and names
+  the file in the error.
+- **Launcher:** presets merge with a diff and Undo (manual flags are
+  no longer destroyed; Default = 24-flag baseline, Streaming =
+  baseline + drain/visible-prio, Turbo labelled experimental, no
+  `DRED=0`); shader-identity change is warned before applying/playing;
+  `--play` honours the same guards as the PLAY button; the build tree
+  and packager find `bigbig-game`/`bigbig-launcher`, refuse stale or
+  swapped exes (PE subsystem) and pair zip+sha256.
+- **Honest note:** no fps gain claimed. Proof is still the same-route
+  A/B, without Frame Generation and without vsync, with car, terrain
+  and pedestrian textures checked while driving — pending.
+  `CLANCY_HEAP_AHEAD` was not implemented (mapped; it needs its own
+  lifetime design).
 ## V3.1 — P0 pipeline compiler fix (`strict_fp_insts`), hardening and V3 audit fixes
 - **P0 Fix (`clancy-shader`):** fixed `index out of bounds` panic in `strict_fp_insts()` (`bitcode.rs`) that killed all 8 `clancy-pipelines-*` worker threads when `CLANCY_FAST_FP` ran after `drop_unused_functions()`.
 - **Reliability & safety:** added RAII `ReadingGuard` + `catch_unwind` on `clancy-textures` (`texevents.rs`) preventing drain deadlock after a late-read panic; RAII guard in `without_promote_bindings()` (`emit/mod.rs`); empty `CLANCY_F16_NATIVE=` now resolves to `Off`.

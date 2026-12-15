@@ -11,6 +11,45 @@ Base: Clancy oficial v1.8.3, fork lado a lado, oficial intacto como rollback.
 Hardware de medição: RX 9070 16 GB + Ryzen 5 5600 + 32 GB DDR4-3200,
 2560×1440. Meta: tudo no full, 35 fps nativos, sem gráfico feio.
 
+## V3.2 — Correção integral da auditoria V3: cache canônico, NO_LIVE_QUADS em AMD, RT saneado, streaming e launcher
+- **Primeira abertura (leia antes):** em AMD, `CLANCY_NO_LIVE_QUADS` agora
+  liga por padrão os 5 programas conhecidos e as fontes do tradutor
+  mudaram: a primeira abertura compila pipelines a frio (pode levar
+  muitos minutos). Use **Preparar shaders** no launcher antes de jogar
+  ou medir. Rollback do comportamento: `CLANCY_NO_LIVE_QUADS=0` no extra
+  (volta à forma rápida que faultava; não restaura a identidade antiga).
+- **Cache/manifest:** a chave canônica cobre todos os switches do
+  tradutor (+ `HOST_FLOAT`/`NO_LIVE_QUADS`/`RT_NO_HITS`): valor default,
+  off explícito ou sinônimo não esfria tradução nem manifest; o
+  `blob_env` do manifest usa a mesma forma canônica para todo
+  `CLANCY_*`. Resolução, upscaler, frame generation, HDR e textura
+  viraram runtime-only no manifest (trocar não esfria mais; a
+  reclassificação pode esfriar uma vez nesta atualização).
+- **RT (peças seletivas do Clancy 1.9.1):** raio com origem/direção
+  infinitos, NaN ou direção zero não traça (vira miss); instância TLAS
+  com transform inválida/achatada é mascarada; `CLANCY_RT_NO_HITS=1`
+  é diagnóstico opt-in (imagem errada de propósito, p/ isolar
+  device-removed em interiores AMD).
+- **Streaming/workers:** drain de mips completa grupos posteriores do
+  mesmo handle quando há cap/budget (sem starvation); default de
+  recording threads 5 em CPU de até 12 threads (async compute do título
+  fica ligado; `CLANCY_SUBRENDER_WORKERS=8` restaura o antigo);
+  `CLANCY_KEPT_AUTO=1` opt-in sobe o teto de kept mips p/ ~3,1–4 GiB em
+  placa de 16 GB; poolheap solta heaps antigas quando nenhum layout
+  serve (troca de opções gráficas); DirectStorage tenta de novo por
+  ~6 s e nomeia o arquivo no erro.
+- **Launcher:** preset faz merge com diff e Desfazer (não destrói mais
+  flag manual; Padrão = baseline de 24 flags, Streaming = baseline +
+  drain/visible-prio, Turbo rotulado experimental, sem `DRED=0`);
+  aviso de mudança de identidade de shader antes de aplicar/jogar;
+  `--play` respeita os mesmos guards do botão PLAY; build tree e
+  pacote acham `bigbig-game`/`bigbig-launcher`, recusam exe velho ou
+  trocado (subsystem PE) e zip+sha256 são pareados.
+- **Nota honesta:** nenhum ganho de fps declarado. A prova continua
+  sendo o A/B na mesma rota, sem Frame Generation e sem vsync, com a
+  textura de carros/terreno/humanos conferida dirigindo — pendente.
+  `CLANCY_HEAP_AHEAD` não foi implementado (mapeado, exige desenho de
+  lifetime próprio).
 ## V3.1 — Fix P0 de compilação (`strict_fp_insts`), blindagem e correções da auditoria V3
 - **Fix P0 (`clancy-shader`):** corrigido panic `index out of bounds` em `strict_fp_insts()` (`bitcode.rs`) que travava as 8 threads `clancy-pipelines-*` quando `CLANCY_FAST_FP` estava ativo após `drop_unused_functions()` remover funções mortas.
 - **Confiabilidade e estabilidade:** guarda RAII `ReadingGuard` + `catch_unwind` na thread `clancy-textures` (`texevents.rs`) impedindo deadlock no drain se `read_late` der panic; guarda RAII em `without_promote_bindings()` (`emit/mod.rs`); `CLANCY_F16_NATIVE=""` resolvendo para `Off`.
