@@ -2700,7 +2700,7 @@ pub fn heap_nonuniform_programs() -> Vec<u64> {
 
 /// [`heap_nonuniform_programs`] of the value `value`, with `host` the host's default list and
 /// `forced` the list `on` gives.
-fn parse_heap_nonuniform(value: &str, host: Vec<u64>, forced: &[u64]) -> Vec<u64> {
+pub(super) fn parse_heap_nonuniform(value: &str, host: Vec<u64>, forced: &[u64]) -> Vec<u64> {
     let value = value.trim().to_ascii_lowercase();
     match value.as_str() {
         "" | "default" => host,
@@ -2775,7 +2775,7 @@ pub(super) fn heap_nonuniform_here() -> bool {
 }
 
 /// [`heap_nonuniform_programs`]'s default list on RDNA 2 hosts.
-const HEAP_NONUNIFORM_RDNA2: &[u64] = &[0x3e28_ebd6_128b_d351];
+pub(super) const HEAP_NONUNIFORM_RDNA2: &[u64] = &[0x3e28_ebd6_128b_d351];
 
 /// `CLANCY_HEAP_NONUNIFORM` as the process started with it (read once: every heap handle asks).
 fn heap_nonuniform_asked() -> &'static str {

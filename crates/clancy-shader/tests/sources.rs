@@ -183,6 +183,9 @@ fn core_reaches_scoped_only_at_known_sites() {
     }
 
     let expected_refs: Vec<(String, String)> = vec![
+        // The cache key canonicalizes CLANCY_RT_TMIN by the ray query's own
+        // parser; the switch is in LATER_SWITCHES, so the key covers it.
+        ("emit/key.rs", "let t = super::lower::rayquery::parse_rt_tmin(value);"),
         ("emit/lower.rs", "alike: Option<super::alike::Alike>,"),
         ("emit/lower.rs", "own_bits: super::own_bits::OwnBits,"),
         ("emit/lower.rs", "ray_queries: HashMap<u32, rayquery::OpenQuery>,"),
@@ -199,7 +202,8 @@ fn core_reaches_scoped_only_at_known_sites() {
         ("emit/lower.rs", "self.indexed_read(c, m0, regs)"),
         ("emit/lower.rs", "Ok(x) => self.perm_constant(a, b, x),"),
         ("emit/lower.rs", "Err(sv) => self.perm_dynamic(a, b, sv),"),
-        ("emit/mod.rs", "pub use lower::rayquery::rt_tmin;"),
+        // CLANCY_RT_NO_HITS is in LATER_SWITCHES, as CLANCY_RT_TMIN is.
+        ("emit/mod.rs", "pub use lower::rayquery::{rt_no_hits, rt_tmin};"),
         ("emit/shader.rs", "self.m.pair_lanes(counter)?;"),
         ("emit/sites.rs", "mod plan;"),
         ("emit/sites.rs", "pub(crate) use plan::note;"),
@@ -269,7 +273,16 @@ fn core_reaches_scoped_only_at_known_sites() {
     );
     assert_eq!(
         extract_exports("emit/rayquery.rs"),
-        vec!["struct OpenQuery", "fn synthetic", "fn rt_tmin"]
+        // rt_tmin/rt_no_hits and their parsers: both switches are in
+        // LATER_SWITCHES, so the cache key covers what they read.
+        vec![
+            "struct OpenQuery",
+            "fn synthetic",
+            "fn rt_tmin",
+            "fn parse_rt_tmin",
+            "fn rt_no_hits",
+            "fn parse_rt_no_hits",
+        ]
     );
     assert_eq!(
         extract_exports("emit/sites/plan.rs"),
