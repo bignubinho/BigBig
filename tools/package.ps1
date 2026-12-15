@@ -1,10 +1,10 @@
 <#
   Makes a folder ready to play from a release build of this repository:
 
-    <Out>\Clancy Launcher.exe           target\release\clancy-launcher.exe (the launcher)
+    <Out>\BIGBIG.exe                    target\release\bigbig-launcher.exe (the launcher, renamed)
     <Out>\Clancy.cmd                    opens it (launcher\; older launchers reopen by it)
     <Out>\nvidia-shader-heap.cmd        launcher\
-    <Out>\bin\clancy.exe                 target\release\clancy.exe
+    <Out>\bin\BigBig.exe                target\release\bigbig-game.exe (the game, renamed)
     <Out>\bin\shader-replace\            target\shader-replace (both heap sizes)
     <Out>\bin\D3D12\                     to fill: the Agility SDK (below)
     <Out>\bin\fsr\                       optional: AMD FidelityFX (below)
@@ -25,13 +25,14 @@
   it is found clean. A build of the same sources is not the same file (the crates' version is
   in its symbols), hence the folder.
 #>
-param([Parameter(Mandatory = $true)][string]$Out, [string]$Approved)
+param([Parameter(Mandatory = $true)][string]$Out, [string]$Approved, [string]$TargetDir = '')
 
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
-$exe = Join-Path $repo 'target\release\clancy.exe'
-$launcher = Join-Path $repo 'target\release\clancy-launcher.exe'
-$replace = Join-Path $repo 'target\shader-replace'
+if (-not $TargetDir) { $TargetDir = Join-Path $repo 'target' }
+$exe = Join-Path $TargetDir 'release\bigbig-game.exe'
+$launcher = Join-Path $TargetDir 'release\bigbig-launcher.exe'
+$replace = Join-Path $TargetDir 'shader-replace'
 if (-not (Test-Path -LiteralPath $exe)) { throw "no ${exe}: run 'cargo build --release -p clancy' first" }
 if (-not (Test-Path -LiteralPath $launcher)) { throw "no ${launcher}: run 'cargo build --release -p clancy-launcher' first" }
 if (-not (Test-Path -LiteralPath $replace)) { throw "no ${replace}: the release build makes it" }
@@ -59,11 +60,11 @@ if ($Approved) {
 
 $bin = Join-Path $Out 'bin'
 New-Item -ItemType Directory -Force $bin, (Join-Path $bin 'D3D12'), (Join-Path $bin 'fsr') | Out-Null
-Copy-Item -LiteralPath $exe -Destination $bin -Force
+Copy-Item -LiteralPath $exe -Destination (Join-Path $bin 'BigBig.exe') -Force
 $target = Join-Path $bin 'shader-replace'
 if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Recurse -Force }
 Copy-Item -LiteralPath $replace -Destination $target -Recurse
-Copy-Item -LiteralPath $launcher -Destination (Join-Path $Out 'Clancy Launcher.exe') -Force
+Copy-Item -LiteralPath $launcher -Destination (Join-Path $Out 'BIGBIG.exe') -Force
 $launcherFiles = 'Clancy.cmd', 'nvidia-shader-heap.cmd' | ForEach-Object { Join-Path $repo "launcher\$_" }
 Copy-Item -LiteralPath $launcherFiles -Destination $Out -Force
 # The license (GPL-3.0-or-later) and where the code came from, with every copy.
@@ -128,4 +129,4 @@ Full guide and help: https://github.com/ka1qux/clancy-larp#install-and-play
 # The same in Portuguese, UTF-8 with a byte-order mark so Notepad shows its accents.
 $leia = [IO.File]::ReadAllText((Join-Path $repo 'launcher\LEIA-ME.txt'), [Text.Encoding]::UTF8)
 [IO.File]::WriteAllText((Join-Path $Out 'LEIA-ME.txt'), $leia, [Text.UTF8Encoding]::new($true))
-"Ready: $Out (Clancy Launcher.exe there offers the DLLs at its first open)"
+"Ready: $Out (BIGBIG.exe there offers the DLLs at its first open)"
