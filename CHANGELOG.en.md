@@ -12,6 +12,38 @@ rollback. Measurement hardware: RX 9070 16 GB + Ryzen 5 5600 + 32 GB
 DDR4-3200, 2560×1440. Goal: everything on full, 35 native fps, no ugly
 picture.
 
+## V3.10 - FPS guardrails and probes (all opt-in, no tuning switched on)
+- **Mip bias (guardrail, no default change):** there was no extra layer
+  bias to remove -- the title already sums the upscaler bias (word 12)
+  and `CLANCY_MIP_BIAS` stays off. New: a one-time WARN when
+  `CLANCY_MIP_BIAS=auto`/`auto-soft` runs with `CLANCY_SECONDARY_BIAS`
+  on (double counting under `auto`), naming the cells that mean
+  something. Static samplers/root signatures untouched.
+- **`CLANCY_PIPELINE_WAIT_REPEAT=1` (opt-in, off):** with
+  `CLANCY_PIPELINE_WAIT_MS`, a recurring graphics pipeline (asked for in
+  an earlier frame) may lose to the budget again, up to 30 drops or 30
+  frames since the first; then the full wait returns. Lasting, cull and
+  quad pipelines unchanged. Counters in the log (drops, repeats, caps,
+  budgeted wait spent). Without the flag, behaviour is identical.
+  Runtime-only in the manifest; editing `make.rs` cools the manifest
+  once (the first start after the build is warmup, not a measurement).
+- **`CLANCY_AUDIO_PROBE=1` (opt-in, counters only):** APU decoder
+  latency/queue (already off the mixer, on by default), XMA pump and
+  DSP convolution us/submit, with a summary line every 5 s. Off: no
+  clock is read on those paths. No thread or priority changes.
+- **HEAP_AHEAD not implemented (honesty):** the buffer-views pass is
+  already incremental, once per frame; the gate is mean `picked_ms`
+  under 0.5 ms/frame. That number existed at debug and never reached
+  the play log -- now info with three decimals. No dead flag; a shadow
+  probe only if the number says so.
+- **A/B ladder prepared** (`fps310-ab.ps1`, one factor at a time, with
+  restore): baseline regenerated from the active config changing only
+  measurement keys, mip, pipeline_wait 8/4/repeat, audio probe/XMA2,
+  the V3.8 urgency flags and the existing CPU/GPU/shader ladder.
+  Criterion: median -0.5 ms or p95/1% -2 ms, no frame generation, same
+  route.
+- No fps/texture gain claimed without a same-route benchmark.
+
 ## V3.9 ? V3.8 crash fix (joinwake/stack)
 - **V3.8 crash fixed (symbolized root cause):** the game always fell
   leaving the pipeline hold (`0xc0000005` at `BigBig.exe+0x8e68cc` =

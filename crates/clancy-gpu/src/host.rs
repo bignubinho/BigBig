@@ -16654,8 +16654,12 @@ impl Meter {
                     freed[1],
                 );
             }
-            tracing::debug!(
-                "heap buffer views picked by index per frame: {picked:.1} passes, {picked_ms:.1} ms, {picked_views:.0} \
+            // Info, not debug, and three decimals: this is the number the
+            // CLANCY_HEAP_AHEAD gate reads (under 0.5 ms a frame, a thread
+            // ahead of this pass has nothing to win), and at debug it never
+            // reached the play log to be read.
+            tracing::info!(
+                "heap buffer views picked by index per frame: {picked:.1} passes, picked_ms={picked_ms:.3} ms, {picked_views:.0} \
                  buffer views looked at, {picked_copies:.0} host copies refreshed; texture slots written so far: {placed} \
                  placed, {objects} of objects; buffer views left null as the host would refuse them, so far: {refused}",
                 placed = crate::descriptor::host::PLACED_TEXTURE_SLOTS.load(Ordering::Relaxed),

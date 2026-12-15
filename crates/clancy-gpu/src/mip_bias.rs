@@ -127,6 +127,15 @@ fn describe(mode: Mode) -> String {
     }
 }
 
+/// Whether `mode`'s formula stacks on the title's secondary (upscaler)
+/// bias, word 12, which a console sampler's incoming bias already sums
+/// while `CLANCY_SECONDARY_BIAS` is on: `auto` then adds the upscaler
+/// bias a second time, `auto-soft` stacks the smaller formula on it.
+/// A numeric offset stacks on purpose and never warns; off never does.
+pub(crate) fn stacks_on_secondary(mode: Mode, secondary_on: bool) -> bool {
+    secondary_on && matches!(mode, Mode::Auto | Mode::AutoSoft)
+}
+
 /// The offset to add for `mode`, given the scene's width over the display's
 /// (`None`: upscaler off). Always finite.
 pub(crate) fn offset(mode: Mode, ratio: Option<f32>) -> f32 {
@@ -265,6 +274,16 @@ pub(crate) fn adjust(desc: D3D12_SAMPLER_DESC) -> D3D12_SAMPLER_DESC {
             offset(mode, ratio),
             ratio.map_or("n/a, upscaler off".to_string(), |r| format!("{r:.3}"))
         );
+        if stacks_on_secondary(mode, crate::perf_flags::secondary_bias()) {
+            tracing::warn!(
+                "CLANCY_MIP_BIAS: {} stacks on the title's secondary (upscaler) bias, word 12, \
+                 which console samplers already sum while CLANCY_SECONDARY_BIAS is on: auto adds \
+                 the upscaler bias twice, auto-soft stacks log2(render/display) on it. The cells \
+                 that mean something are a numeric offset, auto-soft knowingly, or auto with \
+                 CLANCY_SECONDARY_BIAS=0",
+                describe(mode)
+            );
+        }
     }
     stats.add(desc.MipLODBias, verdict);
     if !stats.summarised && (stats.total >= SUMMARY_SAMPLERS || first.elapsed() >= SUMMARY_AFTER) {
@@ -412,6 +431,19 @@ mod tests {
         assert_eq!(s.buckets, [1, 1, 0, 3, 1, 0, 1]);
         assert_eq!((s.total, s.changed, s.same, s.kept), (7, 2, 1, [1, 1, 1, 1]));
         assert!(s.summary().contains("7 samplers"));
+    }
+
+    #[test]
+    fn only_the_formula_modes_warn_about_stacking_on_the_secondary() {
+        for secondary_on in [false, true] {
+            assert!(!stacks_on_secondary(Mode::Off, secondary_on));
+            assert!(!stacks_on_secondary(Mode::Offset(-0.5), secondary_on));
+            assert!(!stacks_on_secondary(Mode::Offset(0.5), secondary_on));
+        }
+        assert!(stacks_on_secondary(Mode::Auto, true));
+        assert!(stacks_on_secondary(Mode::AutoSoft, true));
+        assert!(!stacks_on_secondary(Mode::Auto, false));
+        assert!(!stacks_on_secondary(Mode::AutoSoft, false));
     }
 
     #[test]

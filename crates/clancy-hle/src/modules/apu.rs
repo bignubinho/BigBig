@@ -19,11 +19,13 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
 
 use opus_pure::OpusDecoder;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent};
 
+use super::audio_probe;
 use super::xasync::E_INVALIDARG;
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleModule, hle_export};
@@ -185,6 +187,9 @@ struct Job {
     id: CommandId,
     command: Command,
     result: Arc<OnceLock<ApuResult>>,
+    /// When it was queued (`CLANCY_AUDIO_PROBE` only; `None` off, so no
+    /// clock is read on the enqueue path by default).
+    queued_at: Option<Instant>,
 }
 
 // SAFETY: `XApuDisconnect` frees the connection only once no command is in
@@ -279,7 +284,14 @@ fn hand_over(job: Job) {
 fn finish(job: Job) {
     // SAFETY: see `Job`.
     let connection = unsafe { &*job.connection };
+    let started = audio_probe::on().then(Instant::now);
     let result = execute(connection, job.id, job.command);
+    if let Some(started) = started {
+        audio_probe::apu_finished(
+            job.queued_at.map(|at| at.elapsed().as_micros() as u64),
+            started.elapsed().as_micros() as u64,
+        );
+    }
     let _ = job.result.set(result);
     if job.id.options & SIGNAL != 0 && !connection.event.is_null() {
         // SAFETY: the connection's event, closed only once nothing is in flight.
@@ -441,10 +453,19 @@ pub extern "system" fn XApuEnqueueCommand(
         let result = Arc::new(OnceLock::new());
         state.results.push_back(Arc::clone(&result));
         connection.in_flight.fetch_add(1, Ordering::AcqRel);
-        hand_over(Job { connection: std::ptr::from_ref(connection), id, command, result });
+        let queued_at = audio_probe::on().then(Instant::now);
+        if queued_at.is_some() {
+            audio_probe::apu_enqueued(u64::from(connection.in_flight.load(Ordering::Acquire)));
+        }
+        hand_over(Job { connection: std::ptr::from_ref(connection), id, command, result, queued_at });
         return S_OK;
     }
+    let started = audio_probe::on().then(Instant::now);
     let result = execute(connection, id, command);
+    if let Some(started) = started {
+        audio_probe::apu_enqueued(0);
+        audio_probe::apu_finished(None, started.elapsed().as_micros() as u64);
+    }
     state.results.push_back(Arc::new(OnceLock::from(result)));
     if id.options & SIGNAL != 0 && !connection.event.is_null() {
         // SAFETY: our event.
@@ -907,6 +928,9 @@ pub extern "system" fn XApuDequeueResult(handle: *mut Connection, out: *mut ApuR
     let mut state = lock(unsafe { &*handle });
     // The oldest command's, once it has run.
     let Some(&result) = state.results.front().and_then(|r| r.get()) else {
+        if audio_probe::on() {
+            audio_probe::apu_pending_poll();
+        }
         return PENDING_RESULTS;
     };
     state.results.pop_front();

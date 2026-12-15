@@ -23,6 +23,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard};
 use std::time::Instant;
 
+use super::audio_probe;
 use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleModule, hle_export};
@@ -1035,6 +1036,9 @@ impl Xma {
             first = false;
         }
         let took = start.elapsed();
+        if audio_probe::on() {
+            audio_probe::xma_pump(took.as_micros() as u64, active);
+        }
         if took.as_millis() >= 4 {
             tracing::debug!(active, ms = took.as_millis(), "slow XMA decoding pass");
         }
@@ -1469,6 +1473,9 @@ fn wake_decoder_impl(slot_index: Option<usize>) {
     });
     if threads.is_empty() {
         return;
+    }
+    if audio_probe::on() {
+        audio_probe::xma_wake();
     }
     WAKE.wake_target(threads, slot_index);
 }

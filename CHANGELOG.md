@@ -11,6 +11,37 @@ Base: Clancy oficial v1.8.3, fork lado a lado, oficial intacto como rollback.
 Hardware de medição: RX 9070 16 GB + Ryzen 5 5600 + 32 GB DDR4-3200,
 2560×1440. Meta: tudo no full, 35 fps nativos, sem gráfico feio.
 
+## V3.10 - guardrails e probes de FPS (tudo opt-in, nenhum tuning ligado)
+- **Mip bias (guardrail, sem mudar default):** nao havia bias extra da
+  camada para remover -- o titulo ja soma o bias do upscaler (palavra 12)
+  e `CLANCY_MIP_BIAS` segue desligado. Novo: WARN unico no log quando
+  `CLANCY_MIP_BIAS=auto`/`auto-soft` com `CLANCY_SECONDARY_BIAS` ligado
+  (dupla contagem no `auto`), nomeando as celulas que fazem sentido.
+  Sampler estatico/root signature intocados.
+- **`CLANCY_PIPELINE_WAIT_REPEAT=1` (opt-in, desligado):** com
+  `CLANCY_PIPELINE_WAIT_MS`, pipeline grafico recorrente (pedido em frame
+  anterior) pode perder para o orcamento de novo, ate 30 perdas ou 30
+  frames desde a primeira; depois volta a espera integral. Lasting,
+  cull e quad inalterados. Contadores no log (perdas, repetidas, teto,
+  espera gasta). Sem a flag, comportamento identico ao anterior.
+  Runtime-only no manifesto; editar `make.rs` esfria o manifesto uma vez
+  (primeira abertura pos-build e aquecimento, nao medicao).
+- **`CLANCY_AUDIO_PROBE=1` (opt-in, so contadores):** latencia/fila do
+  decoder APU (ja fora do mixer, ligado por padrao), pump do XMA e
+  us/submit da convolucao DSP, com linha de resumo a cada 5 s.
+  Desligado: nenhum relogio lido nesses caminhos. Sem mudar threads nem
+  prioridade.
+- **HEAP_AHEAD nao implementado (honestidade):** o passe de buffer views
+  ja e incremental 1x/frame; o gate e `picked_ms` medio < 0,5 ms/frame.
+  Esse numero existia em debug e nunca chegava ao play log -- agora e
+  info com 3 casas. Sem flag morta; shadow so se o numero mandar.
+- **Escada A/B preparada** (`fps310-ab.ps1`, um fator por vez, restore):
+  baseline regenerado do ativo so com chaves de medicao, mip,
+  pipeline_wait 8/4/repeat, audio probe/XMA2, urgencia V3.8 e escada
+  CPU/GPU/shader existente. Criterio: mediana -0,5 ms ou p95/1% -2 ms,
+  sem Frame Generation, mesma rota.
+- Nenhum ganho de fps/textura declarado sem benchmark na mesma rota.
+
 ## V3.9 ? correcao do crash da V3.8 (joinwake/stack)
 - **Crash V3.8 corrigido (causa raiz simbolizada):** o jogo caia sempre
   ao sair do hold de pipelines (`0xc0000005` em `BigBig.exe+0x8e68cc` =

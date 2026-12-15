@@ -78,8 +78,17 @@ pub(crate) struct Pending {
     /// A budgeted wait already dropped a draw or dispatch with this
     /// pipeline: never budget-drop it again (`ready` waits in full), so a
     /// one-time draw unknown to [`Pending::lasting`] can only be lost once
-    /// per pipeline, not forever (#335).
+    /// per pipeline, not forever (#335). With
+    /// `CLANCY_PIPELINE_WAIT_REPEAT=1` a pipeline asked for again in a
+    /// later frame (it recurs, so it is not one-time) may be budget-dropped
+    /// again, up to [`REPEAT_MAX_DROPS`] drops or [`REPEAT_MAX_FRAMES`]
+    /// frames since the first, whichever comes first; then the full wait
+    /// returns. Off (the default), nothing changes.
     dropped_once: AtomicBool,
+    /// Budgeted drops so far and the frame of the first one
+    /// (`CLANCY_PIPELINE_WAIT_REPEAT`'s caps; 0 = none yet).
+    budget_drops: AtomicU32,
+    first_budget_drop: AtomicU64,
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
@@ -121,6 +130,8 @@ impl Pending {
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
+            budget_drops: AtomicU32::new(0),
+            first_budget_drop: AtomicU64::new(0),
             base: None,
             used: AtomicU64::new(0),
             first: AtomicBool::new(false),
@@ -144,6 +155,8 @@ impl Pending {
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
+            budget_drops: AtomicU32::new(0),
+            first_budget_drop: AtomicU64::new(0),
             base: Some(base.clone()),
             used: AtomicU64::new(0),
             first: AtomicBool::new(false),
@@ -923,6 +936,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             p.dropped_once.load(Ordering::Relaxed),
             pipeline_wait_budget(),
             quad_variant_waits(),
+            repeat_state(p, frame),
         ) {
             BudgetedWait::SkipQuadVariant => {
                 // `quad_mask` variant: `draw::State::quad_pipeline` seamlessly falls
@@ -931,12 +945,23 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
                 // budget so normal pipelines keep the full budget.
             }
             BudgetedWait::Wait(budget) => {
+                let waited = Instant::now();
                 wait_budgeted(p, frame, budget);
                 if p.made.get().is_none() {
                     // This pipeline has now lost a draw to the budget once;
                     // the next ask waits in full (below), so an unknown
                     // one-time draw can only be lost once, never forever.
-                    p.dropped_once.store(true, Ordering::Relaxed);
+                    // With CLANCY_PIPELINE_WAIT_REPEAT=1 a recurring ask may
+                    // lose again within the caps ([`repeat_state`]).
+                    let repeated = p.dropped_once.swap(true, Ordering::Relaxed);
+                    let drops = p.budget_drops.fetch_add(1, Ordering::Relaxed) + 1;
+                    let _ = p.first_budget_drop.compare_exchange(
+                        0,
+                        frame.max(1),
+                        Ordering::Relaxed,
+                        Ordering::Relaxed,
+                    );
+                    note_budget_drop(repeated, drops, waited.elapsed());
                 }
             }
             BudgetedWait::DefaultPath => {
@@ -967,12 +992,133 @@ enum BudgetedWait {
 /// (`draw::State::quad_pipeline`). A lasting one (its pixel program bakes
 /// into a target kept across frames) keeps the default wait: drawn whole
 /// there, the pixels the mask leaves out would stay.
+/// What `CLANCY_PIPELINE_WAIT_REPEAT` allows for one pipeline this ask.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Repeat {
+    /// Off (the default), or no budget to repeat under: the first drop is
+    /// the last, as before.
+    Off,
+    /// On, and this pipeline may be budget-dropped again: it was asked
+    /// for in an earlier frame (it recurs, so it is not the one-time draw
+    /// the `dropped_once` guard protects) and neither cap is spent.
+    Again,
+    /// On, but a cap is spent (or the ask is not recurring yet): the full
+    /// wait returns, and the pipeline is counted once as capped.
+    Capped,
+}
+
+/// The most budgeted drops one pipeline may take with
+/// `CLANCY_PIPELINE_WAIT_REPEAT=1` before the full wait returns: a
+/// compile of a few hundred milliseconds at 30 fps is ~10-20 frames, so
+/// 30 covers it without letting an object vanish for good.
+const REPEAT_MAX_DROPS: u32 = 30;
+/// The most frames since the first budgeted drop a repeat may span
+/// (~1 s at 30 fps), whichever cap comes first.
+const REPEAT_MAX_FRAMES: u64 = 30;
+
+/// The pure repeat decision: `asked` is the frame first asked for
+/// (`u64::MAX`: never), `drops` the budgeted drops so far and
+/// `first_drop` the frame of the first (0: none).
+fn repeat_decision(
+    repeat_on: bool,
+    asked: u64,
+    frame: u64,
+    drops: u32,
+    first_drop: u64,
+) -> Repeat {
+    if !repeat_on || drops == 0 {
+        return Repeat::Off;
+    }
+    if asked == u64::MAX || asked >= frame {
+        // Not asked for in an earlier frame: no proof it recurs.
+        return Repeat::Capped;
+    }
+    if drops >= REPEAT_MAX_DROPS
+        || (first_drop != 0 && frame.saturating_sub(first_drop) >= REPEAT_MAX_FRAMES)
+    {
+        return Repeat::Capped;
+    }
+    Repeat::Again
+}
+
+fn pipeline_wait_repeat() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("CLANCY_PIPELINE_WAIT_REPEAT").as_deref() == Ok("1");
+        if on {
+            tracing::info!(
+                max_drops = REPEAT_MAX_DROPS,
+                max_frames = REPEAT_MAX_FRAMES,
+                "pipelines: a recurring graphics pipeline may lose draws to the wait budget \
+                 again within caps (CLANCY_PIPELINE_WAIT_REPEAT; needs CLANCY_PIPELINE_WAIT_MS)"
+            );
+        }
+        on
+    })
+}
+
+fn repeat_state(p: &Pending, frame: u64) -> Repeat {
+    let state = repeat_decision(
+        pipeline_wait_repeat(),
+        p.asked.load(Ordering::Relaxed),
+        frame,
+        p.budget_drops.load(Ordering::Relaxed),
+        p.first_budget_drop.load(Ordering::Relaxed),
+    );
+    if state == Repeat::Capped
+        && p.budget_drops.load(Ordering::Relaxed) > 0
+        && p.dropped_once.load(Ordering::Relaxed)
+    {
+        note_repeat_capped(p);
+    }
+    state
+}
+
+/// Budgeted-drop counters for the A/B (first drops, repeated drops,
+/// pipelines whose repeat cap was spent, and the budgeted wait actually
+/// spent before dropping -- not an estimate of what a full wait would
+/// have cost). Logged as a summary, never per draw.
+static BUDGET_DROPS_FIRST: AtomicU64 = AtomicU64::new(0);
+static BUDGET_DROPS_REPEATED: AtomicU64 = AtomicU64::new(0);
+static BUDGET_REPEAT_CAPPED: AtomicU64 = AtomicU64::new(0);
+static BUDGET_WAIT_US: AtomicU64 = AtomicU64::new(0);
+
+fn note_budget_drop(repeated: bool, _drops: u32, waited: Duration) {
+    if repeated {
+        BUDGET_DROPS_REPEATED.fetch_add(1, Ordering::Relaxed);
+    } else {
+        BUDGET_DROPS_FIRST.fetch_add(1, Ordering::Relaxed);
+    }
+    BUDGET_WAIT_US.fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
+    let total = BUDGET_DROPS_FIRST.load(Ordering::Relaxed)
+        + BUDGET_DROPS_REPEATED.load(Ordering::Relaxed);
+    if total == 1 || total.is_power_of_two() {
+        tracing::info!(
+            first_drops = BUDGET_DROPS_FIRST.load(Ordering::Relaxed),
+            repeated_drops = BUDGET_DROPS_REPEATED.load(Ordering::Relaxed),
+            repeat_capped_asks = BUDGET_REPEAT_CAPPED.load(Ordering::Relaxed),
+            budget_wait_ms = BUDGET_WAIT_US.load(Ordering::Relaxed) / 1_000,
+            "pipelines: draws dropped to the wait budget so far (CLANCY_PIPELINE_WAIT_MS)"
+        );
+    }
+}
+
+fn note_repeat_capped(p: &Pending) {
+    // Count each pipeline once: the first capped ask after its last
+    // budgeted drop. `budget_drops` only grows, so keying on the count
+    // seen here would recount; instead the summary line is the record
+    // and this counter is of capped asks, named as such in the log.
+    let _ = p;
+    BUDGET_REPEAT_CAPPED.fetch_add(1, Ordering::Relaxed);
+}
+
 fn budgeted_wait(
     lasting: bool,
     is_quad_variant: bool,
     dropped_once: bool,
     budget: Option<Duration>,
     quad_variant_waits: bool,
+    repeat: Repeat,
 ) -> BudgetedWait {
     if lasting {
         return BudgetedWait::DefaultPath;
@@ -983,6 +1129,7 @@ fn budgeted_wait(
     match budget {
         Some(_) if !lasting && is_quad_variant => BudgetedWait::SkipQuadVariant,
         Some(d) if !lasting && !dropped_once => BudgetedWait::Wait(d),
+        Some(d) if !lasting && repeat == Repeat::Again => BudgetedWait::Wait(d),
         _ => BudgetedWait::DefaultPath,
     }
 }
@@ -3997,6 +4144,32 @@ mod tests {
     }
 
     #[test]
+    fn repeat_only_for_a_recurring_pipeline_within_its_caps() {
+        // Off, or no drop yet: as before, whatever the frames say.
+        assert_eq!(repeat_decision(false, 10, 20, 1, 11), Repeat::Off);
+        assert_eq!(repeat_decision(true, 10, 20, 0, 0), Repeat::Off);
+        // Asked in an earlier frame, caps unspent: may lose again.
+        assert_eq!(repeat_decision(true, 10, 20, 1, 11), Repeat::Again);
+        assert_eq!(repeat_decision(true, 10, 11, 1, 11), Repeat::Again);
+        // Not recurring yet (first asked this frame, or never): capped.
+        assert_eq!(repeat_decision(true, 20, 20, 1, 20), Repeat::Capped);
+        assert_eq!(repeat_decision(true, u64::MAX, 20, 1, 11), Repeat::Capped);
+        // Drop cap and age cap, each on its own.
+        assert_eq!(
+            repeat_decision(true, 10, 20, REPEAT_MAX_DROPS, 11),
+            Repeat::Capped
+        );
+        assert_eq!(
+            repeat_decision(true, 10, 11 + REPEAT_MAX_FRAMES, 1, 11),
+            Repeat::Capped
+        );
+        assert_eq!(
+            repeat_decision(true, 10, 10 + REPEAT_MAX_FRAMES, 1, 11),
+            Repeat::Again
+        );
+    }
+
+    #[test]
     fn parse_quad_prewarm_is_on_only_for_one() {
         assert!(!parse_quad_prewarm(None));
         assert!(!parse_quad_prewarm(Some("")));
@@ -4344,22 +4517,30 @@ mod tests {
         for lasting in [false, true] {
             for is_quad in [false, true] {
                 for dropped_once in [false, true] {
-                    assert_eq!(budgeted_wait(lasting, is_quad, dropped_once, None, true), BudgetedWait::DefaultPath);
+                    assert_eq!(budgeted_wait(lasting, is_quad, dropped_once, None, true, Repeat::Off), BudgetedWait::DefaultPath);
                 }
             }
         }
         // Lasting pipelines keep the default wait path.
-        assert_eq!(budgeted_wait(true, false, false, b, true), BudgetedWait::DefaultPath);
-        assert_eq!(budgeted_wait(true, true, false, b, true), BudgetedWait::DefaultPath);
+        assert_eq!(budgeted_wait(true, false, false, b, true, Repeat::Again), BudgetedWait::DefaultPath);
+        assert_eq!(budgeted_wait(true, true, false, b, true, Repeat::Again), BudgetedWait::DefaultPath);
         // Non-lasting quad_mask variants skip spending wait budget (base fallback).
-        assert_eq!(budgeted_wait(false, true, false, b, true), BudgetedWait::SkipQuadVariant);
-        assert_eq!(budgeted_wait(false, true, true, b, true), BudgetedWait::SkipQuadVariant);
+        assert_eq!(budgeted_wait(false, true, false, b, true, Repeat::Off), BudgetedWait::SkipQuadVariant);
+        assert_eq!(budgeted_wait(false, true, true, b, true, Repeat::Again), BudgetedWait::SkipQuadVariant);
         // Normal non-lasting pipelines spend budget once, then fall back to DefaultPath.
         assert_eq!(
-            budgeted_wait(false, false, false, b, true),
+            budgeted_wait(false, false, false, b, true, Repeat::Off),
             BudgetedWait::Wait(Duration::from_millis(8))
         );
-        assert_eq!(budgeted_wait(false, false, true, b, true), BudgetedWait::DefaultPath);
+        assert_eq!(budgeted_wait(false, false, true, b, true, Repeat::Off), BudgetedWait::DefaultPath);
+        // Repeat on: a recurring pipeline may lose again; capped may not.
+        assert_eq!(
+            budgeted_wait(false, false, true, b, true, Repeat::Again),
+            BudgetedWait::Wait(Duration::from_millis(8))
+        );
+        assert_eq!(budgeted_wait(false, false, true, b, true, Repeat::Capped), BudgetedWait::DefaultPath);
+        // Repeat never creates a budget where none was set.
+        assert_eq!(budgeted_wait(false, false, true, None, true, Repeat::Again), BudgetedWait::DefaultPath);
     }
 
     #[test]
@@ -4376,16 +4557,16 @@ mod tests {
         let b = Some(Duration::from_millis(8));
         for budget in [None, b] {
             for dropped_once in [false, true] {
-                assert_eq!(budgeted_wait(false, true, dropped_once, budget, false), BudgetedWait::SkipQuadVariant);
+                assert_eq!(budgeted_wait(false, true, dropped_once, budget, false, Repeat::Again), BudgetedWait::SkipQuadVariant);
                 // A lasting variant (a bake target) keeps the default wait.
-                assert_eq!(budgeted_wait(true, true, dropped_once, budget, false), BudgetedWait::DefaultPath);
+                assert_eq!(budgeted_wait(true, true, dropped_once, budget, false, Repeat::Again), BudgetedWait::DefaultPath);
             }
         }
         // Other pipelines are unchanged by it.
-        assert_eq!(budgeted_wait(false, false, false, None, false), BudgetedWait::DefaultPath);
-        assert_eq!(budgeted_wait(true, false, false, None, false), BudgetedWait::DefaultPath);
+        assert_eq!(budgeted_wait(false, false, false, None, false, Repeat::Off), BudgetedWait::DefaultPath);
+        assert_eq!(budgeted_wait(true, false, false, None, false, Repeat::Off), BudgetedWait::DefaultPath);
         assert_eq!(
-            budgeted_wait(false, false, false, b, false),
+            budgeted_wait(false, false, false, b, false, Repeat::Off),
             BudgetedWait::Wait(Duration::from_millis(8))
         );
     }

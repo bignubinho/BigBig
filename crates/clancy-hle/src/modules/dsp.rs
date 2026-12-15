@@ -25,6 +25,7 @@ mod fft;
 
 use convolution::ConvolutionState;
 
+use super::audio_probe;
 use super::xasync::E_INVALIDARG;
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleModule, hle_export};
@@ -239,6 +240,7 @@ pub extern "system" fn XDspSubmitCommand(
     }
     // SAFETY: a stream from `XDspActivate`, the title's command.
     let (stream, command) = unsafe { (&mut *stream, &*command) };
+    let mut convolve_us = None;
     if !command.output.is_null() {
         if let Some(conv) = stream.convolution.as_mut()
             && !command.input.is_null()
@@ -253,7 +255,9 @@ pub extern "system" fn XDspSubmitCommand(
                 )
             };
             let gain = dsp_gain();
+            let started = audio_probe::on().then(std::time::Instant::now);
             conv.process(input, output, command.gains.map(|g| g * gain));
+            convolve_us = started.map(|at| at.elapsed().as_micros() as u64);
         } else {
             let samples = (stream.frames * stream.channels) as usize;
             // SAFETY: the title's output buffer holds one block of the stream.
@@ -273,6 +277,9 @@ pub extern "system" fn XDspSubmitCommand(
     if !ticket.is_null() {
         // SAFETY: optional out parameter.
         unsafe { ticket.write(next) };
+    }
+    if audio_probe::on() {
+        audio_probe::dsp_submit(convolve_us);
     }
     S_OK
 }
