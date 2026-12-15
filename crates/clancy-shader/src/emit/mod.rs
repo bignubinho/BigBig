@@ -210,12 +210,17 @@ thread_local! {
     static PROMOTE_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Runs `f` translating without promotion ([`PROMOTE_OFF`]).
+/// Runs `f` translating without promotion ([`PROMOTE_OFF`]), restoring the
+/// previous state via RAII even if `f` panics.
 pub(crate) fn without_promote_bindings<R>(f: impl FnOnce() -> R) -> R {
-    let was = PROMOTE_OFF.replace(true);
-    let out = f();
-    PROMOTE_OFF.set(was);
-    out
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            PROMOTE_OFF.set(self.0);
+        }
+    }
+    let _reset = Reset(PROMOTE_OFF.replace(true));
+    f()
 }
 
 /// The promoted-read form a translation with [`promote_bindings`] on
@@ -958,13 +963,11 @@ pub fn differs_by_diagnostics(container: &[u8]) -> bool {
 /// The other form is the one a program falls back to when the first does not translate:
 /// a killed lane is no quad partner past the kill, so derivatives at the edge of an
 /// alpha-tested surface can differ.
-/// The pixel programs an AMD host translates with their killed lanes leaving at the kill
-/// when `CLANCY_NO_LIVE_QUADS` is not set: those device-removed reports name (two from
-/// clancy's issue 353, one from clancy-amd's issue 119 on an RX 6600; two each learned on two
-/// players' PCs in 4.5.1: 35dff73759428365 on RX 9000 in clancy-amd issues 476 and 479,
-/// b37565055f2f7d3b on RX 7000 in clancy-amd issues 493 and 526), in order. Every such
-/// program (`all`) protects more, but its form makes AMD's driver compiler take hours on a
-/// first start (measured 6 December 2026: hours for all, under 5 minutes for this list).
+/// Five known pixel shaders that historically caused device-removed
+/// (`0x887A0006`) on AMD drivers with live quads (`CLANCY_NO_LIVE_QUADS=reports`).
+/// Note: `ByHost` leaves these **off by default** (returns `false`) because AMD's
+/// shader compiler takes dramatically longer on cold builds with kill-exits enabled;
+/// testers must opt in via `CLANCY_NO_LIVE_QUADS=reports` or explicit hashes.
 const DEFAULT_NO_LIVE_QUADS: [u64; 5] = [
     0x35df_f737_5942_8365,
     0x43fc_2af1_f709_20f1,
@@ -2797,5 +2800,16 @@ mod tests {
         // enables, as any other set value does.
         let value = std::ffi::OsString::from_wide(&[0x30, 0xD800]);
         assert!(loop_report_enabled(Some(&value)));
+    }
+
+    #[test]
+    fn without_promote_bindings_restores_flag_after_panic() {
+        let _ = std::panic::catch_unwind(|| {
+            super::without_promote_bindings(|| -> () {
+                assert!(super::PROMOTE_OFF.get());
+                panic!("simulated translation panic");
+            });
+        });
+        assert!(!super::PROMOTE_OFF.get());
     }
 }

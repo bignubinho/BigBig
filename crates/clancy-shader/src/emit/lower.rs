@@ -2840,7 +2840,7 @@ pub fn fast_fp() -> bool {
 /// `CLANCY_FAST_FP`'s value: the legacy on values, plus `graphics`
 /// for the scope the switch has always had. Anything else is off;
 /// compute is excluded by the caller, not here.
-fn parse_fast_fp(value: &str) -> bool {
+pub(super) fn parse_fast_fp(value: &str) -> bool {
     matches!(
         value.trim().to_ascii_lowercase().as_str(),
         "1" | "true" | "on" | "graphics"

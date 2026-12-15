@@ -54,6 +54,33 @@ pub fn sources_digest() -> &'static str {
     })
 }
 
+/// Canonical cache-key value of a translation switch (`SWITCHES` /
+/// `LATER_SWITCHES`). Normalizes synonyms and explicit defaults so equivalent
+/// settings (`CLANCY_FAST_FP=0`, `CLANCY_F16_NATIVE=report`,
+/// `CLANCY_PROMOTE_BINDINGS=0`, `CLANCY_SHADER_OPT=10495`, or `graphics` vs `1`)
+/// share cache identities with unset/canonical equivalents.
+pub fn canonical_switch_value(name: &str, raw: Option<&std::ffi::OsStr>) -> Option<String> {
+    let text = raw.map(|v| v.to_string_lossy());
+    match name {
+        "CLANCY_SHADER_OPT" => {
+            let mask = super::parse_shader_opt(text.as_deref());
+            (mask != super::bitcode::opt::ALL).then(|| mask.to_string())
+        }
+        "CLANCY_FAST_FP" => text
+            .as_deref()
+            .is_some_and(super::lower::parse_fast_fp)
+            .then(|| "1".to_owned()),
+        "CLANCY_PROMOTE_BINDINGS" => text
+            .as_deref()
+            .is_some_and(super::parse_promote_bindings)
+            .then(|| "1".to_owned()),
+        "CLANCY_F16_NATIVE" => (super::f16native::parse(text.as_deref()).0
+            == super::f16native::F16Native::Live)
+            .then(|| "1".to_owned()),
+        _ => text.map(|v| v.into_owned()),
+    }
+}
+
 /// Every setting the translation reads that can differ between hosts or runs, as it comes out
 /// here and now, one `name=value` per setting separated by spaces: the host's GPU as the device
 /// told the translator (wave size, vendor, RDNA 2, view heap limits), the system (Wine), the
@@ -101,14 +128,14 @@ pub fn host_settings() -> String {
     put("shader_opt", &super::shader_opt());
     put("loop_limit", &super::loop_limit());
     for name in crate::SWITCHES {
-        match std::env::var_os(name) {
-            Some(value) => put(name, &format!("{:?}", value.to_string_lossy())),
+        match canonical_switch_value(name, std::env::var_os(name).as_deref()) {
+            Some(value) => put(name, &format!("{value:?}")),
             None => put(name, &"-"),
         }
     }
     for name in crate::LATER_SWITCHES {
-        if let Some(value) = std::env::var_os(name) {
-            put(name, &format!("{:?}", value.to_string_lossy()));
+        if let Some(value) = canonical_switch_value(name, std::env::var_os(name).as_deref()) {
+            put(name, &format!("{value:?}"));
         }
     }
     // The promoted-read form (`super::PROMOTE_READ_VERSION`): only
@@ -282,4 +309,31 @@ pub fn manifest() -> &'static Manifest {
 pub fn manifest_is_current() -> bool {
     let m = manifest();
     !m.baseline.is_empty() && m.sources == sources_digest()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsStr;
+
+    use super::canonical_switch_value;
+
+    #[test]
+    fn canonical_switch_value_unifies_defaults_off_and_synonyms() {
+        assert_eq!(canonical_switch_value("CLANCY_SHADER_OPT", None), None);
+        assert_eq!(canonical_switch_value("CLANCY_SHADER_OPT", Some(OsStr::new("10495"))), None);
+        assert_eq!(canonical_switch_value("CLANCY_SHADER_OPT", Some(OsStr::new("0x28ff"))), None);
+        assert_eq!(canonical_switch_value("CLANCY_SHADER_OPT", Some(OsStr::new("0x7cff"))).as_deref(), Some("31999"));
+        assert_eq!(canonical_switch_value("CLANCY_SHADER_OPT", Some(OsStr::new("31999"))).as_deref(), Some("31999"));
+
+        for off in ["0", "off", "false", ""] {
+            assert_eq!(canonical_switch_value("CLANCY_FAST_FP", Some(OsStr::new(off))), None, "{off:?}");
+            assert_eq!(canonical_switch_value("CLANCY_PROMOTE_BINDINGS", Some(OsStr::new(off))), None, "{off:?}");
+            assert_eq!(canonical_switch_value("CLANCY_F16_NATIVE", Some(OsStr::new(off))), None, "{off:?}");
+        }
+        assert_eq!(canonical_switch_value("CLANCY_FAST_FP", Some(OsStr::new("graphics"))).as_deref(), Some("1"));
+        assert_eq!(canonical_switch_value("CLANCY_FAST_FP", Some(OsStr::new("1"))).as_deref(), Some("1"));
+        assert_eq!(canonical_switch_value("CLANCY_PROMOTE_BINDINGS", Some(OsStr::new("on"))).as_deref(), Some("1"));
+        assert_eq!(canonical_switch_value("CLANCY_F16_NATIVE", Some(OsStr::new("report"))), None);
+        assert_eq!(canonical_switch_value("CLANCY_F16_NATIVE", Some(OsStr::new("1"))).as_deref(), Some("1"));
+    }
 }

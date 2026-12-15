@@ -5495,6 +5495,40 @@ mod tests {
     }
 
     #[test]
+    fn strict_fp_insts_ignores_dead_calls_dropped_from_funcs() {
+        let mut m = Module::default();
+        let void = m.void();
+        let f32t = m.float();
+        let i32t = m.int(32);
+        let i8t = m.int(8);
+        let store_ty = m.func_ty(void, vec![i32t, i32t, i32t, i8t, f32t]);
+        m.ptr(store_ty);
+        let fn_store = m.function("dx.op.storeOutput.f32", store_ty, Some(Attr::NoUnwind), false);
+        // Declared last so dropping it shrinks `m.funcs.len()` below the stale `Call` index.
+        let dead_ty = m.func_ty(f32t, vec![i32t]);
+        m.ptr(dead_ty);
+        let fn_dead = m.function("dx.op.deadHelper", dead_ty, Some(Attr::ReadNone), false);
+        let b0 = m.new_block();
+        let dead_arg = m.i32(7);
+        let _dead_call = m.call(b0, fn_dead, vec![dead_arg]);
+        // Remove the dead call from the block while keeping its `Inst` in `m.insts`.
+        m.blocks[b0].body.clear();
+        let op = m.i32(5);
+        let row = m.i32(0);
+        let col = m.i8(0);
+        let c1 = m.f32(1.0f32.to_bits());
+        let c2 = m.f32(2.0f32.to_bits());
+        let strict_sum = m.bin(b0, Bin::Add, c1, c2);
+        let _store = m.call(b0, fn_store, vec![op, row, row, col, strict_sum]);
+        m.terminate(b0, Term::Ret);
+        m.set_fast_fp(true, (vec![0], Vec::new()));
+
+        m.drop_unused_functions();
+        let strict = m.strict_fp_insts();
+        assert!(matches!(strict_sum, V::Inst(i) if strict[i as usize]));
+    }
+
+    #[test]
     #[ignore = "release microbenchmark"]
     fn benchmark_bitcode_opt_and_write() {
         use std::hint::black_box;

@@ -338,42 +338,49 @@ impl Module {
     pub(super) fn strict_fp_insts(&self) -> Vec<bool> {
         let mut strict = vec![false; self.insts.len()];
         let mut work: Vec<V> = Vec::new();
-        for (i, inst) in self.insts.iter().enumerate() {
-            match &inst.op {
-                // `storeOutput` (5) / `storeVertexOutput` (171) /
-                // `storePrimitiveOutput` (172): the opcode is prepended by
-                // `Shader::op`, so the args are (opcode, row, 0, col, value
-                // [, vertex]); the primitive store reads the primitive rows.
-                Op::Call(f, args) => {
-                    let name = &self.funcs[*f as usize].name;
-                    let rows = if name.starts_with("dx.op.storePrimitiveOutput") {
-                        Some(&self.strict_rows.1)
-                    } else if name.starts_with("dx.op.storeOutput")
-                        || name.starts_with("dx.op.storeVertexOutput")
-                    {
-                        Some(&self.strict_rows.0)
-                    } else if name.starts_with("dx.op.isSpecialFloat") {
-                        work.extend(args.iter().skip(1).copied());
-                        None
-                    } else {
-                        None
-                    };
-                    if let Some(rows) = rows
-                        && args.len() >= 5
-                        && self
-                            .int_value(args[1])
-                            .is_some_and(|r| r >= 0 && rows.contains(&(r as u32)))
-                    {
-                        work.push(args[4]);
+        for blk in &self.blocks {
+            for &inst_id in blk.phis.iter().chain(&blk.body) {
+                let i = inst_id as usize;
+                let inst = &self.insts[i];
+                match &inst.op {
+                    // `storeOutput` (5) / `storeVertexOutput` (171) /
+                    // `storePrimitiveOutput` (172): the opcode is prepended by
+                    // `Shader::op`, so the args are (opcode, row, 0, col, value
+                    // [, vertex]); the primitive store reads the primitive rows.
+                    Op::Call(f, args) => {
+                        let Some(func) = self.funcs.get(*f as usize) else {
+                            continue;
+                        };
+                        let name = &func.name;
+                        let rows = if name.starts_with("dx.op.storePrimitiveOutput") {
+                            Some(&self.strict_rows.1)
+                        } else if name.starts_with("dx.op.storeOutput")
+                            || name.starts_with("dx.op.storeVertexOutput")
+                        {
+                            Some(&self.strict_rows.0)
+                        } else if name.starts_with("dx.op.isSpecialFloat") {
+                            work.extend(args.iter().skip(1).copied());
+                            None
+                        } else {
+                            None
+                        };
+                        if let Some(rows) = rows
+                            && args.len() >= 5
+                            && self
+                                .int_value(args[1])
+                                .is_some_and(|r| r >= 0 && rows.contains(&(r as u32)))
+                        {
+                            work.push(args[4]);
+                        }
                     }
+                    Op::Bin(Bin::Sub, a, _)
+                        if matches!(*a, V::Const(c)
+                            if matches!(self.consts[c as usize].1, Const::Float(0x8000_0000))) =>
+                    {
+                        strict[i] = true;
+                    }
+                    _ => {}
                 }
-                Op::Bin(Bin::Sub, a, _)
-                    if matches!(*a, V::Const(c)
-                        if matches!(self.consts[c as usize].1, Const::Float(0x8000_0000))) =>
-                {
-                    strict[i] = true;
-                }
-                _ => {}
             }
         }
         // Backward slice: everything a strict value is computed from,
