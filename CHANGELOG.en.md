@@ -12,6 +12,46 @@ rollback. Measurement hardware: RX 9070 16 GB + Ryzen 5 5600 + 32 GB
 DDR4-3200, 2560×1440. Goal: everything on full, 35 native fps, no ugly
 picture.
 
+## V3.5 — Big patch: Neon audit + GPT + vodkas (bugs fixed, tuning as A/B)
+- **Streaming (STR-01):** a capped drain no longer holds every
+  mirror/remake/unbind behind one deferred upload: only the
+  deferred texture's own slots wait (dependency by address;
+  unknown stays fail-closed). `CLANCY_DRAIN_HOL_FIX=0` rolls back.
+- **VRAM (MEM-01/STR-04):** pressure governor
+  `CLANCY_VRAM_GOVERNOR` (shadow by default: logs the
+  85/92/97% zone + shared spill >512 MB, acts on nothing; `=1`
+  enforce opt-in sheds kept textures in the red zone, capped at
+  256 MB per look); the kept ceiling log names the effective
+  limit, not only the cap.
+- **CPU (CPU-01/09/10, BUG-01/03, PAC-01):** DirectStorage
+  workers capped at 4 on ≤12-thread CPUs and presets no longer
+  force `CLANCY_DSTORAGE_PRIORITY=normal` (below-normal again);
+  a present waits up to 2 ms before forcing a ValueWait;
+  bottom-of-pipe writes wake address waiters (fence timeout
+  1→5 ms); no `Sleep(0)` on a late frame; `DEFER_LISTS=auto`
+  got its missing callsite; the waitable swap chain only turns
+  off after 3 consecutive timeouts.
+- **Injectors (CFG-01):** MFG Unlocker does not load on a
+  non-NVIDIA card or with mods off
+  (`CLANCY_MFG_UNLOCKER_FORCE=1` overrides); built-in is
+  Ada/Blackwell only.
+- **Telemetry (TEL-01):** CSV schema fixed (+10 pool columns),
+  process-memory syscall every 15 presents, new trailing columns
+  `preparing_us,on_gpu_us,gpu_busy_pct`.
+- **Hygiene:** `CLANCY_RT_NO_HITS` in the launcher's shader
+  identity (CFG-02), `[profile.dist]` fat LTO/cgu=1 with
+  panic=unwind (DEP-01, build A/B), dead dependency removed,
+  `try_update`, EcoQoS logged (vodka), submit HashSet reused.
+- **Not piled on:** async compute, shader opt/F16/fast-fp/
+  host-float/promote, made-ready/coalesce/thin-demand, mimalloc,
+  alias share, stream_budget and the rest of the ladder are
+  one-factor A/Bs. Sampler Feedback, DirectStorage 1.4/Zstd and
+  PSDB do not plug into the Xbox asset — recorded with reasons,
+  no promises.
+- No fps gain claimed: NOT QUANTIFIABLE WITHOUT A BENCHMARK
+  (same route, no FG/vsync, metrics on). Credits: Neon audit,
+  GPT research, vodka 0.7.4/RDNA, Clancy and chain (NOTICE).
+
 ## V3.4 — Overnight big patch: descriptor, expected-texture boost, copy trim, DirectStorage age and LICM probe
 - **Descriptor (V3.2 crash fix):** a dynamic-slot refusal now does
   one reclaim + retry per frame (try_lock settle, 2 ms bounded

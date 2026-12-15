@@ -2657,6 +2657,11 @@ struct Store {
     looked: Option<u64>,
     /// The kept-side ceiling at that look (zero without a budget).
     limit: u64,
+    /// Last VRAM pressure zone logged (MEM-01 governor shadow).
+    gov_zone: u8,
+    /// Last kept ceiling logged, so the effective limit is said
+    /// once per change, not the raw cap (STR-04).
+    logged_limit: u64,
 }
 
 impl Store {
@@ -2786,6 +2791,49 @@ impl Store {
         };
         self.limit = kept_limit_with_auto(Some(f.target()), kept_cap(), crate::perf_flags::kept_auto());
         self.trim_to_limit(frame);
+        // STR-04: say the effective ceiling (kept-auto raises it far
+        // past the CLANCY_KEPT_MIPS_MB cap the old log named alone).
+        if self.logged_limit != self.limit {
+            self.logged_limit = self.limit;
+            tracing::info!(
+                effective_mb = self.limit >> 20,
+                cap_mb = kept_cap().map_or(0, |c| c >> 20),
+                kept_auto = crate::perf_flags::kept_auto(),
+                kept_mb = self.kept_bytes >> 20,
+                "kept mip levels: effective ceiling"
+            );
+        }
+        // MEM-01 governor: shadow (default) logs zone changes and
+        // acts on nothing; enforce (opt-in) sheds kept textures
+        // harder in the red zone, bounded per look against thrash.
+        let governor = crate::perf_flags::vram_governor();
+        if governor > 0 {
+            let zone = crate::cardmem::pressure_zone(f.used, f.budget, f.shared);
+            if zone != self.gov_zone {
+                tracing::info!(
+                    zone,
+                    used_mb = f.used >> 20,
+                    budget_mb = f.budget >> 20,
+                    shared_mb = f.shared >> 20,
+                    kept_mb = self.kept_bytes >> 20,
+                    enforce = governor == 2,
+                    "VRAM governor: pressure zone changed (CLANCY_VRAM_GOVERNOR)"
+                );
+                self.gov_zone = zone;
+            }
+            if governor == 2 && zone == 3 {
+                let floor = self.limit / 2;
+                let mut shed = 0u64;
+                while self.kept_bytes > floor && shed < 256 << 20 {
+                    let Some(bytes) = self.drop_oldest(frame) else { break };
+                    shed += bytes;
+                }
+                if shed > 0 {
+                    tracing::info!(shed_mb = shed >> 20, kept_mb = self.kept_bytes >> 20,
+                        "VRAM governor: shed kept textures in the red zone");
+                }
+            }
+        }
         let going: u64 = self.going.iter().map(|g| g.2).sum();
         let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
         if asked == 0 {

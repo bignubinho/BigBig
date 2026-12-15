@@ -3200,6 +3200,12 @@ static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 
 mod thin;
 
+/// A presented frame, for `CLANCY_DEFER_LISTS=auto`'s adapt
+/// (`thin::frame`; V3.5 BUG-03 gave it this callsite).
+pub(crate) fn thin_frame(now: std::time::Instant) {
+    thin::frame(now);
+}
+
 /// Whether list calls are written down and translated by threads of ours
 /// (`CLANCY_DEFER_LISTS=1`).
 pub(crate) fn thin_on() -> bool {

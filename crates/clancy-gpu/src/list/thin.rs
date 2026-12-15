@@ -1013,7 +1013,7 @@ fn threads() -> usize {
 
 /// Opts the current thread out of Windows 11 EcoQoS execution-speed
 /// throttling (vodka `host::disable_thread_power_throttling`).
-fn disable_thread_power_throttling() {
+fn disable_thread_power_throttling() -> bool {
     // SAFETY: plain call on our own thread; `state` outlives the call.
     unsafe {
         use windows::Win32::System::Threading::{
@@ -1026,12 +1026,12 @@ fn disable_thread_power_throttling() {
             ControlMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
             StateMask: 0,
         };
-        let _ = SetThreadInformation(
+        SetThreadInformation(
             GetCurrentThread(),
             ThreadPowerThrottling,
             (&raw const state).cast(),
             size_of_val(&state) as u32,
-        );
+        ).is_ok()
     }
 }
 
@@ -1054,7 +1054,10 @@ fn start() {
                 crate::host::frame_thread();
             }
             if boost_prio {
-                disable_thread_power_throttling();
+                let ecoqos_off = disable_thread_power_throttling();
+                if i == 0 {
+                    tracing::info!(ecoqos_off, "thin translators: EcoQoS execution-speed throttling opted out");
+                }
                 // SAFETY: plain call on our own translator thread.
                 unsafe {
                     use windows::Win32::System::Threading::{

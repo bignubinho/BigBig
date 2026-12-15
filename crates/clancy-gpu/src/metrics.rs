@@ -41,8 +41,14 @@ struct Out {
     vram: [u64; 3],
     pools: Vec<u64>,
     lines: u64,
-    /// The process's page-fault count at the last line.
+    /// The process's page-fault count at the last reading.
     faults: u64,
+    /// Page faults since the last line (read with the card's memory).
+    faulted: u64,
+    /// Private commit and working set at the last reading, MB.
+    ram_mb: [u64; 2],
+    /// Cumulative preparing / on-GPU microseconds at the last line.
+    submission_us: [u64; 2],
 }
 
 /// The account's columns: a pool's name as in the code, lower case.
@@ -92,7 +98,7 @@ fn out() -> Option<&'static Mutex<Out>> {
         let mut file = std::io::BufWriter::new(std::fs::File::create(&path).ok()?);
         writeln!(
             file,
-            "frame,time_ms,frame_ms,draws,ram_commit_mb,ram_working_set_mb,vram_used_mb,vram_budget_mb,shared_used_mb,ab{},page_faults,waitable_wait_ms",
+            "frame,time_ms,frame_ms,draws,ram_commit_mb,ram_working_set_mb,vram_used_mb,vram_budget_mb,shared_used_mb,ab{},page_faults,waitable_wait_ms,preparing_us,on_gpu_us,gpu_busy_pct",
             pool_columns()
         )
         .ok()?;
@@ -103,9 +109,12 @@ fn out() -> Option<&'static Mutex<Out>> {
             last_ms: 0.0,
             drawn: crate::draw::drawn(),
             vram: [0; 3],
-            pools: vec![0; crate::hostmem::POOLS.len() + 6],
+            pools: vec![0; crate::hostmem::POOLS.len() + 10],
             lines: 0,
             faults: 0,
+            faulted: 0,
+            ram_mb: [0; 2],
+            submission_us: crate::host::submission_total_us(),
         }))
     })
     .as_ref()
@@ -118,16 +127,26 @@ pub(crate) fn presented(frame: u64) {
     let Some(out) = out() else {
         return;
     };
-    let mut c = PROCESS_MEMORY_COUNTERS { cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
-    // SAFETY: a valid out structure of the size given.
-    unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
     let drawn = crate::draw::drawn();
     let mut o = out.lock().unwrap_or_else(|e| e.into_inner());
-    if o.lines.is_multiple_of(VRAM_EVERY)
-        && let Some([budget, used, _, shared]) = crate::host::host().and_then(|h| h.video_memory())
-    {
-        o.vram = [used, budget, shared];
-        o.pools = pool_figures();
+    // V3.5 (TEL-01): the process-memory syscall ran at every present;
+    // it is read with the card's memory, every VRAM_EVERY presents,
+    // and the last reading repeats between (page_faults then counts
+    // the whole interval on the reading line, 0 between).
+    if o.lines.is_multiple_of(VRAM_EVERY) {
+        let mut c = PROCESS_MEMORY_COUNTERS { cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
+        // SAFETY: a valid out structure of the size given.
+        unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
+        o.ram_mb = [c.PagefileUsage as u64 >> 20, c.WorkingSetSize as u64 >> 20];
+        let faults = u64::from(c.PageFaultCount);
+        o.faulted = faults.saturating_sub(o.faults);
+        o.faults = faults;
+        if let Some([budget, used, _, shared]) = crate::host::host().and_then(|h| h.video_memory()) {
+            o.vram = [used, budget, shared];
+            o.pools = pool_figures();
+        }
+    } else {
+        o.faulted = 0;
     }
     o.lines += 1;
     let now = o.start.elapsed().as_secs_f64() * 1000.0;
@@ -139,15 +158,20 @@ pub(crate) fn presented(frame: u64) {
     let [used, budget, shared] = o.vram.map(mb);
     let ab = crate::ab::bits();
     let pools: String = o.pools.iter().map(|v| format!(",{v}")).collect();
-    // The first line counts from the process's start.
-    let faults = u64::from(c.PageFaultCount);
-    let faulted = faults.saturating_sub(o.faults);
-    o.faults = faults;
+    let faulted = o.faulted;
+    let ram_mb = o.ram_mb;
+    let total = crate::host::submission_total_us();
+    let preparing_us = total[0].saturating_sub(o.submission_us[0]);
+    let on_gpu_us = total[1].saturating_sub(o.submission_us[1]);
+    o.submission_us = total;
+    // On-GPU time over the frame's wall time, capped: an attribution
+    // aid for A/Bs, not a hardware busy counter (that is RGP's).
+    let gpu_busy_pct = if dt > 0.0 { (on_gpu_us as f64 / (dt * 10.0)).min(100.0) } else { 0.0 };
     let _ = writeln!(
         o.file,
-        "{frame},{now:.3},{dt:.3},{draws},{},{},{used},{budget},{shared},{ab}{pools},{faulted},{:.3}",
-        mb(c.PagefileUsage as u64),
-        mb(c.WorkingSetSize as u64),
+        "{frame},{now:.3},{dt:.3},{draws},{},{},{used},{budget},{shared},{ab}{pools},{faulted},{:.3},{preparing_us},{on_gpu_us},{gpu_busy_pct:.1}",
+        ram_mb[0],
+        ram_mb[1],
         crate::host::waitable_last_wait_us() as f64 / 1000.0,
     );
     // Whole lines on disk now and then: a run is often ended by force.

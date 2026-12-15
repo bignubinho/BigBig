@@ -1672,6 +1672,22 @@ pub(crate) fn log_removal_context() {
 static SUBMISSION_US: [std::sync::atomic::AtomicU64; 2] =
     [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
 
+/// The same two, cumulative since the start (V3.5, TEL-01): the
+/// metrics CSV differences them per present; the frame line swaps
+/// [`SUBMISSION_US`] to zero every second, so it cannot difference.
+static SUBMISSION_TOTAL_US: [std::sync::atomic::AtomicU64; 2] =
+    [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
+
+fn add_submission_us(which: usize, us: u64) {
+    SUBMISSION_US[which].fetch_add(us, Ordering::Relaxed);
+    SUBMISSION_TOTAL_US[which].fetch_add(us, Ordering::Relaxed);
+}
+
+/// Cumulative preparing / on-the-GPU microseconds (`crate::metrics`).
+pub(crate) fn submission_total_us() -> [u64; 2] {
+    [SUBMISSION_TOTAL_US[0].load(Ordering::Relaxed), SUBMISSION_TOTAL_US[1].load(Ordering::Relaxed)]
+}
+
 /// After submissions: shader-written ranges compared and copied back into
 /// title memory (microseconds, bytes that differed), since the last
 /// frame-rate line.
@@ -7311,7 +7327,7 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     let us = waiting.elapsed().as_micros() as u64;
     LATE_STATS[12].fetch_add(us, Ordering::Relaxed);
     LATE_WAITED[why.min(10)].fetch_add(us, Ordering::Relaxed);
-    SUBMISSION_US[1].fetch_add(us, Ordering::Relaxed);
+    add_submission_us(1, us);
 }
 
 /// What the thread that lands flights fetches card copies' pieces with
@@ -12326,7 +12342,14 @@ impl Host {
         // console's GPU reads them when the list runs.
         // Each object goes up once a submission however many of its lists used it: every
         // upload lands ahead of all of them and reads the same title memory.
-        let mut sent_objects = std::collections::HashSet::new();
+        // V3.5 (CPU-08): the dedup set is reused per thread instead
+        // of allocated (and grown) at every submission.
+        thread_local! {
+            static SENT_OBJECTS: std::cell::RefCell<std::collections::HashSet<usize>> =
+                std::cell::RefCell::new(std::collections::HashSet::new());
+        }
+        let mut sent_objects = SENT_OBJECTS.with(|s| std::mem::take(&mut *s.borrow_mut()));
+        sent_objects.clear();
         for l in runs.iter() {
             // Diagnostics: the list's uses of textures against the title's
             // barriers, in the order of submission.
@@ -12334,7 +12357,7 @@ impl Host {
             crate::barriers::submitted(l);
             let used = l.take_open_uses();
             for object in used.iter().filter(|o| o.in_class()) {
-                if !sent_objects.insert(std::sync::Arc::as_ptr(object)) {
+                if !sent_objects.insert(std::sync::Arc::as_ptr(object) as usize) {
                     continue;
                 }
                 crate::bufobj::lock_event(object);
@@ -12347,6 +12370,7 @@ impl Host {
                 crate::bufobj::submitting(used);
             }
         }
+        SENT_OBJECTS.with(|s| *s.borrow_mut() = sent_objects);
         #[cfg(feature = "diagnostics")]
         crate::bufobj::check::sweep();
         // Taken buffers' and buffer objects' bytes
@@ -12494,7 +12518,7 @@ impl Host {
                     writes.push((at, what, bytes, mark));
                 }
             }
-            SUBMISSION_US[0].fetch_add((prepared - started).saturating_sub(settled).as_micros() as u64, Ordering::Relaxed);
+            add_submission_us(0, (prepared - started).saturating_sub(settled).as_micros() as u64);
             submitting(0, 0);
             #[cfg(feature = "diagnostics")]
             crate::copystat::submission_ends(lock, before);
@@ -12647,8 +12671,8 @@ impl Host {
         crate::cardzones::layers_unread();
         FINISHED.store(this_submission, Ordering::Release);
         let gpu = prepared.elapsed();
-        SUBMISSION_US[0].fetch_add((prepared - started).as_micros() as u64, Ordering::Relaxed);
-        SUBMISSION_US[1].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
+        add_submission_us(0, (prepared - started).as_micros() as u64);
+        add_submission_us(1, gpu.as_micros() as u64);
         #[cfg(feature = "diagnostics")]
         crate::copystat::card_waited(gpu.as_micros() as u64, || {
             let pipelines: std::collections::BTreeSet<std::sync::Arc<str>> = runs
@@ -13723,7 +13747,7 @@ impl HostList {
     pub(crate) fn pix_end_event(&self) {
         if self
             .pix_depth
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |d| d.checked_sub(1))
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |d| d.checked_sub(1))
             .is_ok()
         {
             // SAFETY: an open host list with a matching open BeginEvent on this list.
@@ -15954,6 +15978,8 @@ struct Waitable {
     wait_us: u64,
     max_us: u64,
     timeouts: u64,
+    /// Timeouts in a row; reset by a signalled wait (PAC-01).
+    consecutive_timeouts: u32,
     /// A wait timed out (or failed): no more waits this run, said once.
     /// A minimized or occluded window may never signal, and a present
     /// must never be held forever (`INFINITE` is never used).
@@ -15981,6 +16007,19 @@ impl Waitable {
         self.max_us = self.max_us.max(us);
         if status != windows::Win32::Foundation::WAIT_OBJECT_0 {
             self.timeouts += 1;
+            self.consecutive_timeouts += 1;
+            // V3.5 (PAC-01): one 500 ms timeout (a load, an occluded
+            // window) used to disable the waitable swap chain for the
+            // whole run. Three in a row, or a hard failure, still do.
+            let hard = status != windows::Win32::Foundation::WAIT_TIMEOUT;
+            if !hard && self.consecutive_timeouts < 3 {
+                tracing::warn!(
+                    status = status.0,
+                    consecutive = self.consecutive_timeouts,
+                    "waitable swap chain: frame-latency wait timed out; keeping it (off after 3 in a row)"
+                );
+                return;
+            }
             self.off = true;
             tracing::warn!(
                 status = status.0,
@@ -15989,6 +16028,7 @@ impl Waitable {
             );
             return;
         }
+        self.consecutive_timeouts = 0;
         if self.waits.is_multiple_of(600) {
             tracing::info!(
                 waits = self.waits,
@@ -16300,6 +16340,9 @@ impl Meter {
         self.frames += 1;
         self.line_frames += 1;
         crate::metrics::presented(crate::frame::current());
+        // V3.5 (BUG-03): CLANCY_DEFER_LISTS=auto's adapt had no
+        // callsite; a presented frame is its tick (no-op otherwise).
+        crate::list::thin_frame(now);
         crate::ab::presented(|_, _, _| {});
         self.plots.frame();
         crate::overlay::perf::frame();
@@ -17932,7 +17975,7 @@ impl Host {
                             None
                         } else {
                             tracing::info!(latency, "waitable swap chain: presents wait on the frame-latency object (CLANCY_WAITABLE_SWAPCHAIN)");
-                            Some(Waitable { handle, waits: 0, wait_us: 0, max_us: 0, timeouts: 0, off: false })
+                            Some(Waitable { handle, waits: 0, wait_us: 0, max_us: 0, timeouts: 0, consecutive_timeouts: 0, off: false })
                         }
                     }
                     Err(e) => {

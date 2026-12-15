@@ -608,7 +608,14 @@ fn dstorage_priority_normal(value: Option<&str>) -> bool {
 }
 
 fn dstorage_workers_for(ram_gib: Option<u64>, parallelism: usize) -> usize {
-    parallelism.max(1).min(memory_cap(ram_gib))
+    // V3.5 (CPU-01): on a 6c/12t CPU the RAM tier alone gave 12
+    // decompression workers competing with the title, the translators
+    // and the relay. Four below-normal workers keep streaming fed
+    // (vodka's overflow idea is the A/B if the queue starves);
+    // explicit CLANCY_DSTORAGE_WORKERS still wins, larger CPUs keep
+    // the RAM tier.
+    let cpu_cap = if parallelism <= 12 { 4 } else { usize::MAX };
+    parallelism.max(1).min(memory_cap(ram_gib)).min(cpu_cap)
 }
 
 /// The scheduler, with its workers started on first use; `None` if not
@@ -2239,7 +2246,11 @@ mod queue_tests {
         assert_eq!(dstorage_workers_for(Some(64), 32), 16);
         assert_eq!(dstorage_workers_for(Some(65), 32), 24);
         assert_eq!(dstorage_workers_for(Some(128), 32), 24);
-        assert_eq!(dstorage_workers_for(None, 12), 8);
+        // V3.5 (CPU-01): <=12 threads cap at 4 whatever the RAM tier
+        // (the Ryzen 5 5600 + 32 GiB case was 12 workers).
+        assert_eq!(dstorage_workers_for(None, 12), 4);
+        assert_eq!(dstorage_workers_for(Some(31), 12), 4);
+        assert_eq!(dstorage_workers_for(Some(31), 16), 12);
         assert_eq!(dstorage_workers_for(Some(32), 4), 4);
         assert_eq!(dstorage_workers_for(Some(16), 0), 1);
     }

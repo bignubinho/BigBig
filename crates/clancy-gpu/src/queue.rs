@@ -643,18 +643,42 @@ pub(crate) fn release_held(all: bool, by: Releaser) {
 /// At a present: runs the normal pass (when `late`) and then the forced pass
 /// under a single `RELEASING` guard so a ready producer is always submitted
 /// before any consumer is forced past an unmet wait.
+/// Whether any waiting queue stands at an unmet memory-value wait.
+fn value_wait_pending() -> bool {
+    let queues = lock(&WAITING).clone();
+    queues.iter().any(|&q| {
+        // SAFETY: as in `drain_held`: freed only with RELEASING held,
+        // and a queue on WAITING is live while listed.
+        let held = unsafe { &(*(q as *const Queue)).held };
+        matches!(lock(held).first(), Some(Held::Value(wait)) if value_met(wait).is_none())
+    })
+}
+
 fn release_held_at_present(late: bool) {
     if lock(&WAITING).is_empty() {
         return;
     }
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Release);
-    let guard = releasing(Releaser::Present);
-    RECHECK.store(false, Ordering::SeqCst);
-    if late {
-        drain_held(false);
+    // V3.5 (BUG-01): forcing past an unmet ValueWait with zero wait
+    // raced the producer write (15 warnings, some already equal
+    // microseconds later). Give it a bounded 2 ms, releasing
+    // RELEASING between tries so the producer can run; only then
+    // force, as before, so a dead wait never hangs a present.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(2);
+    loop {
+        let guard = releasing(Releaser::Present);
+        RECHECK.store(false, Ordering::SeqCst);
+        if late {
+            drain_held(false);
+        }
+        if !value_wait_pending() || std::time::Instant::now() >= deadline {
+            drain_held(true);
+            drop(guard);
+            break;
+        }
+        drop(guard);
+        std::thread::sleep(std::time::Duration::from_micros(100));
     }
-    drain_held(true);
-    drop(guard);
     if crate::perf_flags::opt_release_held() && RECHECK.load(Ordering::SeqCst) {
         release_held(false, Releaser::Present);
     }
@@ -1178,12 +1202,16 @@ impl Written {
         match self {
             Written::Own(v) => {
                 own().store(v, std::sync::atomic::Ordering::Relaxed);
+                // V3.5 (CPU-09): wake address waiters at once instead
+                // of leaving them to their timeout.
+                crate::fence::wake_address(at.cast());
                 return;
             }
             Written::Add(from) => {
                 // SAFETY: a qword of a mapping the list keeps.
                 let n = unsafe { std::ptr::read_volatile(from as *const u64) };
                 own().fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+                crate::fence::wake_address(at.cast());
                 return;
             }
             _ => {}
@@ -1215,6 +1243,7 @@ impl Written {
         crate::pieces::ours(at as usize, bytes, crate::pieces::Ours::BottomOfPipe);
         // Into the heap fed in the card's memory: likewise.
         crate::heapfeed::layer_wrote(at as usize, bytes);
+        crate::fence::wake_address(at.cast());
     }
 }
 

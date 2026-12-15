@@ -1398,11 +1398,14 @@ struct Arena {
 #[derive(Default)]
 struct Queue {
     uploads: Vec<Pending>,
-    /// Title slots the events wrote, to make at the drain.
-    mirrors: Vec<u64>,
+    /// Title slots the events wrote, to make at the drain, with the
+    /// address of the texture each depends on (0: unknown, held
+    /// fail-closed behind any deferred upload; V3.5 STR-01).
+    mirrors: Vec<(u64, u64)>,
     /// Title slots showing a texture whose levels with bytes changed, made
-    /// again at the drain after its copy (`CLANCY_FILLED_LEVELS`).
-    remakes: Vec<u64>,
+    /// again at the drain after its copy (`CLANCY_FILLED_LEVELS`), with
+    /// that texture's address as above.
+    remakes: Vec<(u64, u64)>,
     /// Title slots to make null at the drain if their host slot still shows
     /// that texture (its memory was released).
     unbind: Vec<(u64, Arc<Hosted>)>,
@@ -1977,7 +1980,7 @@ fn filled_read(late: &Late, before: u32, now: u32) {
     let slots = slots_showing(late.address);
     crate::descriptor::stage::left(late.address, late.address + 1);
     FILLED[1].fetch_add(slots.len() as u64, Relaxed);
-    with_queue(|q| q.remakes.extend(slots));
+    with_queue(|q| q.remakes.extend(slots.into_iter().map(|slot| (slot, late.address))));
 }
 
 /// Every [`WATCH_FRAMES`] frames (at a drain): the entries whose last read
@@ -2248,8 +2251,15 @@ pub(crate) fn slot_writing(handle: u64, key: u64) {
 
 /// The record of an event was written at `handle` ([`slot_writing`]): its
 /// slot is made at the next drain, after the event's copy.
-pub(crate) fn slot_written(handle: u64) {
-    with_queue(|q| q.mirrors.push(handle));
+pub(crate) fn slot_written(handle: u64, view: &View) {
+    // The texture this slot depends on, for the drain's per-texture
+    // release (STR-01); a view with no placed address is unknown (0)
+    // and held fail-closed, as every slot was before.
+    let dep = match view {
+        View::Placed(_, _, desc) => address(desc),
+        _ => 0,
+    };
+    with_queue(|q| q.mirrors.push((handle, dep)));
 }
 
 /// A placed texture view the registry leaves at its 0x230 call, because a
@@ -4567,6 +4577,22 @@ fn partition_snapshot<T>(
     (taken, rest, taken_counted)
 }
 
+/// V3.5 (STR-01): of the first `snap` of `items`, those not blocked
+/// are taken and the blocked stay ahead of the arrivals, order kept
+/// in both. A capped drain used to hold every mirror/remake/unbind
+/// behind one deferred upload; now only the deferred texture's own
+/// slots wait.
+fn split_blocked<T>(items: &mut Vec<T>, snap: usize, blocked: impl Fn(&T) -> bool) -> Vec<T> {
+    let arrivals = items.split_off(snap.min(items.len()));
+    let snapshot = std::mem::replace(items, arrivals);
+    let (taken, held): (Vec<T>, Vec<T>) = snapshot.into_iter().partition(|item| !blocked(item));
+    // Held snapshot items go before the arrivals, as they were.
+    let mut rest = held;
+    rest.append(items);
+    *items = rest;
+    taken
+}
+
 /// The first `snap` of `items` taken, the arrivals left in place.
 fn take_snapshot<T>(items: &mut Vec<T>, snap: usize) -> Vec<T> {
     let arrivals = items.split_off(snap.min(items.len()));
@@ -4721,18 +4747,38 @@ pub(crate) fn take() -> Option<Drained> {
                 0
             };
             // Recomputed after the partition: a snapshot upload left
-            // behind (deferred, or just started reading) holds the
-            // mirrors/remakes/unbind with it.
+            // behind (deferred, or just started reading) holds its
+            // own mirrors/remakes/unbind with it.
             let deferred = pending.len() < snap_uploads;
-            // Deferred uploads hold the snapshot's mirrors/remakes/unbind
-            // with them; otherwise the snapshot's go and arrivals stay.
-            let (mirrors, unbind, remakes) = if deferred {
+            // V3.5 (STR-01): deferred uploads hold only their own
+            // texture's slots (by dependency address, or the hosted
+            // texture for unbind; unknown dependency 0 is held
+            // fail-closed). Every other slot goes in this drain, so
+            // one large deferred texture no longer starves the
+            // descriptors of textures already copied. With the fix
+            // off, the old all-or-nothing hold stands.
+            let (mirrors, unbind, remakes) = if deferred && crate::perf_flags::drain_hol_fix() {
+                let held_n = snap_uploads - pending.len();
+                let held: Vec<(u64, usize)> = q.uploads[..held_n.min(q.uploads.len())]
+                    .iter()
+                    .map(|p| (p.late.address, Arc::as_ptr(&p.late.hosted) as usize))
+                    .collect();
+                let blocked_dep = |dep: u64| dep == 0 || held.iter().any(|&(at, _)| at == dep);
+                let mirrors = split_blocked(&mut q.mirrors, snap.1, |&(_, dep)| blocked_dep(dep))
+                    .into_iter().map(|(slot, _)| slot).collect();
+                let remakes = split_blocked(&mut q.remakes, snap.3, |&(_, dep)| blocked_dep(dep))
+                    .into_iter().map(|(slot, _)| slot).collect();
+                let unbind = split_blocked(&mut q.unbind, snap.2, |(_, hosted)| {
+                    held.iter().any(|&(_, ptr)| ptr == Arc::as_ptr(hosted) as usize)
+                });
+                (mirrors, unbind, remakes)
+            } else if deferred {
                 (Vec::new(), Vec::new(), Vec::new())
             } else {
                 (
-                    take_snapshot(&mut q.mirrors, snap.1),
+                    take_snapshot(&mut q.mirrors, snap.1).into_iter().map(|(slot, _)| slot).collect(),
                     take_snapshot(&mut q.unbind, snap.2),
-                    take_snapshot(&mut q.remakes, snap.3),
+                    take_snapshot(&mut q.remakes, snap.3).into_iter().map(|(slot, _)| slot).collect(),
                 )
             };
             if pending.is_empty() && mirrors.is_empty() && unbind.is_empty() && remakes.is_empty() {
@@ -6289,6 +6335,22 @@ mod drain_cap_tests {
         );
         // Only the taken counted bytes leave the queue's count.
         assert_eq!(taken_counted, 30);
+    }
+
+    #[test]
+    #[test]
+    fn split_blocked_releases_unblocked_snapshot_items_only() {
+        // Snapshot [a-blocked, b, c-blocked], arrival d: b goes,
+        // a/c stay ahead of d in order (STR-01).
+        let mut items = vec![(1u64, 10u64), (2, 20), (3, 10), (4, 20)];
+        let taken = super::split_blocked(&mut items, 3, |&(_, dep)| dep == 10);
+        assert_eq!(taken, vec![(2, 20)]);
+        assert_eq!(items, vec![(1, 10), (3, 10), (4, 20)]);
+        // Unknown dependency (0) is held fail-closed by the caller;
+        // nothing blocked takes the whole snapshot.
+        let mut items = vec![1u64, 2, 3];
+        assert_eq!(super::split_blocked(&mut items, 2, |_| false), vec![1, 2]);
+        assert_eq!(items, vec![3]);
     }
 
     #[test]

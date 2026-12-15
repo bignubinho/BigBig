@@ -199,7 +199,19 @@ fn fg_warning(missing: Missing, streamline: Option<&clancy_hle::slfg::MissingFil
 }
 
 fn should_use_builtin_unlocker(has_dll: bool, explicit_dll: bool, arch: clancy_hle::mfg::Arch) -> bool {
-    !has_dll && !explicit_dll && arch != clancy_hle::mfg::Arch::AmpereTuring
+    // V3.5 (CFG-01): the built-in unlocker is Ada/Blackwell only.
+    // Arch::Other (AMD included) used to fall through as true.
+    !has_dll
+        && !explicit_dll
+        && matches!(arch, clancy_hle::mfg::Arch::Ada | clancy_hle::mfg::Arch::Blackwell)
+}
+
+/// V3.5 (CFG-01): whether `load_mfg` must stay out entirely: mods
+/// off means off (the unlocker loaded with `mods = off` before), and
+/// a non-NVIDIA card gets no NVIDIA hooks. `CLANCY_MFG_UNLOCKER_FORCE=1`
+/// is the explicit override.
+fn mfg_blocked(arch: clancy_hle::mfg::Arch, no_mods: bool, force: bool) -> bool {
+    !force && (no_mods || arch == clancy_hle::mfg::Arch::Other)
 }
 
 /// Loads MFG Unlocker before D3D12 / Streamline initialization when
@@ -207,6 +219,15 @@ fn should_use_builtin_unlocker(has_dll: bool, explicit_dll: bool, arch: clancy_h
 /// ([`fg_choice`]).
 pub fn load_mfg() {
     if !mfg_asked() {
+        return;
+    }
+    let no_mods = std::env::var("CLANCY_NO_MODS").is_ok_and(|v| v.trim() == "1");
+    let force = std::env::var("CLANCY_MFG_UNLOCKER_FORCE").is_ok_and(|v| v.trim() == "1");
+    if mfg_blocked(clancy_hle::mfg::arch(), no_mods, force) {
+        tracing::info!(
+            no_mods,
+            "MFG Unlocker not loaded: mods off or a non-NVIDIA card (CFG-01; CLANCY_MFG_UNLOCKER_FORCE=1 overrides)"
+        );
         return;
     }
     let explicit_dll = std::env::var_os("CLANCY_MFG_UNLOCKER_DLL").is_some_and(|v| !v.is_empty());
@@ -676,6 +697,11 @@ mod fg_choice_tests {
         assert!(!should_use_builtin_unlocker(false, true, Arch::Ada));
         assert!(!should_use_builtin_unlocker(false, true, Arch::Blackwell));
         assert!(!should_use_builtin_unlocker(true, false, Arch::Ada));
+        assert!(!should_use_builtin_unlocker(false, false, Arch::Other));
+        assert!(mfg_blocked(Arch::Other, false, false));
+        assert!(mfg_blocked(Arch::Ada, true, false));
+        assert!(!mfg_blocked(Arch::Ada, false, false));
+        assert!(!mfg_blocked(Arch::Other, true, true));
     }
 
     #[test]

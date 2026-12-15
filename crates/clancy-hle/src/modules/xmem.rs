@@ -145,7 +145,7 @@ fn saturating_sub_bytes(current: usize, by: usize) -> usize {
 /// Adds to a byte counter without wrapping.
 fn counter_add(counter: &AtomicUsize, by: usize) {
     counter
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
             Some(saturating_add_bytes(v, by))
         })
         .ok();
@@ -154,7 +154,7 @@ fn counter_add(counter: &AtomicUsize, by: usize) {
 /// Subtracts from a byte counter without wrapping.
 fn counter_sub(counter: &AtomicUsize, by: usize) {
     counter
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
             Some(saturating_sub_bytes(v, by))
         })
         .ok();
@@ -1966,7 +1966,7 @@ pub extern "system" fn XMemTransferMemory(kind: u32, size: usize) -> BOOL {
     let standard = clancy_gpu::console::current().title_memory().1;
     let moved = kind == TITLE_TO_SYSTEM
         && TRANSFERRED
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |t| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |t| {
                 t.checked_add(size).filter(|&t| t <= standard)
             })
             .is_ok();

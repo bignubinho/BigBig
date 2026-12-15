@@ -96,7 +96,7 @@ extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *c
     }
     loop {
         // SAFETY: `addr` is an aligned live fence qword and `observed` is a local u64.
-        let woken = unsafe { clancy_hle::wait_on_address(addr as *const c_void, (&raw const observed).cast(), 8, 1) };
+        let woken = unsafe { clancy_hle::wait_on_address(addr as *const c_void, (&raw const observed).cast(), 8, 5) };
         observed = value.load(Ordering::Acquire);
         if observed == u64::MAX {
             return fallback();

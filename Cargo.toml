@@ -32,7 +32,6 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 object = { version = "0.41.0", default-features = false, features = ["read_core", "pe", "coff", "archive", "std"] }
 windows-sys = "0.61.2"
 windows = "0.62.2"
-windows-core = "0.62.2"
 blake3 = "1.8.7"
 memchr = "2.8.3"
 # x86-64 instruction decoding, for the loader's search of title code (MIT).
@@ -80,6 +79,20 @@ debug = "line-tables-only"
 # Across crates: every title call enters `clancy-hle` and crosses into
 # `clancy-gpu`, and without this nothing is inlined over that line.
 lto = "thin"
+
+# V3.5 (DEP-01): the distribution profile for A/B against release:
+# fat LTO and one codegen unit. panic stays "unwind" on purpose:
+# texevents::read_late relies on catch_unwind, abort would turn a
+# contained panic into a drain deadlock. Build:
+#   cargo build --profile dist -p clancy-launcher -p clancy
+# Not the default package profile until it wins an A/B (build time
+# and binary size are its costs; -C target-cpu=x86-64-v3 is a
+# separate A/B, never baked in for every user).
+[profile.dist]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+panic = "unwind"
 
 # The development build: release code generation plus the `diagnostics`
 # feature (`cargo build --profile diag -p clancy --features diagnostics`),

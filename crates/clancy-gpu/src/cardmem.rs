@@ -116,6 +116,25 @@ pub(crate) struct Figures {
     pub(crate) system: u64,
     /// The card's own memory in use, by the system's count.
     pub(crate) used: u64,
+    /// The PC's memory shared with the card in use: where what does
+    /// not fit on the card spills (MEM-01).
+    pub(crate) shared: u64,
+}
+
+/// V3.5 (MEM-01) VRAM pressure zone: 0 green (<85% of budget),
+/// 1 yellow (85-92%), 2 orange (92-97%), 3 red (>97%, or spill to
+/// shared memory past 512 MB whatever the local count says).
+/// Pure, so the thresholds are unit-tested, not tuned by feel.
+pub(crate) fn pressure_zone(used: u64, budget: u64, shared: u64) -> u8 {
+    if shared > 512 << 20 || budget == 0 {
+        return if shared > 512 << 20 { 3 } else { 0 };
+    }
+    match used.saturating_mul(100) / budget {
+        0..=84 => 0,
+        85..=91 => 1,
+        92..=96 => 2,
+        _ => 3,
+    }
 }
 
 impl Figures {
@@ -172,7 +191,7 @@ const NO_FIGURES: u32 = u32::MAX;
 /// compared with another for change).
 fn publish_room(word: &AtomicU64, room: Option<u64>) {
     let units = room.map_or(NO_FIGURES, |r| (r / ROOM_UNIT).min(u64::from(NO_FIGURES - 1)) as u32);
-    let _ = word.fetch_update(std::sync::atomic::Ordering::Release, Relaxed, |w| {
+    let _ = word.try_update(std::sync::atomic::Ordering::Release, Relaxed, |w| {
         Some(((w >> 32).wrapping_add(1) & 0xFFFF_FFFF) << 32 | u64::from(units))
     });
 }
@@ -217,10 +236,11 @@ fn look() -> (Option<Figures>, u64) {
         return (l.figures, l.heaps);
     }
     let asked = ASKED.load(Relaxed);
-    l.figures = host.video_memory().map(|[system, used, ..]| Figures {
+    l.figures = host.video_memory().map(|[system, used, _, shared]| Figures {
         budget: if asked == 0 { system } else { system.min(asked) },
         system,
         used,
+        shared,
     });
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
     publish_room(&ROOM_LOOK, l.figures.map(|f| f.target().saturating_sub(f.used)));
@@ -304,7 +324,7 @@ pub(crate) fn may_place(bytes: u64) -> bool {
 }
 
 fn reserve_placement(placed: &AtomicU64, used: u64, limit: u64, bytes: u64) -> bool {
-    placed.fetch_update(Relaxed, Relaxed, |current| {
+    placed.try_update(Relaxed, Relaxed, |current| {
         let next = current.checked_add(bytes)?;
         (next <= limit.checked_sub(used)?).then_some(next)
     }).is_ok()
@@ -384,10 +404,10 @@ fn sharing_is_chosen_unless_asked_for() {
 fn members_go_apart_only_where_the_stream_and_the_slack_still_fit() {
     const GB: u64 = 1 << 30;
     // A 16 GB card early on: 2 GB used, 2.2 GB of members, 6 GB to stream.
-    let big = Figures { budget: 15 * GB, system: 15 * GB, used: 2 * GB };
+    let big = Figures { budget: 15 * GB, system: 15 * GB, used: 2 * GB, shared: 0 };
     assert!(fits_apart(big, 2 * GB + GB / 5, 6 * GB));
     // An 8 GB card at 1440p: 1 GB used, 2.2 GB of members, 2.4 GB to stream.
-    let small = Figures { budget: 7 * GB + GB / 5, system: 7 * GB + GB / 5, used: GB };
+    let small = Figures { budget: 7 * GB + GB / 5, system: 7 * GB + GB / 5, used: GB, shared: 0 };
     assert!(!fits_apart(small, 2 * GB + GB / 5, 2 * GB + 2 * GB / 5));
     // The same card with an upscaler: 0.6 GB of members.
     assert!(fits_apart(small, 3 * GB / 5, 2 * GB + 2 * GB / 5));
@@ -518,6 +538,18 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn pressure_zones_at_their_thresholds() {
+        assert_eq!(super::pressure_zone(84, 100, 0), 0);
+        assert_eq!(super::pressure_zone(85, 100, 0), 1);
+        assert_eq!(super::pressure_zone(92, 100, 0), 2);
+        assert_eq!(super::pressure_zone(97, 100, 0), 3);
+        // Spill past 512 MB is red whatever the local count says.
+        assert_eq!(super::pressure_zone(50, 100, 600 << 20), 3);
+        assert_eq!(super::pressure_zone(50, 100, 512 << 20), 0);
+        assert_eq!(super::pressure_zone(0, 0, 0), 0);
+    }
+
     use super::*;
     use std::sync::atomic::AtomicBool;
 

@@ -71,6 +71,8 @@ pub(crate) const FLAGS: &[&str] = &[
     "CLANCY_COPY_SLAB",
     "CLANCY_WAITABLE_SWAPCHAIN",
     "CLANCY_WAITABLE_LATENCY",
+    "CLANCY_DRAIN_HOL_FIX",
+    "CLANCY_VRAM_GOVERNOR",
 ];
 
 fn format_flag_log(var: &str, label: &str) -> String {
@@ -92,6 +94,33 @@ pub(crate) fn env_flag(cell: &OnceLock<bool>, var: &str, label: &str, default: b
         let msg = format_flag_log(var, label);
         tracing::info!(on, "{msg}");
         on
+    })
+}
+
+/// V3.5 (STR-01): a capped drain releases the mirrors/remakes/unbind
+/// whose texture was not deferred, instead of holding every slot
+/// behind one deferred upload. On by default (a bug fix);
+/// `CLANCY_DRAIN_HOL_FIX=0` is the field rollback.
+#[inline]
+pub(crate) fn drain_hol_fix() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_flag(&ON, "CLANCY_DRAIN_HOL_FIX", "per-texture drain release (STR-01)", true)
+}
+
+/// V3.5 (MEM-01): VRAM pressure governor mode: 0 off, 1 shadow
+/// (default: log the zone, act on nothing), 2 enforce (opt-in A/B:
+/// shed kept textures harder in the red zone).
+#[inline]
+pub(crate) fn vram_governor() -> u8 {
+    static MODE: OnceLock<u8> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = match std::env::var("CLANCY_VRAM_GOVERNOR").ok().as_deref().map(str::trim) {
+            Some("0" | "off" | "false" | "no") => 0,
+            Some("1" | "on" | "true" | "yes" | "enforce") => 2,
+            _ => 1,
+        };
+        tracing::info!(mode, "perf: VRAM governor (CLANCY_VRAM_GOVERNOR: 0 off, 1 shadow, 2 enforce)");
+        mode
     })
 }
 

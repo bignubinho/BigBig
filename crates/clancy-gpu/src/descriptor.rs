@@ -1731,7 +1731,7 @@ fn event_record(handle: u64, view: View) {
         crate::texevents::slot_writing(handle, u64::from(generation) << 32 | u64::from(i));
         write_words(handle, i, generation, Some(carried));
     });
-    crate::texevents::slot_written(handle);
+    crate::texevents::slot_written(handle, &host);
 }
 
 /// Runs `f`, a write at `handle`, while no making of the slot's host slot

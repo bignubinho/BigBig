@@ -11,6 +11,44 @@ Base: Clancy oficial v1.8.3, fork lado a lado, oficial intacto como rollback.
 Hardware de medição: RX 9070 16 GB + Ryzen 5 5600 + 32 GB DDR4-3200,
 2560×1440. Meta: tudo no full, 35 fps nativos, sem gráfico feio.
 
+## V3.5 — Patch grande: auditoria Neon + GPT + vodkas (bugs corrigidos, tuning em A/B)
+- **Streaming (STR-01):** drain com cap não segura mais todos os
+  mirrors/remakes/unbind atrás de um upload adiado: só os slots da
+  textura adiada esperam (dependência por endereço; desconhecida
+  continua fail-closed). `CLANCY_DRAIN_HOL_FIX=0` é o rollback.
+- **VRAM (MEM-01/STR-04):** governador de pressão
+  `CLANCY_VRAM_GOVERNOR` (shadow por padrão: loga zona
+  85/92/97% + spill shared>512 MB, não age; `=1` enforce opt-in
+  derruba kept na zona vermelha, teto 256 MB por olhar); log do
+  teto efetivo do kept (não só o cap).
+- **CPU (CPU-01/09/10, BUG-01/03, PAC-01):** workers DirectStorage
+  teto 4 em CPU ≤12 threads e presets sem
+  `CLANCY_DSTORAGE_PRIORITY=normal` (voltam a below-normal);
+  ValueWait no present espera até 2 ms antes de forçar; escrita
+  bottom-of-pipe acorda waiters (timeout do fence 1→5 ms); sem
+  `Sleep(0)` em frame atrasado; `DEFER_LISTS=auto` ganhou o
+  callsite que faltava; waitable swapchain só desliga após 3
+  timeouts seguidos.
+- **Injetores (CFG-01):** MFG Unlocker não carrega em GPU
+  não-NVIDIA nem com mods off (`CLANCY_MFG_UNLOCKER_FORCE=1`
+  força); built-in só Ada/Blackwell.
+- **Telemetria (TEL-01):** schema CSV corrigido (+10 colunas de
+  pool), syscall de memória a cada 15 presents, colunas novas
+  `preparing_us,on_gpu_us,gpu_busy_pct` no fim do CSV.
+- **Higiene:** `CLANCY_RT_NO_HITS` na identidade de shader do
+  launcher (CFG-02), `[profile.dist]` fat LTO/cgu=1 com
+  panic=unwind (DEP-01, A/B de build), dep morta removida,
+  `try_update`, EcoQoS logado (vodka), HashSet de submit reusado.
+- **Não ligado em pilha:** async compute, shader opt/F16/fast-fp/
+  host-float/promote, made-ready/coalesce/thin-demand, mimalloc,
+  alias share, stream_budget e o resto da escada são A/B um fator
+  por vez (script `v35-ab.ps1` do relatório). Sampler Feedback,
+  DirectStorage 1.4/Zstd e PSDB não plugam no asset Xbox —
+  registrados com motivo, sem promessa.
+- Nenhum ganho de fps declarado: NÃO QUANTIFICÁVEL SEM BENCHMARK
+  (mesma rota, sem FG/vsync, metrics on). Créditos: auditoria
+  Neon, pesquisa GPT, vodka 0.7.4/RDNA, Clancy e cadeia (NOTICE).
+
 ## V3.4 — Patch grande da madrugada: descriptor, boost de textura esperada, copy trim, idade DirectStorage e probe LICM
 - **Descriptor (correção do crash V3.2):** recusa de slot dinâmico
   agora faz reclaim + retry 1× por frame (settle com try_lock, poll
