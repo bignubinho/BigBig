@@ -161,6 +161,21 @@ impl Settings {
         self.get(key).trim().eq_ignore_ascii_case("on")
     }
 
+    /// What changed since `other` (the choices as the launcher opened, for the
+    /// session-changes list): key, before, after, in file order. Navigation and
+    /// the hidden markers are not choices, so they never show as a change.
+    pub fn diff(&self, other: &Settings) -> Vec<(&'static str, String, String)> {
+        const SKIP: &[&str] = &[
+            "last_tab", "prompts_version", "cache_old_seen", "reco_version",
+            "driver_dismissed", "shaders_seen", "rebar_seen", "nv_heap_crash", "crash_seen",
+        ];
+        self.values
+            .iter()
+            .filter(|(k, v)| !SKIP.contains(k) && other.get(k) != v.as_str())
+            .map(|(k, v)| (*k, other.get(k).to_owned(), v.clone()))
+            .collect()
+    }
+
     /// The defaults with every line of `text` that names a known key (`key = value`).
     pub fn parse(text: &str) -> Settings {
         let mut s = Settings::default();
@@ -316,6 +331,20 @@ mod tests {
         assert_eq!(s.get("extra"), "CLANCY_FILLED_LEVELS=1;CLANCY_POOL_NATIVE=1");
         assert_eq!(s.get("stream_budget"), "default");
         assert_eq!(s.get("texture_upgrades"), "default");
+    }
+
+    #[test]
+    fn diff_names_the_changed_choices_and_skips_navigation_and_markers() {
+        let before = Settings::default();
+        let mut now = before.clone();
+        now.set("upscaler", "xess quality");
+        now.set("last_tab", "tools");
+        now.set("crash_seen", "1");
+        assert_eq!(
+            now.diff(&before),
+            vec![("upscaler", "fsr native".to_owned(), "xess quality".to_owned())]
+        );
+        assert!(before.diff(&before).is_empty());
     }
 
     #[test]

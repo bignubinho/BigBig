@@ -5,6 +5,11 @@
 //! that the window is never held. The eight functional pages underneath keep their ids,
 //! shortcuts and settings; only their grouping and presentation are reorganised. The
 //! header checks the BIGBIG repository's releases on open (never the upstream Clancy).
+//! The Inicio area opens with a This PC readiness block (card, screen, RAM and the
+//! commit limit, with the memory fix, the logs zip and the A/B comparator one click
+//! away), every area carries a search over the options (the F10 catalogue included
+//! once it is loaded), and the choices changed since the window opened are listed
+//! with a restore, so nothing is changed blind.
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -127,6 +132,69 @@ fn area_of(page: usize) -> usize {
         6 => 3,
         _ => 4,
     }
+}
+
+/// The options the search can find: title text key and the functional page each
+/// one lives on. The F10 catalogue's own options join these at run time once the
+/// catalogue is loaded (page 4); a result only ever navigates, it changes nothing.
+const SEARCH_INDEX: &[(&str, usize)] = &[
+    ("reco", 0), ("t_prepare", 0), ("game_folder", 0), ("console", 0),
+    ("game_language", 0), ("prompts", 0), ("skip_intro", 0),
+    ("window", 1), ("monitor", 1), ("resolution", 1), ("screen", 1),
+    ("rate", 1), ("vsync", 1), ("pacing", 1), ("hdr", 1),
+    ("upscaler", 2), ("fsr_version", 2), ("sharpening", 2), ("framegen", 2),
+    ("fg_backend", 2), ("texture", 2), ("budget", 2), ("upgrades", 2),
+    ("dens_crowd", 2), ("dens_traffic", 2), ("ultra", 2),
+    ("input", 3), ("first_person", 3), ("sens", 3), ("invert", 3),
+    ("triggers", 3), ("sdl", 3), ("tab_options", 4),
+    ("perf", 5), ("metrics", 5), ("audio_lock", 5), ("weather", 5),
+    ("rt_omm", 5), ("wait", 5), ("prio", 5), ("mmcss", 5), ("extra_title", 5),
+    ("mods_load", 6), ("store_ultimate", 6), ("store_vice_city", 6),
+    ("spotify_title", 6), ("os_title", 6),
+    ("t_ab", 7), ("t_zip", 7), ("t_logs", 7), ("t_cache", 7),
+    ("save_backup", 7), ("mem_check", 7), ("preset_title", 7),
+    ("t_update", 7), ("donate", 7), ("t_reset", 7), ("t_preflight", 7),
+];
+
+/// A label or query folded for searching: lower case, accents dropped, so
+/// `grafico` finds "Grafico" with its accent and `textura` the texture options.
+fn search_fold(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        for c in c.to_lowercase() {
+            out.push_str(match c {
+                '\u{e0}'..='\u{e5}' => "a",
+                '\u{e8}'..='\u{eb}' => "e",
+                '\u{ec}'..='\u{ef}' => "i",
+                '\u{f2}'..='\u{f6}' => "o",
+                '\u{f9}'..='\u{fc}' => "u",
+                '\u{e7}' => "c",
+                '\u{f1}' => "n",
+                '\u{fd}' | '\u{ff}' => "y",
+                '\u{df}' => "ss",
+                _ => {
+                    out.push(c);
+                    continue;
+                }
+            });
+        }
+    }
+    out
+}
+
+/// The entries (label, page) a query matches, in index order; an empty query
+/// matches nothing (the search shows no list until something is typed).
+fn search_filter(entries: &[(String, usize)], query: &str) -> Vec<usize> {
+    let q = search_fold(query.trim());
+    if q.is_empty() {
+        return Vec::new();
+    }
+    entries
+        .iter()
+        .enumerate()
+        .filter(|(_, (label, _))| search_fold(label).contains(&q))
+        .map(|(i, _)| i)
+        .collect()
 }
 
 /// The system fonts the launcher draws with (Segoe UI and Segoe's icons), egui's own
@@ -306,6 +374,8 @@ enum Then {
     UndoPreset(PathBuf),
     /// A configuration profile deleted.
     DeleteProfile(String),
+    /// The choices as the window opened, put back (the session diff's restore).
+    RestoreSession,
 }
 
 /// What the update thread answers: a check (and whether Diego asked for it, so
@@ -350,6 +420,16 @@ pub struct App {
     lang: Lang,
     s: Settings,
     saved: Settings,
+    /// The choices as the window opened (after the F10 sync): the session
+    /// diff is measured against these, and its restore puts them back.
+    session_start: Settings,
+    /// The option search typed in the hero (every area).
+    search: String,
+    /// The A/B comparator asked for from Inicio: scroll to it in Suporte/Apoio.
+    goto_ab: bool,
+    /// The memory warning as last judged, and the language it was judged in
+    /// (the registry and the drives are not read every frame).
+    mem_cache: Option<(Lang, Option<(String, bool)>)>,
     has_nvidia: bool,
     has_intel_mfg: bool,
     hw: Option<Hardware>,
@@ -485,6 +565,10 @@ impl App {
         let preflight_latest = root.layer.as_ref().is_some_and(|l| preflight::latest_path(&l.home).is_file());
         let mut app = App {
             saved: s.clone(),
+            session_start: s.clone(),
+            search: String::new(),
+            goto_ab: false,
+            mem_cache: None,
             s,
             lang,
             has_nvidia: system::has_nvidia(),
@@ -534,6 +618,8 @@ impl App {
             root,
         };
         app.take_f10_changes();
+        // The session baseline is what the window opened showing, F10 sync included.
+        app.session_start = app.s.clone();
         app
     }
 
@@ -857,6 +943,15 @@ impl App {
                     };
                     let _ = tx.send(UpdMsg::Applied(update::apply(&root, &rel, &progress).map_err(|e| format!("{e:#}"))));
                 });
+            }
+            Then::RestoreSession => {
+                // Back to the choices as opened; the page shown and the
+                // launcher's language stay where they are.
+                let tab = self.s.get("last_tab").to_owned();
+                let lang_code = self.s.get("ui_language").to_owned();
+                self.s = self.session_start.clone();
+                self.s.set("last_tab", tab.as_str());
+                self.s.set("ui_language", lang_code.as_str());
             }
             Then::VirtualMemory => {
                 let _ = std::process::Command::new("SystemPropertiesPerformance.exe").spawn();
@@ -1925,24 +2020,33 @@ fn top3_fits(rows_end: f32, height: f32, count: usize) -> bool {
 
 fn head(ui: &mut egui::Ui, s: &str, first: bool) {
     if !first {
-        ui.add_space(20.0);
+        ui.add_space(18.0);
     }
-    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
-    let title = paint_text(ui, pos2(r.left(), r.center().y), Align2::LEFT_CENTER, s, semi(15.0), c::TEXT);
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
+    // A short pink tick marks the section; the hairline stays graphite.
+    ui.painter().rect_filled(
+        Rect::from_min_size(pos2(r.left(), r.center().y - 8.0), vec2(3.0, 16.0)),
+        CornerRadius::same(2),
+        c::NEON_PINK,
+    );
+    let title = paint_text(ui, pos2(r.left() + 12.0, r.center().y), Align2::LEFT_CENTER, s, semi(15.0), c::TEXT);
     neon_hline(ui.painter(), title.right() + 14.0, r.right(), r.center().y, 1.0);
-    ui.add_space(6.0);
+    ui.add_space(8.0);
 }
 
-/// One control row: no card shell, just the title and note at
-/// full width, the control below them wrapping onto its own lines, and a divider
-/// below. Stacked on purpose: a side-by-side row let a wide control (the FPS
-/// slider with its chips) squeeze the title into one letter per line, and the
-/// dock summary painted name and value over each other. Nothing here can be
-/// squeezed below the content width, at any window size or language.
+/// One option card: a quiet graphite surface with a hairline border, the
+/// title and what the option does at full width, the control below them
+/// wrapping onto its own lines. Stacked on purpose: a side-by-side row let
+/// a wide control (the FPS slider with its chips) squeeze the title into
+/// one letter per line. Nothing here can be squeezed below the content
+/// width, at any window size or language. Neon stays where it means
+/// something: the control itself, never the card shell.
 fn card(ui: &mut egui::Ui, title: &str, note: &str, enabled: bool, control: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::new()
-        .fill(Color32::TRANSPARENT)
-        .inner_margin(egui::Margin { left: 0, right: 2, top: 12, bottom: 14 })
+        .fill(c::CARD)
+        .stroke(Stroke::new(1.0, c::BORDER))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(egui::Margin::symmetric(16, 13))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             let size = if title.chars().count() > 52 { 12.5 } else { 13.5 };
@@ -1951,14 +2055,13 @@ fn card(ui: &mut egui::Ui, title: &str, note: &str, enabled: bool, control: impl
                 ui.add_space(3.0);
                 ui.add(egui::Label::new(RichText::new(note).font(desc()).color(if enabled { c::SUB } else { c::DIM })).wrap());
             }
-            ui.add_space(8.0);
+            ui.add_space(9.0);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(10.0, 8.0);
                 ui.add_enabled_ui(enabled, control);
             });
         });
-    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
-    ui.painter().line_segment([pos2(r.left(), r.center().y), pos2(r.right(), r.center().y)], Stroke::new(1.0, c::BORDER));
+    ui.add_space(10.0);
 }
 
 /// The switch pill itself (44 x 24, round knob), shared by `toggle` and the
@@ -2545,17 +2648,21 @@ impl App {
     fn area_hero(&mut self, ui: &mut egui::Ui) {
         let area = area_of(self.page);
         let (_, label, desc_key, _) = AREAS[area];
-        ui.label(RichText::new(self.t(label)).font(semi(24.0)).color(c::TEXT));
+        ui.label(RichText::new(self.t(label)).font(semi(26.0)).color(c::TEXT));
         ui.add_space(2.0);
         ui.add(egui::Label::new(RichText::new(self.t(desc_key)).font(desc()).color(c::SUB)).wrap());
         ui.add_space(10.0);
-        let chips: Vec<String> = match area {
+        let mut chips: Vec<String> = match area {
             0 => vec![self.label_of("console", self.s.get("console")), self.label_of("resolution", self.s.get("resolution"))],
             1 => vec![self.label_of("upscaler", self.s.get("upscaler")), self.label_of("frame_generation", self.s.get("frame_generation")), self.label_of("texture_detail", self.s.get("texture_detail"))],
             2 => vec![self.label_of("input", self.s.get("input")), self.label_of("prompts", self.s.get("prompts"))],
             3 => vec![if self.s.on("mods") { self.t("mods_load").to_owned() } else { self.t("off").to_owned() }],
             _ => vec![self.t("t_logs").to_owned(), self.t("t_cache").to_owned(), self.t("extra_title").to_owned()],
         };
+        let changed = self.s.diff(&self.session_start).len();
+        if changed > 0 {
+            chips.push(fmt(self.t("session_chip"), &[&changed.to_string()]));
+        }
         ui.horizontal_wrapped(|ui| {
             for chip in chips {
                 egui::Frame::new().fill(c::CARD).stroke(Stroke::new(1.0, c::BORDER)).corner_radius(CornerRadius::same(14)).inner_margin(egui::Margin::symmetric(12, 5)).show(ui, |ui| {
@@ -2563,6 +2670,62 @@ impl App {
                 });
             }
         });
+        ui.add_space(12.0);
+        // The option search: type, pick a result, land on its page. It only
+        // navigates; the F10 catalogue's options join once it is loaded.
+        let hint = self.t("search_hint").to_owned();
+        let mut query = self.search.clone();
+        ui.add_sized(
+            vec2(ui.available_width(), 38.0),
+            egui::TextEdit::singleline(&mut query)
+                .font(body())
+                .hint_text(RichText::new(hint).font(body()).color(c::DIM))
+                .align(Align2::LEFT_CENTER)
+                .margin(vec2(12.0, 8.0)),
+        );
+        self.search = query;
+        if !self.search.trim().is_empty() {
+            let mut entries: Vec<(String, usize)> =
+                SEARCH_INDEX.iter().map(|(key, page)| (self.t(key).to_owned(), *page)).collect();
+            if let Some((_, Some(cat))) = &self.opts.cat {
+                for tab in &cat.tabs {
+                    for section in &tab.sections {
+                        for opt in &section.opts {
+                            entries.push((opt.name.clone(), 4));
+                        }
+                    }
+                }
+            }
+            let hits = search_filter(&entries, &self.search);
+            let mut go: Option<usize> = None;
+            ui.add_space(6.0);
+            if hits.is_empty() {
+                ui.label(RichText::new(self.t("search_none")).font(desc()).color(c::DIM));
+            }
+            for i in hits.into_iter().take(8) {
+                let (label, page) = &entries[i];
+                let area_label = self.t(AREAS[area_of(*page)].1);
+                let text = format!("{label}   \u{b7}   {area_label}");
+                let r = ui.add_sized(
+                    vec2(ui.available_width(), 36.0),
+                    egui::Button::new(RichText::new(text).font(body()).color(c::TEXT))
+                        .fill(c::FIELD)
+                        .stroke(Stroke::new(1.0, c::BORDER))
+                        .corner_radius(CornerRadius::same(8)),
+                );
+                if r.clicked() {
+                    go = Some(*page);
+                }
+                ui.add_space(4.0);
+            }
+            if let Some(page) = go {
+                self.page = page;
+                if page == 5 {
+                    self.lab_open = true;
+                }
+                self.search.clear();
+            }
+        }
         ui.add_space(14.0);
     }
 
@@ -2598,7 +2761,195 @@ impl App {
 
     // ---- pages ----
 
+
+    /// The logs' zip on its thread (Suporte/Apoio and the This PC block share
+    /// it): the result is said when it ends, the window never freezes.
+    fn start_log_zip(&mut self) {
+        if let Some(l) = self.root.layer.clone()
+            && self.bg_rx.is_none()
+        {
+            let (tx, rx) = channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(BgMsg::Zip(services::log_zip(&l).is_some()));
+            });
+            self.bg_rx = Some(rx);
+        }
+    }
+
+    /// "Este PC": the card, screen, RAM and commit limit as read, whether the
+    /// PC is ready, and the three support actions that used to hide in
+    /// Suporte/Apoio (memory fix when memory is short, logs zip, A/B
+    /// comparator). Nothing here changes a setting by itself.
+    fn this_pc(&mut self, ui: &mut egui::Ui) {
+        if self.mem_cache.as_ref().is_none_or(|(lang, _)| *lang != self.lang) {
+            self.mem_cache = Some((self.lang, system::memory_check(self.lang)));
+        }
+        let mem_warn = self.mem_cache.as_ref().and_then(|(_, w)| w.clone());
+        let (ram, commit) = system::memory();
+        let gb = |b: u64| (b as f64 / f64::from(1u32 << 30)).round() as u64;
+        let ready = self.ok() && mem_warn.as_ref().is_none_or(|(_, block)| !*block);
+        let mut rows: Vec<(&str, String)> = Vec::new();
+        match &self.hw {
+            Some(hw) => {
+                rows.push(("pc_gpu", format!("{} \u{b7} {:.0} GB", hw.gpu, hw.vram_gb)));
+                rows.push(("pc_screen", format!("{}x{} \u{b7} {} Hz", hw.screen_w, hw.screen_h, hw.hz)));
+                if let Some(d) = &hw.driver {
+                    rows.push(("st_driver", format!("{} \u{b7} {}", d.version, d.month_year())));
+                }
+            }
+            None => rows.push(("pc_gpu", self.t("pc_wait").to_owned())),
+        }
+        if ram > 0 {
+            rows.push(("pc_ram", format!("{} GB", gb(ram))));
+            rows.push(("pc_commit", format!("{} GB", gb(commit))));
+        }
+        let (title, note, state, state_color) = (
+            self.t("pc_title").to_owned(),
+            self.t("pc_note").to_owned(),
+            self.t(if ready { "pc_ready" } else { "pc_attention" }).to_owned(),
+            if ready { c::GOOD } else { c::WARN },
+        );
+        let labels: Vec<String> = rows.iter().map(|(k, _)| self.t(k).to_owned()).collect();
+        let (zip_label, bench_label, fix_label) = (
+            self.t("b_zip").to_owned(),
+            self.t("b_bench_go").to_owned(),
+            self.t("pc_fix_memory").to_owned(),
+        );
+        let can_zip = self.root.layer.is_some() && self.bg_rx.is_none();
+        let mut act = "";
+        egui::Frame::new()
+            .fill(c::CARD)
+            .stroke(Stroke::new(1.0, c::BORDER))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(egui::Margin::symmetric(18, 14))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(&title).font(semi(16.0)).color(c::TEXT));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(RichText::new(&state).font(strong()).color(state_color));
+                    });
+                });
+                ui.add_space(3.0);
+                ui.add(egui::Label::new(RichText::new(&note).font(desc()).color(c::SUB)).wrap());
+                ui.add_space(10.0);
+                for ((_, value), label) in rows.iter().zip(&labels) {
+                    ui.horizontal(|ui| {
+                        ui.set_min_height(24.0);
+                        ui.allocate_ui_with_layout(vec2(170.0, 24.0), Layout::left_to_right(Align::Center), |ui| {
+                            ui.label(RichText::new(label).font(body()).color(c::DIM));
+                        });
+                        ui.add(egui::Label::new(RichText::new(value).font(body()).color(c::TEXT)).truncate());
+                    });
+                }
+                ui.add_space(10.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(10.0, 8.0);
+                    ui.add_enabled_ui(can_zip, |ui| {
+                        if button(ui, &zip_label, false, 140.0, 34.0).clicked() {
+                            act = "zip";
+                        }
+                    });
+                    if button(ui, &bench_label, false, 180.0, 34.0).clicked() {
+                        act = "bench";
+                    }
+                    if mem_warn.is_some() && button(ui, &fix_label, true, 180.0, 34.0).clicked() {
+                        act = "memory";
+                    }
+                });
+            });
+        ui.add_space(14.0);
+        match act {
+            "zip" => self.start_log_zip(),
+            "bench" => {
+                self.page = 7;
+                self.goto_ab = true;
+            }
+            "memory" => {
+                if let Some((w, _)) = mem_warn {
+                    self.ask(w, Kind::Warning, Then::VirtualMemory);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The choices changed since the window opened, before -> after, with a
+    /// restore. The choices save as they change, so this is the honest form
+    /// of "unsaved changes": what this session changed, said plainly.
+    fn session_card(&mut self, ui: &mut egui::Ui) {
+        head(ui, self.t("session_title"), false);
+        let diff = self.s.diff(&self.session_start);
+        if diff.is_empty() {
+            banner(ui, self.t("session_none"), false);
+            return;
+        }
+        let name_of = |key: &str| -> String {
+            let title = match key {
+                "frame_generation" => "framegen",
+                "texture_detail" => "texture",
+                "stream_budget" => "budget",
+                "texture_upgrades" => "upgrades",
+                "crowd_density" => "dens_crowd",
+                "traffic_density" => "dens_traffic",
+                "frame_rate" => "rate",
+                "window_mode" => "window",
+                "screen_size" => "screen",
+                "even_pacing" => "pacing",
+                "mouse_sens" => "sens",
+                "invert_y" => "invert",
+                "ds_triggers" => "triggers",
+                "sdl_pads" => "sdl",
+                "perf_panel" => "perf",
+                "weather_fix" => "weather",
+                "pipeline_wait" => "wait",
+                "priority" => "prio",
+                "mods" => "mods_load",
+                "memory_check" => "mem_check",
+                "language" => "game_language",
+                "extra" => "extra_title",
+                other => other,
+            };
+            let t = self.t(title);
+            if t == title { key.to_owned() } else { t.to_owned() }
+        };
+        let lines: Vec<String> = diff
+            .iter()
+            .take(14)
+            .map(|(key, before, after)| {
+                format!("{}: {} \u{2192} {}", name_of(key), self.label_of(key, before), self.label_of(key, after))
+            })
+            .collect();
+        let more = diff.len().saturating_sub(lines.len());
+        let restore_label = self.t("session_restore").to_owned();
+        let mut restore = false;
+        egui::Frame::new()
+            .fill(c::CARD)
+            .stroke(Stroke::new(1.0, c::BORDER))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(egui::Margin::symmetric(18, 14))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                for line in &lines {
+                    ui.add(egui::Label::new(RichText::new(line).font(body()).color(c::SUB)).wrap());
+                    ui.add_space(2.0);
+                }
+                if more > 0 {
+                    ui.label(RichText::new(format!("+{more}")).font(body()).color(c::DIM));
+                }
+                ui.add_space(8.0);
+                if button(ui, &restore_label, false, 200.0, 34.0).clicked() {
+                    restore = true;
+                }
+            });
+        ui.add_space(10.0);
+        if restore {
+            self.ask(self.t("session_ask").to_owned(), Kind::Question, Then::RestoreSession);
+        }
+    }
+
     fn page_game(&mut self, ui: &mut egui::Ui) {
+        self.this_pc(ui);
         // A driver of the card older than half a year: said, with the maker's page, until the
         // player dismisses it for that driver (a laptop maker's driver may be all there is).
         if let Some(d) = self.hw.as_ref().and_then(|h| h.driver.clone())
@@ -2750,6 +3101,7 @@ impl App {
         self.toggle_card(ui, "skip_intro", "skip_intro", "skip_intro_note", true);
         head(ui, self.t("grp_status"), false);
         self.status(ui);
+        self.session_card(ui);
     }
 
     fn status(&mut self, ui: &mut egui::Ui) {
@@ -3971,6 +4323,12 @@ impl App {
                 act = "logs";
             }
         });
+        if self.goto_ab {
+            // Asked for from Inicio: land on the comparator, not the area's top.
+            let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
+            ui.scroll_to_rect(r, Some(Align::TOP));
+            self.goto_ab = false;
+        }
         self.ab_compare_card(ui, bw);
         card(ui, self.t("t_zip"), self.t("t_zip_note"), true, |ui| {
             if button(ui, self.t("b_zip"), false, bw, 32.0).clicked() {
@@ -4095,17 +4453,7 @@ impl App {
                     }
                 }
             }
-            "zip" => {
-                if let Some(l) = layer
-                    && self.bg_rx.is_none()
-                {
-                    let (tx, rx) = channel();
-                    std::thread::spawn(move || {
-                        let _ = tx.send(BgMsg::Zip(services::log_zip(&l).is_some()));
-                    });
-                    self.bg_rx = Some(rx);
-                }
-            }
+            "zip" => self.start_log_zip(),
             "cache" => {
                 if let Some(l) = layer {
                     if let Some(info) = paths::game_running_info() {
@@ -4309,6 +4657,26 @@ pub fn window_icon() -> egui::IconData {
 #[cfg(test)]
 mod ui_tests {
     use super::*;
+
+    #[test]
+    fn search_folds_accents_and_only_navigates_to_real_pages() {
+        let entries: Vec<(String, usize)> = vec![
+            ("Gr\u{e1}fico".into(), 1),
+            ("Detalhe de textura".into(), 2),
+            ("Comparador A/B".into(), 7),
+        ];
+        assert_eq!(search_filter(&entries, "grafico"), vec![0]);
+        assert_eq!(search_filter(&entries, "TEXTURA"), vec![1]);
+        assert_eq!(search_filter(&entries, "  "), Vec::<usize>::new());
+        assert_eq!(search_filter(&entries, "xyz"), Vec::<usize>::new());
+        // Every indexed option names a real text and a real page, once.
+        let mut seen = std::collections::HashSet::new();
+        for (key, page) in SEARCH_INDEX {
+            assert!(*page < PAGES.len(), "{key}: page {page}");
+            assert_ne!(text(Lang::En, key), *key, "{key}: no English text");
+            assert!(seen.insert(*key), "{key}: indexed twice");
+        }
+    }
 
     #[test]
     fn footer_phrase_is_exact() {
