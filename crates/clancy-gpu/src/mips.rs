@@ -799,6 +799,10 @@ fn select_groups(
     taken
 }
 
+fn should_bypass_drain_select(cap: u64, budget: std::time::Duration) -> bool {
+    cap == 0 && budget.is_zero()
+}
+
 /// `front` ahead of `rest`, each in its own order: what a drain
 /// gives back ([`requeue_front`]) ahead of what arrived meanwhile.
 fn front_first<T>(front: Vec<T>, rest: Vec<T>) -> Vec<T> {
@@ -1062,7 +1066,7 @@ pub(crate) fn take() -> Vec<Vec<QueuedOp>> {
     }
     let cap = crate::perf_flags::drain_cap_bytes();
     let budget = crate::perf_flags::drain_budget();
-    let taken = if cap == 0 && budget.is_zero() && !visible_prio {
+    let taken = if should_bypass_drain_select(cap, budget) {
         (0..groups.len()).collect()
     } else {
         select_groups(
@@ -4346,5 +4350,12 @@ mod mips_drain_tests {
         assert_eq!(select_groups(&groups, 90, true, false, true), [0, 2]);
         // Without visible_prio, invisible earlier-deadline handle 2 wins.
         assert_eq!(select_groups(&groups, 90, true, false, false), [0, 1]);
+    }
+
+    #[test]
+    fn uncapped_zero_budget_bypasses_select_even_with_visible_prio() {
+        assert!(super::should_bypass_drain_select(0, std::time::Duration::ZERO));
+        assert!(!super::should_bypass_drain_select(1, std::time::Duration::ZERO));
+        assert!(!super::should_bypass_drain_select(0, std::time::Duration::from_millis(1)));
     }
 }

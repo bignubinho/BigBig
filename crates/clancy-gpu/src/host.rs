@@ -3025,6 +3025,26 @@ fn create() -> windows::core::Result<Host> {
             tracing::info!(
                 "shader translation: a pixel program's discard exits are made one exit (CLANCY_DEFER_DISCARDS)"
             );
+        } else if is_amd && clancy_shader::emit::no_live_quads_key().is_none() {
+            tracing::info!(
+                "shader translation: no_live_quads=off (default on AMD for compile speed; CLANCY_NO_LIVE_QUADS=reports enables the 5 known hashes)"
+            );
+        }
+        tracing::info!(
+            shader_opt = clancy_shader::emit::shader_opt(),
+            f16_native = clancy_shader::emit::f16_native().name(),
+            promote_bindings = clancy_shader::emit::promote_bindings(),
+            "shader translation: switches"
+        );
+        if crate::perf_flags::mips_visible_prio() && !crate::perf_flags::mips_drain() {
+            tracing::warn!(
+                "perf: CLANCY_MIPS_VISIBLE_PRIO=1 is inactive without CLANCY_MIPS_DRAIN=1"
+            );
+        }
+        if crate::perf_flags::mips_copy_queue() && crate::perf_flags::mips_partition() {
+            tracing::warn!(
+                "perf: CLANCY_MIPS_COPY_QUEUE=1 only counts and does not route to the copy queue while CLANCY_MIPS_PARTITION=1"
+            );
         }
         say_card(adapter.as_ref());
         tracing::info!("host device: D3D12 device made");

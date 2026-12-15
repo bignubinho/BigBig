@@ -174,6 +174,11 @@ const RUNTIME_ONLY: &[&str] = &[
     "CLANCY_NO_TEARING",
     "CLANCY_WAITABLE_SWAPCHAIN",
     "CLANCY_WAITABLE_LATENCY",
+    // Launcher runtime/diagnostic knobs that never alter PSO descriptions:
+    "CLANCY_D3D12_DRED",
+    "CLANCY_ALLOCATOR",
+    "CLANCY_FG_BACKEND",
+    "CLANCY_UPSCALER_SCALE",
     // The perf_flags optimizations (default-on and opt-in alike): upload,
     // copy, mirror, list and residency paths, not descriptions. Not
     // CLANCY_SECONDARY_BIAS or CLANCY_ANISOTROPY: they sum into a sampler
@@ -797,9 +802,9 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
     for name in clancy_shader::SWITCHES {
         hash.update(&(name.len() as u64).to_le_bytes());
         hash.update(name.as_bytes());
-        match std::env::var_os(name) {
+        match clancy_shader::emit::key::canonical_switch_value(name, std::env::var_os(name).as_deref()) {
             Some(value) => {
-                let value = value.as_encoded_bytes();
+                let value = value.as_bytes();
                 hash.update(&[1]);
                 hash.update(&(value.len() as u64).to_le_bytes());
                 hash.update(value);
@@ -809,10 +814,10 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
             }
         }
     }
-    // The later switches only when set, as the shader cache keys on them.
+    // The later switches only when meaningfully enabled, as the shader cache keys on them.
     for name in clancy_shader::LATER_SWITCHES {
-        if let Some(value) = std::env::var_os(name) {
-            let value = value.as_encoded_bytes();
+        if let Some(value) = clancy_shader::emit::key::canonical_switch_value(name, std::env::var_os(name).as_deref()) {
+            let value = value.as_bytes();
             hash.update(&(name.len() as u64).to_le_bytes());
             hash.update(name.as_bytes());
             hash.update(&(value.len() as u64).to_le_bytes());
@@ -870,11 +875,26 @@ fn affects_blobs(key: &OsStr) -> bool {
         && !RUNTIME_ONLY_PREFIXES.iter().any(|prefix| key.starts_with(prefix))
 }
 
-/// Those of `vars` that [`affects_blobs`], sorted by name and value.
+/// Those of `vars` that [`affects_blobs`], normalized for switches whose
+/// default/off/`report`/synonym values emit identical blobs, sorted by name and value.
+fn normalize_blob_env_value(key: &str, value: &OsStr) -> Option<Vec<u8>> {
+    match key {
+        "CLANCY_SHADER_OPT" | "CLANCY_FAST_FP" | "CLANCY_PROMOTE_BINDINGS" | "CLANCY_F16_NATIVE" => {
+            clancy_shader::emit::key::canonical_switch_value(key, Some(value))
+                .map(|s| s.into_bytes())
+        }
+        _ => Some(value.as_encoded_bytes().to_vec()),
+    }
+}
+
 fn blob_env(vars: impl Iterator<Item = (OsString, OsString)>) -> Vec<(Vec<u8>, Vec<u8>)> {
     let mut env: Vec<_> = vars
         .filter(|(key, _)| affects_blobs(key))
-        .map(|(key, value)| (key.as_encoded_bytes().to_vec(), value.as_encoded_bytes().to_vec()))
+        .filter_map(|(key, value)| {
+            let upper = key.to_string_lossy().to_ascii_uppercase();
+            normalize_blob_env_value(&upper, &value)
+                .map(|v| (key.as_encoded_bytes().to_vec(), v))
+        })
         .collect();
     env.sort();
     env
@@ -1009,6 +1029,14 @@ mod tests {
             ("CLANCY_MOUSE_INVERT_Y", "1"),
             ("CLANCY_CAPTURE_FRAMES", "1"),
             ("CLANCY_XESS_PATH", "C:/BIGBIG/bin/xess"),
+            ("CLANCY_D3D12_DRED", "0"),
+            ("CLANCY_ALLOCATOR", "mimalloc"),
+            ("CLANCY_FG_BACKEND", "ngx"),
+            ("CLANCY_UPSCALER_SCALE", "1"),
+            ("CLANCY_FAST_FP", "0"),
+            ("CLANCY_PROMOTE_BINDINGS", "0"),
+            ("CLANCY_F16_NATIVE", "report"),
+            ("CLANCY_SHADER_OPT", "10495"),
         ] {
             let mut recording = base.clone();
             recording.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));

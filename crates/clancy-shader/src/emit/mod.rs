@@ -126,6 +126,7 @@ pub use f16native::{
     F16Native, f16_native, f16_native_live, f16_native_setting,
     program_lines as f16_native_programs, summary as f16_native_summary,
 };
+pub use bitcode::opt::scan_rewrites;
 pub use omm::{rt_omm, rt_omm_bake_enabled, rt_omm_refused};
 pub use lower::rayquery::rt_tmin;
 

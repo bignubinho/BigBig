@@ -2252,6 +2252,21 @@ fn progress() {
                             "pipelines: every queued one is made, the title gets its input"
                         );
                     }
+                    let (promo_pipes, promo_cands, promo_used, promo_legacy) =
+                        super::host::promote_summary();
+                    let scan_rewrites = clancy_shader::emit::scan_rewrites();
+                    let f16_summary = clancy_shader::emit::f16_native_summary();
+                    if promo_pipes > 0 || scan_rewrites > 0 || f16_summary.is_some() {
+                        tracing::info!(
+                            promote_pipelines = promo_pipes,
+                            promote_candidates = promo_cands,
+                            promote_promoted = promo_used,
+                            promote_legacy = promo_legacy,
+                            scan_rewrites,
+                            f16_summary = f16_summary.as_deref().unwrap_or("off"),
+                            "pipelines: V3 shader/binding summary"
+                        );
+                    }
                     if quad_prewarm() {
                         tracing::info!(
                             quad_variants_at_creation = QUAD_AT_CREATION.load(Ordering::Relaxed),

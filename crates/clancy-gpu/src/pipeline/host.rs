@@ -7,7 +7,24 @@
 
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, OnceLock, RwLock};
+
+static PROMOTE_PIPELINES: AtomicU64 = AtomicU64::new(0);
+static PROMOTE_CANDIDATES: AtomicU64 = AtomicU64::new(0);
+static PROMOTE_PROMOTED: AtomicU64 = AtomicU64::new(0);
+static PROMOTE_LEGACY: AtomicU64 = AtomicU64::new(0);
+
+/// Cumulative `(pipelines, candidates, promoted, legacy_fallback)` counts recorded
+/// while `CLANCY_PROMOTE_BINDINGS` is active.
+pub(crate) fn promote_summary() -> (u64, u64, u64, u64) {
+    (
+        PROMOTE_PIPELINES.load(Ordering::Relaxed),
+        PROMOTE_CANDIDATES.load(Ordering::Relaxed),
+        PROMOTE_PROMOTED.load(Ordering::Relaxed),
+        PROMOTE_LEGACY.load(Ordering::Relaxed),
+    )
+}
 
 use clancy_shader::emit::{ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE};
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
@@ -1002,6 +1019,12 @@ impl HostPipeline {
             &candidates,
         );
         if clancy_shader::emit::promote_bindings() {
+            PROMOTE_PIPELINES.fetch_add(1, Ordering::Relaxed);
+            PROMOTE_CANDIDATES.fetch_add(candidates.len() as u64, Ordering::Relaxed);
+            PROMOTE_PROMOTED.fetch_add(decision.promoted.len() as u64, Ordering::Relaxed);
+            if decision.legacy {
+                PROMOTE_LEGACY.fetch_add(1, Ordering::Relaxed);
+            }
             tracing::trace!(
                 legacy_dwords,
                 budget = super::promote::ROOT_SIGNATURE_DWORD_BUDGET,

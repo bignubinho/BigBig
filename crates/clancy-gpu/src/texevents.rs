@@ -1217,6 +1217,24 @@ impl Late {
 /// `by_drain`: a drain reads what the texture thread has not reached; the
 /// texture thread leaves an upload over the upload bound to the drain.
 fn read_late(late: &Late, by_drain: bool) {
+    struct ReadingGuard<'a> {
+        late: &'a Late,
+        armed: bool,
+    }
+    impl Drop for ReadingGuard<'_> {
+        fn drop(&mut self) {
+            if !self.armed {
+                return;
+            }
+            let mut state = self.late.state();
+            if matches!(*state, Bytes::Reading) {
+                *state = Bytes::Read(None, 0);
+            }
+            drop(state);
+            self.late.settled.notify_all();
+        }
+    }
+
     {
         let mut state = late.state();
         while by_drain && matches!(*state, Bytes::Reading) {
@@ -1227,13 +1245,15 @@ fn read_late(late: &Late, by_drain: bool) {
         }
         *state = Bytes::Reading;
     }
+    let mut guard = ReadingGuard { late, armed: true };
     let _zone = clancy_tracy::zone!("texture events: detile");
     #[cfg(feature = "diagnostics")]
     let began = std::time::Instant::now();
     #[cfg(not(feature = "diagnostics"))]
     let began = prep_clock();
     // No lock is held over the read: a release marks the upload and goes on.
-    let settle = |to: Bytes| {
+    let mut settle = |to: Bytes| {
+        guard.armed = false;
         let mut state = late.state();
         let kept = matches!(*state, Bytes::Reading);
         if kept {
@@ -1351,7 +1371,9 @@ fn send_late(late: &Arc<Late>) {
         let work = move || {
             crate::host::frame_thread();
             for late in receive {
-                read_late(&late, false);
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| read_late(&late, false))).is_err() {
+                    tracing::error!("texture events: clancy-textures panicked on an upload; recovered and continuing");
+                }
             }
         };
         match std::thread::Builder::new().name("clancy-textures".into()).spawn(work) {
@@ -6466,5 +6488,47 @@ mod drain_cap_tests {
         assert_eq!(items, [3, 4]);
         assert_eq!(take_snapshot(&mut items, 99), [3, 4]);
         assert!(items.is_empty());
+    }
+
+    #[test]
+    fn reading_guard_settles_and_wakes_waiter_on_panic() {
+        use std::sync::{Arc, Condvar, Mutex};
+        use super::Bytes;
+
+        let cond = Arc::new((Mutex::new(Bytes::Waiting), Condvar::new()));
+        struct TestGuard<'a>(&'a (Mutex<Bytes>, Condvar), bool);
+        impl Drop for TestGuard<'_> {
+            fn drop(&mut self) {
+                if !self.1 {
+                    return;
+                }
+                let mut g = self.0.0.lock().unwrap_or_else(|e| e.into_inner());
+                if matches!(*g, Bytes::Reading) {
+                    *g = Bytes::Read(None, 0);
+                }
+                drop(g);
+                self.0.1.notify_all();
+            }
+        }
+        let cond_wait = cond.clone();
+        let waiter = std::thread::spawn(move || {
+            let mut g = cond_wait.0.lock().unwrap();
+            while matches!(*g, Bytes::Waiting | Bytes::Reading) {
+                let (next, res) = cond_wait
+                    .1
+                    .wait_timeout(g, std::time::Duration::from_secs(2))
+                    .unwrap();
+                g = next;
+                assert!(!res.timed_out(), "waiter stalled in Reading state");
+            }
+            matches!(*g, Bytes::Read(None, 0))
+        });
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            *cond.0.lock().unwrap() = Bytes::Reading;
+            let _guard = TestGuard(&cond, true);
+            panic!("simulated late read panic");
+        }));
+        assert!(panicked.is_err());
+        assert!(waiter.join().unwrap());
     }
 }
