@@ -31,6 +31,13 @@ pub const GAME_EXE: &str = "game_scarlett_master.exe";
 /// The launcher's own file name in a packaged folder (not `clancy.exe`: a process of that name
 /// is the game to [`game_running`]).
 pub const LAUNCHER_EXE: &str = "BIGBIG.exe";
+/// The game's file name in a packaged folder (`bin\BigBig.exe`).
+pub const GAME_LAYER_EXE: &str = "BigBig.exe";
+/// The internal build names (Cargo `[[bin]]`): distinct on NTFS, unlike
+/// `BIGBIG.exe`/`BigBig.exe`, which are one file in a flat folder. The
+/// package step renames them to the packaged names above.
+pub const BUILD_LAUNCHER_EXE: &str = "bigbig-launcher.exe";
+pub const BUILD_GAME_EXE: &str = "bigbig-game.exe";
 
 pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -77,21 +84,37 @@ pub fn display_version_of(version: &str) -> String {
 
 impl Root {
     pub fn find() -> Root {
-        let dir = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)).unwrap_or_else(|| PathBuf::from("."));
-        Root::at(&dir)
+        let own = std::env::current_exe().ok();
+        let dir = own.as_ref().and_then(|e| e.parent().map(Path::to_path_buf)).unwrap_or_else(|| PathBuf::from("."));
+        Root::at_own(&dir, own.as_deref())
     }
 
     pub fn at(dir: &Path) -> Root {
-        let packaged_exe = dir.join("bin").join("BigBig.exe");
+        Root::at_own(dir, None)
+    }
+
+    /// The layer beside a launcher in `dir`, where `own` is the launcher's
+    /// own file. A packaged folder has `bin\BigBig.exe`; a build tree has
+    /// the internal names side by side (`bigbig-launcher.exe` +
+    /// `bigbig-game.exe` in `target\release`). A flat legacy `BigBig.exe`
+    /// beside the launcher is the game only where it is not the launcher
+    /// itself: on NTFS `BIGBIG.exe` and `BigBig.exe` are the same file, so
+    /// a stale flat exe must never be mistaken for (or run as) the game.
+    pub fn at_own(dir: &Path, own: Option<&Path>) -> Root {
+        let packaged_exe = dir.join("bin").join(GAME_LAYER_EXE);
+        let build_exe = dir.join(BUILD_GAME_EXE);
+        let flat_exe = dir.join(GAME_LAYER_EXE);
+        let flat_is_own = own.is_some_and(|own| same_image(own, &flat_exe));
         let (layer, packaged) = if packaged_exe.is_file() {
             (Some(Layer { exe: packaged_exe, bin: dir.join("bin"), replace: None, home: dir.to_path_buf() }), true)
-        } else if dir.join("BigBig.exe").is_file() {
-            // A build tree: the launcher beside clancy.exe in target\release.
+        } else if build_exe.is_file() || (flat_exe.is_file() && !flat_is_own) {
+            // A build tree: the launcher beside the game in target\release.
+            let exe = if build_exe.is_file() { build_exe } else { flat_exe };
             let target = dir.parent().unwrap_or(dir);
             let replace = target.join("shader-replace");
             (
                 Some(Layer {
-                    exe: dir.join("BigBig.exe"),
+                    exe,
                     bin: dir.to_path_buf(),
                     replace: replace.is_dir().then_some(replace),
                     home: target.join("play"),
@@ -125,6 +148,17 @@ pub enum GameExe {
     /// Only in the cloud (OneDrive and the like): not on this PC.
     Cloud,
     Missing,
+}
+
+/// A Windows message box, for a `--play` failure with no console to print
+/// to (a shortcut): the error is seen, never swallowed by the GUI subsystem.
+pub fn message_box(title: &str, text: &str, error: bool) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MessageBoxW};
+    let kind = if error { MB_ICONERROR } else { MB_ICONINFORMATION };
+    // SAFETY: two terminated wide strings, no owner window.
+    unsafe {
+        MessageBoxW(std::ptr::null_mut(), wide(text).as_ptr(), wide(title).as_ptr(), MB_OK | kind);
+    }
 }
 
 pub fn game_exe(dir: &str) -> GameExe {
@@ -294,9 +328,10 @@ fn classify(
         ProcImage::Gone => ProcKind::Ignored,
         ProcImage::Unreadable => ProcKind::Unreadable,
         ProcImage::Image(image) => {
-            let named = image
-                .file_name()
-                .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("BigBig.exe"));
+            let named = image.file_name().is_some_and(|n| {
+                let n = n.to_string_lossy();
+                n.eq_ignore_ascii_case(GAME_LAYER_EXE) || n.eq_ignore_ascii_case(BUILD_GAME_EXE)
+            });
             if !named {
                 // The pid was recycled: whatever runs there now is not
                 // ours to count or to end.
@@ -537,9 +572,9 @@ fn bigbig_pids() -> Vec<u32> {
         let mut more = Process32FirstW(snap, &mut entry) != 0;
         while more {
             let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
-            if String::from_utf16_lossy(&entry.szExeFile[..len])
-                .eq_ignore_ascii_case("BigBig.exe")
-            {
+            let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
+            if name.eq_ignore_ascii_case(GAME_LAYER_EXE) || name.eq_ignore_ascii_case(BUILD_GAME_EXE) {
+
                 pids.push(entry.th32ProcessID);
             }
             more = Process32NextW(snap, &mut entry) != 0;
@@ -1024,4 +1059,32 @@ mod cache_folder_tests {
         assert!(!is_game_image(Some(other), Some(me), Some(r#""D:\Downloads\BIGBIG\BIGBIG.exe""#)));
         assert!(!is_game_image(Some(other), Some(me), Some(r"D:\Downloads\BIGBIG\BIGBIG.exe --lang pt")));
     }
+    #[test]
+    fn the_layer_is_found_packaged_or_in_a_build_tree_never_as_the_launcher_itself() {
+        let base = std::env::temp_dir().join(format!("clancy-root-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        // Build tree: internal names side by side (the V3.1 rename).
+        let build = base.join("release");
+        std::fs::create_dir_all(&build).unwrap();
+        std::fs::write(build.join(BUILD_LAUNCHER_EXE), b"launcher").unwrap();
+        std::fs::write(build.join(BUILD_GAME_EXE), b"game").unwrap();
+        let root = Root::at_own(&build, Some(&build.join(BUILD_LAUNCHER_EXE)));
+        assert!(!root.packaged);
+        assert_eq!(root.layer.unwrap().exe, build.join(BUILD_GAME_EXE));
+        // Only the launcher, under the packaged name: no layer, never itself.
+        let flat = base.join("flat");
+        std::fs::create_dir_all(&flat).unwrap();
+        std::fs::write(flat.join(LAUNCHER_EXE), b"launcher").unwrap();
+        let root = Root::at_own(&flat, Some(&flat.join(LAUNCHER_EXE)));
+        assert!(root.layer.is_none(), "a stale flat BIGBIG.exe is not the game");
+        // Packaged: bin\BigBig.exe wins even beside a build exe.
+        std::fs::create_dir_all(flat.join("bin")).unwrap();
+        std::fs::write(flat.join("bin").join(GAME_LAYER_EXE), b"game").unwrap();
+        std::fs::write(flat.join(BUILD_GAME_EXE), b"stale").unwrap();
+        let root = Root::at_own(&flat, Some(&flat.join(LAUNCHER_EXE)));
+        assert!(root.packaged);
+        assert_eq!(root.layer.unwrap().exe, flat.join("bin").join(GAME_LAYER_EXE));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
 }
