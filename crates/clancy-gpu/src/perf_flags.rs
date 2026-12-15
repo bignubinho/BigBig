@@ -839,7 +839,7 @@ pub(crate) fn note_drain_sample(elapsed: std::time::Duration, read_bytes: u64) {
         return;
     }
     let sample = (elapsed.as_secs_f64() * 1_000_000.0) as u64;
-    let _ = DRAIN_EMA_MS_X1000.fetch_update(
+    let _ = DRAIN_EMA_MS_X1000.try_update(
         std::sync::atomic::Ordering::Relaxed,
         std::sync::atomic::Ordering::Relaxed,
         |ema| Some(if ema == 0 { sample } else { ema - ema / 4 + sample / 4 }),
