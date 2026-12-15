@@ -2267,6 +2267,10 @@ fn progress() {
                             "pipelines: V3 shader/binding summary"
                         );
                     }
+                    // Always, zeros included: a summary that only appears
+                    // when a counter is non-zero cannot prove a switch was
+                    // on and matched nothing.
+                    tracing::info!("{}", clancy_shader::emit::translation_switch_summary());
                     if quad_prewarm() {
                         tracing::info!(
                             quad_variants_at_creation = QUAD_AT_CREATION.load(Ordering::Relaxed),

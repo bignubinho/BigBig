@@ -2931,12 +2931,6 @@ fn create() -> windows::core::Result<Host> {
                 "host device: AMD GPU detected (AMD workarounds active; NVIDIA unaffected)"
             );
         }
-        if let Some(programs) = clancy_shader::emit::no_live_quads_key() {
-            tracing::info!(
-                programs,
-                "shader translation: killed pixels leave at the kill, not with their quad (CLANCY_NO_LIVE_QUADS; 0 turns it off)"
-            );
-        }
         let unread = clancy_shader::emit::no_live_quads_unread();
         if !unread.is_empty() {
             tracing::warn!(
@@ -3025,9 +3019,10 @@ fn create() -> windows::core::Result<Host> {
             tracing::info!(
                 "shader translation: a pixel program's discard exits are made one exit (CLANCY_DEFER_DISCARDS)"
             );
-        } else if is_amd && clancy_shader::emit::no_live_quads_key().is_none() {
+        }
+        if is_amd && clancy_shader::emit::no_live_quads_key().is_none() {
             tracing::info!(
-                "shader translation: no_live_quads=off (default on AMD for compile speed; CLANCY_NO_LIVE_QUADS=reports enables the 5 known hashes)"
+                "shader translation: no_live_quads=off (CLANCY_NO_LIVE_QUADS=0 opt-out on AMD; unset takes the 5 known hashes, at a long first compile)"
             );
         }
         tracing::info!(

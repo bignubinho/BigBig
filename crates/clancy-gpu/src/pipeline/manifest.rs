@@ -764,6 +764,9 @@ fn translator_identity() -> [u8; 32] {
 
 fn identity_now(dir: &Path) -> [u8; IDENTITY] {
     let description = translator_identity();
+    // Before `translation_settings`/`blob_env`: making the host tells the
+    // translator the device's vendor/generation/wave (`set_host_amd` and
+    // kin), which the canonical switch defaults follow.
     let host = crate::host::host();
     let parts = Parts {
         dir: dir.as_os_str().as_encoded_bytes().to_vec(),
@@ -896,13 +899,18 @@ fn affects_blobs(key: &OsStr) -> bool {
 
 /// Those of `vars` that [`affects_blobs`], normalized for switches whose
 /// default/off/`report`/synonym values emit identical blobs, sorted by name and value.
+/// Every `CLANCY_*` goes through the translator's canonical switch value:
+/// a known switch at this host's default drops out (writing it in a
+/// profile never cools the warm manifest), a known switch off its
+/// default keys by its resolved form, and an unknown name keeps its raw
+/// value. Read after the host device is made ([`identity_now`] takes
+/// `crate::host::host()` first, which tells the translator the vendor,
+/// generation and wave), as the canonical defaults are the device's.
 fn normalize_blob_env_value(key: &str, value: &OsStr) -> Option<Vec<u8>> {
-    match key {
-        "CLANCY_SHADER_OPT" | "CLANCY_FAST_FP" | "CLANCY_PROMOTE_BINDINGS" | "CLANCY_F16_NATIVE" => {
-            clancy_shader::emit::key::canonical_switch_value(key, Some(value))
-                .map(|s| s.into_bytes())
-        }
-        _ => Some(value.as_encoded_bytes().to_vec()),
+    if key.starts_with("CLANCY_") {
+        clancy_shader::emit::key::canonical_switch_value(key, Some(value)).map(|s| s.into_bytes())
+    } else {
+        Some(value.as_encoded_bytes().to_vec())
     }
 }
 
@@ -1056,6 +1064,22 @@ mod tests {
             ("CLANCY_PROMOTE_BINDINGS", "0"),
             ("CLANCY_F16_NATIVE", "report"),
             ("CLANCY_SHADER_OPT", "10495"),
+            // Every other translation switch at its default, explicit:
+            // the canonical value drops it from the blob env, so writing
+            // it in a profile never cools the warm manifest.
+            ("CLANCY_AMD_WIDEN", "0"),
+            ("CLANCY_CLAMP_HDR", "0"),
+            ("CLANCY_COHERENT_VIEWS", "0"),
+            ("CLANCY_DEFER_DISCARDS", "off"),
+            ("CLANCY_HOST_FLOAT", "off"),
+            ("CLANCY_LOOP_REPORT", "0"),
+            ("CLANCY_MEMORY_40BIT", "0"),
+            ("CLANCY_MESH_COUNTS", "off"),
+            ("CLANCY_MESH_EDGE_FLAGS", "0"),
+            ("CLANCY_QUAD_LIVE", "1"),
+            ("CLANCY_RT_NO_HITS", "0"),
+            ("CLANCY_RT_TMIN", "0"),
+            ("CLANCY_SHADER_LOOP_LIMIT", "1048576"),
         ] {
             let mut recording = base.clone();
             recording.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
@@ -1063,6 +1087,17 @@ mod tests {
                 .unwrap_or_else(|| panic!("{key} invalidated the manifest"));
             assert_eq!(entries.get(&name(1)), Some(&name(2)));
         }
+        // Synonyms of one choice key alike, and an unknown name keeps
+        // its raw value.
+        let env_of = |key: &str, value: &str| {
+            blob_env([(OsString::from(key), OsString::from(value))].into_iter())
+        };
+        assert_eq!(env_of("CLANCY_FAST_FP", "graphics"), env_of("CLANCY_FAST_FP", "1"));
+        assert_eq!(env_of("CLANCY_HOST_FLOAT", "on"), env_of("CLANCY_HOST_FLOAT", "7"));
+        assert_eq!(
+            env_of("CLANCY_PRELOADX", "1"),
+            vec![(b"CLANCY_PRELOADX".to_vec(), b"1".to_vec())]
+        );
     }
 
     /// The launchers' input mapping and button prompts (and the mouse and
