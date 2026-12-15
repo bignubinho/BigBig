@@ -141,6 +141,7 @@ const RUNTIME_ONLY: &[&str] = &[
     // V3 Sprint 1: eviction policy, which thread detiles a small mip,
     // and a count-only copy-queue partition; never a description.
     "CLANCY_KEPT_LRU2",
+    "CLANCY_KEPT_AUTO",
     "CLANCY_DETILE_BATCH_SMALL",
     "CLANCY_MIPS_COPY_QUEUE",
     "CLANCY_MIPS_VISIBLE_PRIO",

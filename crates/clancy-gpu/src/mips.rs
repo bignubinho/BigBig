@@ -2719,11 +2719,11 @@ impl Store {
                 "the system reports no budget for the card's memory: nothing is kept, or up to CLANCY_KEPT_MIPS_MB if set"
                     .into()
             });
-            self.limit = kept_limit(None, kept_cap());
+            self.limit = kept_limit_with_auto(None, kept_cap(), crate::perf_flags::kept_auto());
             self.trim_to_limit(frame);
             return;
         };
-        self.limit = kept_limit(Some(f.target()), kept_cap());
+        self.limit = kept_limit_with_auto(Some(f.target()), kept_cap(), crate::perf_flags::kept_auto());
         self.trim_to_limit(frame);
         let going: u64 = self.going.iter().map(|g| g.2).sum();
         let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
@@ -2836,6 +2836,30 @@ fn kept_limit(target: Option<u64>, cap: Option<u64>) -> u64 {
     }
 }
 
+/// [`kept_limit`] with `CLANCY_KEPT_AUTO=1` (`crate::perf_flags::kept_auto`,
+/// opt-in): on a 16 GiB-class card (target at least 12 GiB; the
+/// RX 9070's target is ~13.1 GiB of its ~14 GiB budget, under the
+/// old 14 GiB tier, so without an override it kept only 512 MiB and
+/// the 2048 MiB override saturated with budget to spare) the
+/// ceiling gets a floor of a quarter of the target, clamped to
+/// 3072..4096 MiB. A larger explicit limit still wins, an explicit
+/// zero still keeps nothing, a smaller card and no budget are
+/// unchanged, and the pressure eviction in `Store::trim` (drop
+/// oldest until the budget's reserve fits) remains the safety net
+/// whatever the ceiling. Off: [`kept_limit`] exactly.
+fn kept_limit_with_auto(target: Option<u64>, cap: Option<u64>, auto: bool) -> u64 {
+    let base = kept_limit(target, cap);
+    if !auto || cap == Some(0) {
+        return base;
+    }
+    match target {
+        Some(target) if target >= 12 << 30 => {
+            base.max((target / 4).clamp(3072 << 20, 4096 << 20))
+        }
+        _ => base,
+    }
+}
+
 /// `CLANCY_KEPT_MIPS_MB=<n>`: an optional override of [`kept_limit`], in MiB.
 fn kept_cap() -> Option<u64> {
     static CAP: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
@@ -2856,7 +2880,8 @@ fn parse_kept_cap(value: Option<&str>) -> Option<u64> {
 #[cfg(test)]
 mod kept_cap_tests {
     use super::{
-        detile_batch_small_lot, kept_limit, lru2_drop_segment, lru2_segment, parse_kept_cap,
+        detile_batch_small_lot, kept_limit, kept_limit_with_auto, lru2_drop_segment, lru2_segment,
+        parse_kept_cap,
     };
 
     #[test]
@@ -2910,6 +2935,30 @@ mod kept_cap_tests {
         assert_eq!(kept_limit(Some(13 << 30), None), 512 << 20);
         assert_eq!(kept_limit(Some(7680 << 20), Some(0)), 0);
         assert_eq!(kept_limit(Some(7680 << 20), Some(1024 << 20)), 1024 << 20);
+    }
+
+    #[test]
+    fn kept_auto_raises_the_ceiling_on_a_16gb_class_card_only() {
+        // The RX 9070's target (budget 13,993 MB less a sixteenth):
+        // saturated at the 2048 MiB override with budget to spare.
+        let target = Some(13_119 << 20);
+        // Off: exactly the old ceiling, override included.
+        assert_eq!(kept_limit_with_auto(target, Some(2048 << 20), false), 2048 << 20);
+        assert_eq!(kept_limit_with_auto(target, None, false), 512 << 20);
+        // On: a floor of a quarter of the target, clamped to
+        // 3072..4096 MiB, over a smaller override; the pressure
+        // eviction in `trim` stays the safety net.
+        assert_eq!(kept_limit_with_auto(target, Some(2048 << 20), true), (13_119 << 20) / 4);
+        assert_eq!(kept_limit_with_auto(target, None, true), (13_119 << 20) / 4);
+        assert_eq!(kept_limit_with_auto(Some(24 << 30), None, true), 4096 << 20);
+        assert_eq!(kept_limit_with_auto(Some(12 << 30), None, true), 3072 << 20);
+        // A larger explicit limit still wins; an explicit zero and
+        // a small card are never overridden; no budget, no auto.
+        assert_eq!(kept_limit_with_auto(target, Some(6144 << 20), true), 6144 << 20);
+        assert_eq!(kept_limit_with_auto(target, Some(0), true), 0);
+        assert_eq!(kept_limit_with_auto(Some(7680 << 20), None, true), 320 << 20);
+        assert_eq!(kept_limit_with_auto(None, Some(256 << 20), true), 256 << 20);
+        assert_eq!(kept_limit_with_auto(None, None, true), 0);
     }
 
     #[test]

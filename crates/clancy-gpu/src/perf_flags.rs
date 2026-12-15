@@ -48,6 +48,7 @@ pub(crate) const FLAGS: &[&str] = &[
     "CLANCY_MIPS_PARTITION",
     "CLANCY_MIPS_DRAIN",
     "CLANCY_KEPT_LRU2",
+    "CLANCY_KEPT_AUTO",
     "CLANCY_DETILE_BATCH_SMALL",
     "CLANCY_MIPS_COPY_QUEUE",
     "CLANCY_MIPS_VISIBLE_PRIO",
@@ -619,6 +620,21 @@ pub(crate) fn mips_drain() -> bool {
 pub(crate) fn kept_lru2() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_flag(&ON, "CLANCY_KEPT_LRU2", "perf: kept mip textures in two LRU segments (CLANCY_KEPT_LRU2)", false)
+}
+
+/// Kept-mip ceiling raised for a 16 GiB-class card
+/// (`CLANCY_KEPT_AUTO=1`, opt-in): a floor of a quarter of the
+/// card-memory target, clamped to 3072..4096 MiB, over the
+/// saturated 2048 MiB ceiling (`crate::mips` `kept_limit_with_auto`),
+/// with the budget-pressure eviction as the safety net. A/B it
+/// against the plain ceiling on a route that revisits areas:
+/// kept hits and placeholder age against VRAM used/budget and
+/// shared memory. Off: the old ceiling exactly. Runtime-only in
+/// the warm manifest.
+#[inline]
+pub(crate) fn kept_auto() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_flag(&ON, "CLANCY_KEPT_AUTO", "perf: kept mip ceiling raised on a 16 GiB-class card (CLANCY_KEPT_AUTO)", false)
 }
 
 /// Small-mip GPU detile in an aggregated lot (`CLANCY_DETILE_BATCH_SMALL=1`,
