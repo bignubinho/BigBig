@@ -1,5 +1,12 @@
-//! More recording threads than the title's build has: eight, or what
-//! `CLANCY_SUBRENDER_WORKERS` asks (6 to 8; 5 leaves the title as it is).
+//! More recording threads than the title's build has: what
+//! `CLANCY_SUBRENDER_WORKERS` asks (6 to 8; 5 leaves the title as it
+//! is), else eight on a host with more than twelve logical CPUs and
+//! the title's five at twelve or fewer (a 6c/12t host: eight
+//! recording threads beside the thin translators oversubscribe the
+//! physical cores, and more than five turns the title's async
+//! compute off - see below). The A/B is one factor at a time on the
+//! same route: first the five alone, then `CLANCY_ASYNC_COMPUTE=1`
+//! with them; `CLANCY_SUBRENDER_WORKERS=8` restores the old default.
 //!
 //! The title records its parallel render phases on five threads, a count
 //! compiled into it: its per-thread data are static arrays of five (by the
@@ -620,10 +627,16 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
 }
 
 /// The recording threads to run, if more than the build's: what
-/// `CLANCY_SUBRENDER_WORKERS` asks for, else `most`.
-fn asked(most: usize) -> Option<usize> {
-    let Ok(text) = std::env::var("CLANCY_SUBRENDER_WORKERS") else {
-        return (most > BUILT).then_some(most);
+/// `CLANCY_SUBRENDER_WORKERS` asks for, else `most` - but only on a
+/// host with more than twelve logical CPUs. At twelve or fewer
+/// (6c/12t) the unset default is the title's five: eight recording
+/// threads beside the (cpus/2) thin translators oversubscribe the
+/// physical cores, and more than five turns the title's own async
+/// compute off for want of track slots. An explicit value always
+/// wins, so `CLANCY_SUBRENDER_WORKERS=8` is the A/B back.
+fn asked_with(text: Option<&str>, most: usize, cpus: usize) -> Option<usize> {
+    let Some(text) = text else {
+        return (most > BUILT && cpus > 12).then_some(most);
     };
     match text.trim().parse::<usize>() {
         Ok(n) if n == BUILT => None,
@@ -633,6 +646,18 @@ fn asked(most: usize) -> Option<usize> {
             None
         }
     }
+}
+
+fn asked(most: usize) -> Option<usize> {
+    let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(0);
+    let text = std::env::var("CLANCY_SUBRENDER_WORKERS").ok();
+    if text.is_none() && most > BUILT && cpus <= 12 {
+        tracing::info!(
+            "recording threads: the title keeps its {BUILT} on {cpus} logical CPUs (async compute stays on; \
+             CLANCY_SUBRENDER_WORKERS=8 restores the old default for A/B)"
+        );
+    }
+    asked_with(text.as_deref(), most, cpus)
 }
 
 /// Gives the title in the image at `base` the recording threads
@@ -805,4 +830,28 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
     patch("async compute's switch", s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0]))?;
     patch("the count", s.count.rva, s.count.old, &with_last(&s.count, &(threads as u32).to_le_bytes()))?;
     Ok(s.replay.len())
+}
+
+#[cfg(test)]
+mod asked_tests {
+    use super::asked_with;
+
+    #[test]
+    fn six_cores_default_to_the_titles_five_and_keep_async_compute() {
+        // 6c/12t (Ryzen 5 5600): 8 recording + 6 thin translators
+        // oversubscribe the physical cores, and more than five
+        // recording threads turns the title's async compute off.
+        // Unset, the title keeps its five; the A/B back is explicit.
+        assert_eq!(asked_with(None, 8, 12), None);
+        assert_eq!(asked_with(None, 8, 8), None);
+        assert_eq!(asked_with(Some("8"), 8, 12), Some(8));
+        assert_eq!(asked_with(Some("6"), 8, 12), Some(6));
+        assert_eq!(asked_with(Some("5"), 8, 12), None);
+        // A bigger host keeps the old default.
+        assert_eq!(asked_with(None, 8, 16), Some(8));
+        assert_eq!(asked_with(None, 8, 32), Some(8));
+        // Nonsense keeps the title's five, as before.
+        assert_eq!(asked_with(Some("9"), 8, 16), None);
+        assert_eq!(asked_with(Some("lots"), 8, 16), None);
+    }
 }
