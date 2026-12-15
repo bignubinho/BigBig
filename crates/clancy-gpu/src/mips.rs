@@ -711,6 +711,7 @@ struct MipGroup {
     frame: u64,
     bytes: u64,
     ready: bool,
+    visible: bool,
     /// Indices into the queue the group was cut from, in queue order.
     ops: Vec<usize>,
 }
@@ -728,6 +729,7 @@ fn group_ops(metas: &[OpMeta]) -> Vec<MipGroup> {
                 frame: meta.frame,
                 bytes: 0,
                 ready: meta.ready,
+                visible: false,
                 ops: Vec::new(),
             });
             groups.len() - 1
@@ -746,14 +748,20 @@ fn group_ops(metas: &[OpMeta]) -> Vec<MipGroup> {
 /// a later drain however urgent, so a handle's groups record in
 /// order); the eligible head always goes (progress, as
 /// `crate::texevents::drain_cap_allows`); the rest follow
-/// earliest-deadline first under `deadline`
-/// (`crate::texevents::upload_deadline`, size breaking ties),
-/// smallest first under `prio`, else FIFO. Taking stops once the
-/// bytes taken reach `cap` (0: no cap, every eligible group goes).
-/// What is not taken keeps its queue order and frame, so its
-/// deadline only comes closer: with the head always taken, nothing
+/// visible-first when `visible_prio` is set, then earliest-deadline
+/// first under `deadline` (`crate::texevents::upload_deadline`, size
+/// breaking ties), smallest first under `prio`, else FIFO. Taking
+/// stops once the bytes taken reach `cap` (0: no cap, every eligible
+/// group goes). What is not taken keeps its queue order and frame, so
+/// its deadline only comes closer: with the head always taken, nothing
 /// waits for ever.
-fn select_groups(groups: &[MipGroup], cap: u64, deadline: bool, prio: bool) -> Vec<usize> {
+fn select_groups(
+    groups: &[MipGroup],
+    cap: u64,
+    deadline: bool,
+    prio: bool,
+    visible_prio: bool,
+) -> Vec<usize> {
     let mut seen: BTreeSet<u64> = BTreeSet::new();
     let eligible: Vec<usize> = groups
         .iter()
@@ -761,15 +769,21 @@ fn select_groups(groups: &[MipGroup], cap: u64, deadline: bool, prio: bool) -> V
         .filter(|(_, group)| seen.insert(group.handle))
         .map(|(at, _)| at)
         .collect();
-    let ordered = if deadline {
+    let ordered = if deadline || prio || visible_prio {
         crate::texevents::drain_order_by(eligible, |_| false, |&at| {
-            (
-                crate::texevents::upload_deadline(groups[at].frame, groups[at].ready),
-                groups[at].bytes,
-            )
+            let vis_rank = u8::from(visible_prio && !groups[at].visible);
+            if deadline {
+                (
+                    vis_rank,
+                    crate::texevents::upload_deadline(groups[at].frame, groups[at].ready),
+                    groups[at].bytes,
+                )
+            } else if prio {
+                (vis_rank, groups[at].bytes, 0)
+            } else {
+                (vis_rank, 0, 0)
+            }
         })
-    } else if prio {
-        crate::texevents::drain_order_by(eligible, |_| false, |&at| (groups[at].bytes, 0))
     } else {
         eligible
     };
@@ -1005,12 +1019,30 @@ fn make_early(hosted: Arc<Hosted>) {
 /// still goes whole when it is the head: atomicity over the cap,
 /// as the events' drain takes one oversize upload.
 pub(crate) fn take() -> Vec<Vec<QueuedOp>> {
+    if !crate::perf_flags::mips_drain() {
+        let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
+        if queued.is_empty() {
+            return Vec::new();
+        }
+        return vec![std::mem::take(&mut *queued)];
+    }
+    let visible_prio = crate::perf_flags::mips_visible_prio();
+    let visible_set = if visible_prio {
+        let handles: Vec<u64> = {
+            let queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
+            if queued.is_empty() {
+                return Vec::new();
+            }
+            let unique: BTreeSet<u64> = queued.iter().map(|q| q.handle).collect();
+            unique.into_iter().collect()
+        };
+        crate::texevents::visible_handles(&handles)
+    } else {
+        BTreeSet::new()
+    };
     let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
     if queued.is_empty() {
         return Vec::new();
-    }
-    if !crate::perf_flags::mips_drain() {
-        return vec![std::mem::take(&mut *queued)];
     }
     let metas: Vec<OpMeta> = queued
         .iter()
@@ -1022,10 +1054,15 @@ pub(crate) fn take() -> Vec<Vec<QueuedOp>> {
             shows: matches!(q.op, Op::Shows { .. }),
         })
         .collect();
-    let groups = group_ops(&metas);
+    let mut groups = group_ops(&metas);
+    if visible_prio && !visible_set.is_empty() {
+        for group in &mut groups {
+            group.visible = visible_set.contains(&group.handle);
+        }
+    }
     let cap = crate::perf_flags::drain_cap_bytes();
     let budget = crate::perf_flags::drain_budget();
-    let taken = if cap == 0 && budget.is_zero() {
+    let taken = if cap == 0 && budget.is_zero() && !visible_prio {
         (0..groups.len()).collect()
     } else {
         select_groups(
@@ -1033,6 +1070,7 @@ pub(crate) fn take() -> Vec<Vec<QueuedOp>> {
             cap,
             crate::perf_flags::drain_deadline(),
             crate::perf_flags::drain_prio(),
+            visible_prio,
         )
     };
     if crate::perf_flags::tex_age() {
@@ -4192,9 +4230,9 @@ mod mips_drain_tests {
             group(1, 1, 10, true),
             group(2, 1, 10, false),
         ]);
-        assert_eq!(select_groups(&groups, 10_000, false, true), [0, 2]);
-        assert_eq!(select_groups(&groups, 10_000, true, false), [0, 2]);
-        assert_eq!(select_groups(&groups, 0, false, false), [0, 2]);
+        assert_eq!(select_groups(&groups, 10_000, false, true, false), [0, 2]);
+        assert_eq!(select_groups(&groups, 10_000, true, false, false), [0, 2]);
+        assert_eq!(select_groups(&groups, 0, false, false, false), [0, 2]);
     }
 
     #[test]
@@ -4207,7 +4245,7 @@ mod mips_drain_tests {
             group(2, 1, 10, true),
             group(3, 10, 900, false),
         ]);
-        assert_eq!(select_groups(&groups, 10_000, true, false), [0, 2, 1]);
+        assert_eq!(select_groups(&groups, 10_000, true, false, false), [0, 2, 1]);
     }
 
     #[test]
@@ -4219,7 +4257,7 @@ mod mips_drain_tests {
             group(2, 20, 10, false),
             group(3, 0, 900, true),
         ]);
-        assert_eq!(select_groups(&groups, 10_000, true, false), [0, 2, 1]);
+        assert_eq!(select_groups(&groups, 10_000, true, false, false), [0, 2, 1]);
     }
 
     #[test]
@@ -4231,11 +4269,11 @@ mod mips_drain_tests {
             group(2, 0, 10, false),
             group(3, 0, 10, false),
         ]);
-        assert_eq!(select_groups(&groups, 100, false, true), [0]);
+        assert_eq!(select_groups(&groups, 100, false, true, false), [0]);
         // Under the cap before the second group, over it after:
         // the second starts, the third waits.
-        assert_eq!(select_groups(&groups, 905, false, true), [0, 1]);
-        assert_eq!(select_groups(&groups, 920, false, true), [0, 1, 2]);
+        assert_eq!(select_groups(&groups, 905, false, true, false), [0, 1]);
+        assert_eq!(select_groups(&groups, 920, false, true, false), [0, 1, 2]);
     }
 
     #[test]
@@ -4247,12 +4285,12 @@ mod mips_drain_tests {
             group(4, 0, 50, false),
         ]);
         // Smallest first past the head; the two 50s keep FIFO.
-        assert_eq!(select_groups(&groups, 0, false, true), [0, 2, 1, 3]);
-        assert_eq!(select_groups(&groups, 0, false, false), [0, 1, 2, 3]);
+        assert_eq!(select_groups(&groups, 0, false, true, false), [0, 2, 1, 3]);
+        assert_eq!(select_groups(&groups, 0, false, false, false), [0, 1, 2, 3]);
         // Deadline replaces prio when both are set: all due at 0,
         // size breaks the tie, the same order here by construction
         // of the frames; a later small first copy proves it above.
-        assert_eq!(select_groups(&groups, 0, true, true), [0, 2, 1, 3]);
+        assert_eq!(select_groups(&groups, 0, true, true, false), [0, 2, 1, 3]);
     }
 
     #[test]
@@ -4263,7 +4301,7 @@ mod mips_drain_tests {
             group(3, 0, 80, false),
             group(4, 0, 70, false),
         ]);
-        let taken = select_groups(&groups, 150, false, false);
+        let taken = select_groups(&groups, 150, false, false, false);
         assert_eq!(taken, [0, 1]);
         let deferred: Vec<usize> =
             (0..groups.len()).filter(|at| !taken.contains(at)).collect();
@@ -4275,8 +4313,38 @@ mod mips_drain_tests {
 
     #[test]
     fn selection_of_nothing_and_of_one() {
-        assert!(select_groups(&[], 100, true, true).is_empty());
+        assert!(select_groups(&[], 100, true, true, true).is_empty());
         let groups = group_ops(&[group(7, 3, 10, false)]);
-        assert_eq!(select_groups(&groups, 1, true, true), [0]);
+        assert_eq!(select_groups(&groups, 1, true, true, true), [0]);
+    }
+
+    #[test]
+    fn visible_prio_elevates_showing_handles_without_starving_head() {
+        let mut groups = group_ops(&[
+            group(1, 0, 100, false),
+            group(2, 0, 10, true),
+            group(3, 0, 500, true),
+        ]);
+        groups[2].visible = true;
+        // Head 0 (invisible) still goes first (anti-starvation), then
+        // visible handle 3 beats smaller invisible handle 2.
+        assert_eq!(select_groups(&groups, 0, false, true, true), [0, 2, 1]);
+        assert_eq!(select_groups(&groups, 0, false, false, true), [0, 2, 1]);
+    }
+
+    #[test]
+    fn visible_prio_combines_with_deadline_and_cap() {
+        let mut groups = group_ops(&[
+            group(1, 0, 50, true),
+            group(2, 0, 40, false),
+            group(3, 5, 40, true),
+        ]);
+        groups[2].visible = true;
+        // Under cap=90 with deadline+visible_prio: head 0 (50 B) goes first,
+        // leaving 40 B; visible handle 3 jumps invisible earlier-deadline
+        // handle 2.
+        assert_eq!(select_groups(&groups, 90, true, false, true), [0, 2]);
+        // Without visible_prio, invisible earlier-deadline handle 2 wins.
+        assert_eq!(select_groups(&groups, 90, true, false, false), [0, 1]);
     }
 }

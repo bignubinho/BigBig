@@ -3389,6 +3389,21 @@ pub(crate) fn slots_showing(address: u64) -> Vec<u64> {
     with_registry(|r| r.by_address.get(&address).map(|v| v.iter().map(|(h, _)| *h).collect()).unwrap_or_default())
 }
 
+/// Subset of `handles` currently bound to at least one descriptor slot in the
+/// registry, queried in one registry lock acquisition.
+pub(crate) fn visible_handles(handles: &[u64]) -> BTreeSet<u64> {
+    if handles.is_empty() {
+        return BTreeSet::new();
+    }
+    with_registry(|r| {
+        handles
+            .iter()
+            .copied()
+            .filter(|h| r.by_address.get(h).is_some_and(|v| !v.is_empty()))
+            .collect()
+    })
+}
+
 /// `len` bytes of the upload memory the registry's copies are cut from: the
 /// buffer, the offset in it, where the CPU writes them (`crate::mips`).
 pub(crate) fn upload_memory(len: u64) -> Option<(ID3D12Resource, u64, *mut u8)> {

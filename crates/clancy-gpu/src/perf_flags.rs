@@ -50,6 +50,7 @@ pub(crate) const FLAGS: &[&str] = &[
     "CLANCY_KEPT_LRU2",
     "CLANCY_DETILE_BATCH_SMALL",
     "CLANCY_MIPS_COPY_QUEUE",
+    "CLANCY_MIPS_VISIBLE_PRIO",
     "CLANCY_PREP_TIMES",
     "CLANCY_DRAIN_CAP_MB",
     "CLANCY_DRAIN_PRIO",
@@ -66,11 +67,24 @@ pub(crate) const FLAGS: &[&str] = &[
     "CLANCY_WAITABLE_LATENCY",
 ];
 
+fn format_flag_log(var: &str, label: &str) -> String {
+    let mut clean = label.trim();
+    if let Some(rest) = clean.strip_prefix("perf:") {
+        clean = rest.trim();
+    }
+    let suffix = format!("({var})");
+    if let Some(rest) = clean.strip_suffix(&suffix) {
+        clean = rest.trim();
+    }
+    format!("perf: {clean} ({var})")
+}
+
 #[inline]
 pub(crate) fn env_flag(cell: &OnceLock<bool>, var: &str, label: &str, default: bool) -> bool {
     *cell.get_or_init(|| {
         let on = clancy_core::switch::flag(var, default);
-        tracing::info!(on, "perf: {label} ({var})");
+        let msg = format_flag_log(var, label);
+        tracing::info!(on, "{msg}");
         on
     })
 }
@@ -641,6 +655,17 @@ pub(crate) fn mips_copy_queue() -> bool {
     env_flag(&ON, "CLANCY_MIPS_COPY_QUEUE", "perf: mip uploads on the copy queue over the byte gate (CLANCY_MIPS_COPY_QUEUE)", false)
 }
 
+/// Visible mip groups prioritized in bounded drain (`CLANCY_MIPS_VISIBLE_PRIO=1`,
+/// opt-in): under `CLANCY_MIPS_DRAIN`, groups whose handle currently has at least
+/// one live slot in the descriptor registry (`crate::texevents::visible_handles`)
+/// go ahead of invisible refills/shrinks while keeping FIFO head progress
+/// (anti-starvation). Runtime-only in the warm manifest.
+#[inline]
+pub(crate) fn mips_visible_prio() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_flag(&ON, "CLANCY_MIPS_VISIBLE_PRIO", "visible mip groups prioritized in bounded drain", false)
+}
+
 /// Mip read buffers from a pool of reused blocks (`crate::mips`
 /// `Memory::for_read`), opt-in (`CLANCY_MIPS_READ_POOL=1` or `on`;
 /// ported from larp 4.7 `LARP_MIPS_READ_POOL`, where it is on by
@@ -988,5 +1013,25 @@ mod tests {
         for bad in ["", "0", "5", "-1", "on", "garbage"] {
             assert_eq!(super::parse_waitable_latency(Some(bad)), 1, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn format_flag_log_deduplicates_prefix_and_var() {
+        assert_eq!(
+            super::format_flag_log("CLANCY_FOO", "fast path"),
+            "perf: fast path (CLANCY_FOO)"
+        );
+        assert_eq!(
+            super::format_flag_log("CLANCY_FOO", "perf: fast path"),
+            "perf: fast path (CLANCY_FOO)"
+        );
+        assert_eq!(
+            super::format_flag_log("CLANCY_FOO", "fast path (CLANCY_FOO)"),
+            "perf: fast path (CLANCY_FOO)"
+        );
+        assert_eq!(
+            super::format_flag_log("CLANCY_FOO", "perf: fast path (CLANCY_FOO)"),
+            "perf: fast path (CLANCY_FOO)"
+        );
     }
 }

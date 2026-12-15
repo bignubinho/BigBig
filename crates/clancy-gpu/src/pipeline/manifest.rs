@@ -143,6 +143,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "CLANCY_KEPT_LRU2",
     "CLANCY_DETILE_BATCH_SMALL",
     "CLANCY_MIPS_COPY_QUEUE",
+    "CLANCY_MIPS_VISIBLE_PRIO",
     // Threads, priority and queues: where and when work runs.
     "CLANCY_PIPELINE_HOLD",
     "CLANCY_PIPELINE_WORKERS",
