@@ -11,6 +11,14 @@ Base: Clancy oficial v1.8.3, fork lado a lado, oficial intacto como rollback.
 Hardware de medição: RX 9070 16 GB + Ryzen 5 5600 + 32 GB DDR4-3200,
 2560×1440. Meta: tudo no full, 35 fps nativos, sem gráfico feio.
 
+## V3.1 — Fix P0 de compilação (`strict_fp_insts`), blindagem e correções da auditoria V3
+- **Fix P0 (`clancy-shader`):** corrigido panic `index out of bounds` em `strict_fp_insts()` (`bitcode.rs`) que travava as 8 threads `clancy-pipelines-*` quando `CLANCY_FAST_FP` estava ativo após `drop_unused_functions()` remover funções mortas.
+- **Confiabilidade e estabilidade:** guarda RAII `ReadingGuard` + `catch_unwind` na thread `clancy-textures` (`texevents.rs`) impedindo deadlock no drain se `read_late` der panic; guarda RAII em `without_promote_bindings()` (`emit/mod.rs`); `CLANCY_F16_NATIVE=""` resolvendo para `Off`.
+- **Warm manifest e cache de shaders:** normalização canônica (`key::canonical_switch_value`) impedindo que switches desligados explicitamente (`=0`, `report`, `10495` ou sinônimos) esfriem ~88 mil pipelines; adicionados `CLANCY_D3D12_DRED`, `CLANCY_ALLOCATOR`, `CLANCY_FG_BACKEND` e `CLANCY_UPSCALER_SCALE` em `RUNTIME_ONLY`.
+- **Streaming e observabilidade:** corrigido `mips::take()` sem cap/budget para não reter o 2º grupo por handle; logs `INFO`/`WARN` consolidados no startup (`no_live_quads`, `shader_opt`, `f16_native`, `promote_bindings`, conflito `VISIBLE_PRIO` sem `MIPS_DRAIN`, `COPY_QUEUE` sob `MIPS_PARTITION`) e resumo pós-hold (`promote_summary`, `scan_rewrites`, `f16_native_summary`).
+- **Launcher e empacotamento:** removidos `CLANCY_D3D12_DRED=0` e flag inerte dos presets; avisos explícitos nos 11 idiomas quando um preset substitui `extra`; suporte a `BIGBIG.exe --play`; nomes de build distintos (`bigbig-game` / `bigbig-launcher`) + verificação SHA-256 anti-colisão no `bigbig-package.ps1`.
+- **Nota honesta:** V3.1 corrige o travamento e os problemas estruturais levantados na auditoria; a prova A/B completa em mundo (1 fator por vez, `metrics=on`, sem FG/VSync) na RX 9070 ainda valida os números finais.
+
 ## V3.0 — BIGBIG V3 (Sprints 1–4 completos, A/B e empacotador whitelist)
 - Streaming de texturas (Sprint 1): `CLANCY_MIPS_COPY_QUEUE=1` (uploads de mip na copy queue em 3 fases, fail-closed), `CLANCY_KEPT_LRU2=1` (cache kept em 2 segmentos probation/protected), `CLANCY_DETILE_BATCH_SMALL=1` (detile em lote na GPU) e `CLANCY_MIPS_VISIBLE_PRIO=1` (priorização de mips cujo handle possui slot visível em `texevents`, sem starvation da cabeça FIFO). Tudo opt-in (`default OFF`), `RUNTIME_ONLY` no warm manifest.
 - Promote bindings (Sprint 2): `CLANCY_PROMOTE_BINDINGS=1` promove leituras estáticas CBV/SRV para descritores root `space2` dentro do orçamento de 64 DWORD, isolado em `LATER_SWITCHES` (zero impacto quando desligado).

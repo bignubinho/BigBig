@@ -12,6 +12,14 @@ rollback. Measurement hardware: RX 9070 16 GB + Ryzen 5 5600 + 32 GB
 DDR4-3200, 2560×1440. Goal: everything on full, 35 native fps, no ugly
 picture.
 
+## V3.1 — P0 pipeline compiler fix (`strict_fp_insts`), hardening and V3 audit fixes
+- **P0 Fix (`clancy-shader`):** fixed `index out of bounds` panic in `strict_fp_insts()` (`bitcode.rs`) that killed all 8 `clancy-pipelines-*` worker threads when `CLANCY_FAST_FP` ran after `drop_unused_functions()`.
+- **Reliability & safety:** added RAII `ReadingGuard` + `catch_unwind` on `clancy-textures` (`texevents.rs`) preventing drain deadlock after a late-read panic; RAII guard in `without_promote_bindings()` (`emit/mod.rs`); empty `CLANCY_F16_NATIVE=` now resolves to `Off`.
+- **Shader cache & warm manifest:** canonical switch normalization (`key::canonical_switch_value`) stops explicit defaults/off/`report`/synonyms from cooling ~88k pipelines; added `CLANCY_D3D12_DRED`, `CLANCY_ALLOCATOR`, `CLANCY_FG_BACKEND`, and `CLANCY_UPSCALER_SCALE` to `RUNTIME_ONLY`.
+- **Streaming & observability:** fixed uncapped `mips::take()` so 2nd+ groups per handle are never withheld without cap/budget; added startup `INFO`/`WARN` lines (`no_live_quads`, `shader_opt`, `f16_native`, `promote_bindings`, inactive `VISIBLE_PRIO` / `COPY_QUEUE` warnings) and post-hold `INFO` summary (`promote_summary`, `scan_rewrites`, `f16_native_summary`).
+- **Launcher & packaging:** removed `CLANCY_D3D12_DRED=0` and inactive `CLANCY_MIPS_VISIBLE_PRIO` from presets; explicit `extra` replacement warning across all 11 languages; added `BIGBIG.exe --play`; eliminated Windows NTFS binary name collision (`bigbig-game` / `bigbig-launcher`) plus SHA-256 mismatch check in `bigbig-package.ps1`.
+- **Measurement note:** V3.1 fixes the compilation stall and structural audit findings; same-route world A/B (1 factor at a time, `metrics=on`, no FG/VSync) on the RX 9070 remains pending to validate runtime gains.
+
 ## V3.0 — BIGBIG V3 (Sprints 1–4 complete, A/B comparator and whitelist packager)
 - Texture streaming (Sprint 1): `CLANCY_MIPS_COPY_QUEUE=1` (3-phase copy-queue mip uploads, fail-closed), `CLANCY_KEPT_LRU2=1` (two-segment kept mip cache), `CLANCY_DETILE_BATCH_SMALL=1` (GPU batched small detile), and `CLANCY_MIPS_VISIBLE_PRIO=1` (prioritizes mip groups whose handle holds an active visible slot in `texevents`, preserving FIFO head progress). All opt-in (`default OFF`), `RUNTIME_ONLY` in the warm manifest.
 - Promote bindings (Sprint 2): `CLANCY_PROMOTE_BINDINGS=1` promotes static constant CBV/SRV reads to `space2` root descriptors within the 64-DWORD budget, isolated in `LATER_SWITCHES` (unchanged hash when off).
