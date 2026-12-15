@@ -11,6 +11,13 @@ Base: Clancy oficial v1.8.3, fork lado a lado, oficial intacto como rollback.
 Hardware de medição: RX 9070 16 GB + Ryzen 5 5600 + 32 GB DDR4-3200,
 2560×1440. Meta: tudo no full, 35 fps nativos, sem gráfico feio.
 
+## V3.0 — BIGBIG V3 (Sprints 1–4 completos, A/B e empacotador whitelist)
+- Streaming de texturas (Sprint 1): `CLANCY_MIPS_COPY_QUEUE=1` (uploads de mip na copy queue em 3 fases, fail-closed), `CLANCY_KEPT_LRU2=1` (cache kept em 2 segmentos probation/protected), `CLANCY_DETILE_BATCH_SMALL=1` (detile em lote na GPU) e `CLANCY_MIPS_VISIBLE_PRIO=1` (priorização de mips cujo handle possui slot visível em `texevents`, sem starvation da cabeça FIFO). Tudo opt-in (`default OFF`), `RUNTIME_ONLY` no warm manifest.
+- Promote bindings (Sprint 2): `CLANCY_PROMOTE_BINDINGS=1` promove leituras estáticas CBV/SRV para descritores root `space2` dentro do orçamento de 64 DWORD, isolado em `LATER_SWITCHES` (zero impacto quando desligado).
+- RDNA 4 / Wave64 shader IR (Sprint 3): bit `INTERVAL_SCAN=32768` reescrito para Wave64 real (preservando `ALL = 10495` intocado) e `CLANCY_F16_NATIVE=report|1` opt-in respeitando `strict_fp_insts`.
+- Frame pacing, launcher e release (Sprint 4): `CLANCY_WAITABLE_SWAPCHAIN=1` + `CLANCY_WAITABLE_LATENCY=<1..4>` opt-in com coluna `waitable_wait_ms` no CSV; guard de `cache_clean_rx` em `PLAY` e fechamento; presets de motor sem reduzir qualidade gráfica (`Padrão`, `Streaming Rápido (16 GB)`, `Turbo RDNA 4 / V3`); comparador A/B nativo de `logs\metrics-*.csv` integrado em `Suporte/Apoio` nos 11 idiomas; correção de log duplicado em `perf_flags::env_flag`; empacotador fail-closed `tools/bigbig-package.ps1` com whitelist estrita + `.sha256`.
+- Medição: otimizações avançadas permanecem atrás de flags opt-in para A/B limpo na mesma rota (2560×1440, qualidade máxima, sem Frame Generation e sem VSync).
+
 ## V2.28 — candidata V3 (ainda não é V3.0): promote lê root descriptor, launcher e metrics-ab
 - Promote bindings: com `CLANCY_PROMOTE_BINDINGS=1`, o emit passa a ler
   candidatos constantes de leitura fixa pelo root descriptor SRV

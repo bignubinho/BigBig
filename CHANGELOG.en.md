@@ -12,6 +12,13 @@ rollback. Measurement hardware: RX 9070 16 GB + Ryzen 5 5600 + 32 GB
 DDR4-3200, 2560×1440. Goal: everything on full, 35 native fps, no ugly
 picture.
 
+## V3.0 — BIGBIG V3 (Sprints 1–4 complete, A/B comparator and whitelist packager)
+- Texture streaming (Sprint 1): `CLANCY_MIPS_COPY_QUEUE=1` (3-phase copy-queue mip uploads, fail-closed), `CLANCY_KEPT_LRU2=1` (two-segment kept mip cache), `CLANCY_DETILE_BATCH_SMALL=1` (GPU batched small detile), and `CLANCY_MIPS_VISIBLE_PRIO=1` (prioritizes mip groups whose handle holds an active visible slot in `texevents`, preserving FIFO head progress). All opt-in (`default OFF`), `RUNTIME_ONLY` in the warm manifest.
+- Promote bindings (Sprint 2): `CLANCY_PROMOTE_BINDINGS=1` promotes static constant CBV/SRV reads to `space2` root descriptors within the 64-DWORD budget, isolated in `LATER_SWITCHES` (unchanged hash when off).
+- RDNA 4 / Wave64 shader IR (Sprint 3): Wave64-safe `INTERVAL_SCAN=32768` bit (default `ALL = 10495` preserved) and opt-in `CLANCY_F16_NATIVE=report|1` respecting `strict_fp_insts`.
+- Frame pacing, launcher & release (Sprint 4): opt-in `CLANCY_WAITABLE_SWAPCHAIN=1` + `CLANCY_WAITABLE_LATENCY=<1..4>` with `waitable_wait_ms` CSV metric; `cache_clean_rx` guard on PLAY and window close; built-in quality-preserving engine presets (`Default`, `Fast Streaming (16 GB)`, `Turbo RDNA 4 / V3`); in-launcher `metrics-*.csv` A/B comparator in Support across all 11 languages; `perf_flags::env_flag` duplicate-prefix fix; fail-closed whitelist packager `tools/bigbig-package.ps1` + `.sha256`.
+- Measurement: advanced optimizations stay behind opt-in flags for clean same-route A/B testing (2560×1440, full quality, no Frame Generation, no VSync).
+
 ## V2.28 — V3 candidate (not V3.0 yet): promote reads the root descriptor, launcher and metrics-ab
 - Promote bindings: with `CLANCY_PROMOTE_BINDINGS=1`, emit now reads
   fixed-read constant candidates through the `space2` root SRV
