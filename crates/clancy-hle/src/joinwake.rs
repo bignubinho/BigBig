@@ -883,7 +883,13 @@ unsafe fn setup(base: usize, mut mode: Mode) -> bool {
         MARK_MS.store(v.clamp(1, 1000), Relaxed);
     }
     // SAFETY: the caller's promise; the bytes are compared again there.
-    if let Err(e) = unsafe { callhook::hook_entry(base + WAIT_END, &WAIT_END_BYTES, ended) } {
+    // WAIT_END is mid-function: WaitAndReset's prologue (`push rsi;
+    // sub rsp, 0x20`) has already aligned rsp, so this must be
+    // `hook_mid`, not `hook_entry` -- the entry thunk called `ended`
+    // with the stack off by 8 and V3.8 faulted on its first `movaps`
+    // spill of the open-join stack copy (also in report mode, which
+    // places this hook too).
+    if let Err(e) = unsafe { callhook::hook_mid(base + WAIT_END, &WAIT_END_BYTES, ended) } {
         // Without the end the durations are missing; the wake itself would
         // still work, but a switch that cannot show its effect is refused.
         refused(&format!("the join's end at 0x145098990 not hooked ({e})"));

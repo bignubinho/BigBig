@@ -14,6 +14,12 @@
 //! hook's prologue; nothing for a call site) and jumps on to the original
 //! code: the title sees the same registers, flags and stack as without it.
 //! The routine runs on a 16-byte aligned stack with its shadow space.
+//! [`hook_entry`] and [`redirect_call`] are for sites reached as a Win64
+//! call leaves them (`rsp % 16 == 8`, return address on top); [`hook_mid`]
+//! is for a site inside a function whose prologue has already aligned
+//! `rsp` (`rsp % 16 == 0`). Picking the wrong one calls the routine with
+//! the stack off by 8, which faults on the first aligned SSE spill
+//! (`movaps`) the compiler emits in it.
 //!
 //! A routine may replace [`Regs::ret`] (the return address of the call
 //! being made) with an [`after_stub`]: the function then returns there,
@@ -59,20 +65,30 @@ pub fn is_call_to(code: &[u8], site: usize, target: usize) -> bool {
 
 /// The thunk: saves, calls `before`, restores, runs `replaced`, jumps to
 /// `resume`. Position independent.
-fn before_thunk(before: usize, replaced: &[u8], resume: usize) -> Vec<u8> {
+/// `frame` is the thunk's stack adjustment after its 8 pushes (flags +
+/// 7 registers): 0x88 when the site is reached with `rsp % 16 == 8`
+/// (function entry / call site), 0x80 when it is reached already aligned
+/// (`rsp % 16 == 0`, mid-function). Either way the routine is called
+/// with `rsp % 16 == 0` before the call, as Win64 requires, the saved
+/// registers sit at `[rsp + frame]`, xmm0-5 at `[rsp + 0x20..]` and the
+/// shadow space is the low 0x20 bytes.
+fn before_thunk(before: usize, replaced: &[u8], resume: usize, frame: u32) -> Vec<u8> {
     let mut c = vec![0x9C, 0x50, 0x51, 0x52, 0x41, 0x50, 0x41, 0x51, 0x41, 0x52, 0x41, 0x53];
-    c.extend([0x48, 0x81, 0xEC, 0x88, 0, 0, 0]); // sub rsp, 0x88
+    c.extend([0x48, 0x81, 0xEC]); // sub rsp, frame
+    c.extend(frame.to_le_bytes());
     for x in 0..6u8 {
         c.extend([0xF3, 0x0F, 0x7F, 0x44 | x << 3, 0x24, 0x20 + 0x10 * x]); // movdqu [rsp+..], xmmN
     }
-    c.extend([0x48, 0x8D, 0x8C, 0x24, 0x88, 0, 0, 0]); // lea rcx, [rsp+0x88]: the saved registers
+    c.extend([0x48, 0x8D, 0x8C, 0x24]); // lea rcx, [rsp+frame]: the saved registers
+    c.extend(frame.to_le_bytes());
     c.extend([0x48, 0xB8]);
     c.extend((before as u64).to_le_bytes()); // mov rax, before
     c.extend([0xFF, 0xD0]); // call rax
     for x in 0..6u8 {
         c.extend([0xF3, 0x0F, 0x6F, 0x44 | x << 3, 0x24, 0x20 + 0x10 * x]); // movdqu xmmN, [rsp+..]
     }
-    c.extend([0x48, 0x81, 0xC4, 0x88, 0, 0, 0]); // add rsp, 0x88
+    c.extend([0x48, 0x81, 0xC4]); // add rsp, frame
+    c.extend(frame.to_le_bytes());
     c.extend([0x41, 0x5B, 0x41, 0x5A, 0x41, 0x59, 0x41, 0x58, 0x5A, 0x59, 0x58, 0x9D]);
     c.extend(replaced);
     c.extend([0xFF, 0x25, 0, 0, 0, 0]); // jmp [rip]
@@ -153,7 +169,7 @@ pub unsafe fn redirect_call(site: usize, target: usize, before: Before) -> Resul
     if !is_call_to(found, site, target) {
         bail!("bytes at {site:#x} are {found:02x?}, not a call to {target:#x}");
     }
-    let thunk = place(site, &before_thunk(before as usize, &[], target))?;
+    let thunk = place(site, &before_thunk(before as usize, &[], target, 0x88))?;
     let mut call = vec![0xE8];
     call.extend(rel32(site + 5, thunk)?);
     // SAFETY: the caller's promise.
@@ -170,6 +186,31 @@ pub unsafe fn redirect_call(site: usize, target: usize, before: Before) -> Resul
 /// `entry` is mapped title code that no thread runs yet, and no code jumps
 /// into the middle of the prologue.
 pub unsafe fn hook_entry(entry: usize, prologue: &[u8], before: Before) -> Result<()> {
+    // SAFETY: the caller's promise; a function entry is reached with
+    // `rsp % 16 == 8`.
+    unsafe { hook_at(entry, prologue, before, 0x88) }
+}
+
+/// Like [`hook_entry`], but for a site inside a function, reached with
+/// `rsp` already 16-byte aligned (`rsp % 16 == 0`) because the function's
+/// prologue aligned it (e.g. `push rsi; sub rsp, 0x20`). The thunk
+/// adjusts 8 bytes less so the routine still gets a Win64-aligned stack;
+/// using [`hook_entry`] here calls it off by 8 and faults on aligned SSE.
+///
+/// # Safety
+/// `entry` is mapped title code that no thread runs yet, no code jumps
+/// into the middle of `bytes` (whole instructions, position
+/// independent, at least 5 bytes), and every path reaching `entry`
+/// does so with `rsp % 16 == 0`.
+pub unsafe fn hook_mid(entry: usize, bytes: &[u8], before: Before) -> Result<()> {
+    // SAFETY: the caller's promise.
+    unsafe { hook_at(entry, bytes, before, 0x80) }
+}
+
+/// # Safety
+/// As [`hook_entry`], plus `frame` matches the site's `rsp` alignment
+/// (see [`before_thunk`]).
+unsafe fn hook_at(entry: usize, prologue: &[u8], before: Before, frame: u32) -> Result<()> {
     if prologue.len() < 5 {
         bail!("a prologue of {} bytes has no room for a jump", prologue.len());
     }
@@ -178,7 +219,7 @@ pub unsafe fn hook_entry(entry: usize, prologue: &[u8], before: Before) -> Resul
     if found != prologue {
         bail!("bytes at {entry:#x} are {found:02x?}, expected {prologue:02x?}");
     }
-    let thunk = place(entry, &before_thunk(before as usize, prologue, entry + prologue.len()))?;
+    let thunk = place(entry, &before_thunk(before as usize, prologue, entry + prologue.len(), frame))?;
     let mut jump = vec![0xE9];
     jump.extend(rel32(entry + 5, thunk)?);
     jump.resize(prologue.len(), 0x90);
@@ -340,5 +381,41 @@ mod tests {
         let back = RETURNED.lock().unwrap().clone();
         assert_eq!(back.iter().map(|b| b.0).collect::<Vec<_>>(), [42, 15]);
         assert_eq!(back[0].1, seen[0].ret);
+    }
+
+    static MID_SUM: Mutex<u64> = Mutex::new(0);
+    static MID_SEEN: Mutex<Vec<Regs>> = Mutex::new(Vec::new());
+
+    unsafe extern "C" fn record_mid(regs: *mut Regs) {
+        // SAFETY: the thunk's saved registers.
+        let r = unsafe { *regs };
+        MID_SEEN.lock().unwrap().push(r);
+        // A copy the size of joinwake's open-join stack: with the stack
+        // off by 8 the compiler's aligned SSE spill (`movaps`) faults
+        // here, which is how the V3.8 join-end hook crashed.
+        let copy = std::hint::black_box([r.rcx; 33]);
+        *MID_SUM.lock().unwrap() = copy.iter().sum();
+    }
+
+    #[test]
+    fn a_mid_hook_calls_the_routine_on_an_aligned_stack() {
+        // push rsi; sub rsp,0x20 | mov eax,ecx; add rax,1 |
+        // add rsp,0x20; pop rsi; ret
+        // The site after the prologue is reached with rsp % 16 == 0.
+        let site_bytes = [0x89, 0xC8, 0x48, 0x83, 0xC0, 0x01];
+        let mut code = vec![0x56, 0x48, 0x83, 0xEC, 0x20];
+        code.extend(site_bytes);
+        code.extend([0x48, 0x83, 0xC4, 0x20, 0x5E, 0xC3]);
+        let entry = code_page(record_mid as *const () as usize, &code);
+        // SAFETY: our page, not running.
+        unsafe { hook_mid(entry + 5, &site_bytes, record_mid) }.unwrap();
+        // SAFETY: our executable page with that one-argument Win64 routine.
+        let f: extern "C" fn(u64) -> u64 = unsafe { std::mem::transmute(entry) };
+        MID_SEEN.lock().unwrap().clear();
+        assert_eq!(f(41), 42);
+        assert_eq!(f(7), 8);
+        let seen = MID_SEEN.lock().unwrap().clone();
+        assert_eq!((seen[0].rcx, seen[1].rcx), (41, 7));
+        assert_eq!(*MID_SUM.lock().unwrap(), 7 * 33);
     }
 }

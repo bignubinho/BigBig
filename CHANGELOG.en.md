@@ -12,6 +12,20 @@ rollback. Measurement hardware: RX 9070 16 GB + Ryzen 5 5600 + 32 GB
 DDR4-3200, 2560×1440. Goal: everything on full, 35 native fps, no ugly
 picture.
 
+## V3.9 ? V3.8 crash fix (joinwake/stack)
+- **V3.8 crash fixed (symbolized root cause):** the game always fell
+  leaving the pipeline hold (`0xc0000005` at `BigBig.exe+0x8e68cc` =
+  `joinwake::ended+0x4c`, `movaps` on a misaligned stack). The join-end
+  hook sits mid-`TaskGraph_WaitAndReset`, where the prologue has
+  already aligned `rsp`; the `callhook` entry thunk assumed a function
+  entry and called `ended` with the stack off by 8 bytes. The open-join
+  stack copy (larger in V3.8) was the first aligned SSE spill to fault.
+  Fix: new `callhook::hook_mid` (0x80 frame) for a mid-function site
+  with aligned `rsp`, used at the join end, with a regression test.
+  `CLANCY_JOINWAKE=report` did NOT avoid the crash (the hook is placed
+  in report mode too); only `off`/`0` did.
+- No fps/texture gain claimed without a same-route benchmark.
+
 ## V3.8 — fixtex: nested joinwake, texture urgency, honest kept
 - **Nested joinwake (fix):** V3.7 woke only the outermost join;
   with the main thread inside another join (100% of measured

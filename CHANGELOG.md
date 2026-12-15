@@ -11,6 +11,20 @@ Base: Clancy oficial v1.8.3, fork lado a lado, oficial intacto como rollback.
 Hardware de medição: RX 9070 16 GB + Ryzen 5 5600 + 32 GB DDR4-3200,
 2560×1440. Meta: tudo no full, 35 fps nativos, sem gráfico feio.
 
+## V3.9 ? correcao do crash da V3.8 (joinwake/stack)
+- **Crash V3.8 corrigido (causa raiz simbolizada):** o jogo caia sempre
+  ao sair do hold de pipelines (`0xc0000005` em `BigBig.exe+0x8e68cc` =
+  `joinwake::ended+0x4c`, `movaps` com stack desalinhada). O hook do fim
+  do join fica no meio de `TaskGraph_WaitAndReset`, onde o prologo ja
+  alinhou o `rsp`; o thunk de entry-hook do `callhook` assumia entrada
+  de funcao e chamava `ended` com a stack fora por 8 bytes. A copia da
+  pilha de joins abertos (maior na V3.8) foi o primeiro spill SSE
+  alinhado a estourar. Correcao: novo `callhook::hook_mid` (frame 0x80)
+  para site mid-function com `rsp` alinhado, usado no fim do join, com
+  teste de regressao. `CLANCY_JOINWAKE=report` NAO evitava o crash (o
+  hook e colocado tambem no report); so `off`/`0` evitava.
+- Nenhum ganho de fps/textura declarado sem benchmark na mesma rota.
+
 ## V3.8 — fixtex: joinwake aninhado, urgência de textura, kept honesto
 - **Joinwake aninhado (correção):** o V3.7 acordava só o join mais
   externo; com a main thread dentro de outro join (100% do tempo
