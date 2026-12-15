@@ -2543,6 +2543,13 @@ struct Held {
     /// The record it is held from (the key `crate::descriptor::host`'s
     /// `made` has for it) and the texture that record shows.
     key: u64,
+    /// V3.6 (Neon P0): the mip handle / texture address the held slot
+    /// waits to show. Without it, [`visible_handles`] /
+    /// [`expected_handles`] could not see a brand-new texture parked
+    /// in HELD (its slot was never noted in `by_address`), so drain
+    /// priority classified it invisible and refills of already-shown
+    /// textures jumped ahead of first copies on screen.
+    address: u64,
     hosted: Arc<Hosted>,
     /// Submissions started and the frame when the hold began.
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
@@ -2898,7 +2905,7 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
                 if !Arc::ptr_eq(&h.hosted, &new) {
                     add(HELD_NEWER, 1);
                 }
-                (h.key, h.hosted, h.due) = (key, new, false);
+                (h.key, h.address, h.hosted, h.due) = (key, address, new, false);
                 h.nothing &= class == SHOWED_NOTHING;
             }
             None => {
@@ -2906,6 +2913,7 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
                     handle,
                     Held {
                         key,
+                        address,
                         hosted: new,
                         started: crate::host::started(),
                         frame: crate::frame::current(),
@@ -3421,20 +3429,70 @@ pub(crate) fn slots_showing(address: u64) -> Vec<u64> {
     with_registry(|r| r.by_address.get(&address).map(|v| v.iter().map(|(h, _)| *h).collect()).unwrap_or_default())
 }
 
-/// Subset of `handles` currently bound to at least one descriptor slot in the
-/// registry, queried in one registry lock acquisition.
-pub(crate) fn visible_handles(handles: &[u64]) -> BTreeSet<u64> {
+/// Live slot counts per handle from the two places a showing slot
+/// is noted: `by_address` (made slots) and HELD (V3.6, Neon P0:
+/// slots waiting for a first copy that was never noted in
+/// `by_address`). Pure over the two count sources so the merge is
+/// unit-tested without a registry.
+fn merge_slot_counts(
+    handles: &[u64],
+    shown: impl Fn(u64) -> usize,
+    held: impl Fn(u64) -> usize,
+) -> std::collections::BTreeMap<u64, u32> {
+    handles
+        .iter()
+        .copied()
+        .filter_map(|h| {
+            let n = shown(h) + held(h);
+            (n > 0).then_some((h, n.min(8) as u32))
+        })
+        .collect()
+}
+
+/// Slot counts for `handles`, HELD included. Lock order: the
+/// registry's, then HELD's (as everywhere else).
+fn slot_counts(handles: &[u64]) -> std::collections::BTreeMap<u64, u32> {
     if handles.is_empty() {
-        return BTreeSet::new();
+        return std::collections::BTreeMap::new();
     }
     with_registry(|r| {
-        handles
-            .iter()
-            .copied()
-            .filter(|h| r.by_address.get(h).is_some_and(|v| !v.is_empty()))
-            .collect()
+        if HOLDING.load(Relaxed) == 0 {
+            return merge_slot_counts(
+                handles,
+                |h| r.by_address.get(&h).map_or(0, |v| v.len()),
+                |_| 0,
+            );
+        }
+        let held = held();
+        // A held slot counts for the texture its record names, not
+        // the old one still shown: decrement the old address (when
+        // it differs) so a MOVED slot does not make both visible.
+        let mut counts = merge_slot_counts(
+            handles,
+            |h| r.by_address.get(&h).map_or(0, |v| v.len()),
+            |h| held.values().filter(|x| x.address == h).count(),
+        );
+        for (slot, h) in held.iter() {
+            if let Some(old) = r.by_handle.get(slot).map(|s| s.address)
+                && old != h.address
+                && let Some(n) = counts.get_mut(&old)
+            {
+                *n = n.saturating_sub(1);
+                if *n == 0 {
+                    counts.remove(&old);
+                }
+            }
+        }
+        counts
     })
 }
+
+/// Subset of `handles` currently bound to at least one descriptor slot
+/// (made, or held waiting for its first copy: V3.6).
+pub(crate) fn visible_handles(handles: &[u64]) -> BTreeSet<u64> {
+    slot_counts(handles).into_keys().collect()
+}
+
 
 /// Like [`visible_handles`], with how many live slots show each
 /// handle (capped at 8: past that, more slots say nothing new),
@@ -3443,19 +3501,7 @@ pub(crate) fn visible_handles(handles: &[u64]) -> BTreeSet<u64> {
 pub(crate) fn expected_handles(
     handles: &[u64],
 ) -> std::collections::BTreeMap<u64, u32> {
-    if handles.is_empty() {
-        return std::collections::BTreeMap::new();
-    }
-    with_registry(|r| {
-        handles
-            .iter()
-            .copied()
-            .filter_map(|h| {
-                let n = r.by_address.get(&h).map_or(0, |v| v.len());
-                (n > 0).then_some((h, n.min(8) as u32))
-            })
-            .collect()
-    })
+    slot_counts(handles)
 }
 
 /// `len` bytes of the upload memory the registry's copies are cut from: the
@@ -6617,5 +6663,27 @@ mod drain_cap_tests {
         }));
         assert!(panicked.is_err());
         assert!(waiter.join().unwrap());
+    }
+}
+
+#[cfg(test)]
+mod held_visible_tests {
+    use super::merge_slot_counts;
+
+    #[test]
+    fn held_first_copy_counts_as_visible() {
+        // V3.6 (Neon P0): handle 7 is parked in HELD (no made slot),
+        // handle 8 shows in two made slots, handle 9 nowhere.
+        let counts = merge_slot_counts(
+            &[7, 8, 9],
+            |h| if h == 8 { 2 } else { 0 },
+            |h| if h == 7 { 1 } else { 0 },
+        );
+        assert_eq!(counts.get(&7), Some(&1), "HELD first copy is visible");
+        assert_eq!(counts.get(&8), Some(&2));
+        assert!(!counts.contains_key(&9));
+        // Cap at 8 slots, as before.
+        let capped = merge_slot_counts(&[1], |_| 20, |_| 3);
+        assert_eq!(capped.get(&1), Some(&8));
     }
 }

@@ -56,18 +56,21 @@ pub struct EnginePreset {
     pub extra: &'static str,
 }
 
-/// The known 24-flag extra of V2.25/V2.28 (the last package measured in the
-/// world before the V3 turbo pile-up): the baseline every preset builds on.
-/// Workers/async-compute names are deliberately absent until the engine
-/// front confirms them and their values in an A/B; no preset guesses them.
-pub const BASELINE_EXTRA: &str = "CLANCY_DEFER_LISTS=1;CLANCY_FILLED_LEVELS=1;CLANCY_EARLY_TEXTURES=1;CLANCY_EARLY_AT_CREATION=1;CLANCY_GPU_DETILE=1;CLANCY_DETILE_WIDE=1;CLANCY_DETILE_SMALL=1;CLANCY_DETILE_TILE8=1;CLANCY_UPLOAD_ARENA_SHARED=1;CLANCY_UPLOAD_ARENA_AHEAD=1;CLANCY_UPLOAD_HEAP_RETAIN=1;CLANCY_HEAP_GROW_ONE=1;CLANCY_GEOMETRY_WHOLE=1;CLANCY_POOL_NATIVE=1;CLANCY_ANISOTROPY=16;CLANCY_DRAIN_CAP_MB=4;CLANCY_DRAIN_PRIO=1;CLANCY_DRAIN_BUDGET_MS=2;CLANCY_ZLIB_STORE=1;CLANCY_KEPT_MIPS_MB=2048;CLANCY_FAST_BCPACK=1;CLANCY_MIPS_PARTITION=1;CLANCY_MIPS_READ_POOL=1";
+/// The baseline every preset builds on. V3.6 (Neon camada1): drain
+/// 12 MiB/4 ms with deadline instead of smallest-first
+/// (`CLANCY_DRAIN_PRIO` pushed large first copies behind small
+/// refills), 6 normal-priority DirectStorage workers with a 200 ms
+/// age ceiling, 4 early-texture threads. Async-compute names stay
+/// absent until an A/B confirms them; no preset guesses them.
+pub const BASELINE_EXTRA: &str = "CLANCY_DEFER_LISTS=1;CLANCY_FILLED_LEVELS=1;CLANCY_EARLY_TEXTURES=1;CLANCY_EARLY_AT_CREATION=1;CLANCY_EARLY_THREADS=4;CLANCY_GPU_DETILE=1;CLANCY_DETILE_WIDE=1;CLANCY_DETILE_SMALL=1;CLANCY_DETILE_TILE8=1;CLANCY_UPLOAD_ARENA_SHARED=1;CLANCY_UPLOAD_ARENA_AHEAD=1;CLANCY_UPLOAD_HEAP_RETAIN=1;CLANCY_HEAP_GROW_ONE=1;CLANCY_GEOMETRY_WHOLE=1;CLANCY_POOL_NATIVE=1;CLANCY_ANISOTROPY=16;CLANCY_DRAIN_CAP_MB=12;CLANCY_DRAIN_BUDGET_MS=4;CLANCY_DRAIN_DEADLINE=1;CLANCY_ZLIB_STORE=1;CLANCY_KEPT_MIPS_MB=2048;CLANCY_FAST_BCPACK=1;CLANCY_MIPS_PARTITION=1;CLANCY_MIPS_READ_POOL=1;CLANCY_DSTORAGE_WORKERS=6;CLANCY_DSTORAGE_PRIORITY=normal;CLANCY_DS_AGE_BOOST_MS=200";
 
-/// Baseline plus the coherent drain pair: `MIPS_VISIBLE_PRIO` only acts
-/// under `MIPS_DRAIN=1` (alone it was a dead button), and `DETILE_SMALL` /
-/// `MIPS_READ_POOL` are already in the baseline.
+/// Baseline plus the coherent drain set: `MIPS_VISIBLE_PRIO` and
+/// `MIPS_EXPECTED_BOOST` only act under `MIPS_DRAIN=1` (alone they
+/// were dead buttons; since V3.6 they also see HELD first copies),
+/// and `DETILE_SMALL` / `MIPS_READ_POOL` are already in the baseline.
 const STREAMING_EXTRA: &str = concat!(
-    "CLANCY_DEFER_LISTS=1;CLANCY_FILLED_LEVELS=1;CLANCY_EARLY_TEXTURES=1;CLANCY_EARLY_AT_CREATION=1;CLANCY_GPU_DETILE=1;CLANCY_DETILE_WIDE=1;CLANCY_DETILE_SMALL=1;CLANCY_DETILE_TILE8=1;CLANCY_UPLOAD_ARENA_SHARED=1;CLANCY_UPLOAD_ARENA_AHEAD=1;CLANCY_UPLOAD_HEAP_RETAIN=1;CLANCY_HEAP_GROW_ONE=1;CLANCY_GEOMETRY_WHOLE=1;CLANCY_POOL_NATIVE=1;CLANCY_ANISOTROPY=16;CLANCY_DRAIN_CAP_MB=4;CLANCY_DRAIN_PRIO=1;CLANCY_DRAIN_BUDGET_MS=2;CLANCY_ZLIB_STORE=1;CLANCY_KEPT_MIPS_MB=2048;CLANCY_FAST_BCPACK=1;CLANCY_MIPS_PARTITION=1;CLANCY_MIPS_READ_POOL=1",
-    ";CLANCY_MIPS_DRAIN=1;CLANCY_MIPS_VISIBLE_PRIO=1"
+    "CLANCY_DEFER_LISTS=1;CLANCY_FILLED_LEVELS=1;CLANCY_EARLY_TEXTURES=1;CLANCY_EARLY_AT_CREATION=1;CLANCY_EARLY_THREADS=4;CLANCY_GPU_DETILE=1;CLANCY_DETILE_WIDE=1;CLANCY_DETILE_SMALL=1;CLANCY_DETILE_TILE8=1;CLANCY_UPLOAD_ARENA_SHARED=1;CLANCY_UPLOAD_ARENA_AHEAD=1;CLANCY_UPLOAD_HEAP_RETAIN=1;CLANCY_HEAP_GROW_ONE=1;CLANCY_GEOMETRY_WHOLE=1;CLANCY_POOL_NATIVE=1;CLANCY_ANISOTROPY=16;CLANCY_DRAIN_CAP_MB=12;CLANCY_DRAIN_BUDGET_MS=4;CLANCY_DRAIN_DEADLINE=1;CLANCY_ZLIB_STORE=1;CLANCY_KEPT_MIPS_MB=2048;CLANCY_FAST_BCPACK=1;CLANCY_MIPS_PARTITION=1;CLANCY_MIPS_READ_POOL=1;CLANCY_DSTORAGE_WORKERS=6;CLANCY_DSTORAGE_PRIORITY=normal;CLANCY_DS_AGE_BOOST_MS=200",
+    ";CLANCY_MIPS_DRAIN=1;CLANCY_MIPS_VISIBLE_PRIO=1;CLANCY_MIPS_EXPECTED_BOOST=1"
 );
 
 /// Streaming plus the unproven V3 pile, kept only as a labelled experiment.
@@ -75,8 +78,8 @@ const STREAMING_EXTRA: &str = concat!(
 /// workers/async guess. `SHADER_OPT`/`FAST_FP`/`HOST_FLOAT` change the
 /// shader-cache identity: applying it needs "Preparar shaders" first.
 const TURBO_EXTRA: &str = concat!(
-    "CLANCY_DEFER_LISTS=1;CLANCY_FILLED_LEVELS=1;CLANCY_EARLY_TEXTURES=1;CLANCY_EARLY_AT_CREATION=1;CLANCY_GPU_DETILE=1;CLANCY_DETILE_WIDE=1;CLANCY_DETILE_SMALL=1;CLANCY_DETILE_TILE8=1;CLANCY_UPLOAD_ARENA_SHARED=1;CLANCY_UPLOAD_ARENA_AHEAD=1;CLANCY_UPLOAD_HEAP_RETAIN=1;CLANCY_HEAP_GROW_ONE=1;CLANCY_GEOMETRY_WHOLE=1;CLANCY_POOL_NATIVE=1;CLANCY_ANISOTROPY=16;CLANCY_DRAIN_CAP_MB=4;CLANCY_DRAIN_PRIO=1;CLANCY_DRAIN_BUDGET_MS=2;CLANCY_ZLIB_STORE=1;CLANCY_KEPT_MIPS_MB=2048;CLANCY_FAST_BCPACK=1;CLANCY_MIPS_PARTITION=1;CLANCY_MIPS_READ_POOL=1",
-    ";CLANCY_MIPS_DRAIN=1;CLANCY_MIPS_VISIBLE_PRIO=1",
+    "CLANCY_DEFER_LISTS=1;CLANCY_FILLED_LEVELS=1;CLANCY_EARLY_TEXTURES=1;CLANCY_EARLY_AT_CREATION=1;CLANCY_EARLY_THREADS=4;CLANCY_GPU_DETILE=1;CLANCY_DETILE_WIDE=1;CLANCY_DETILE_SMALL=1;CLANCY_DETILE_TILE8=1;CLANCY_UPLOAD_ARENA_SHARED=1;CLANCY_UPLOAD_ARENA_AHEAD=1;CLANCY_UPLOAD_HEAP_RETAIN=1;CLANCY_HEAP_GROW_ONE=1;CLANCY_GEOMETRY_WHOLE=1;CLANCY_POOL_NATIVE=1;CLANCY_ANISOTROPY=16;CLANCY_DRAIN_CAP_MB=12;CLANCY_DRAIN_BUDGET_MS=4;CLANCY_DRAIN_DEADLINE=1;CLANCY_ZLIB_STORE=1;CLANCY_KEPT_MIPS_MB=2048;CLANCY_FAST_BCPACK=1;CLANCY_MIPS_PARTITION=1;CLANCY_MIPS_READ_POOL=1;CLANCY_DSTORAGE_WORKERS=6;CLANCY_DSTORAGE_PRIORITY=normal;CLANCY_DS_AGE_BOOST_MS=200",
+    ";CLANCY_MIPS_DRAIN=1;CLANCY_MIPS_VISIBLE_PRIO=1;CLANCY_MIPS_EXPECTED_BOOST=1",
     ";CLANCY_POOL_ZEROS=0;CLANCY_KEPT_LRU2=1;CLANCY_MIP_BIAS=auto-soft;CLANCY_OPT_MADE_READY=1;CLANCY_OPT_SUBMIT_COALESCE=1;CLANCY_SUBMIT_AHEAD=1;CLANCY_ALLOCATOR=mimalloc;CLANCY_HOST_FLOAT=1;CLANCY_FAST_FP=graphics;CLANCY_SHADER_OPT=31999"
 );
 
@@ -158,13 +161,17 @@ pub fn preset_diff(settings: &Settings, preset: &EnginePreset) -> PresetDiff {
         if managed.iter().any(|(n, _)| n == name) {
             continue;
         }
-        // The two removals, both named in the diff and undoable from the
-        // backup: DRED off (crash diagnosis) and a visible-prio with no
-        // drain to act in (a dead flag the preset must not bless).
+        // The removals, all named in the diff and undoable from the
+        // backup: DRED off (crash diagnosis), a visible-prio with no
+        // drain to act in (a dead flag the preset must not bless),
+        // and V3.6's drain-prio (smallest-first starved large first
+        // copies; deadline+boost replace it, and merely dropping it
+        // from the preset text would preserve a manual copy).
         let drain_on = merged.iter().any(|(n, v)| n == "CLANCY_MIPS_DRAIN" && v == "1")
             || manual.iter().any(|(n, v)| n == "CLANCY_MIPS_DRAIN" && v == "1");
         if (name == "CLANCY_D3D12_DRED" && value == "0")
             || (name == "CLANCY_MIPS_VISIBLE_PRIO" && !drain_on)
+            || name == "CLANCY_DRAIN_PRIO"
         {
             diff.removed.push((name.clone(), value.clone()));
             continue;
@@ -205,7 +212,7 @@ pub const ENGINE_PRESETS: &[EnginePreset] = &[
         needs_prepare: false,
         experimental: false,
         priority: "on",
-        texture_upgrades: "20",
+        texture_upgrades: "10",
         extra: BASELINE_EXTRA,
     },
     EnginePreset {
@@ -215,7 +222,7 @@ pub const ENGINE_PRESETS: &[EnginePreset] = &[
         needs_prepare: false,
         experimental: false,
         priority: "on",
-        texture_upgrades: "20",
+        texture_upgrades: "10",
         extra: STREAMING_EXTRA,
     },
     EnginePreset {
@@ -225,7 +232,7 @@ pub const ENGINE_PRESETS: &[EnginePreset] = &[
         needs_prepare: true,
         experimental: true,
         priority: "on",
-        texture_upgrades: "40",
+        texture_upgrades: "10",
         extra: TURBO_EXTRA,
     },
 ];
@@ -487,10 +494,11 @@ mod tests {
     #[test]
     fn engine_presets_are_aligned_and_have_no_dead_or_harmful_flag() {
         let count = |extra: &str| crate::play::parse_extra(extra).0.len();
-        assert_eq!(count(BASELINE_EXTRA), 23, "V2.25/V2.28 package minus DSTORAGE_PRIORITY=normal (CPU-01)");
+        assert_eq!(count(BASELINE_EXTRA), 27, "V3.6 camada1 baseline (Neon)");
         for preset in ENGINE_PRESETS {
             assert!(!preset.extra.contains("CLANCY_D3D12_DRED"), "{}", preset.id);
-            assert!(!preset.extra.contains("CLANCY_EARLY_THREADS"), "{}: workers unconfirmed", preset.id);
+            assert!(preset.extra.contains("CLANCY_EARLY_THREADS=4"), "{}: V3.6 camada1", preset.id);
+            assert!(!preset.extra.contains("CLANCY_DRAIN_PRIO"), "{}: smallest-first removed V3.6", preset.id);
             assert!(!preset.extra.contains("CLANCY_ASYNC_COMPUTE"), "{}", preset.id);
             assert!(!preset.extra.contains("CLANCY_SUBRENDER_WORKERS"), "{}", preset.id);
             // No dead button: visible-prio only ever with its drain.
@@ -503,7 +511,7 @@ mod tests {
             }
         }
         let streaming = find_preset("streaming16").unwrap();
-        assert_eq!(count(streaming.extra), 25, "baseline + drain pair, nothing else");
+        assert_eq!(count(streaming.extra), 30, "baseline + drain/visible/boost, nothing else");
         assert!(!streaming.experimental && !streaming.needs_prepare);
         let turbo = find_preset("turbo_rdna4").unwrap();
         assert!(turbo.experimental && turbo.needs_prepare, "turbo is labelled experimental");
@@ -583,7 +591,7 @@ mod tests {
         assert!(preset.needs_prepare && diff.identity_changed);
         assert!(s.get("extra").contains("CLANCY_SHADER_OPT=31999"));
         assert_eq!(s.get("texture_detail"), "full");
-        assert_eq!(s.get("texture_upgrades"), "40");
+        assert_eq!(s.get("texture_upgrades"), "10", "V3.6: 40 flooded the DirectStorage workers");
         assert_eq!(s.get("priority"), "on");
         assert_eq!(s.get("metrics"), "on");
         assert_eq!(s.get("game_dir"), "D:\\Games\\x");

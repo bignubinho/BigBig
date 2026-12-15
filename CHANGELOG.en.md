@@ -12,6 +12,34 @@ rollback. Measurement hardware: RX 9070 16 GB + Ryzen 5 5600 + 32 GB
 DDR4-3200, 2560×1440. Goal: everything on full, 35 native fps, no ugly
 picture.
 
+## V3.6 — Neon forensic: texture/render/animation (DirectStorage + drain)
+- **DirectStorage (P0):** workers 4 below-normal → 6 at normal
+  priority on ≤12-thread CPUs (the one queue feeding textures,
+  geometry and animation was starving behind title threads);
+  age ceiling `CLANCY_DS_AGE_BOOST_MS` defaults to 200 ms
+  (`=0` opts out); detile (`mips::landed`) moved off the I/O
+  workers to a dedicated landing pool (2 workers, bounded queue
+  of 64, inline fallback; `CLANCY_DSTORAGE_LANDED_WORKERS=0` is
+  the kill-switch), status still only after landing.
+- **Texture priority (P0):** a brand-new texture parked in HELD
+  now counts as visible by its expected address (it counted
+  invisible, and refills of on-screen textures jumped it);
+  `ready`/refill now means "the handle already showed something
+  before this change", not the new texture's state — deadline
+  and boost stop inverting.
+- **Drain/config (layer 1):** presets and config with drain
+  12 MiB/4 ms + deadline (no smallest-first), upgrades 10,
+  early threads 4, explicit workers/age; presets remove a
+  manual `CLANCY_DRAIN_PRIO` in the diff.
+- **Memory (P1/P2):** kept ceiling quantized to 64 MiB blocks
+  with a deadband (no more log spam under the MIPS lock);
+  governor only goes red on spill with use ≥90% of budget
+  (normal Windows spill is no longer permanently red);
+  `GEOMETRY_WHOLE` decides once from the adapter's dedicated
+  VRAM (≥12 GiB) and latches — it no longer disarms mid-session
+  when the DXGI budget falls.
+- No fps gain claimed without a same-route benchmark.
+
 ## V3.5 — Big patch: Neon audit + GPT + vodkas (bugs fixed, tuning as A/B)
 - **Streaming (STR-01):** a capped drain no longer holds every
   mirror/remake/unbind behind one deferred upload: only the

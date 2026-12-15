@@ -480,6 +480,45 @@ struct Scheduler {
     /// Workers that started; zero when every spawn failed, so
     /// [`scheduler`] reports none instead of queueing work no worker runs.
     workers_started: AtomicUsize,
+    /// V3.6: executed mip reads waiting for `mips::landed` (detile /
+    /// copy queueing) on dedicated landing workers, so an I/O worker
+    /// never sits in detile while geometry/animation reads wait.
+    /// Status completion still happens only after landing, in
+    /// [`land`], preserving the status-after-copy-queued order.
+    landing: Mutex<VecDeque<LandingJob>>,
+    landing_work: Condvar,
+    landing_started: AtomicUsize,
+}
+
+/// An executed read whose mip landing (and only then its status
+/// completion) runs on a landing worker.
+struct LandingJob {
+    job: Job,
+    result: Result<Served, HRESULT>,
+}
+
+// SAFETY: as for `Job`.
+unsafe impl Send for LandingJob {}
+
+/// Bounded landing queue: past this, the I/O worker lands inline
+/// (backpressure = the pre-V3.6 behaviour) instead of retaining
+/// unbounded mip buffers behind a saturated landing pool.
+const LANDING_QUEUE_CAP: usize = 64;
+
+/// Whether an executed job goes to the landing pool: only buffer
+/// destinations actually detile (`Title`/`Refused` landings are
+/// no-ops), only when a landing worker started, and only while
+/// the bounded queue has room.
+fn needs_landing(is_buffer: bool, landing_started: usize, queued: usize) -> bool {
+    is_buffer && landing_started > 0 && queued < LANDING_QUEUE_CAP
+}
+
+/// Landing workers (`CLANCY_DSTORAGE_LANDED_WORKERS`, default 2,
+/// clamp 0..=4; 0 is the inline kill-switch for A/B).
+fn landed_workers(value: Option<&str>) -> usize {
+    value
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map_or(2, |n| n.min(4))
 }
 
 /// Priority weights per class (low, normal, high and real-time), as the
@@ -599,22 +638,29 @@ fn memory_cap(ram_gib: Option<u64>) -> usize {
     }
 }
 
-/// `CLANCY_DSTORAGE_PRIORITY=normal`: run the decompression workers at
-/// normal thread priority instead of below-normal, so texture streaming
-/// is not queued behind every title thread while driving. Anything else
-/// (including unset) keeps the historical below-normal behaviour.
+/// Worker thread priority: normal by default (V3.6, Neon P0: four
+/// below-normal workers under 18+ higher-priority title/translator
+/// threads starved geometry, animation and texture reads alike
+/// while driving). `CLANCY_DSTORAGE_PRIORITY=below` (or `off`/`0`)
+/// restores the historical below-normal behaviour for A/B.
 fn dstorage_priority_normal(value: Option<&str>) -> bool {
-    value.is_some_and(|v| v.trim().eq_ignore_ascii_case("normal"))
+    !value.is_some_and(|v| {
+        let v = v.trim();
+        v.eq_ignore_ascii_case("below")
+            || v.eq_ignore_ascii_case("below-normal")
+            || v.eq_ignore_ascii_case("off")
+            || v == "0"
+    })
 }
 
 fn dstorage_workers_for(ram_gib: Option<u64>, parallelism: usize) -> usize {
-    // V3.5 (CPU-01): on a 6c/12t CPU the RAM tier alone gave 12
-    // decompression workers competing with the title, the translators
-    // and the relay. Four below-normal workers keep streaming fed
-    // (vodka's overflow idea is the A/B if the queue starves);
-    // explicit CLANCY_DSTORAGE_WORKERS still wins, larger CPUs keep
-    // the RAM tier.
-    let cpu_cap = if parallelism <= 12 { 4 } else { usize::MAX };
+    // V3.6 (Neon P0, correcting V3.5 CPU-01): four below-normal
+    // workers on a 6c/12t CPU, each also landing mips synchronously,
+    // starved the one queue feeding textures, geometry and
+    // animation. Six normal-priority I/O workers plus dedicated
+    // landing workers; explicit CLANCY_DSTORAGE_WORKERS still wins,
+    // larger CPUs keep the RAM tier.
+    let cpu_cap = if parallelism <= 12 { 6 } else { usize::MAX };
     parallelism.max(1).min(memory_cap(ram_gib)).min(cpu_cap)
 }
 
@@ -642,6 +688,9 @@ fn scheduler() -> Option<&'static Scheduler> {
                 work: Condvar::new(),
                 finished: Condvar::new(),
                 workers_started: AtomicUsize::new(0),
+                landing: Mutex::new(VecDeque::new()),
+                landing_work: Condvar::new(),
+                landing_started: AtomicUsize::new(0),
             })
         })
         .as_ref()?;
@@ -654,6 +703,21 @@ fn scheduler() -> Option<&'static Scheduler> {
             .and_then(|s| s.trim().parse::<usize>().ok())
             .map(|n| n.clamp(1, 64))
             .unwrap_or(default_workers);
+        // V3.6: landing workers take detile off the I/O workers;
+        // spawn failure (or =0) falls back to inline.
+        let landing_workers =
+            landed_workers(std::env::var("CLANCY_DSTORAGE_LANDED_WORKERS").ok().as_deref());
+        let landing_started = (0..landing_workers)
+            .filter(|i| {
+                std::thread::Builder::new()
+                    .name(format!("dstorage land {i}"))
+                    .spawn(|| land(scheduler))
+                    .is_ok()
+            })
+            .count();
+        scheduler
+            .landing_started
+            .store(landing_started, Ordering::Release);
         let started = (0..workers)
             .filter(|i| {
                 std::thread::Builder::new()
@@ -722,19 +786,23 @@ fn depth_now() -> (usize, usize, usize, [u64; PRIORITY_CLASSES]) {
 }
 
 /// Age ceiling for a waiting DirectStorage request
-/// (`CLANCY_DS_AGE_BOOST_MS`, opt-in, V3.4, after vodka 0.7.4's
-/// fast-driving starvation fix): a lane front waiting at least
-/// this long wins the next start ahead of virtual time, so a low
-/// class cannot wait unboundedly behind realtime streaming while
-/// driving. 0/unset: off, the weighted order exactly as before.
-/// Staging fit and head-of-line bypass still apply to the winner.
+/// (`CLANCY_DS_AGE_BOOST_MS`, V3.4 after vodka 0.7.4's fast-driving
+/// starvation fix; default 200 ms since V3.6, Neon P0: the
+/// 1000/100/10/1 class costs otherwise let realtime bursts starve
+/// low/normal lanes -- animation dictionaries, LODs -- for seconds
+/// while driving): a lane front waiting at least this long wins
+/// the next start ahead of virtual time. `=0` opts out to the
+/// weighted order exactly as before. Staging fit and head-of-line
+/// bypass still apply to the winner.
+const DS_AGE_BOOST_DEFAULT_MS: u64 = 200;
+
 fn ds_age_boost_ms() -> u64 {
     static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MS.get_or_init(|| {
         let ms = std::env::var("CLANCY_DS_AGE_BOOST_MS")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(0)
+            .unwrap_or(DS_AGE_BOOST_DEFAULT_MS)
             .min(60_000);
         if ms > 0 {
             tracing::info!(ms, "dstorage: age boost ceiling (CLANCY_DS_AGE_BOOST_MS)");
@@ -759,8 +827,8 @@ fn age_boost_pick(candidates: &[(u64, u64)], threshold_ms: u64) -> Option<u64> {
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
     #[cfg(windows)]
-    // SAFETY: pseudo-handle is valid for the current thread. Decompression
-    // stays below title threads unless CLANCY_DSTORAGE_PRIORITY=normal.
+    // SAFETY: pseudo-handle is valid for the current thread. Workers run
+    // at normal priority unless CLANCY_DSTORAGE_PRIORITY=below (V3.6).
     unsafe {
         let priority =
             if dstorage_priority_normal(std::env::var("CLANCY_DSTORAGE_PRIORITY").ok().as_deref())
@@ -794,23 +862,97 @@ fn work(scheduler: &'static Scheduler) {
         }
         // A read into a mip handle's transient buffer: its bytes are in
         // (or failed), and the buffer it completes is detiled and its copy
-        // queued here, before the status entry after it is written
+        // queued before the status entry after it is written
         // (`Lanes::finish`): a view the title writes after the status never
-        // names a level whose copy is not queued. Its hold on the buffer's
-        // memory goes with it.
+        // names a level whose copy is not queued. V3.6: that landing runs
+        // on a dedicated landing worker (status completion moves with
+        // it, so the order above is unchanged) and this I/O worker goes
+        // straight back to reads -- geometry and animation no longer
+        // wait behind texture detile. No landing worker: inline, as
+        // before.
+        {
+            let mut landing = scheduler
+                .landing
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if needs_landing(
+                matches!(job.into, Some(Destination::Buffer(_))),
+                scheduler.landing_started.load(Ordering::Acquire),
+                landing.len(),
+            ) {
+                landing.push_back(LandingJob { job, result });
+                drop(landing);
+                scheduler.landing_work.notify_one();
+                lanes = scheduler.lock();
+                continue;
+            }
+        }
         if let Some(into) = job.into.take() {
             clancy_gpu::mips::landed(into, result.is_ok());
         }
-        stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
-        // Release the file handle before taking the scheduler lock and before
-        // `Lanes::finish` publishes status completion.
-        job.request.release_file();
+        finish_job(scheduler, &mut job, result);
         lanes = scheduler.lock();
-        lanes.finish(&job, result.map(drop));
-        if std::mem::take(&mut lanes.starved) {
-            scheduler.work.notify_all();
+    }
+}
+
+/// Publishes an executed job's completion: stats, file release, then
+/// `Lanes::finish` (status entries) under the scheduler lock, waking
+/// staging-starved workers and `close` waiters. Shared by the I/O
+/// worker (inline) and the landing worker (after `mips::landed`).
+fn finish_job(scheduler: &'static Scheduler, job: &mut Job, result: Result<Served, HRESULT>) {
+    stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
+    // Release the file handle before taking the scheduler lock and before
+    // `Lanes::finish` publishes status completion.
+    job.request.release_file();
+    let mut lanes = scheduler.lock();
+    lanes.finish(job, result.map(drop));
+    if std::mem::take(&mut lanes.starved) {
+        scheduler.work.notify_all();
+    }
+    drop(lanes);
+    scheduler.finished.notify_all();
+}
+
+/// A landing worker: detiles executed mip reads and only then
+/// publishes their completion ([`finish_job`]), FIFO. Normal
+/// priority unless `CLANCY_DSTORAGE_PRIORITY=below`, like the I/O
+/// workers: landing is on the texture's critical path, but must not
+/// preempt the title's own threads.
+fn land(scheduler: &'static Scheduler) {
+    #[cfg(windows)]
+    // SAFETY: pseudo-handle is valid for the current thread.
+    unsafe {
+        let priority =
+            if dstorage_priority_normal(std::env::var("CLANCY_DSTORAGE_PRIORITY").ok().as_deref())
+            {
+                windows_sys::Win32::System::Threading::THREAD_PRIORITY_NORMAL
+            } else {
+                windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL
+            };
+        windows_sys::Win32::System::Threading::SetThreadPriority(
+            windows_sys::Win32::System::Threading::GetCurrentThread(),
+            priority,
+        );
+    }
+    loop {
+        let mut landing = scheduler
+            .landing
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(mut item) = landing.pop_front() else {
+            drop(
+                scheduler
+                    .landing_work
+                    .wait(landing)
+                    .unwrap_or_else(|e| e.into_inner()),
+            );
+            continue;
+        };
+        drop(landing);
+        if let Some(into) = item.job.into.take() {
+            clancy_gpu::mips::landed(into, item.result.is_ok());
         }
-        scheduler.finished.notify_all();
+        finish_job(scheduler, &mut item.job, item.result);
     }
 }
 
@@ -2246,10 +2388,12 @@ mod queue_tests {
         assert_eq!(dstorage_workers_for(Some(64), 32), 16);
         assert_eq!(dstorage_workers_for(Some(65), 32), 24);
         assert_eq!(dstorage_workers_for(Some(128), 32), 24);
-        // V3.5 (CPU-01): <=12 threads cap at 4 whatever the RAM tier
-        // (the Ryzen 5 5600 + 32 GiB case was 12 workers).
-        assert_eq!(dstorage_workers_for(None, 12), 4);
-        assert_eq!(dstorage_workers_for(Some(31), 12), 4);
+        // V3.6 (Neon P0): <=12 threads cap at 6 whatever the RAM tier
+        // (the Ryzen 5 5600 + 32 GiB case: 12 was oversubscribed,
+        // V3.5's 4 below-normal starved streaming while driving).
+        assert_eq!(dstorage_workers_for(None, 12), 6);
+        assert_eq!(dstorage_workers_for(Some(31), 12), 6);
+        assert_eq!(dstorage_workers_for(Some(32), 12), 6);
         assert_eq!(dstorage_workers_for(Some(31), 16), 12);
         assert_eq!(dstorage_workers_for(Some(32), 4), 4);
         assert_eq!(dstorage_workers_for(Some(16), 0), 1);
@@ -2265,6 +2409,9 @@ mod queue_tests {
                 work: Condvar::new(),
                 finished: Condvar::new(),
                 workers_started: AtomicUsize::new(started),
+                landing: Mutex::new(VecDeque::new()),
+                landing_work: Condvar::new(),
+                landing_started: AtomicUsize::new(0),
             }))
         };
         let none: &'static Scheduler = with_workers(0);
@@ -2421,12 +2568,35 @@ mod queue_tests {
     }
 
     #[test]
-    fn dstorage_priority_is_normal_only_when_asked() {
+    fn dstorage_priority_is_normal_unless_below_asked() {
+        // V3.6 (Neon P0): normal is the default; below is the opt-out.
+        assert!(super::dstorage_priority_normal(None));
         assert!(super::dstorage_priority_normal(Some("normal")));
         assert!(super::dstorage_priority_normal(Some(" Normal ")));
-        assert!(!super::dstorage_priority_normal(None));
         assert!(!super::dstorage_priority_normal(Some("below")));
-        assert!(!super::dstorage_priority_normal(Some("1")));
+        assert!(!super::dstorage_priority_normal(Some(" Below-Normal ")));
+        assert!(!super::dstorage_priority_normal(Some("off")));
+        assert!(!super::dstorage_priority_normal(Some("0")));
+    }
+
+    #[test]
+    fn ds_age_boost_defaults_to_200ms() {
+        assert_eq!(super::DS_AGE_BOOST_DEFAULT_MS, 200);
+    }
+
+    #[test]
+    fn landing_pool_takes_only_mip_destinations_when_started() {
+        assert!(super::needs_landing(true, 2, 0));
+        assert!(!super::needs_landing(false, 2, 0));
+        // No landing worker started: inline fallback, never a queue
+        // nobody drains (status would never complete).
+        assert!(!super::needs_landing(true, 0, 0));
+        // Bounded queue: saturation falls back inline (backpressure).
+        assert!(!super::needs_landing(true, 2, super::LANDING_QUEUE_CAP));
+        assert_eq!(super::landed_workers(None), 2);
+        assert_eq!(super::landed_workers(Some("0")), 0);
+        assert_eq!(super::landed_workers(Some("9")), 4);
+        assert_eq!(super::landed_workers(Some("x")), 2);
     }
 
     #[test]

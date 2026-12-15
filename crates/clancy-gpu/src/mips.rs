@@ -887,7 +887,7 @@ static OPS: Mutex<Vec<QueuedOp>> = Mutex::new(Vec::new());
 /// `CLANCY_MIPS_DRAIN` off, no frame is read and no bytes counted.
 /// Called before the queue's lock is taken, so the footprint
 /// queries a `Copy`'s bytes need never run under it.
-fn queued_ops(handle: u64, ops: Vec<Op>) -> Vec<QueuedOp> {
+fn queued_ops(handle: u64, ops: Vec<Op>, refill: bool) -> Vec<QueuedOp> {
     if !crate::perf_flags::mips_drain() {
         return ops
             .into_iter()
@@ -895,25 +895,20 @@ fn queued_ops(handle: u64, ops: Vec<Op>) -> Vec<QueuedOp> {
             .collect();
     }
     let frame = crate::frame::current();
+    // V3.6 (Neon P0): `ready` (refill) is about what the handle
+    // already showed before this change (`Record::shown` at the
+    // queueing origin), not the new change's hosted texture, which
+    // is unready for every uncached change and ready for a kept
+    // texture found again. Reading the new one inverted both:
+    // refills looked like first copies and a found texture's first
+    // showing looked like an adiable refill.
+    let ready = refill;
     ops.into_iter()
         .map(|op| {
             let bytes = op_bytes(&op);
-            let ready = op_ready(&op);
             QueuedOp { handle, frame, bytes, ready, op }
         })
         .collect()
-}
-
-/// Whether `op`'s texture had already had a drain when it was
-/// queued: a refill of a texture already showing, against a first
-/// copy whose placeholder is on screen.
-fn op_ready(op: &Op) -> bool {
-    match op {
-        Op::Upload { into, .. }
-        | Op::GpuUpload { into, .. }
-        | Op::Copy { into, .. }
-        | Op::Shows { hosted: into, .. } => into.ready(),
-    }
 }
 
 /// The bytes `op` copies on the card, for the drain cap: an
@@ -941,7 +936,7 @@ fn op_bytes(op: &Op) -> u64 {
     }
 }
 
-fn queue(handle: u64, ops: impl IntoIterator<Item = Op>) {
+fn queue(handle: u64, ops: impl IntoIterator<Item = Op>, refill: bool) {
     let ops: Vec<Op> = ops.into_iter().collect();
     if crate::perf_flags::early_textures() {
         for op in &ops {
@@ -952,7 +947,7 @@ fn queue(handle: u64, ops: impl IntoIterator<Item = Op>) {
             }
         }
     }
-    OPS.lock().unwrap_or_else(|e| e.into_inner()).extend(queued_ops(handle, ops));
+    OPS.lock().unwrap_or_else(|e| e.into_inner()).extend(queued_ops(handle, ops, refill));
 }
 
 /// Gives `hosted` to the early makers at its creation
@@ -1830,10 +1825,11 @@ pub fn landed(into: Destination, ok: bool) {
     with_mips(|m| {
         let Ok(r) = record_in(&mut m.slots, handle) else { return };
         // Queued under the handles' lock, before a completion it allows.
+        let refill = r.shown.is_some();
         if let Some(upload) = d.upload {
-            queue(handle, [upload]);
+            queue(handle, [upload], refill);
         }
-        queue(handle, d.gpu);
+        queue(handle, d.gpu, refill);
         for (slice, image) in d.cpu {
             r.cpu_slices.insert(slice, image);
         }
@@ -2573,7 +2569,7 @@ fn exchange(handle: u64, r: &Record, first: u32, shape: Arc<Shape>, hosted: Arc<
     // Early making and the drain metadata before the queue's lock;
     // the entry and the ops under it together, as before.
     made_ahead_ops_at_creation(&ops);
-    let stamped = queued_ops(handle, ops);
+    let stamped = queued_ops(handle, ops, r.shown.is_some());
     let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
     crate::texevents::handle_shows(handle, r.key, first, shape, hosted);
     queued.extend(stamped);
@@ -2789,7 +2785,10 @@ impl Store {
             self.trim_to_limit(frame);
             return;
         };
-        self.limit = kept_limit_with_auto(Some(f.target()), kept_cap(), crate::perf_flags::kept_auto());
+        self.limit = quantize_kept_limit(
+            kept_limit_with_auto(Some(f.target()), kept_cap(), crate::perf_flags::kept_auto()),
+            self.limit,
+        );
         self.trim_to_limit(frame);
         // STR-04: say the effective ceiling (kept-auto raises it far
         // past the CLANCY_KEPT_MIPS_MB cap the old log named alone).
@@ -2956,6 +2955,23 @@ fn kept_limit(target: Option<u64>, cap: Option<u64>) -> u64 {
 /// unchanged, and the pressure eviction in `Store::trim` (drop
 /// oldest until the budget's reserve fits) remains the safety net
 /// whatever the ceiling. Off: [`kept_limit`] exactly.
+/// V3.6 (Neon P1): the kept ceiling in 64 MiB blocks with a
+/// 64 MiB deadband against the current limit. The DXGI budget
+/// oscillates by a few MiB almost every second; unquantized, the
+/// ceiling (and its STR-04 log line, taken under the MIPS lock the
+/// DirectStorage landing path also needs) changed 834 times in one
+/// session. A limit of 0 (keep nothing) is exact, never deadbanded.
+fn quantize_kept_limit(limit: u64, current: u64) -> u64 {
+    const BLOCK: u64 = 64 << 20;
+    if limit == 0 {
+        return 0;
+    }
+    if current != 0 && limit.abs_diff(current) < BLOCK {
+        return current;
+    }
+    (limit / BLOCK).max(1) * BLOCK
+}
+
 fn kept_limit_with_auto(target: Option<u64>, cap: Option<u64>, auto: bool) -> u64 {
     let base = kept_limit(target, cap);
     if !auto || cap == Some(0) {
@@ -2990,7 +3006,7 @@ fn parse_kept_cap(value: Option<&str>) -> Option<u64> {
 mod kept_cap_tests {
     use super::{
         detile_batch_small_lot, kept_limit, kept_limit_with_auto, lru2_drop_segment, lru2_segment,
-        parse_kept_cap,
+        parse_kept_cap, quantize_kept_limit,
     };
 
     #[test]
@@ -3044,6 +3060,22 @@ mod kept_cap_tests {
         assert_eq!(kept_limit(Some(13 << 30), None), 512 << 20);
         assert_eq!(kept_limit(Some(7680 << 20), Some(0)), 0);
         assert_eq!(kept_limit(Some(7680 << 20), Some(1024 << 20)), 1024 << 20);
+    }
+
+    #[test]
+    fn kept_limit_quantizes_with_a_deadband() {
+        // V3.6 (Neon P1): budget oscillation of a few MiB must not
+        // move the ceiling (or its log line) every second.
+        let current = 3200 << 20;
+        assert_eq!(quantize_kept_limit(3205 << 20, current), current);
+        assert_eq!(quantize_kept_limit(3140 << 20, current), current);
+        // A real move lands on a 64 MiB block.
+        assert_eq!(quantize_kept_limit(3400 << 20, current), 3392 << 20);
+        assert_eq!(quantize_kept_limit(3000 << 20, current), 2944u64 << 20);
+        // Zero (keep nothing) is exact; a tiny limit keeps one block.
+        assert_eq!(quantize_kept_limit(0, current), 0);
+        assert_eq!(quantize_kept_limit(10 << 20, 0), 64 << 20);
+        assert_eq!(quantize_kept_limit(3205 << 20, 0), 3200 << 20);
     }
 
     #[test]
@@ -3306,7 +3338,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
         {
             *h = handle;
             made_ahead_ops_at_creation(&ops);
-            let stamped = queued_ops(handle, ops);
+            let stamped = queued_ops(handle, ops, false);
             let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
             crate::texevents::handle_shows(handle, key, 0, shape.clone(), hosted.clone());
             queued.extend(stamped);
@@ -4608,6 +4640,28 @@ mod mips_drain_tests {
         );
         // Boost off: plain FIFO, exactly as before.
         assert_eq!(select_groups(&groups, 0, false, false, false), [0, 1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn held_first_copy_beats_a_visible_refill_under_boost() {
+        // V3.6 (Neon P0): a brand-new texture held in HELD is
+        // visible with ready=false (tier 0); a refill of an
+        // already-shown texture is visible with ready=true (tier
+        // 1). Before the fix the new texture counted invisible
+        // (tier 2) and the refill jumped it for ~32 frames.
+        let mut groups = group_ops(&[
+            group(1, 100, 100, true),
+            group(2, 100, 10, true),
+            group(3, 100, 10, false),
+        ]);
+        groups[1].visible = true;
+        groups[1].slots = 8;
+        groups[2].visible = true;
+        groups[2].slots = 1;
+        assert_eq!(
+            select_groups_boost(&groups, 0, true, false, true, true, 100),
+            [0, 2, 1]
+        );
     }
 
     #[test]

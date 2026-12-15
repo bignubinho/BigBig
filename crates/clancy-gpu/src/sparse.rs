@@ -309,6 +309,13 @@ fn span_chunks(width: u64, chunk: u64, at: u64, len: u64) -> Option<(u32, u32)> 
     Some(((at / chunk) as u32, ((end - 1) / chunk) as u32))
 }
 
+/// V3.6: whole geometry on a card with at least 12 GiB dedicated
+/// (the RX 9070's 16 GiB; the DXGI budget alone, at the old 15 GiB
+/// gate, still counts for adapters reporting no dedicated memory).
+fn geometry_whole_decide(adapter_memory: u64, budget: u64) -> bool {
+    adapter_memory >= 12 << 30 || budget >= crate::perf_flags::GEOMETRY_WHOLE_BUDGET
+}
+
 impl Sparse {
     /// A reserved buffer of `size` bytes (on `chunk`, whole tiles) starting in `state`, with
     /// unordered access, nothing mapped. `None` below the tiled resources tier its class needs
@@ -318,20 +325,32 @@ impl Sparse {
         let host = crate::host::host()?;
         // Streamed geometry whole on a card with room (CLANCY_GEOMETRY_WHOLE,
         // opt-in): the caller makes the buffer whole when this answers None.
-        if class == Class::Geometry
-            && crate::perf_flags::geometry_whole()
-            && host
-                .video_memory_groups()
-                .is_some_and(|g| g[0][0] >= crate::perf_flags::GEOMETRY_WHOLE_BUDGET)
-        {
-            static SAID: std::sync::Once = std::sync::Once::new();
-            SAID.call_once(|| {
+        // V3.6 (Neon P2): the decision is latched once per process and
+        // gated on the adapter's dedicated memory, not the volatile
+        // DXGI budget. The budget on the RX 9070 fell from 15,419 MB
+        // in the menu to ~13,700 MB in the world, so the old per-call
+        // 15 GiB budget gate silently disarmed mid-session and later
+        // geometry buffers were born sparse (tile mappings stalling
+        // the copy queue) while early ones were whole.
+        if class == Class::Geometry && crate::perf_flags::geometry_whole() {
+            static WHOLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let whole = *WHOLE.get_or_init(|| {
+                let adapter = host.adapter_memory();
+                let budget = host
+                    .video_memory_groups()
+                    .map_or(0, |g| g[0][0]);
+                let whole = geometry_whole_decide(adapter, budget);
                 tracing::info!(
-                    "streamed geometry: its buffers are whole in the card's memory, not mapped tile by tile \
-                     (CLANCY_GEOMETRY_WHOLE)"
+                    adapter_mb = adapter >> 20,
+                    budget_mb = budget >> 20,
+                    whole,
+                    "streamed geometry: CLANCY_GEOMETRY_WHOLE decision latched for the session"
                 );
+                whole
             });
-            return None;
+            if whole {
+                return None;
+            }
         }
         if tier(&host.device) < class.tier() || chunk == 0 || !chunk.is_multiple_of(TILE) {
             return None;
@@ -688,6 +707,18 @@ pub(crate) fn counts(class: Class) -> Counts {
 
 #[cfg(test)]
 mod span_tests {
+    #[test]
+    fn geometry_whole_decides_on_adapter_memory_not_volatile_budget() {
+        // RX 9070 in the world: 16 GiB card, budget fallen to 13.7 GB.
+        assert!(super::geometry_whole_decide(16 << 30, 13_700 << 20));
+        assert!(super::geometry_whole_decide(12 << 30, 0));
+        // Small card, small budget: sparse, as before.
+        assert!(!super::geometry_whole_decide(8 << 30, 7_000 << 20));
+        // No adapter report: the old budget gate still applies.
+        assert!(super::geometry_whole_decide(0, 15 << 30));
+        assert!(!super::geometry_whole_decide(0, 13_700 << 20));
+    }
+
     use super::{round_up_to_chunk, span_chunks, wine_no_sparse};
 
     #[test]

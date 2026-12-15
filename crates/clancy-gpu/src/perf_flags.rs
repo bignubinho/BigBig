@@ -315,9 +315,11 @@ pub(crate) fn pool_native() -> bool {
     env_flag(&ON, "CLANCY_POOL_NATIVE", "native total pool, categories only scaled (CLANCY_POOL_NATIVE)", false)
 }
 
-/// The card memory budget, in bytes, from which [`geometry_whole`] is worth
-/// it. larp 4.7 uses 16 GiB of adapter memory; the RX 9070's DXGI budget is
-/// ~15.4 GB on a 16 GB card, so the budget gate is 15 GiB.
+/// The DXGI budget, in bytes, from which [`geometry_whole`] is worth
+/// it when the adapter reports no dedicated memory. V3.6: the gate
+/// is the adapter's dedicated memory (12 GiB+, latched once in
+/// `crate::sparse`); the volatile budget fell below this in the
+/// world on the RX 9070 and silently disarmed the flag mid-session.
 pub(crate) const GEOMETRY_WHOLE_BUDGET: u64 = 15 << 30;
 
 /// Fed-heap staging copy coalescing (`CLANCY_HEAP_COALESCE`, from larp 4.7):

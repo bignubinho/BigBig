@@ -122,14 +122,23 @@ pub(crate) struct Figures {
 }
 
 /// V3.5 (MEM-01) VRAM pressure zone: 0 green (<85% of budget),
-/// 1 yellow (85-92%), 2 orange (92-97%), 3 red (>97%, or spill to
-/// shared memory past 512 MB whatever the local count says).
+/// 1 yellow (85-92%), 2 orange (92-97%), 3 red (>97%).
+/// V3.6 (Neon P1): spill to shared memory past 512 MB only counts
+/// as red when local use is also at least 90% of budget. On
+/// Windows 11 the normal non-local upload/staging footprint alone
+/// is 525-1,286 MB, so the old rule sat in zone 3 permanently --
+/// even in the menu with 12 GB free -- and an enforce governor
+/// would have shed kept textures for nothing.
 /// Pure, so the thresholds are unit-tested, not tuned by feel.
 pub(crate) fn pressure_zone(used: u64, budget: u64, shared: u64) -> u8 {
-    if shared > 512 << 20 || budget == 0 {
-        return if shared > 512 << 20 { 3 } else { 0 };
+    if budget == 0 {
+        return 0;
     }
-    match used.saturating_mul(100) / budget {
+    let pct = used.saturating_mul(100) / budget;
+    if shared > 512 << 20 && pct >= 90 {
+        return 3;
+    }
+    match pct {
         0..=84 => 0,
         85..=91 => 1,
         92..=96 => 2,
@@ -545,7 +554,13 @@ mod tests {
         assert_eq!(super::pressure_zone(92, 100, 0), 2);
         assert_eq!(super::pressure_zone(97, 100, 0), 3);
         // Spill past 512 MB is red whatever the local count says.
-        assert_eq!(super::pressure_zone(50, 100, 600 << 20), 3);
+        // V3.6: shared spill alone is not red (normal Windows
+        // non-local footprint); spill plus a nearly full card is.
+        assert_eq!(super::pressure_zone(50, 100, 600 << 20), 0);
+        assert_eq!(super::pressure_zone(2702, 15419, 1200 << 20), 0);
+        assert_eq!(super::pressure_zone(13200, 13700, 2500 << 20), 3);
+        assert_eq!(super::pressure_zone(90, 100, 600 << 20), 3);
+        assert_eq!(super::pressure_zone(89, 100, 600 << 20), 1);
         assert_eq!(super::pressure_zone(50, 100, 512 << 20), 0);
         assert_eq!(super::pressure_zone(0, 0, 0), 0);
     }

@@ -286,6 +286,7 @@ const RUNTIME_ONLY: &[&str] = &[
     // counters run, never a pipeline's host description.
     "CLANCY_FAST_BCPACK",
     "CLANCY_DSTORAGE_PRIORITY",
+    "CLANCY_DSTORAGE_LANDED_WORKERS",
     "CLANCY_DS_STATS",
     // V2.21: DirectStorage staging/store sizes and the two equality
     // checks change where bytes wait and whether they are compared,

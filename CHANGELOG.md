@@ -11,6 +11,34 @@ Base: Clancy oficial v1.8.3, fork lado a lado, oficial intacto como rollback.
 Hardware de medição: RX 9070 16 GB + Ryzen 5 5600 + 32 GB DDR4-3200,
 2560×1440. Meta: tudo no full, 35 fps nativos, sem gráfico feio.
 
+## V3.6 — Neon forense: textura/render/animação (DirectStorage + drain)
+- **DirectStorage (P0):** workers 4 below-normal → 6 em prioridade
+  normal em CPU ≤12 threads (a fila única de textura/geometria/
+  animação estava faminta atrás das threads do título); teto de
+  idade `CLANCY_DS_AGE_BOOST_MS` padrão 200 ms (`=0` desliga);
+  detile (`mips::landed`) saiu dos workers de I/O para pool
+  dedicado de landing (2 workers, fila limitada 64, fallback
+  inline; `CLANCY_DSTORAGE_LANDED_WORKERS=0` é o kill-switch),
+  com status só depois do landing, como antes.
+- **Prioridade de textura (P0):** textura nova estacionada em
+  HELD agora conta como visível pelo endereço esperado (antes
+  contava invisível e refill de textura já na tela furava a
+  fila); `ready`/refill passa a ser "o handle já mostrava algo
+  antes da mudança", não o estado da textura nova — deadline e
+  boost param de inverter.
+- **Drain/config (camada1):** presets e config com drain
+  12 MiB/4 ms + deadline (sem smallest-first), upgrades 10,
+  early threads 4, workers/idade explícitos; preset remove
+  `CLANCY_DRAIN_PRIO` manual no diff.
+- **Memória (P1/P2):** teto do kept quantizado em blocos de
+  64 MiB com deadband (fim do spam de log sob o lock do MIPS);
+  governador só fica vermelho por spill com uso ≥90% do budget
+  (spill normal do Windows não é mais vermelho permanente);
+  `GEOMETRY_WHOLE` decide uma vez pela VRAM dedicada do adapter
+  (≥12 GiB) e trava a decisão — não desarma mais no meio da
+  sessão quando o budget DXGI cai.
+- Nenhum ganho de fps declarado sem benchmark na mesma rota.
+
 ## V3.5 — Patch grande: auditoria Neon + GPT + vodkas (bugs corrigidos, tuning em A/B)
 - **Streaming (STR-01):** drain com cap não segura mais todos os
   mirrors/remakes/unbind atrás de um upload adiado: só os slots da
