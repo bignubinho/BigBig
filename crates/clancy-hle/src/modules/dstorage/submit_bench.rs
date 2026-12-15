@@ -9,7 +9,7 @@ fn benchmark_submit_capacity_with_real_commands() {
             work: Condvar::new(),
             finished: Condvar::new(),
             workers_started: AtomicUsize::new(1),
-            landing: Mutex::new(VecDeque::new()),
+            landing: Mutex::new(super::LandingQueue::default()),
             landing_work: Condvar::new(),
             landing_started: AtomicUsize::new(0),
         };

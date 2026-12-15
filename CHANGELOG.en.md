@@ -12,6 +12,52 @@ rollback. Measurement hardware: RX 9070 16 GB + Ryzen 5 5600 + 32 GB
 DDR4-3200, 2560×1440. Goal: everything on full, 35 native fps, no ugly
 picture.
 
+## V3.8 — fixtex: nested joinwake, texture urgency, honest kept
+- **Nested joinwake (fix):** V3.7 woke only the outermost join;
+  with the main thread inside another join (100% of measured
+  time) the wake was inert. Now any depth wakes on the new delta
+  since the chain last asked (watermark), with new counters
+  (depth, fresh/growth/decay delta, stale suspect) and the MUST
+  BE ZERO counters intact. Rollback: `CLANCY_JOINWAKE=report`.
+- **Instrumentation (counters only):** `CLANCY_TEX_AGE=1` gains
+  stages (subs/frame, cap/budget deferrals in both drains, age
+  in submissions, HELD by reason, flips, retry) and
+  `CLANCY_DS_STATS=1` gains stage ages (enqueue->submit,
+  submit->start by class x destination x tier, landing
+  wait/duration, census behind the fronts, HoL idle). No fake
+  per-texture join: two planes, correlated by time window on the
+  same route.
+- **Texture urgency (opt-in, off):** a handle's first copy (a
+  placeholder on screen) is tier 0 and may jump queues only
+  between fronts -- never inside a lane -- behind
+  `CLANCY_DS_TEX_PRIO=1` (50 ms normalized age boost + bypass),
+  `CLANCY_LANDING_PRIO=1` (landing by tier + 96 MiB byte cap)
+  and `CLANCY_TEXEVENTS_PRIO=1` (tiered drain, forced head).
+  One factor at a time in A/B before any preset.
+- **Placeholder retry (opt-in):** `CLANCY_HOSTED_RETRY=1`: a
+  texture that failed to be made retries with backoff
+  (30->480 frames, 6 attempts) and its whole mip group waits
+  instead of dropping its bytes. Off: permanent, as before.
+- **Drain carry-over (opt-in):** `CLANCY_DRAIN_CARRY=1`: cap and
+  budget become a per-frame allowance shared by both drains
+  (2x refill, real debit, debt forgiven next frame; progress
+  guaranteed).
+- **Honest kept (fix):** `CLANCY_KEPT_MIPS_MB` is a real ceiling:
+  `CLANCY_KEPT_AUTO` no longer raises an explicit cap (measured
+  V3.7: cap 2048 + auto kept 2,815 MB under a 3,328 MB effective
+  ceiling). Presets remove a manual `KEPT_AUTO` in the diff and
+  manage `CLANCY_VRAM_GOVERNOR=shadow`; drops prefer releasable
+  textures (pinned drops are counted, not faked as freed);
+  governor: `=1` is shadow (was silent enforce), enforce is
+  `=2`/`enforce`, proportional by zone with streak/cooldown,
+  shadow logs what it would shed. Launcher recommendation:
+  upgrades 10 at every tier (20 flooded the DirectStorage queue).
+- Linear `slot_counts` (was quadratic in the drain) with the cap
+  applied only at the end (fixes 10-1=7 to 8).
+- No fps/texture gain claimed without a benchmark on the same
+  route, without Frame Generation. V3 is not closed without the
+  driving test.
+
 ## V3.7 — Neon live: zlib-store out, joinwake on, honest stats
 - **DirectStorage (measured P0):** `CLANCY_ZLIB_STORE=1` left the
   presets and the config (presets remove a manual copy in the

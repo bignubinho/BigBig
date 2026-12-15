@@ -208,6 +208,163 @@ static TEX_AGE_SUM: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static TEX_AGE_MAX: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static TEX_AGE_DEFERRED_MAX: AtomicU64 = AtomicU64::new(0);
 static TEX_AGE_SUBMISSIONS: AtomicU64 = AtomicU64::new(0);
+/// V3.8 (fixtex A2) stage-age counters, same flag and window: where
+/// the placeholder's age is spent, decomposed. Submissions per
+/// observed frame (a frame with no `texture_send` is invisible, so
+/// the histogram says "(obs)"), drain emptiness, deferrals by
+/// reason (cap against budget, per class first-copy/refill) for
+/// both drains, overshoot of the atomic group past the cap, HELD
+/// slot-submissions by reason, flips, and the age in submissions
+/// beside the age in frames. All append-only after the line's
+/// original fields.
+static SUBS_FRAME_HIST: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+static SUBS_FRAME_OBS: AtomicU64 = AtomicU64::new(0);
+static SUBS_FRAME_TOTAL: AtomicU64 = AtomicU64::new(0);
+static SUBS_FRAME_MAX: AtomicU64 = AtomicU64::new(0);
+static SUBS_FRAME_STATE: Mutex<(u64, u64)> = Mutex::new((u64::MAX, 0));
+/// Empty drains: [mips, texevents].
+static DRAIN_EMPTY: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Mips drain taken/deferred: groups and bytes by class
+/// (0 first copy, 1 refill), visible subset of the cap-deferred,
+/// budget-deferred (given back after recording ran out), cap
+/// overshoot, a head group alone past the cap, open (no `Shows`)
+/// groups deferred.
+static MIPS_TAKEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static MIPS_TAKEN_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static MIPS_DEFERRED_CAP: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static MIPS_DEFERRED_CAP_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static MIPS_DEFERRED_VIS: AtomicU64 = AtomicU64::new(0);
+static MIPS_DEFERRED_BUDGET: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static MIPS_DEFERRED_BUDGET_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static MIPS_OVERSHOOT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static MIPS_HEAD_OVERSIZE: AtomicU64 = AtomicU64::new(0);
+static MIPS_OPEN_DEFERRED: AtomicU64 = AtomicU64::new(0);
+/// Texevents drain deferral events by reason and class (the same
+/// upload may count at consecutive drains; the census below is the
+/// unique snapshot), deferred census, reads the drain itself did
+/// (the 256 MiB bound handing work back to preparing), bound
+/// returns from the texture thread, ready reclassifications the
+/// creation stamp would have avoided, head bypasses under
+/// `CLANCY_TEXEVENTS_PRIO`, uploads dropped on an unmade texture.
+static TEX_DEFERRED_CAP: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static TEX_DEFERRED_BUDGET: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static TEX_DEFERRED_CENSUS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static TEX_READ_IN_DRAIN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static TEX_BOUND_RETURNS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static TEX_RECLASSIFIED: AtomicU64 = AtomicU64::new(0);
+static TEX_HEAD_BYPASSES: AtomicU64 = AtomicU64::new(0);
+static TEX_UNMADE_DROPPED: AtomicU64 = AtomicU64::new(0);
+static TEX_UNMADE_DEFERRED: AtomicU64 = AtomicU64::new(0);
+/// Age in submissions, by class and the frame buckets' scale.
+static SUBS_LAG: [[AtomicU64; 8]; 2] =
+    [const { [const { AtomicU64::new(0) }; 8] }; 2];
+/// HELD by reason ([`HeldWhy`]): slot-submissions per reason, the
+/// most held at once, oldest unsent age in frames, worst
+/// waiting-finished lag in submissions, slot-submissions whose
+/// texture allocation failed, flips (count, frame sum, buckets,
+/// sent-to-flip sum/count), holds given up by reason.
+static HELD_SLOT_SUBS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static HELD_NOW_MAX: AtomicU64 = AtomicU64::new(0);
+static HELD_OLDEST_UNSENT: AtomicU64 = AtomicU64::new(0);
+static HELD_WAIT_LAG_MAX: AtomicU64 = AtomicU64::new(0);
+static HELD_NO_TEXTURE: AtomicU64 = AtomicU64::new(0);
+static FLIP_AGE: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+static FLIP_SUM: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static FLIP_SENT_SUM: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static HELD_GIVEN_UP_WHY: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Why a held slot has not flipped yet (V3.8): due (its copy runs
+/// before every reader, or it left), unsent (no drain sent its copy
+/// yet -- the placeholder's real wait), waiting-finished (sent, but
+/// an earlier submission has not finished).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum HeldWhy {
+    Due = 0,
+    Unsent = 1,
+    WaitingFinished = 2,
+}
+
+fn held_why(left: bool, sent: u64, finished: u64) -> HeldWhy {
+    if left || (sent != 0 && finished + 1 >= sent) {
+        HeldWhy::Due
+    } else if sent == 0 {
+        HeldWhy::Unsent
+    } else {
+        HeldWhy::WaitingFinished
+    }
+}
+
+/// The submissions-per-frame bucket: 1, 2, 3, 4, 5-8, 9-16, 17+.
+fn subs_frame_bucket(n: u64) -> usize {
+    match n {
+        0 | 1 => 0,
+        2 => 1,
+        3 => 2,
+        4 => 3,
+        5..=8 => 4,
+        9..=16 => 5,
+        _ => 6,
+    }
+}
+
+/// One drain found nothing to take (`CLANCY_TEX_AGE`): 0 mips,
+/// 1 texevents.
+pub(crate) fn tex_age_drain_empty(which: usize) {
+    if crate::perf_flags::tex_age() {
+        DRAIN_EMPTY[which].fetch_add(1, Relaxed);
+    }
+}
+
+/// What a mip drain took and deferred (`CLANCY_TEX_AGE`, from
+/// `crate::mips::take`): taken groups/bytes and cap-deferred
+/// groups/bytes by class, the visible subset of the deferred
+/// (`vis_known` false without visible/expected boost: the line
+/// says n/a rather than a measured zero), cap overshoot and head
+/// oversize, open groups deferred.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn tex_age_mips_drain(
+    taken: [u64; 2],
+    taken_bytes: [u64; 2],
+    deferred: [u64; 2],
+    deferred_bytes: [u64; 2],
+    deferred_vis: u64,
+    overshoot: u64,
+    head_oversize: bool,
+    open_deferred: u64,
+) {
+    for c in 0..2 {
+        MIPS_TAKEN[c].fetch_add(taken[c], Relaxed);
+        MIPS_TAKEN_BYTES[c].fetch_add(taken_bytes[c], Relaxed);
+        MIPS_DEFERRED_CAP[c].fetch_add(deferred[c], Relaxed);
+        MIPS_DEFERRED_CAP_BYTES[c].fetch_add(deferred_bytes[c], Relaxed);
+    }
+    MIPS_DEFERRED_VIS.fetch_add(deferred_vis, Relaxed);
+    if overshoot > 0 {
+        MIPS_OVERSHOOT[0].fetch_add(1, Relaxed);
+        MIPS_OVERSHOOT[1].fetch_add(overshoot, Relaxed);
+    }
+    if head_oversize {
+        MIPS_HEAD_OVERSIZE.fetch_add(1, Relaxed);
+    }
+    MIPS_OPEN_DEFERRED.fetch_add(open_deferred, Relaxed);
+}
+
+/// Mip groups deferred whole on a failed texture
+/// (`CLANCY_HOSTED_RETRY`), counted in the TEX_AGE line.
+pub(crate) fn note_unmade_deferred(groups: u64) {
+    if crate::perf_flags::tex_age() {
+        TEX_UNMADE_DEFERRED.fetch_add(groups, Relaxed);
+    }
+}
+
+/// Groups a mip drain's budget gave back (`CLANCY_TEX_AGE`), by
+/// class and bytes: budget deferral, apart from cap deferral.
+pub(crate) fn tex_age_mips_budget_deferred(groups: [u64; 2], bytes: [u64; 2]) {
+    for c in 0..2 {
+        MIPS_DEFERRED_BUDGET[c].fetch_add(groups[c], Relaxed);
+        MIPS_DEFERRED_BUDGET_BYTES[c].fetch_add(bytes[c], Relaxed);
+    }
+}
 
 /// The bucket an upload age in frames falls in: 0, 1, 2, 3-4, 5-8,
 /// 9-16, 17-32, over 32. The tail is what a placeholder deadline has
@@ -228,13 +385,19 @@ fn age_bucket(age: u64) -> usize {
 /// One upload a drain sends, counted by class and age
 /// (`CLANCY_TEX_AGE`): `ready` is the hosted texture's state before
 /// this copy, so not ready is the first copy ending a placeholder.
-pub(crate) fn tex_age_record(age: u64, ready: bool, bytes: u64) {
+/// One upload a drain sends, with the age in submissions beside the age in
+/// frames (`subs_lag`: submissions started since the upload queued;
+/// none when it was not stamped).
+pub(crate) fn tex_age_record_subs(age: u64, ready: bool, bytes: u64, subs_lag: Option<u64>) {
     let class = ready as usize;
     let at = class * 8 + age_bucket(age);
     TEX_AGE_COUNTS[at].fetch_add(1, Relaxed);
     TEX_AGE_BYTES[at].fetch_add(bytes, Relaxed);
     TEX_AGE_SUM[class].fetch_add(age, Relaxed);
     TEX_AGE_MAX[class].fetch_max(age, Relaxed);
+    if let Some(lag) = subs_lag {
+        SUBS_LAG[class][age_bucket(lag)].fetch_add(1, Relaxed);
+    }
 }
 
 /// The oldest age a drain left deferred (`CLANCY_TEX_AGE`), for the
@@ -254,6 +417,22 @@ pub(crate) fn tex_age_deferred(age: u64) {
 fn tex_age_submission() {
     if !crate::perf_flags::tex_age() {
         return;
+    }
+    // Submissions per observed frame: a frame with no texture_send
+    // never appears here (censored), hence "(obs)" in the line.
+    {
+        let frame = crate::frame::current();
+        let mut state = SUBS_FRAME_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        if state.0 != frame {
+            if state.1 > 0 {
+                SUBS_FRAME_HIST[subs_frame_bucket(state.1)].fetch_add(1, Relaxed);
+                SUBS_FRAME_OBS.fetch_add(1, Relaxed);
+                SUBS_FRAME_TOTAL.fetch_add(state.1, Relaxed);
+                SUBS_FRAME_MAX.fetch_max(state.1, Relaxed);
+            }
+            *state = (frame, 0);
+        }
+        state.1 += 1;
     }
     let n = TEX_AGE_SUBMISSIONS.fetch_add(1, Relaxed) + 1;
     if !n.is_multiple_of(1000) {
@@ -280,6 +459,73 @@ fn tex_age_submission() {
         max[1],
         refill_mib,
         &counts[8..16],
+    );
+    // V3.8 stage decomposition, appended after the original fields.
+    let take2 = |a: &[AtomicU64; 2]| a.each_ref().map(|s| s.swap(0, Relaxed));
+    let mib = |b: u64| b as f64 / 1048576.0;
+    let subs_hist: Vec<u64> = SUBS_FRAME_HIST.iter().map(|s| s.swap(0, Relaxed)).collect();
+    let frames_obs = SUBS_FRAME_OBS.swap(0, Relaxed);
+    let subs_total = SUBS_FRAME_TOTAL.swap(0, Relaxed);
+    let subs_max = SUBS_FRAME_MAX.swap(0, Relaxed);
+    let drain_empty = take2(&DRAIN_EMPTY);
+    let (mt, mtb) = (take2(&MIPS_TAKEN), take2(&MIPS_TAKEN_BYTES));
+    let (mdc, mdcb) = (take2(&MIPS_DEFERRED_CAP), take2(&MIPS_DEFERRED_CAP_BYTES));
+    let (mdb, mdbb) = (take2(&MIPS_DEFERRED_BUDGET), take2(&MIPS_DEFERRED_BUDGET_BYTES));
+    let overshoot = take2(&MIPS_OVERSHOOT);
+    let (tdc, tdb) = (take2(&TEX_DEFERRED_CAP), take2(&TEX_DEFERRED_BUDGET));
+    let census = take2(&TEX_DEFERRED_CENSUS);
+    let read_drain = take2(&TEX_READ_IN_DRAIN);
+    let bound = take2(&TEX_BOUND_RETURNS);
+    let subs_lag: Vec<Vec<u64>> = SUBS_LAG
+        .iter()
+        .map(|row| row.iter().map(|s| s.swap(0, Relaxed)).collect())
+        .collect();
+    let held_subs: Vec<u64> = HELD_SLOT_SUBS.iter().map(|s| s.swap(0, Relaxed)).collect();
+    let flip_buckets: Vec<u64> = FLIP_AGE.iter().map(|s| s.swap(0, Relaxed)).collect();
+    let flip = take2(&FLIP_SUM);
+    let flip_sent = take2(&FLIP_SENT_SUM);
+    let given_up: Vec<u64> = HELD_GIVEN_UP_WHY.iter().map(|s| s.swap(0, Relaxed)).collect();
+    let (carry_frames, carry_progress, carry_debt) = crate::perf_flags::carry_report_take();
+    let (retry_attempts, retry_suppressed, retry_ok, retry_exhausted) = hosted_retry_counts_take();
+    tracing::info!(
+        "texture age stages: subs/frame(obs) mean {:.2} max {subs_max} buckets 1/2/3/4/5-8/9-16/17+ {subs_hist:?} over {frames_obs} frames; \
+         drain empty mips {} texevents {}; mips taken first/refill {}/{} groups {:.2}/{:.2} MiB, deferred cap {}/{} groups {:.2}/{:.2} MiB (visible {}), \
+         deferred budget {}/{} groups {:.2}/{:.2} MiB, overshoot {} drains {:.2} MiB, head oversize {}, open deferred {}; \
+         texevents deferred events cap {}/{} budget {}/{} (first/refill), census {} uploads {:.2} MiB, read in drain {} uploads {:.2} MiB, \
+         bound returns {} uploads {:.2} MiB, reclassified {}, head bypasses {}, unmade dropped {} deferred {}; \
+         subs lag buckets first {subs_lag0:?} refill {subs_lag1:?}; \
+         held now max {}, slot-subs due/unsent/waiting-fin {held_subs:?}, oldest unsent {} frames, waiting-fin lag max {} subs, no-texture {}; \
+         flips {} mean {:.1} frames buckets {flip_buckets:?}, sent-to-flip mean {:.1} frames ({} stamped), given up due/unsent/waiting-fin {given_up:?}; \
+         drain carry frames {carry_frames} progress-only {carry_progress} debt {:.2} MiB; hosted retry attempts {retry_attempts} suppressed {retry_suppressed} ok {retry_ok} exhausted {retry_exhausted}",
+        if frames_obs > 0 { subs_total as f64 / frames_obs as f64 } else { 0.0 },
+        drain_empty[0],
+        drain_empty[1],
+        mt[0], mt[1], mib(mtb[0]), mib(mtb[1]),
+        mdc[0], mdc[1], mib(mdcb[0]), mib(mdcb[1]),
+        MIPS_DEFERRED_VIS.swap(0, Relaxed),
+        mdb[0], mdb[1], mib(mdbb[0]), mib(mdbb[1]),
+        overshoot[0], mib(overshoot[1]),
+        MIPS_HEAD_OVERSIZE.swap(0, Relaxed),
+        MIPS_OPEN_DEFERRED.swap(0, Relaxed),
+        tdc[0], tdc[1], tdb[0], tdb[1],
+        census[0], mib(census[1]),
+        read_drain[0], mib(read_drain[1]),
+        bound[0], mib(bound[1]),
+        TEX_RECLASSIFIED.swap(0, Relaxed),
+        TEX_HEAD_BYPASSES.swap(0, Relaxed),
+        TEX_UNMADE_DROPPED.swap(0, Relaxed),
+        TEX_UNMADE_DEFERRED.swap(0, Relaxed),
+        HELD_NOW_MAX.swap(0, Relaxed),
+        HELD_OLDEST_UNSENT.swap(0, Relaxed),
+        HELD_WAIT_LAG_MAX.swap(0, Relaxed),
+        HELD_NO_TEXTURE.swap(0, Relaxed),
+        flip[0],
+        if flip[0] > 0 { flip[1] as f64 / flip[0] as f64 } else { 0.0 },
+        if flip_sent[0] > 0 { flip_sent[1] as f64 / flip_sent[0] as f64 } else { 0.0 },
+        flip_sent[0],
+        mib(carry_debt),
+        subs_lag0 = subs_lag[0],
+        subs_lag1 = subs_lag[1],
     );
 }
 
@@ -608,9 +854,19 @@ pub(crate) struct Hosted {
     desc: D3D12_RESOURCE_DESC,
     /// The title's description it is made from ([`Shape`]'s).
     title: [u32; 14],
-    /// The texture and its bytes on the card, once made; `None` inside:
-    /// the host had no memory for it.
-    made: OnceLock<Option<(ID3D12Resource, u64)>>,
+    /// The texture and its bytes on the card, once made. A failed
+    /// making is not stored here (V3.8): it lives in `fail`, so
+    /// `CLANCY_HOSTED_RETRY` can retry instead of the old permanent
+    /// cached `None` that left the placeholder up for good.
+    made: OnceLock<(ID3D12Resource, u64)>,
+    /// Allocation failures so far and when the next attempt may run
+    /// ([`MakeFail`]); exhausted is the old permanent `None`.
+    fail: Mutex<MakeFail>,
+    /// Serializes who makes it, as `get_or_init` did.
+    make_lock: Mutex<()>,
+    /// The frame its first copy was sent (`CLANCY_TEX_AGE` stamp for
+    /// sent-to-flip; 0 = not stamped).
+    sent_frame: AtomicU64,
     /// The kind of event that made it (not [`AGAIN`]), or [`MIP_HANDLE`].
     kind: usize,
     /// It has had a drain: it is in the shader-read state.
@@ -674,6 +930,58 @@ static RETIRED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// (must be 0).
 static MADE_BY: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 static NOT_MADE: AtomicU64 = AtomicU64::new(0);
+/// V3.8 hosted retry: attempts, suppressed (backoff not due),
+/// retries that then succeeded, exhaustions. Said in the TEX_AGE
+/// line; counted whenever they happen.
+static RETRY_COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+fn hosted_retry_counts_take() -> (u64, u64, u64, u64) {
+    let c = RETRY_COUNTS.each_ref().map(|s| s.swap(0, Relaxed));
+    (c[0], c[1], c[2], c[3])
+}
+
+/// A hosted texture's allocation-failure state (V3.8).
+#[derive(Clone, Copy, Default)]
+struct MakeFail {
+    attempts: u32,
+    next_retry_frame: u64,
+    exhausted: bool,
+}
+
+/// Frames to wait after failure `attempts` (1-based) before the
+/// next try; the sixth failure exhausts (~47 s at 30 fps of
+/// retries, then the old permanent `None` -- a real VRAM pressure
+/// problem is the kept cache's/governor's to solve, not retries').
+fn backoff_frames(attempts: u32) -> u64 {
+    match attempts {
+        0 | 1 => 30,
+        2 => 60,
+        3 => 120,
+        4 => 240,
+        _ => 480,
+    }
+}
+
+const MAKE_ATTEMPTS_MAX: u32 = 6;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum MakeDecision {
+    Try,
+    Wait,
+    Exhausted,
+}
+
+/// Whether a making may run now, pure: exhausted never, before the
+/// backoff frame waits, else tries.
+fn make_decision(fail: MakeFail, frame: u64) -> MakeDecision {
+    if fail.exhausted {
+        MakeDecision::Exhausted
+    } else if fail.attempts > 0 && frame < fail.next_retry_frame {
+        MakeDecision::Wait
+    } else {
+        MakeDecision::Try
+    }
+}
 static MADE_UNLIKE: AtomicU64 = AtomicU64::new(0);
 
 /// A thing made early, ahead of the one that needs it
@@ -827,6 +1135,9 @@ impl Hosted {
             desc,
             title: shape.desc,
             made: OnceLock::new(),
+            fail: Mutex::new(MakeFail::default()),
+            make_lock: Mutex::new(()),
+            sent_frame: AtomicU64::new(0),
             kind,
             ready: AtomicBool::new(false),
             sent: AtomicU64::new(0),
@@ -888,23 +1199,89 @@ impl Hosted {
 
     /// The texture, made now if none needed it before (`by`: who asks; one
     /// that asks while another makes it waits for that one's). `None`:
-    /// the host had no memory for it, and has none at any later ask.
+    /// the host had no memory for it. With `CLANCY_HOSTED_RETRY` off
+    /// that is permanent, as before; with it on, a later ask past
+    /// the backoff retries (up to [`MAKE_ATTEMPTS_MAX`] attempts),
+    /// and an ask inside the backoff returns `None` without trying
+    /// (counted suppressed) -- callers that would drop bytes on
+    /// `None` defer instead ([`Hosted::make_failed`]).
     pub(crate) fn texture(&self, by: Maker) -> Option<&ID3D12Resource> {
-        self.made
-            .get_or_init(|| {
-                // One made early is taken; one being made early is waited
-                // for. From here on none is made early.
-                if let Some(made) = self.early.close() {
-                    return Some(made);
+        if let Some((texture, _)) = self.made.get() {
+            return Some(texture);
+        }
+        let _making = self.make_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((texture, _)) = self.made.get() {
+            return Some(texture);
+        }
+        let retry = crate::perf_flags::hosted_retry();
+        {
+            let fail = *self.fail.lock().unwrap_or_else(|e| e.into_inner());
+            match make_decision(fail, crate::frame::current()) {
+                MakeDecision::Exhausted => return None,
+                MakeDecision::Wait if retry => {
+                    RETRY_COUNTS[1].fetch_add(1, Relaxed);
+                    return None;
                 }
-                let made = self.make_texture(by);
-                if made.is_none() {
-                    NOT_MADE.fetch_add(1, Relaxed);
+                _ => {}
+            }
+        }
+        // One made early is taken; one being made early is waited
+        // for. From here on none is made early.
+        let made = self.early.close().or_else(|| self.make_texture(by));
+        match made {
+            Some(made) => {
+                let attempts = {
+                    let mut fail = self.fail.lock().unwrap_or_else(|e| e.into_inner());
+                    let attempts = fail.attempts;
+                    *fail = MakeFail::default();
+                    attempts
+                };
+                if attempts > 0 {
+                    RETRY_COUNTS[2].fetch_add(1, Relaxed);
                 }
-                made
-            })
-            .as_ref()
-            .map(|(texture, _)| texture)
+                let _ = self.made.set(made);
+                self.made.get().map(|(texture, _)| texture)
+            }
+            None => {
+                NOT_MADE.fetch_add(1, Relaxed);
+                let mut fail = self.fail.lock().unwrap_or_else(|e| e.into_inner());
+                fail.attempts += 1;
+                RETRY_COUNTS[0].fetch_add(1, Relaxed);
+                if !retry || fail.attempts >= MAKE_ATTEMPTS_MAX {
+                    fail.exhausted = true;
+                    RETRY_COUNTS[3].fetch_add(1, Relaxed);
+                } else {
+                    fail.next_retry_frame =
+                        crate::frame::current().saturating_add(backoff_frames(fail.attempts));
+                }
+                if fail.attempts == 1 || fail.attempts.is_power_of_two() {
+                    tracing::warn!(
+                        attempts = fail.attempts,
+                        exhausted = fail.exhausted,
+                        "texture events: host had no memory for a texture (CLANCY_HOSTED_RETRY)"
+                    );
+                }
+                None
+            }
+        }
+    }
+
+    /// It failed to be made and a retry may still cure it
+    /// (`CLANCY_HOSTED_RETRY`): a drain defers its group/upload
+    /// whole instead of recording without the bytes.
+    pub(crate) fn make_failed(&self) -> bool {
+        if self.made.get().is_some() || !crate::perf_flags::hosted_retry() {
+            return false;
+        }
+        let fail = self.fail.lock().unwrap_or_else(|e| e.into_inner());
+        fail.attempts > 0 && !fail.exhausted
+    }
+
+    /// An allocation failure is cached against it (retry pending or
+    /// exhausted): the HELD no-texture census.
+    fn unmade_cached(&self) -> bool {
+        self.made.get().is_none()
+            && self.fail.lock().unwrap_or_else(|e| e.into_inner()).attempts > 0
     }
 
     /// Makes the texture ahead of the drain that needs it (`crate::mips`'s
@@ -913,6 +1290,14 @@ impl Hosted {
     pub(crate) fn make_early(&self) -> MadeEarly {
         if self.made.get().is_some() {
             return MadeEarly::Already;
+        }
+        // Inside a retry backoff the early threads do not hammer the
+        // allocation either; the drain's ask is the retry.
+        if crate::perf_flags::hosted_retry() {
+            let fail = *self.fail.lock().unwrap_or_else(|e| e.into_inner());
+            if make_decision(fail, crate::frame::current()) != MakeDecision::Try {
+                return MadeEarly::Already;
+            }
         }
         let made = make_early_counted(&self.early, &self.early_state, &UNDRAINED, || self.make_texture(Maker::Thread));
         if made == MadeEarly::Made {
@@ -965,17 +1350,21 @@ impl Hosted {
 
     /// The texture if it was made.
     pub(crate) fn made(&self) -> Option<&ID3D12Resource> {
-        self.made.get()?.as_ref().map(|(texture, _)| texture)
+        self.made.get().map(|(texture, _)| texture)
     }
 
     /// Its bytes on the card, if it was made.
     pub(crate) fn bytes(&self) -> Option<u64> {
-        self.made.get()?.as_ref().map(|(_, bytes)| *bytes)
+        self.made.get().map(|(_, bytes)| *bytes)
     }
 
-    /// The host had no memory for it (it never will).
+    /// The host had no memory for it and no retry will cure it
+    /// (exhausted, or retry off: the old permanent `None`). A
+    /// retry-pending texture is not unmade: the store may hand it
+    /// out and the drain defers on it ([`Hosted::make_failed`]).
     pub(crate) fn unmade(&self) -> bool {
-        matches!(self.made.get(), Some(None))
+        self.made.get().is_none()
+            && self.fail.lock().unwrap_or_else(|e| e.into_inner()).exhausted
     }
 
     /// An entry of the registry holds it from now on.
@@ -1001,6 +1390,11 @@ impl Hosted {
     /// lists (the first such number is kept).
     pub(crate) fn set_sent(&self, number: u64) {
         let _ = self.sent.compare_exchange(0, number, Relaxed, Relaxed);
+        if crate::perf_flags::tex_age() {
+            let _ = self
+                .sent_frame
+                .compare_exchange(0, crate::frame::current().max(1), Relaxed, Relaxed);
+        }
         self.ready.store(true, Relaxed);
     }
 
@@ -1031,7 +1425,7 @@ impl Drop for Hosted {
             }
         }
         // (One that left before any needed it was never made.)
-        let made = self.made.take().flatten().or_else(|| self.early.close());
+        let made = self.made.take().or_else(|| self.early.close());
         let Some((texture, bytes)) = made else { return };
         ALIVE[0].fetch_sub(1, Relaxed);
         ALIVE[1].fetch_sub(bytes, Relaxed);
@@ -1164,8 +1558,21 @@ fn with_registry<R>(f: impl FnOnce(&mut Registry) -> R) -> R {
 struct Pending {
     late: Arc<Late>,
     /// The frame its event came in.
-    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     frame: u64,
+    /// Submissions started when it queued (`CLANCY_TEX_AGE` age in
+    /// submissions; 0 when not stamped).
+    sub: u64,
+}
+
+impl Pending {
+    fn new(late: Arc<Late>, frame: u64) -> Pending {
+        let sub = if crate::perf_flags::tex_age() {
+            crate::host::started()
+        } else {
+            0
+        };
+        Pending { late, frame, sub }
+    }
 }
 
 /// A queued upload's bytes. The title leaves the memory a view names as it
@@ -1179,6 +1586,11 @@ struct Late {
     hosted: Arc<Hosted>,
     shape: Arc<Shape>,
     address: u64,
+    /// `hosted.ready()` at creation (V3.8): first-copy/refill as it
+    /// was when the upload queued, not as the drain finds it after
+    /// the queue wait reclassified it. The texevents priority order
+    /// (`CLANCY_TEXEVENTS_PRIO`) goes by this stamp.
+    ready_at_creation: bool,
     state: Mutex<Bytes>,
     /// Told when a read ends or the upload is dropped (a drain waits for a
     /// read the texture thread is in).
@@ -1204,7 +1616,15 @@ enum Bytes {
 
 impl Late {
     fn new(hosted: Arc<Hosted>, shape: Arc<Shape>, address: u64) -> Arc<Late> {
-        Arc::new(Late { hosted, shape, address, state: Mutex::new(Bytes::Waiting), settled: std::sync::Condvar::new() })
+        let ready_at_creation = hosted.ready();
+        Arc::new(Late {
+            hosted,
+            shape,
+            address,
+            ready_at_creation,
+            state: Mutex::new(Bytes::Waiting),
+            settled: std::sync::Condvar::new(),
+        })
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, Bytes> {
@@ -1267,6 +1687,21 @@ fn read_late(late: &Late, by_drain: bool) {
     // thread, for nearly every one. One the host has no memory for has no
     // copy, and its entry leaves: its views read null.
     if late.hosted.texture(if by_drain { Maker::Drain } else { Maker::Thread }).is_none() {
+        // V3.8 retry: a failed-not-exhausted texture keeps its
+        // upload waiting whole; settling it read-none would drop
+        // the bytes and the cured texture would show empty. The
+        // drain defers it (its mirrors held by STR-01) until the
+        // backoff retry succeeds or exhausts.
+        if late.hosted.make_failed() {
+            if crate::perf_flags::tex_age() {
+                TEX_UNMADE_DEFERRED.fetch_add(1, Relaxed);
+            }
+            settle(Bytes::Waiting);
+            return;
+        }
+        if crate::perf_flags::tex_age() {
+            TEX_UNMADE_DROPPED.fetch_add(1, Relaxed);
+        }
         if settle(Bytes::Read(None, 0)) {
             add(REFUSED, 1);
             let gone = with_registry(|r| {
@@ -1297,6 +1732,15 @@ fn read_late(late: &Late, by_drain: bool) {
     });
     let (Some(f), Some((buffer, offset, at))) = (footprints, memory) else {
         // No upload memory: the drain's turn, which goes without the copy.
+        // A thread return over the bound hands the read to preparing;
+        // counted (V3.8) so the bound's cost is a number, not a guess.
+        if !by_drain && footprints.is_some() && crate::perf_flags::tex_age() {
+            TEX_BOUND_RETURNS[0].fetch_add(1, Relaxed);
+            TEX_BOUND_RETURNS[1].fetch_add(
+                footprints.map_or(0, |f| f.total),
+                Relaxed,
+            );
+        }
         settle(if by_drain { Bytes::Read(None, 0) } else { Bytes::Waiting });
         return;
     };
@@ -2021,7 +2465,7 @@ fn filled_watch() {
             FILLED[2].fetch_add(1, Relaxed);
             hosted.queued.fetch_add(1, Relaxed);
             let late = Late::new(hosted.clone(), shape.clone(), address);
-            with_queue(|q| q.uploads.push(Pending { late: late.clone(), frame }));
+            with_queue(|q| q.uploads.push(Pending::new(late.clone(), frame)));
             send_late(&late);
         });
     }
@@ -2228,7 +2672,7 @@ pub(crate) fn placed(view: &View) {
         // Under the registry's lock: the queue's order is the registry's.
         hosted.queued.fetch_add(1, Relaxed);
         let late = Late::new(hosted, shape, address);
-        with_queue(|q| q.uploads.push(Pending { late: late.clone(), frame }));
+        with_queue(|q| q.uploads.push(Pending::new(late.clone(), frame)));
         let _zone = clancy_tracy::zone!("texture events: the placement handed to the reader");
         send_late(&late);
     });
@@ -2552,9 +2996,7 @@ struct Held {
     address: u64,
     hosted: Arc<Hosted>,
     /// Submissions started and the frame when the hold began.
-    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     started: u64,
-    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     frame: u64,
     /// The drain is making it now ([`due`]).
     due: bool,
@@ -2567,6 +3009,18 @@ impl Held {
     /// Counted as a flip.
     fn flipped(&self) {
         add(FLIPS, 1);
+        if crate::perf_flags::tex_age() {
+            let frames = crate::frame::current().saturating_sub(self.frame);
+            FLIP_AGE[age_bucket(frames)].fetch_add(1, Relaxed);
+            FLIP_SUM[0].fetch_add(1, Relaxed);
+            FLIP_SUM[1].fetch_add(frames, Relaxed);
+            let sent_frame = self.hosted.sent_frame.load(Relaxed);
+            if sent_frame > 0 {
+                FLIP_SENT_SUM[0].fetch_add(1, Relaxed);
+                FLIP_SENT_SUM[1]
+                    .fetch_add(crate::frame::current().saturating_sub(sent_frame), Relaxed);
+            }
+        }
         #[cfg(feature = "diagnostics")]
         {
             let subs = crate::host::started().saturating_sub(self.started);
@@ -2580,6 +3034,14 @@ impl Held {
 
     fn given_up(&self, why: usize) {
         add(GIVEN_UP + why, 1);
+        if crate::perf_flags::tex_age() {
+            let why = held_why(
+                self.hosted.left.load(Relaxed),
+                self.hosted.sent.load(Relaxed),
+                crate::host::finished(),
+            );
+            HELD_GIVEN_UP_WHY[why as usize].fetch_add(1, Relaxed);
+        }
     }
 }
 
@@ -3006,6 +3468,44 @@ pub(crate) fn due() -> Vec<u64> {
     let mut due = Vec::new();
     if HOLDING.load(Relaxed) > 0 {
         let mut held = held();
+        // V3.8 HELD census (`CLANCY_TEX_AGE`): classify every held
+        // slot locally, publish once per call. Slot-submissions are
+        // the unit: a placeholder parked costs per submission it
+        // stays parked.
+        if crate::perf_flags::tex_age() {
+            let finished = crate::host::finished();
+            let frame = crate::frame::current();
+            let mut subs = [0u64; 3];
+            let (mut oldest_unsent, mut wait_lag, mut no_texture) = (0u64, 0u64, 0u64);
+            for h in held.values() {
+                let sent = h.hosted.sent.load(Relaxed);
+                let why = held_why(h.hosted.left.load(Relaxed), sent, finished);
+                subs[why as usize] += 1;
+                match why {
+                    HeldWhy::Unsent => {
+                        oldest_unsent = oldest_unsent.max(frame.saturating_sub(h.frame));
+                    }
+                    HeldWhy::WaitingFinished => {
+                        wait_lag = wait_lag.max(sent.saturating_sub(finished + 1));
+                    }
+                    HeldWhy::Due => {}
+                }
+                if h.hosted.unmade_cached() {
+                    no_texture += 1;
+                }
+            }
+            for (i, n) in subs.iter().enumerate() {
+                if *n > 0 {
+                    HELD_SLOT_SUBS[i].fetch_add(*n, Relaxed);
+                }
+            }
+            HELD_NOW_MAX.fetch_max(held.len() as u64, Relaxed);
+            HELD_OLDEST_UNSENT.fetch_max(oldest_unsent, Relaxed);
+            HELD_WAIT_LAG_MAX.fetch_max(wait_lag, Relaxed);
+            if no_texture > 0 {
+                HELD_NO_TEXTURE.fetch_add(no_texture, Relaxed);
+            }
+        }
         due.extend(held.iter_mut().filter(|(_, h)| h.hosted.left.load(Relaxed) || h.hosted.copied_before_any_reader()).map(
             |(&handle, h)| {
                 h.due = true;
@@ -3432,20 +3932,38 @@ pub(crate) fn slots_showing(address: u64) -> Vec<u64> {
 /// Live slot counts per handle from the two places a showing slot
 /// is noted: `by_address` (made slots) and HELD (V3.6, Neon P0:
 /// slots waiting for a first copy that was never noted in
-/// `by_address`). Pure over the two count sources so the merge is
-/// unit-tested without a registry.
-fn merge_slot_counts(
+/// `by_address`). V3.8 linear form: HELD is aggregated once by
+/// address (the old form scanned every held slot per handle,
+/// O(handles x held) under both locks at every boosted drain), raw
+/// counts stay uncapped through the moved-slot decrements, and the
+/// cap of 8 applies only to the result -- the old form capped
+/// first, so a true 10 with one slot moved read 7 instead of 8.
+/// Pure over its sources so it is unit-tested without a registry.
+fn slot_counts_from(
     handles: &[u64],
     shown: impl Fn(u64) -> usize,
-    held: impl Fn(u64) -> usize,
+    held_by_addr: &std::collections::HashMap<u64, usize>,
+    moves: &[(u64, u64)],
 ) -> std::collections::BTreeMap<u64, u32> {
-    handles
-        .iter()
-        .copied()
-        .filter_map(|h| {
-            let n = shown(h) + held(h);
-            (n > 0).then_some((h, n.min(8) as u32))
-        })
+    let mut raw: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
+    for &h in handles {
+        raw.entry(h).or_insert_with(|| {
+            shown(h) + held_by_addr.get(&h).copied().unwrap_or(0)
+        });
+    }
+    // A held slot counts for the texture its record names, not the
+    // old one still shown: decrement the old address (when it
+    // differs) so a MOVED slot does not make both visible.
+    for &(old, new) in moves {
+        if old != new
+            && let Some(n) = raw.get_mut(&old)
+        {
+            *n = n.saturating_sub(1);
+        }
+    }
+    raw.into_iter()
+        .filter(|&(_, n)| n > 0)
+        .map(|(h, n)| (h, n.min(8) as u32))
         .collect()
 }
 
@@ -3457,33 +3975,31 @@ fn slot_counts(handles: &[u64]) -> std::collections::BTreeMap<u64, u32> {
     }
     with_registry(|r| {
         if HOLDING.load(Relaxed) == 0 {
-            return merge_slot_counts(
+            return slot_counts_from(
                 handles,
                 |h| r.by_address.get(&h).map_or(0, |v| v.len()),
-                |_| 0,
+                &std::collections::HashMap::new(),
+                &[],
             );
         }
         let held = held();
-        // A held slot counts for the texture its record names, not
-        // the old one still shown: decrement the old address (when
-        // it differs) so a MOVED slot does not make both visible.
-        let mut counts = merge_slot_counts(
-            handles,
-            |h| r.by_address.get(&h).map_or(0, |v| v.len()),
-            |h| held.values().filter(|x| x.address == h).count(),
-        );
+        let mut held_by_addr: std::collections::HashMap<u64, usize> =
+            std::collections::HashMap::with_capacity(held.len());
+        let mut moves: Vec<(u64, u64)> = Vec::new();
         for (slot, h) in held.iter() {
+            *held_by_addr.entry(h.address).or_default() += 1;
             if let Some(old) = r.by_handle.get(slot).map(|s| s.address)
                 && old != h.address
-                && let Some(n) = counts.get_mut(&old)
             {
-                *n = n.saturating_sub(1);
-                if *n == 0 {
-                    counts.remove(&old);
-                }
+                moves.push((old, h.address));
             }
         }
-        counts
+        slot_counts_from(
+            handles,
+            |h| r.by_address.get(&h).map_or(0, |v| v.len()),
+            &held_by_addr,
+            &moves,
+        )
     })
 }
 
@@ -3594,10 +4110,10 @@ pub(crate) fn ours(at: usize, len: usize) {
                     );
                     e.hosted.queued.fetch_add(1, Relaxed);
                     // (Read at the drain, after the write.)
-                    q.uploads.push(Pending {
-                        late: Late::new(e.hosted.clone(), e.shape.clone(), a),
-                        frame: crate::frame::current(),
-                    });
+                    q.uploads.push(Pending::new(
+                        Late::new(e.hosted.clone(), e.shape.clone(), a),
+                        crate::frame::current(),
+                    ));
                 }
             });
         });
@@ -4528,8 +5044,37 @@ pub(crate) struct Drained {
 /// `size` bytes, `read` already read this drain: no cap, or the budget
 /// not yet spent. The first waiting upload always goes (progress: one
 /// larger than the cap must not wait for ever).
+#[cfg(test)]
 pub(crate) fn drain_cap_allows(cap: u64, read: u64) -> bool {
     cap == 0 || read < cap
+}
+
+/// [`drain_cap_allows`] with the cap as an option (V3.8 drain
+/// carry): `None` uncapped, `Some(0)` progress-only (the first
+/// upload/group still goes), `Some(cap)` as before. Kills the
+/// `cap == 0` ambiguity a shared allowance needs.
+pub(crate) fn drain_cap_allows_opt(cap: Option<u64>, read: u64) -> bool {
+    match cap {
+        None => true,
+        Some(cap) => read == 0 || read < cap,
+    }
+}
+
+/// The one urgency tier both drains order by (V3.8): a visible
+/// placeholder (first copy on screen) outranks a visible refill,
+/// which outranks an invisible first copy, which outranks the
+/// rest; anything waiting 32+ frames escalates to the top so
+/// nothing starves behind fresh placeholders while driving.
+pub(crate) fn urgency_tier(visible: bool, ready: bool, age_frames: u64) -> u8 {
+    if age_frames >= 32 {
+        return 0;
+    }
+    match (visible, ready) {
+        (true, false) => 0,
+        (true, true) => 1,
+        (false, false) => 2,
+        (false, true) => 3,
+    }
 }
 
 /// The order a capped drain reads its snapshot's unread uploads under
@@ -4576,6 +5121,36 @@ pub(crate) fn drain_order_by<T, K: Ord>(
     // Stable: equal keys keep FIFO.
     rest.sort_by_key(|item| key(item));
     ordered.extend(rest);
+    ordered
+}
+
+/// [`drain_order_by`] with the head exception limited (V3.8
+/// texevents priority): reading first FIFO as always; the head
+/// waiting goes next only when `head_forced` (its tier/age earns
+/// it, or it was bypassed enough); otherwise the whole waiting
+/// set orders by key, ties FIFO. The mip drain keeps
+/// [`drain_order_by`]: its head is per-handle order, not a queue
+/// accident.
+fn drain_order_keyed<T, K: Ord>(
+    items: Vec<T>,
+    reading: impl Fn(&T) -> bool,
+    key: impl Fn(&T) -> K,
+    head_forced: bool,
+) -> Vec<T> {
+    if head_forced {
+        return drain_order_by(items, reading, key);
+    }
+    let mut ordered = Vec::with_capacity(items.len());
+    let mut waiting = Vec::new();
+    for item in items {
+        if reading(&item) {
+            ordered.push(item);
+        } else {
+            waiting.push(item);
+        }
+    }
+    waiting.sort_by_key(|item| key(item));
+    ordered.extend(waiting);
     ordered
 }
 
@@ -4696,13 +5271,32 @@ pub(crate) fn take() -> Option<Drained> {
         filled_watch();
     }
     let snap = with_queue(|q| (q.uploads.len(), q.mirrors.len(), q.unbind.len(), q.remakes.len()));
-    let cap = crate::perf_flags::drain_cap_effective();
-    let budget = crate::perf_flags::drain_budget();
+    if snap.0 == 0 {
+        tex_age_drain_empty(1);
+    }
+    // V3.8 drain carry: under the shared per-frame allowance the
+    // cap/budget are what is left of it (`Some(0)` progress-only);
+    // off, the per-drain cap/budget exactly as before.
+    let carry = crate::perf_flags::drain_carry();
+    let cap_opt: Option<u64> = if carry {
+        crate::perf_flags::carry_cap()
+    } else {
+        match crate::perf_flags::drain_cap_effective() {
+            0 => None,
+            cap => Some(cap),
+        }
+    };
+    let budget = if carry {
+        crate::perf_flags::carry_budget().unwrap_or(std::time::Duration::ZERO)
+    } else {
+        crate::perf_flags::drain_budget()
+    };
     let tex_age = crate::perf_flags::tex_age();
-    let age_now = if tex_age { crate::frame::current() } else { 0 };
+    let age_now = crate::frame::current();
     let drain_began = std::time::Instant::now();
     let mut read_bytes = 0u64;
     let mut read_any = false;
+    let mut counted_deferral = false;
     let (pending, mut mirrors, unbind, mut remakes) = loop {
         let unread: Vec<(u64, Arc<Late>)> = with_queue(|q| {
             let unread = |p: &&Pending| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading);
@@ -4717,8 +5311,78 @@ pub(crate) fn take() -> Option<Drained> {
         // Deadline replaces smallest-first when both are set: the
         // class (first copy against refill) is the urgency, size
         // only breaks its ties.
-        let capped = cap > 0 || !budget.is_zero();
-        let unread = if capped && crate::perf_flags::drain_deadline() {
+        let capped = cap_opt.is_some() || !budget.is_zero();
+        // V3.8 texevents priority: tier by visibility (batch lookup,
+        // no queue lock held) and the creation stamp; the head is
+        // forced only by tier/age or after 4 bypasses.
+        let unread = if capped && crate::perf_flags::texevents_prio() {
+            let mut addrs: Vec<u64> = unread.iter().map(|(_, late)| late.address).collect();
+            addrs.sort_unstable();
+            addrs.dedup();
+            let visible = expected_handles(&addrs);
+            let tier = |frame: u64, late: &Late| {
+                urgency_tier(
+                    visible.contains_key(&late.address),
+                    late.ready_at_creation,
+                    age_now.saturating_sub(frame),
+                )
+            };
+            if tex_age && !counted_deferral {
+                let reclassified = unread
+                    .iter()
+                    .filter(|(_, late)| late.ready_at_creation != late.hosted.ready())
+                    .count() as u64;
+                if reclassified > 0 {
+                    TEX_RECLASSIFIED.fetch_add(reclassified, Relaxed);
+                }
+            }
+            let head = unread
+                .iter()
+                .find(|(_, late)| matches!(*late.state(), Bytes::Waiting));
+            let head_forced = match head {
+                None => true,
+                Some((frame, late)) => {
+                    let head_tier = tier(*frame, late);
+                    let any_tier0 = unread.iter().any(|(f, l)| {
+                        matches!(*l.state(), Bytes::Waiting) && tier(*f, l) == 0
+                    });
+                    if head_tier <= 1 || !any_tier0 {
+                        true
+                    } else {
+                        // Bypass state for this head (address+frame);
+                        // a new head resets it, the fourth bypass
+                        // forces the head through.
+                        static HEAD_BYPASS: Mutex<(u64, u64, u32)> = Mutex::new((0, 0, 0));
+                        let mut state = HEAD_BYPASS.lock().unwrap_or_else(|e| e.into_inner());
+                        if state.0 != late.address || state.1 != *frame {
+                            *state = (late.address, *frame, 0);
+                        }
+                        if state.2 >= 4 {
+                            *state = (0, 0, 0);
+                            true
+                        } else {
+                            state.2 += 1;
+                            if tex_age {
+                                TEX_HEAD_BYPASSES.fetch_add(1, Relaxed);
+                            }
+                            false
+                        }
+                    }
+                }
+            };
+            drain_order_keyed(
+                unread,
+                |(_, late)| matches!(*late.state(), Bytes::Reading),
+                |(frame, late)| {
+                    (
+                        tier(*frame, late),
+                        upload_deadline(*frame, late.ready_at_creation),
+                        late.shape.size as u64,
+                    )
+                },
+                head_forced,
+            )
+        } else if capped && crate::perf_flags::drain_deadline() {
             drain_order_by(
                 unread,
                 |(_, late)| matches!(*late.state(), Bytes::Reading),
@@ -4739,7 +5403,17 @@ pub(crate) fn take() -> Option<Drained> {
             // Past the budget a waiting upload stays for the next drain;
             // one being read is waited for inside `read_late`, as before.
             if matches!(*late.state(), Bytes::Waiting) {
-                if !drain_cap_allows(cap, read_bytes) {
+                // V3.8 retry deferral: its texture failed and may
+                // still cure; the upload waits whole (not a cap or
+                // budget deferral, and it must not spin the loop).
+                if late.hosted.make_failed() {
+                    continue;
+                }
+                if !drain_cap_allows_opt(cap_opt, read_bytes) {
+                    if tex_age && !counted_deferral {
+                        TEX_DEFERRED_CAP[late.ready_at_creation as usize]
+                            .fetch_add(1, Relaxed);
+                    }
                     continue;
                 }
                 // Time budget (CLANCY_DRAIN_BUDGET_MS): past it, waiting
@@ -4747,22 +5421,34 @@ pub(crate) fn take() -> Option<Drained> {
                 // extending this one's hitch. The first waiting upload
                 // always goes, so the queue moves every drain.
                 if read_any && !budget.is_zero() && drain_began.elapsed() >= budget {
+                    if tex_age && !counted_deferral {
+                        TEX_DEFERRED_BUDGET[late.ready_at_creation as usize]
+                            .fetch_add(1, Relaxed);
+                    }
                     continue;
                 }
                 read_bytes += late.shape.size as u64;
                 read_any = true;
+                if tex_age {
+                    TEX_READ_IN_DRAIN[0].fetch_add(1, Relaxed);
+                    TEX_READ_IN_DRAIN[1].fetch_add(late.shape.size as u64, Relaxed);
+                }
             }
             read_late(late, true);
         }
+        counted_deferral = true;
         let taken = with_queue(|q| {
             let snap_uploads = snap.0.min(q.uploads.len());
             if q.uploads[..snap_uploads].iter().any(|p| matches!(*p.late.state(), Bytes::Reading)) {
                 return None;
             }
-            let deferred = q.uploads[..snap_uploads].iter().any(|p| matches!(*p.late.state(), Bytes::Waiting));
-            if deferred && cap == 0 && budget.is_zero() {
+            let deferred = q.uploads[..snap_uploads].iter().any(|p| {
+                matches!(*p.late.state(), Bytes::Waiting) && !p.late.hosted.make_failed()
+            });
+            if deferred && cap_opt.is_none() && budget.is_zero() {
                 // No cap: a waiting upload the read left waiting is read
-                // again, as the drain always did.
+                // again, as the drain always did. One deferred only by
+                // a failed texture does not spin this loop.
                 return None;
             }
             let uploads = std::mem::take(&mut q.uploads);
@@ -4791,6 +5477,16 @@ pub(crate) fn take() -> Option<Drained> {
                     .unwrap_or(0)
             } else {
                 0
+            };
+            // Deferred census (unique snapshot uploads left waiting).
+            let deferred_census = if tex_age {
+                let left = &q.uploads[..(snap_uploads - pending.len()).min(q.uploads.len())];
+                (
+                    left.len() as u64,
+                    left.iter().map(|p| p.late.shape.size as u64).sum::<u64>(),
+                )
+            } else {
+                (0, 0)
             };
             // Recomputed after the partition: a snapshot upload left
             // behind (deferred, or just started reading) holds its
@@ -4828,16 +5524,26 @@ pub(crate) fn take() -> Option<Drained> {
                 )
             };
             if pending.is_empty() && mirrors.is_empty() && unbind.is_empty() && remakes.is_empty() {
-                return Some((None, deferred_oldest));
+                return Some((None, deferred_oldest, deferred_census));
             }
-            Some((Some((pending, mirrors, unbind, remakes)), deferred_oldest))
+            Some((Some((pending, mirrors, unbind, remakes)), deferred_oldest, deferred_census))
         });
         match taken {
-            Some((taken, deferred_oldest)) => {
-                if tex_age && deferred_oldest > 0 {
-                    TEX_AGE_DEFERRED_MAX.fetch_max(deferred_oldest, Relaxed);
+            Some((taken, deferred_oldest, deferred_census)) => {
+                if tex_age {
+                    if deferred_oldest > 0 {
+                        TEX_AGE_DEFERRED_MAX.fetch_max(deferred_oldest, Relaxed);
+                    }
+                    TEX_DEFERRED_CENSUS[0].fetch_add(deferred_census.0, Relaxed);
+                    TEX_DEFERRED_CENSUS[1].fetch_add(deferred_census.1, Relaxed);
                 }
-                break taken?;
+                match taken {
+                    Some(taken) => break taken,
+                    None => {
+                        crate::perf_flags::carry_debit(read_bytes, drain_began.elapsed());
+                        return None;
+                    }
+                }
             }
             None => continue,
         }
@@ -4881,10 +5587,11 @@ pub(crate) fn take() -> Option<Drained> {
         #[cfg(feature = "diagnostics")]
         waited(now.saturating_sub(p.frame), late.hosted.ready());
         if tex_age {
-            tex_age_record(
+            tex_age_record_subs(
                 age_now.saturating_sub(p.frame),
                 late.hosted.ready(),
                 late.shape.size as u64,
+                (p.sub > 0).then(|| crate::host::started().saturating_sub(p.sub)),
             );
         }
         let from = match std::mem::replace(&mut *late.state(), Bytes::Dropped) {
@@ -4908,6 +5615,7 @@ pub(crate) fn take() -> Option<Drained> {
     // The adaptive drain cap's sample (`CLANCY_DRAIN_CAP_ADAPTIVE`):
     // how long this drain spent reading, for the next one's cap.
     crate::perf_flags::note_drain_sample(drain_began.elapsed(), read_bytes);
+    crate::perf_flags::carry_debit(read_bytes, drain_began.elapsed());
     Some(Drained { unbind, uploads, mirrors, remakes })
 }
 
@@ -6344,9 +7052,47 @@ mod arena_tests {
 #[cfg(test)]
 mod drain_cap_tests {
     use super::{
-        DRAIN_REFILL_SLACK_FRAMES, age_bucket, drain_cap_allows, drain_order, drain_order_by,
-        partition_snapshot, take_snapshot, upload_deadline,
+        DRAIN_REFILL_SLACK_FRAMES, age_bucket, drain_cap_allows, drain_cap_allows_opt,
+        drain_order, drain_order_by, drain_order_keyed, partition_snapshot, subs_frame_bucket,
+        take_snapshot, upload_deadline, urgency_tier,
     };
+
+    #[test]
+    fn drain_cap_opt_progress_only_is_not_uncapped() {
+        assert!(drain_cap_allows_opt(None, u64::MAX));
+        // Some(0): the first upload goes, the second waits.
+        assert!(drain_cap_allows_opt(Some(0), 0));
+        assert!(!drain_cap_allows_opt(Some(0), 1));
+        assert!(drain_cap_allows_opt(Some(10), 9));
+        assert!(!drain_cap_allows_opt(Some(10), 10));
+    }
+
+    #[test]
+    fn urgency_tier_table_and_escalation() {
+        assert_eq!(urgency_tier(true, false, 0), 0);
+        assert_eq!(urgency_tier(true, true, 0), 1);
+        assert_eq!(urgency_tier(false, false, 0), 2);
+        assert_eq!(urgency_tier(false, true, 0), 3);
+        assert_eq!(urgency_tier(false, true, 32), 0);
+        assert_eq!(urgency_tier(false, true, 31), 3);
+        assert_eq!([1, 2, 3, 4, 5, 9, 17].map(subs_frame_bucket), [0, 1, 2, 3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn drain_order_keyed_head_bypassed_unless_forced() {
+        // (name, reading, tier): an invisible refill head, then a
+        // visible first copy. Unforced, tier 0 passes; forced, the
+        // head goes second as in drain_order_by.
+        let items = vec![("head", false, 3u8), ("first", false, 0), ("mid", false, 1)];
+        let got = drain_order_keyed(items.clone(), |i| i.1, |i| i.2, false);
+        assert_eq!(got.iter().map(|i| i.0).collect::<Vec<_>>(), ["first", "mid", "head"]);
+        let got = drain_order_keyed(items, |i| i.1, |i| i.2, true);
+        assert_eq!(got.iter().map(|i| i.0).collect::<Vec<_>>(), ["head", "first", "mid"]);
+        // Reading still first FIFO either way.
+        let items = vec![("head", false, 3u8), ("reading", true, 3), ("first", false, 0)];
+        let got = drain_order_keyed(items, |i| i.1, |i| i.2, false);
+        assert_eq!(got.iter().map(|i| i.0).collect::<Vec<_>>(), ["reading", "first", "head"]);
+    }
 
     #[test]
     fn drain_cap_allows_first_and_stops_at_the_budget() {
@@ -6383,7 +7129,6 @@ mod drain_cap_tests {
         assert_eq!(taken_counted, 30);
     }
 
-    #[test]
     #[test]
     fn split_blocked_releases_unblocked_snapshot_items_only() {
         // Snapshot [a-blocked, b, c-blocked], arrival d: b goes,
@@ -6668,22 +7413,100 @@ mod drain_cap_tests {
 
 #[cfg(test)]
 mod held_visible_tests {
-    use super::merge_slot_counts;
+    use super::slot_counts_from;
+    use std::collections::HashMap;
 
     #[test]
     fn held_first_copy_counts_as_visible() {
         // V3.6 (Neon P0): handle 7 is parked in HELD (no made slot),
         // handle 8 shows in two made slots, handle 9 nowhere.
-        let counts = merge_slot_counts(
-            &[7, 8, 9],
-            |h| if h == 8 { 2 } else { 0 },
-            |h| if h == 7 { 1 } else { 0 },
-        );
+        let held: HashMap<u64, usize> = [(7, 1)].into_iter().collect();
+        let counts = slot_counts_from(&[7, 8, 9], |h| if h == 8 { 2 } else { 0 }, &held, &[]);
         assert_eq!(counts.get(&7), Some(&1), "HELD first copy is visible");
         assert_eq!(counts.get(&8), Some(&2));
         assert!(!counts.contains_key(&9));
         // Cap at 8 slots, as before.
-        let capped = merge_slot_counts(&[1], |_| 20, |_| 3);
+        let held: HashMap<u64, usize> = [(1, 3)].into_iter().collect();
+        let capped = slot_counts_from(&[1], |_| 20, &held, &[]);
         assert_eq!(capped.get(&1), Some(&8));
+    }
+
+    #[test]
+    fn slot_counts_linear_matches_the_old_scan_and_caps_last() {
+        // Reference: the pre-V3.8 per-handle scan, cap before the
+        // moved decrement. Equal except above the cap.
+        fn reference(
+            handles: &[u64],
+            shown: &HashMap<u64, usize>,
+            held_addrs: &[u64],
+            moves: &[(u64, u64)],
+        ) -> std::collections::BTreeMap<u64, u32> {
+            let mut counts: std::collections::BTreeMap<u64, u32> = handles
+                .iter()
+                .copied()
+                .filter_map(|h| {
+                    let n = shown.get(&h).copied().unwrap_or(0)
+                        + held_addrs.iter().filter(|&&a| a == h).count();
+                    (n > 0).then_some((h, n.min(8) as u32))
+                })
+                .collect();
+            for &(old, new) in moves {
+                if old != new
+                    && let Some(n) = counts.get_mut(&old)
+                {
+                    *n = n.saturating_sub(1);
+                    if *n == 0 {
+                        counts.remove(&old);
+                    }
+                }
+            }
+            counts
+        }
+        let cases: Vec<(Vec<u64>, HashMap<u64, usize>, Vec<u64>, Vec<(u64, u64)>)> = vec![
+            (vec![1, 1, 2], [(1, 2)].into_iter().collect(), vec![2, 2, 3], vec![]),
+            (vec![5, 6], [(5, 1), (6, 1)].into_iter().collect(), vec![6], vec![(5, 6)]),
+            (vec![5], [(5, 1)].into_iter().collect(), vec![], vec![(5, 5)]),
+            (vec![5], HashMap::new(), vec![9], vec![(9, 5)]),
+            (vec![], HashMap::new(), vec![1], vec![]),
+            (vec![3, 4], [(3, 0), (4, 2)].into_iter().collect(), vec![3], vec![(3, 4), (4, 3)]),
+        ];
+        for (handles, shown, held_addrs, moves) in cases {
+            let mut held_by_addr: HashMap<u64, usize> = HashMap::new();
+            for &a in &held_addrs {
+                *held_by_addr.entry(a).or_default() += 1;
+            }
+            let got = slot_counts_from(
+                &handles,
+                |h| shown.get(&h).copied().unwrap_or(0),
+                &held_by_addr,
+                &moves,
+            );
+            assert_eq!(got, reference(&handles, &shown, &held_addrs, &moves));
+        }
+        // The cap-edge fix: true 10, one slot moved away, reads 8
+        // (the cap), not 7 (cap first, then decrement).
+        let shown: HashMap<u64, usize> = [(1, 10)].into_iter().collect();
+        let got = slot_counts_from(&[1], |h| shown[&h], &HashMap::new(), &[(1, 2)]);
+        assert_eq!(got.get(&1), Some(&8));
+    }
+
+    #[test]
+    fn held_why_and_retry_decision_tables() {
+        use super::{HeldWhy, MakeDecision, MakeFail, backoff_frames, held_why, make_decision};
+        assert_eq!(held_why(true, 0, 0), HeldWhy::Due);
+        assert_eq!(held_why(false, 0, 99), HeldWhy::Unsent);
+        assert_eq!(held_why(false, 10, 9), HeldWhy::Due);
+        assert_eq!(held_why(false, 10, 8), HeldWhy::WaitingFinished);
+        assert_eq!(
+            [1, 2, 3, 4, 5, 6].map(backoff_frames),
+            [30, 60, 120, 240, 480, 480]
+        );
+        let fresh = MakeFail::default();
+        assert_eq!(make_decision(fresh, 0), MakeDecision::Try);
+        let waiting = MakeFail { attempts: 1, next_retry_frame: 100, exhausted: false };
+        assert_eq!(make_decision(waiting, 99), MakeDecision::Wait);
+        assert_eq!(make_decision(waiting, 100), MakeDecision::Try);
+        let done = MakeFail { attempts: 6, next_retry_frame: 0, exhausted: true };
+        assert_eq!(make_decision(done, u64::MAX), MakeDecision::Exhausted);
     }
 }

@@ -11,6 +11,51 @@ Base: Clancy oficial v1.8.3, fork lado a lado, oficial intacto como rollback.
 Hardware de medição: RX 9070 16 GB + Ryzen 5 5600 + 32 GB DDR4-3200,
 2560×1440. Meta: tudo no full, 35 fps nativos, sem gráfico feio.
 
+## V3.8 — fixtex: joinwake aninhado, urgência de textura, kept honesto
+- **Joinwake aninhado (correção):** o V3.7 acordava só o join mais
+  externo; com a main thread dentro de outro join (100% do tempo
+  medido), o wake era inerte. Agora qualquer profundidade acorda
+  pelo delta novo desde a última pergunta da cadeia (watermark),
+  com contadores novos (profundidade, delta fresh/growth/decay,
+  stale suspeito) e os MUST BE ZERO intactos. Rollback:
+  `CLANCY_JOINWAKE=report`.
+- **Instrumentação (só contadores):** `CLANCY_TEX_AGE=1` ganha
+  estágios (subs/frame, deferidos por cap/budget nos dois drains,
+  idade em submissões, HELD por motivo, flips, retry) e
+  `CLANCY_DS_STATS=1` ganha idades por estágio (enqueue→submit,
+  submit→start por classe×destino×tier, landing wait/duração,
+  censo atrás dos fronts, HoL idle). Sem fingir join por textura:
+  dois planos, correlação por janela de tempo na mesma rota.
+- **Urgência de textura (opt-in, desligado):** primeira cópia de
+  um handle (placeholder na tela) vira tier 0 e pode furar fila
+  só entre fronts — nunca dentro da lane — atrás de
+  `CLANCY_DS_TEX_PRIO=1` (age boost 50 ms normalizado + bypass),
+  `CLANCY_LANDING_PRIO=1` (landing por tier + cap 96 MiB) e
+  `CLANCY_TEXEVENTS_PRIO=1` (drain por tier com head forçado).
+  Um fator por vez em A/B antes de qualquer preset.
+- **Retry de placeholder (opt-in):** `CLANCY_HOSTED_RETRY=1`:
+  textura que falhou de ser feita tenta de novo com backoff
+  (30→480 frames, 6 tentativas) e o grupo de mips espera inteiro
+  em vez de descartar os bytes. Desligado: permanente, como antes.
+- **Drain carry-over (opt-in):** `CLANCY_DRAIN_CARRY=1`: cap e
+  budget viram allowance por frame compartilhada entre os dois
+  drains (refill 2×, débito real, dívida perdoada no frame
+  seguinte; progresso garantido).
+- **Kept honesto (correção):** `CLANCY_KEPT_MIPS_MB` é teto real:
+  `CLANCY_KEPT_AUTO` não levanta mais cap explícito (medido V3.7:
+  cap 2048 + auto guardou 2.815 MB sob teto efetivo 3.328 MB).
+  Presets removem `KEPT_AUTO` manual no diff e gerenciam
+  `CLANCY_VRAM_GOVERNOR=shadow`; drop prefere textura liberável
+  (pinned conta e não finge liberar); governador: `=1` é shadow
+  (antes enforce silencioso), enforce é `=2`/`enforce`,
+  proporcional por zona com streak/cooldown, shadow loga o que
+  shedaria. Recomendação do launcher: upgrades 10 em todo tier
+  (20 inundava a fila DirectStorage).
+- `slot_counts` linear (era quadrático no drain) com cap aplicado
+  só no fim (corrige 10−1=7 para 8).
+- Nenhum ganho de fps/textura declarado sem benchmark na mesma
+  rota, sem Frame Generation. V3 não fechada sem o teste dirigindo.
+
 ## V3.7 — Neon ao vivo: zlib-store fora, joinwake ligado, stats honesto
 - **DirectStorage (P0 medido):** `CLANCY_ZLIB_STORE=1` saiu dos
   presets e da config (preset remove a flag manual no diff): 93-97%

@@ -91,6 +91,11 @@ mod on {
         pub(crate) fn age_ms(&self) -> Option<u64> {
             self.0.map(|t| t.elapsed().as_millis() as u64)
         }
+
+        /// Microseconds since the stamp; none when none was kept.
+        pub(crate) fn age_us(&self) -> Option<u64> {
+            self.0.map(|t| t.elapsed().as_micros() as u64)
+        }
     }
 
     const PHASES: usize = 5;
@@ -206,6 +211,86 @@ mod on {
     /// from its Submit.
     static QUEUE_US: Mutex<Vec<u32>> = Mutex::new(Vec::new());
     static STATUS_US: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+    /// V3.8 stage-age histograms (`CLANCY_DS_STATS`): waits in ms
+    /// buckets [0,1,5,10,25,50,100,200,500,1000,>1000] -- the tail
+    /// is where the measured queue lives (median 157-647 ms, p99 to
+    /// 1.53 s driving) -- with sum/max beside them. Two planes, no
+    /// fake join by texture: this plane is ms by class x destination
+    /// and by urgency tier; the GPU plane (`CLANCY_TEX_AGE`) is
+    /// frames/submissions. Correlation is by time window, same route.
+    const WAIT_BUCKETS: usize = 11;
+
+    fn wait_bucket(ms: u64) -> usize {
+        match ms {
+            0 => 0,
+            1..=4 => 1,
+            5..=9 => 2,
+            10..=24 => 3,
+            25..=49 => 4,
+            50..=99 => 5,
+            100..=199 => 6,
+            200..=499 => 7,
+            500..=999 => 8,
+            1000 => 9,
+            _ => 10,
+        }
+    }
+
+    struct Hist {
+        counts: [AtomicU64; WAIT_BUCKETS],
+        sum_us: AtomicU64,
+        max_us: AtomicU64,
+        bytes: AtomicU64,
+    }
+
+    impl Hist {
+        const fn new() -> Hist {
+            Hist {
+                counts: [const { AtomicU64::new(0) }; WAIT_BUCKETS],
+                sum_us: AtomicU64::new(0),
+                max_us: AtomicU64::new(0),
+                bytes: AtomicU64::new(0),
+            }
+        }
+        fn record(&self, us: u64, bytes: u64) {
+            self.counts[wait_bucket(us / 1000)].fetch_add(1, Relaxed);
+            self.sum_us.fetch_add(us, Relaxed);
+            self.max_us.fetch_max(us, Relaxed);
+            self.bytes.fetch_add(bytes, Relaxed);
+        }
+        /// "n mean/max ms buckets [..]" and resets.
+        fn take_line(&self) -> String {
+            let counts: Vec<u64> = self.counts.iter().map(|c| take(c)).collect();
+            let n: u64 = counts.iter().sum();
+            let sum = take(&self.sum_us);
+            let max = take(&self.max_us);
+            let _ = take(&self.bytes);
+            format!(
+                "{n} mean {:.1} max {:.1} ms buckets {counts:?}",
+                if n > 0 { sum as f64 / n as f64 / 1e3 } else { 0.0 },
+                max as f64 / 1e3,
+            )
+        }
+    }
+
+    /// enqueue->Submit (title batching) and Submit->start (the
+    /// measured queue), by class (4) x destination (0 mip buffer,
+    /// 1 other); Submit->start also by urgency tier (0 first copy,
+    /// 1 refill, 2 other).
+    static ENQUEUE_WAIT: [[Hist; 2]; 4] =
+        [const { [const { Hist::new() }; 2] }; 4];
+    static QUEUE_WAIT: [[Hist; 2]; 4] = [const { [const { Hist::new() }; 2] }; 4];
+    static QUEUE_WAIT_TIER: [Hist; 3] = [const { Hist::new() }; 3];
+    /// Landing queue wait and landed() duration, by tier; duration
+    /// also split inline (I/O worker) against pool.
+    static LANDING_WAIT: [Hist; 3] = [const { Hist::new() }; 3];
+    static LANDED_TOOK_TIER: [Hist; 3] = [const { Hist::new() }; 3];
+    static LANDED_TOOK_INLINE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+    static LANDING_FULL_TIER: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+    static LANDING_BYTES_PEAK: AtomicU64 = AtomicU64::new(0);
+    /// Head-of-line idle pauses: count, worst staged/winner bytes.
+    static HOL_IDLE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
     static SINCE: Mutex<Option<Instant>> = Mutex::new(None);
 
     thread_local! {
@@ -300,20 +385,72 @@ mod on {
     }
 
     /// A buffer job landed inline only because the queue was full.
-    pub(crate) fn landing_full() {
+    pub(crate) fn landing_full_tier(tier: u8) {
         if ds_stats() {
             SATURATION.landing_full();
+            LANDING_FULL_TIER[(tier as usize).min(2)].fetch_add(1, Relaxed);
+        }
+    }
+
+    /// Landing queue bytes now (peak kept for the byte-cap decision).
+    pub(crate) fn landing_queued_bytes(bytes: u64) {
+        if ds_stats() {
+            LANDING_BYTES_PEAK.fetch_max(bytes, Relaxed);
+        }
+    }
+
+    /// enqueue->Submit for one read (title batching).
+    pub(crate) fn enqueue_wait(class: usize, dest_kind: u8, bytes: u64, enqueued: Stamp) {
+        if ds_stats()
+            && let Some(us) = enqueued.age_us()
+        {
+            ENQUEUE_WAIT[class.min(3)][(dest_kind as usize).min(1)].record(us, bytes);
+        }
+    }
+
+    /// A landing job popped: its wait by tier.
+    pub(crate) fn landing_wait(tier: u8, bytes: u64, queued_at: Stamp) {
+        if ds_stats()
+            && let Some(us) = queued_at.age_us()
+        {
+            LANDING_WAIT[(tier as usize).min(2)].record(us, bytes);
+        }
+    }
+
+    /// `mips::landed` took `us` (detile/queue), inline or pool.
+    pub(crate) fn landed_took(us: u64, inline: bool, tier: u8, bytes: u64) {
+        if !ds_stats() {
+            return;
+        }
+        LANDED_TOOK_TIER[(tier as usize).min(2)].record(us, bytes);
+        if inline {
+            LANDED_TOOK_INLINE[0].fetch_add(1, Relaxed);
+            LANDED_TOOK_INLINE[1].fetch_add(us, Relaxed);
+            LANDED_TOOK_INLINE[2].fetch_max(us, Relaxed);
+        }
+    }
+
+    /// A start paused by the HoL bypass bound with work waiting:
+    /// worker idle, queue non-empty, explained or not by these.
+    pub(crate) fn hol_idle(winner_bytes: u64, staged: u64, bypasses: u64) {
+        if ds_stats() {
+            HOL_IDLE[0].fetch_add(1, Relaxed);
+            HOL_IDLE[1].fetch_max(staged, Relaxed);
+            HOL_IDLE[2].fetch_max(winner_bytes, Relaxed);
+            let _ = bypasses;
         }
     }
 
     /// A worker takes a request submitted at `queued`.
-    pub(crate) fn started(queued: Stamp) {
+    pub(crate) fn started(class: usize, dest_kind: u8, tier: u8, bytes: u64, queued: Stamp) {
         if !ds_stats() {
             return;
         }
         SATURATION.io_started();
-        if let Some(queued) = queued.0 {
-            push(&QUEUE_US, queued.elapsed().as_micros());
+        if let Some(us) = queued.age_us() {
+            push(&QUEUE_US, u128::from(us));
+            QUEUE_WAIT[class.min(3)][(dest_kind as usize).min(1)].record(us, bytes);
+            QUEUE_WAIT_TIER[(tier as usize).min(2)].record(us, bytes);
         }
         SINCE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Instant::now);
     }
@@ -481,7 +618,8 @@ mod on {
         }
         drop(interval);
         let seconds = since.elapsed().as_secs_f64();
-        let (waiting, running, workers, landing_workers, oldest_ms) = super::super::depth_now();
+        let (waiting, running, workers, landing_workers, oldest_ms, census) =
+            super::super::depth_now();
         let bytes: [u64; KINDS] = std::array::from_fn(|k| take(&BYTES[k]));
         let name = |k: usize| match k {
             0 => "plain".to_string(),
@@ -562,6 +700,69 @@ mod on {
             take(&QUEUE_FULL_US) as f64 / 1e3,
             take(&QUEUE_FULL_WORST_US) as f64 / 1e3
         );
+        // V3.8 stage ages, appended after the original lines.
+        let class_names = ["low", "normal", "high", "realtime"];
+        let mut enqueue = Vec::new();
+        let mut queue = Vec::new();
+        for class in 0..4 {
+            enqueue.push(format!(
+                "{} buffer {} / other {}",
+                class_names[class],
+                ENQUEUE_WAIT[class][0].take_line(),
+                ENQUEUE_WAIT[class][1].take_line()
+            ));
+            queue.push(format!(
+                "{} buffer {} / other {}",
+                class_names[class],
+                QUEUE_WAIT[class][0].take_line(),
+                QUEUE_WAIT[class][1].take_line()
+            ));
+        }
+        say!(
+            "dstorage stage enqueue->submit: {}; submit->start: {}; submit->start by tier first/refill/other: {} / {} / {}",
+            enqueue.join("; "),
+            queue.join("; "),
+            QUEUE_WAIT_TIER[0].take_line(),
+            QUEUE_WAIT_TIER[1].take_line(),
+            QUEUE_WAIT_TIER[2].take_line(),
+        );
+        let inline_n = take(&LANDED_TOOK_INLINE[0]);
+        let inline_us = take(&LANDED_TOOK_INLINE[1]);
+        say!(
+            "dstorage landing by tier first/refill/other: wait {} / {} / {}; landed took {} / {} / {}; \
+             inline took {} jobs mean {:.2} max {:.2} ms; full fallbacks by tier {}/{}/{}; queued bytes peak {:.1} MB; \
+             hol idle pauses {} (staged max {:.1} MB, winner max {:.1} MB)",
+            LANDING_WAIT[0].take_line(),
+            LANDING_WAIT[1].take_line(),
+            LANDING_WAIT[2].take_line(),
+            LANDED_TOOK_TIER[0].take_line(),
+            LANDED_TOOK_TIER[1].take_line(),
+            LANDED_TOOK_TIER[2].take_line(),
+            inline_n,
+            if inline_n > 0 { inline_us as f64 / inline_n as f64 / 1e3 } else { 0.0 },
+            take(&LANDED_TOOK_INLINE[2]) as f64 / 1e3,
+            take(&LANDING_FULL_TIER[0]),
+            take(&LANDING_FULL_TIER[1]),
+            take(&LANDING_FULL_TIER[2]),
+            mb(take(&LANDING_BYTES_PEAK)),
+            take(&HOL_IDLE[0]),
+            mb(take(&HOL_IDLE[1])),
+            mb(take(&HOL_IDLE[2])),
+        );
+        say!(
+            "dstorage census now: oldest non-front by class {} ms; waiting by class {:?} ({:.1}/{:.1}/{:.1}/{:.1} MB); \
+             tier0 behind a front {}; front blocking the oldest non-front: class {} tier {} {:.1} MB",
+            census.oldest_nonfront_ms.map(|ms| ms.to_string()).join("/"),
+            census.waiting_by_class,
+            mb(census.waiting_bytes_by_class[0]),
+            mb(census.waiting_bytes_by_class[1]),
+            mb(census.waiting_bytes_by_class[2]),
+            mb(census.waiting_bytes_by_class[3]),
+            census.tier0_behind_front,
+            census.front_blocking_class,
+            census.front_blocking_tier,
+            mb(census.front_blocking_bytes),
+        );
         store::report();
     }
 
@@ -592,6 +793,15 @@ mod on {
             spent.credit(&sums);
             assert_eq!(sums[Phase::Store as usize].load(Relaxed), 123);
             assert!(phase_credit(Served::Failed, plain).is_none(), "failed: counted, not timed");
+        }
+
+        #[test]
+        fn wait_buckets_cover_the_measured_tail() {
+            assert_eq!(
+                [0, 1, 4, 5, 9, 10, 24, 25, 49, 50, 99, 100, 199, 200, 499, 500, 999, 1000, 1001]
+                    .map(wait_bucket),
+                [0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 10]
+            );
         }
 
         #[test]

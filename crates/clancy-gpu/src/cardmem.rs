@@ -485,7 +485,15 @@ pub(crate) const OWN_HEAP: usize = 5;
 pub(crate) const PLACED: usize = 6;
 pub(crate) const PLACED_SMALL: usize = 7;
 pub(crate) const PLACED_SMALL_SAVED: usize = 8;
-const COUNTS: usize = 9;
+/// V3.8: kept textures dropped while still pinned by another owner
+/// (registry/HELD/slot/linger): their bytes were NOT freed by the
+/// drop, however the old accounting counted them.
+pub(crate) const KEPT_DROPPED_PINNED: usize = 9;
+pub(crate) const KEPT_DROPPED_PINNED_BYTES: usize = 10;
+/// V3.8: pressure/governor trim looks that hit their per-look work
+/// bound with work still to do (the rest goes next frame).
+pub(crate) const KEPT_TRIM_CAPPED: usize = 11;
+const COUNTS: usize = 12;
 
 static COUNT: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
@@ -527,7 +535,8 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         "; the card's budget: target {} of a budget of {}{}, the use {} it by {}; by class: {classes} (what no pool names \
          is with the required){heaps}; since the last line: {} of {} looks over the target, {} kept textures dropped for \
          it ({} MB), {} textures placed in a heap made past it, {} given a heap of their own; of {} streamed textures \
-         placed {} on 4 KiB, {} MB less than at 64 KiB",
+         placed {} on 4 KiB, {} MB less than at 64 KiB; kept dropped while pinned {} ({} MB not freed), \
+         trim looks capped {}",
         mb(f.target()),
         mb(f.budget),
         if f.budget < f.system { " (--card-budget)" } else { "" },
@@ -542,6 +551,9 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         c[PLACED],
         c[PLACED_SMALL],
         mb(c[PLACED_SMALL_SAVED]),
+        c[KEPT_DROPPED_PINNED],
+        mb(c[KEPT_DROPPED_PINNED_BYTES]),
+        c[KEPT_TRIM_CAPPED],
     )
 }
 

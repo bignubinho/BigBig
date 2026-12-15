@@ -485,7 +485,7 @@ struct Scheduler {
     /// never sits in detile while geometry/animation reads wait.
     /// Status completion still happens only after landing, in
     /// [`land`], preserving the status-after-copy-queued order.
-    landing: Mutex<VecDeque<LandingJob>>,
+    landing: Mutex<LandingQueue>,
     landing_work: Condvar,
     landing_started: AtomicUsize,
 }
@@ -498,6 +498,133 @@ struct LandingJob {
     /// Phase time charged on the I/O worker that executed the read;
     /// `finished` runs here, on the landing worker (V3.7).
     spent: stats::Spent,
+    /// Urgency tier (0 first copy, 1 refill, 2 other), destination
+    /// bytes, when it queued for landing, and its arrival order
+    /// (the FIFO the priority order replaces only when opted in).
+    tier: u8,
+    bytes: u64,
+    queued_at: Stamp,
+    order: u64,
+}
+
+/// The landing queue by urgency tier (V3.8). With
+/// `CLANCY_LANDING_PRIO` off the pop is the exact FIFO of before
+/// (lowest arrival order); with it on, [`landing_pick`] chooses.
+#[derive(Default)]
+struct LandingQueue {
+    tiers: [VecDeque<LandingJob>; 3],
+    bytes: [u64; 3],
+    pops_since_low: u32,
+    next_order: u64,
+}
+
+impl LandingQueue {
+    fn len(&self) -> usize {
+        self.tiers.iter().map(|t| t.len()).sum()
+    }
+    fn total_bytes(&self) -> u64 {
+        self.bytes.iter().sum()
+    }
+    fn push(&mut self, mut job: LandingJob) {
+        job.order = self.next_order;
+        self.next_order += 1;
+        let tier = (job.tier as usize).min(2);
+        self.bytes[tier] += job.bytes;
+        self.tiers[tier].push_back(job);
+    }
+    fn pop(&mut self, prio: bool) -> Option<LandingJob> {
+        let tier = if prio {
+            let ages = [
+                self.tiers[0].front().and_then(|j| j.queued_at.age_ms()),
+                self.tiers[1].front().and_then(|j| j.queued_at.age_ms()),
+                self.tiers[2].front().and_then(|j| j.queued_at.age_ms()),
+            ];
+            // A front with no stamp (stats off) ages as 0: tier
+            // order still applies, escalation just never fires.
+            let ages = [
+                ages[0].or_else(|| (!self.tiers[0].is_empty()).then_some(0)),
+                ages[1].or_else(|| (!self.tiers[1].is_empty()).then_some(0)),
+                ages[2].or_else(|| (!self.tiers[2].is_empty()).then_some(0)),
+            ];
+            landing_pick(ages, self.pops_since_low)?
+        } else {
+            // Exact FIFO: the oldest arrival among the tier fronts.
+            (0..3)
+                .filter(|&t| !self.tiers[t].is_empty())
+                .min_by_key(|&t| self.tiers[t].front().map_or(u64::MAX, |j| j.order))?
+        };
+        if tier == 0 {
+            self.pops_since_low = self.pops_since_low.saturating_add(1);
+        } else {
+            self.pops_since_low = 0;
+        }
+        let job = self.tiers[tier].pop_front()?;
+        self.bytes[tier] = self.bytes[tier].saturating_sub(job.bytes);
+        Some(job)
+    }
+}
+
+/// Which landing tier pops next (`CLANCY_LANDING_PRIO`), pure:
+/// tier 0 first, except a tier 1/2 front aged 250 ms or more wins
+/// outright, and every eighth pop serves the oldest low tier
+/// waiting (7:1 weight) so refills cannot starve behind a
+/// first-copy burst. Tier 2 never passes tier 1 outside those.
+fn landing_pick(ages_ms: [Option<u64>; 3], pops_since_low: u32) -> Option<usize> {
+    let low = [1usize, 2]
+        .into_iter()
+        .filter(|&t| ages_ms[t].is_some())
+        .max_by_key(|&t| (ages_ms[t].unwrap_or(0), std::cmp::Reverse(t)));
+    if let Some(t) = low
+        && (ages_ms[t].unwrap_or(0) >= 250 || pops_since_low >= 7)
+    {
+        return Some(t);
+    }
+    if ages_ms[0].is_some() {
+        return Some(0);
+    }
+    low
+}
+
+/// Texture urgency in DirectStorage (`CLANCY_DS_TEX_PRIO=1`,
+/// opt-in, V3.8): tier-0 fronts age-boost at 50 ms instead of the
+/// 200 ms ceiling (normalized age decides, so old geometry still
+/// wins) and HoL bypass prefers tier 0. Never reorders inside a
+/// lane: status order and overlapping destinations are the
+/// title's semantics. Off: the scheduler exactly as before.
+fn ds_tex_prio() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = clancy_core::switch::flag("CLANCY_DS_TEX_PRIO", false);
+        tracing::info!(on, "dstorage: texture urgency priority (CLANCY_DS_TEX_PRIO)");
+        on
+    })
+}
+
+/// Landing priority (`CLANCY_LANDING_PRIO=1`, opt-in, V3.8): the
+/// landing queue pops by urgency tier ([`landing_pick`]) and caps
+/// by bytes (96 MiB) as well as count. Off: FIFO, count cap only,
+/// exactly as before.
+fn landing_prio() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = clancy_core::switch::flag("CLANCY_LANDING_PRIO", false);
+        tracing::info!(on, "dstorage: landing priority by tier (CLANCY_LANDING_PRIO)");
+        on
+    })
+}
+
+/// The urgency tier of a destination: 0 first copy, 1 refill,
+/// 2 anything else.
+fn tier_of(into: &Option<Destination>) -> u8 {
+    match into {
+        Some(Destination::Buffer(_, urgency)) => urgency.tier(),
+        _ => 2,
+    }
+}
+
+/// Destination kind for the stage counters: 0 mip buffer, 1 other.
+fn dest_kind_of(into: &Option<Destination>) -> u8 {
+    u8::from(!matches!(into, Some(Destination::Buffer(..))))
 }
 
 // SAFETY: as for `Job`.
@@ -521,8 +648,23 @@ enum Landing {
     InlineFull,
 }
 
-fn landing_decision(is_buffer: bool, landing_started: usize, queued: usize) -> Landing {
-    match (is_buffer, landing_started > 0, queued < LANDING_QUEUE_CAP) {
+/// Landing byte cap under `CLANCY_LANDING_PRIO` (the count cap
+/// alone let 64 large buffers queue unbounded bytes; 96 MiB is the
+/// A/B starting point the queued-bytes peak counter judges).
+const LANDING_QUEUE_BYTES_CAP: u64 = 96 << 20;
+
+fn landing_decision(
+    is_buffer: bool,
+    landing_started: usize,
+    queued: usize,
+    queued_bytes: u64,
+    bytes: u64,
+    prio: bool,
+) -> Landing {
+    // A lone job always enters, however large: progress.
+    let room = queued < LANDING_QUEUE_CAP
+        && (!prio || queued == 0 || queued_bytes.saturating_add(bytes) <= LANDING_QUEUE_BYTES_CAP);
+    match (is_buffer, landing_started > 0, room) {
         (true, true, true) => Landing::Pool,
         (true, true, false) => Landing::InlineFull,
         _ => Landing::Inline,
@@ -531,7 +673,7 @@ fn landing_decision(is_buffer: bool, landing_started: usize, queued: usize) -> L
 
 #[cfg(test)]
 fn needs_landing(is_buffer: bool, landing_started: usize, queued: usize) -> bool {
-    landing_decision(is_buffer, landing_started, queued) == Landing::Pool
+    landing_decision(is_buffer, landing_started, queued, 0, 0, false) == Landing::Pool
 }
 
 /// Landing workers (`CLANCY_DSTORAGE_LANDED_WORKERS`, default 2,
@@ -614,6 +756,11 @@ struct Job {
     into: Option<Destination>,
     staging: u64,
     queued: Stamp,
+    /// Lane class, urgency tier and destination kind, for the
+    /// stage counters and the landing queue.
+    class: usize,
+    tier: u8,
+    dest_kind: u8,
 }
 
 // SAFETY: as for `Lane`.
@@ -709,7 +856,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                 work: Condvar::new(),
                 finished: Condvar::new(),
                 workers_started: AtomicUsize::new(0),
-                landing: Mutex::new(VecDeque::new()),
+                landing: Mutex::new(LandingQueue::default()),
                 landing_work: Condvar::new(),
                 landing_started: AtomicUsize::new(0),
             })
@@ -782,9 +929,27 @@ pub fn use_cache(dir: std::path::PathBuf) {
 
 /// Requests waiting for a worker and running, over every queue, and
 /// the workers there are to run them (the stats report's line).
-fn depth_now() -> (usize, usize, usize, usize, [u64; PRIORITY_CLASSES]) {
+/// The waiting census behind the fronts (V3.8): what the
+/// completed-wait histograms censor. The oldest non-front age is
+/// the number that says whether fronts are the whole queue or the
+/// tip of it; `front_blocking_*` names the front ahead of that
+/// oldest non-front (its class/tier/bytes -- a tier-0 texture
+/// behind a huge geometry front is the case urgency cannot fix
+/// without breaking lane order).
+#[derive(Default)]
+pub(super) struct Census {
+    pub(super) oldest_nonfront_ms: [u64; PRIORITY_CLASSES],
+    pub(super) waiting_by_class: [usize; PRIORITY_CLASSES],
+    pub(super) waiting_bytes_by_class: [u64; PRIORITY_CLASSES],
+    pub(super) tier0_behind_front: usize,
+    pub(super) front_blocking_class: usize,
+    pub(super) front_blocking_tier: u8,
+    pub(super) front_blocking_bytes: u64,
+}
+
+fn depth_now() -> (usize, usize, usize, usize, [u64; PRIORITY_CLASSES], Census) {
     let Some(scheduler) = scheduler() else {
-        return (0, 0, 0, 0, [0; PRIORITY_CLASSES]);
+        return (0, 0, 0, 0, [0; PRIORITY_CLASSES], Census::default());
     };
     let workers = scheduler.workers_started.load(Ordering::Acquire);
     let lanes = scheduler.lock();
@@ -796,15 +961,39 @@ fn depth_now() -> (usize, usize, usize, usize, [u64; PRIORITY_CLASSES]) {
     // censored half `DS_STATS` queue waits never showed (a class
     // starving under sustained realtime load only appears here).
     let mut oldest_ms = [0u64; PRIORITY_CLASSES];
+    let mut census = Census::default();
+    let mut oldest_nonfront = 0u64;
     for lane in lanes.lanes.values() {
         if let Some((_, _, stamp, _)) = lane.reads.front()
             && let Some(age) = stamp.age_ms()
         {
             oldest_ms[lane.class] = oldest_ms[lane.class].max(age);
         }
+        for (index, (_, req, stamp, into)) in lane.reads.iter().enumerate() {
+            census.waiting_by_class[lane.class] += 1;
+            census.waiting_bytes_by_class[lane.class] += u64::from(req.destination_size);
+            if index > 0 {
+                if tier_of(into) == 0 {
+                    census.tier0_behind_front += 1;
+                }
+                if let Some(age) = stamp.age_ms() {
+                    census.oldest_nonfront_ms[lane.class] =
+                        census.oldest_nonfront_ms[lane.class].max(age);
+                    if age > oldest_nonfront {
+                        oldest_nonfront = age;
+                        if let Some((_, front_req, _, front_into)) = lane.reads.front() {
+                            census.front_blocking_class = lane.class;
+                            census.front_blocking_tier = tier_of(front_into);
+                            census.front_blocking_bytes =
+                                u64::from(front_req.destination_size);
+                        }
+                    }
+                }
+            }
+        }
     }
     let landing_workers = scheduler.landing_started.load(Ordering::Acquire);
-    (waiting, running, workers, landing_workers, oldest_ms)
+    (waiting, running, workers, landing_workers, oldest_ms, census)
 }
 
 /// Age ceiling for a waiting DirectStorage request
@@ -846,6 +1035,29 @@ fn age_boost_pick(candidates: &[(u64, u64)], threshold_ms: u64) -> Option<u64> {
         .map(|&(_, seq)| seq)
 }
 
+/// Tiered age boost (`CLANCY_DS_TEX_PRIO`): each front carries its
+/// own threshold (tier 0: min(base, 50 ms); others: base) and the
+/// winner is the largest normalized age age/threshold among those
+/// past their threshold, ties by sequence -- so a tier-0 front at
+/// 60 ms (ratio 1.2) beats a geometry front at 210 ms (1.05) but
+/// loses to one at 300 ms (1.5): urgency without starvation.
+/// Candidates are `(age_ms, threshold_ms, seq)`. A zero base
+/// disables the boost entirely, tier 0 included.
+fn age_boost_pick_tiered(candidates: &[(u64, u64, u64)], base_ms: u64) -> Option<u64> {
+    if base_ms == 0 {
+        return None;
+    }
+    candidates
+        .iter()
+        .filter(|&&(age, threshold, _)| threshold > 0 && age >= threshold)
+        .max_by(|&&(age_a, thr_a, seq_a), &&(age_b, thr_b, seq_b)| {
+            (u128::from(age_a) * u128::from(thr_b))
+                .cmp(&(u128::from(age_b) * u128::from(thr_a)))
+                .then(seq_b.cmp(&seq_a))
+        })
+        .map(|&(_, _, seq)| seq)
+}
+
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
     #[cfg(windows)]
@@ -871,14 +1083,20 @@ fn work(scheduler: &'static Scheduler) {
             continue;
         };
         drop(lanes);
-        stats::started(job.queued);
+        stats::started(
+            job.class,
+            job.dest_kind,
+            job.tier,
+            u64::from(job.request.destination_size),
+            job.queued,
+        );
         let result = execute(&job.request, job.into.as_ref());
         // Capture the phase charge on this I/O worker before any
         // handoff: `finished` may run on a landing worker (V3.7).
         let spent = stats::take_spent();
         // Release source staging budget before synchronous mip landing so another
         // queued read can enter staging without waiting on GPU upload scheduling.
-        if matches!(job.into, Some(Destination::Buffer(_))) && job.staging > 0 {
+        if matches!(job.into, Some(Destination::Buffer(..))) && job.staging > 0 {
             let mut lanes = scheduler.lock();
             lanes.release_staging(&mut job);
             if std::mem::take(&mut lanes.starved) {
@@ -900,13 +1118,27 @@ fn work(scheduler: &'static Scheduler) {
                 .landing
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
+            let bytes = u64::from(job.request.destination_size);
             match landing_decision(
-                matches!(job.into, Some(Destination::Buffer(_))),
+                matches!(job.into, Some(Destination::Buffer(..))),
                 scheduler.landing_started.load(Ordering::Acquire),
                 landing.len(),
+                landing.total_bytes(),
+                bytes,
+                landing_prio(),
             ) {
                 Landing::Pool => {
-                    landing.push_back(LandingJob { job, result, spent });
+                    let (tier, queued_at) = (job.tier, Stamp::now_if(stats::ds_stats()));
+                    landing.push(LandingJob {
+                        job,
+                        result,
+                        spent,
+                        tier,
+                        bytes,
+                        queued_at,
+                        order: 0,
+                    });
+                    stats::landing_queued_bytes(landing.total_bytes());
                     // Under the lock, after the push, before the wake:
                     // a landing pop must never decrement first.
                     stats::handed_to_landing();
@@ -915,12 +1147,19 @@ fn work(scheduler: &'static Scheduler) {
                     lanes = scheduler.lock();
                     continue;
                 }
-                Landing::InlineFull => stats::landing_full(),
+                Landing::InlineFull => stats::landing_full_tier(job.tier),
                 Landing::Inline => {}
             }
         }
         if let Some(into) = job.into.take() {
+            let began = std::time::Instant::now();
             clancy_gpu::mips::landed(into, result.is_ok());
+            stats::landed_took(
+                began.elapsed().as_micros() as u64,
+                true,
+                job.tier,
+                u64::from(job.request.destination_size),
+            );
         }
         finish_job(scheduler, &mut job, result, spent, false);
         lanes = scheduler.lock();
@@ -982,7 +1221,7 @@ fn land(scheduler: &'static Scheduler) {
             .landing
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let Some(mut item) = landing.pop_front() else {
+        let Some(mut item) = landing.pop(landing_prio()) else {
             drop(
                 scheduler
                     .landing_work
@@ -992,9 +1231,17 @@ fn land(scheduler: &'static Scheduler) {
             continue;
         };
         stats::landing_started();
+        stats::landing_wait(item.tier, item.bytes, item.queued_at);
         drop(landing);
         if let Some(into) = item.job.into.take() {
+            let began = std::time::Instant::now();
             clancy_gpu::mips::landed(into, item.result.is_ok());
+            stats::landed_took(
+                began.elapsed().as_micros() as u64,
+                false,
+                item.tier,
+                item.bytes,
+            );
         }
         finish_job(scheduler, &mut item.job, item.result, item.spent, true);
     }
@@ -1031,15 +1278,32 @@ impl Lanes {
             // of virtual time (staging/bypass below still apply).
             let boost = ds_age_boost_ms();
             let aged = (boost > 0).then(|| {
-                let candidates: Vec<(u64, u64)> = self
-                    .lanes
-                    .values()
-                    .filter_map(|l| {
-                        let (seq, _, stamp, _) = l.reads.front()?;
-                        Some((stamp.age_ms()?, *seq))
-                    })
-                    .collect();
-                age_boost_pick(&candidates, boost)
+                if ds_tex_prio() {
+                    let candidates: Vec<(u64, u64, u64)> = self
+                        .lanes
+                        .values()
+                        .filter_map(|l| {
+                            let (seq, _, stamp, into) = l.reads.front()?;
+                            let threshold = if tier_of(into) == 0 {
+                                boost.min(50)
+                            } else {
+                                boost
+                            };
+                            Some((stamp.age_ms()?, threshold, *seq))
+                        })
+                        .collect();
+                    age_boost_pick_tiered(&candidates, boost)
+                } else {
+                    let candidates: Vec<(u64, u64)> = self
+                        .lanes
+                        .values()
+                        .filter_map(|l| {
+                            let (seq, _, stamp, _) = l.reads.front()?;
+                            Some((stamp.age_ms()?, *seq))
+                        })
+                        .collect();
+                    age_boost_pick(&candidates, boost)
+                }
             }).flatten();
             match aged {
                 Some(seq) => self
@@ -1080,14 +1344,25 @@ impl Lanes {
             if bypasses >= MAX_HOL_BYPASS {
                 self.starved = true;
                 stats::refused();
+                // HoL idle: workers pause with work waiting; the
+                // winner/staged sizes say whether that is the
+                // staging bound doing its job or idle waste.
+                let waiting: usize = self.lanes.values().map(|l| l.reads.len()).sum();
+                if waiting > 0 {
+                    stats::hol_idle(winner_staging, staged, bypasses as u64);
+                }
                 return None;
             }
+            let prio = ds_tex_prio();
             let Some(bypass_id) = self
                 .lanes
                 .iter()
                 .filter_map(|(&id, l)| {
-                    let (seq, req, _, _) = l.reads.front()?;
-                    fits(staging_bytes(req)).then_some((key(l, *seq), id))
+                    let (seq, req, _, into) = l.reads.front()?;
+                    // Under texture urgency a tier-0 front that fits
+                    // bypasses first; the bypass bound is unchanged.
+                    let tier = if prio { tier_of(into) } else { 0 };
+                    fits(staging_bytes(req)).then_some(((tier, key(l, *seq)), id))
                 })
                 .min_by_key(|&(k, _)| k)
                 .map(|(_, id)| id)
@@ -1114,6 +1389,7 @@ impl Lanes {
         self.clock[class] += size * COST[class];
         self.lane_now[class] = lane.clock;
         lane.clock += size;
+        let (tier, dest_kind) = (tier_of(&into), dest_kind_of(&into));
         Some(Job {
             lane: id,
             seq,
@@ -1121,6 +1397,9 @@ impl Lanes {
             into,
             staging,
             queued,
+            class,
+            tier,
+            dest_kind,
         })
     }
 
@@ -1160,12 +1439,20 @@ impl Lanes {
         if lane.reads.is_empty() {
             lane.clock = lane.clock.max(self.lane_now[class]);
         }
-        let now = Stamp::now_if(ds_age_boost_ms() > 0);
+        let now = Stamp::now_if(ds_age_boost_ms() > 0 || stats::ds_stats());
         for command in lane.unsubmitted.drain(..) {
             let seq = self.next_seq;
             self.next_seq += 1;
             match command {
-                Command::Read(request, into) => lane.reads.push_back((seq, request, now, into)),
+                Command::Read(request, into) => {
+                    stats::enqueue_wait(
+                        class,
+                        dest_kind_of(&into),
+                        u64::from(request.destination_size),
+                        request.enqueued,
+                    );
+                    lane.reads.push_back((seq, request, now, into));
+                }
                 Command::Status(mut status) => {
                     status.submitted = now;
                     lane.statuses.push_back((seq, status));
@@ -1329,6 +1616,8 @@ impl Request {
 /// request is still queued or running.
 struct QueuedRequest {
     request: Request,
+    /// When the title enqueued it (enqueue->Submit stage age).
+    enqueued: Stamp,
 }
 
 impl QueuedRequest {
@@ -1336,7 +1625,10 @@ impl QueuedRequest {
         if let Some(file) = request.file_source() {
             add_ref_instance(file);
         }
-        Self { request }
+        Self {
+            request,
+            enqueued: Stamp::now_if(stats::ds_stats()),
+        }
     }
 
     /// Releases the held file reference early (outside the scheduler lock and
@@ -1641,7 +1933,7 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
             return Err(fail(E_INVALIDARG, "source larger than destination"));
         }
         let size = request.source_size as usize;
-        if !matches!(into, Some(Destination::Title | Destination::Buffer(_))) {
+        if !matches!(into, Some(Destination::Title | Destination::Buffer(..))) {
             return Err(fail(E_INVALIDARG, "copying"));
         }
         // A file read into a title address is the kernel's write, and the
@@ -2074,7 +2366,7 @@ fn into_destination(
     let _zone = clancy_tracy::zone!("dstorage: into the destination");
     match into {
         Some(Destination::Title) => {}
-        Some(Destination::Buffer(_)) => {
+        Some(Destination::Buffer(..)) => {
             // SAFETY: the buffer holds the request's `destination_size`
             // bytes, at least `len`, and the request's hold keeps them until
             // it has run.
@@ -2453,7 +2745,7 @@ mod queue_tests {
                 work: Condvar::new(),
                 finished: Condvar::new(),
                 workers_started: AtomicUsize::new(started),
-                landing: Mutex::new(VecDeque::new()),
+                landing: Mutex::new(LandingQueue::default()),
                 landing_work: Condvar::new(),
                 landing_started: AtomicUsize::new(0),
             }))
@@ -2603,6 +2895,40 @@ mod queue_tests {
     }
 
     #[test]
+    fn landing_pick_tiers_escalation_and_weight() {
+        // Tier 0 first; low tiers oldest-first between themselves.
+        assert_eq!(super::landing_pick([Some(0), Some(10), Some(20)], 0), Some(0));
+        assert_eq!(super::landing_pick([None, Some(10), Some(20)], 0), Some(2));
+        assert_eq!(super::landing_pick([None, Some(20), Some(20)], 0), Some(1));
+        assert_eq!(super::landing_pick([None, None, None], 0), None);
+        // Aged low front escalates; every eighth pop serves low.
+        assert_eq!(super::landing_pick([Some(0), Some(250), None], 0), Some(1));
+        assert_eq!(super::landing_pick([Some(0), Some(249), None], 6), Some(0));
+        assert_eq!(super::landing_pick([Some(0), Some(10), None], 7), Some(1));
+    }
+
+    #[test]
+    fn ds_age_boost_tiered_normalizes_age() {
+        // Tier 0 at 60/50 (1.2) beats geometry at 210/200 (1.05),
+        // loses to geometry at 300/200 (1.5); ties by sequence.
+        assert_eq!(
+            super::age_boost_pick_tiered(&[(60, 50, 7), (210, 200, 3)], 200),
+            Some(7)
+        );
+        assert_eq!(
+            super::age_boost_pick_tiered(&[(60, 50, 7), (300, 200, 3)], 200),
+            Some(3)
+        );
+        assert_eq!(
+            super::age_boost_pick_tiered(&[(100, 50, 7), (400, 200, 3)], 200),
+            Some(3)
+        );
+        // Under threshold, and base 0 disabling everything.
+        assert_eq!(super::age_boost_pick_tiered(&[(49, 50, 7)], 200), None);
+        assert_eq!(super::age_boost_pick_tiered(&[(5000, 50, 7)], 0), None);
+    }
+
+    #[test]
     fn ds_age_boost_picks_oldest_past_ceiling() {
         assert_eq!(super::age_boost_pick(&[(10, 1), (500, 2), (900, 3)], 0), None);
         assert_eq!(super::age_boost_pick(&[(10, 1), (500, 2)], 1000), None);
@@ -2644,10 +2970,14 @@ mod queue_tests {
         // Full queue with a worker is its own counted fallback; the
         // kill-switch (no worker) and non-buffer are plain inline.
         use super::Landing;
-        assert_eq!(super::landing_decision(true, 2, 0), Landing::Pool);
-        assert_eq!(super::landing_decision(true, 2, super::LANDING_QUEUE_CAP), Landing::InlineFull);
-        assert_eq!(super::landing_decision(true, 0, super::LANDING_QUEUE_CAP), Landing::Inline);
-        assert_eq!(super::landing_decision(false, 2, super::LANDING_QUEUE_CAP), Landing::Inline);
+        assert_eq!(super::landing_decision(true, 2, 0, 0, 0, false), Landing::Pool);
+        assert_eq!(super::landing_decision(true, 2, super::LANDING_QUEUE_CAP, 0, 0, false), Landing::InlineFull);
+        assert_eq!(super::landing_decision(true, 0, super::LANDING_QUEUE_CAP, 0, 0, false), Landing::Inline);
+        assert_eq!(super::landing_decision(false, 2, super::LANDING_QUEUE_CAP, 0, 0, false), Landing::Inline);
+        // Byte cap only under landing priority; a lone job enters.
+        assert_eq!(super::landing_decision(true, 2, 1, 96 << 20, 1, true), Landing::InlineFull);
+        assert_eq!(super::landing_decision(true, 2, 1, 96 << 20, 1, false), Landing::Pool);
+        assert_eq!(super::landing_decision(true, 2, 0, 0, 512 << 20, true), Landing::Pool);
     }
 
     #[test]
@@ -2858,7 +3188,7 @@ mod queue_tests {
         assert!(clancy_gpu::mips::reads_pending(handle));
         assert!(matches!(
             clancy_gpu::mips::destination(ptr as usize, len as usize),
-            Destination::Buffer(_)
+            Destination::Buffer(..)
         ));
         (handle, ptr)
     }

@@ -423,7 +423,10 @@ pub fn recommendation(hw: &Hardware) -> Vec<(&'static str, String)> {
         "full"
     };
     let console = if small { "series-s" } else { "series-x" };
-    let upgrades = if v >= 11.5 { "20" } else { "default" };
+    // V3.8: 10 at every VRAM tier. 20 flooded the DirectStorage
+    // queue (measured V3.6/V3.7: median 157-647 ms waits driving);
+    // the preset already said 10, the recommendation now agrees.
+    let upgrades = "10";
     let mut out = vec![
         ("resolution", res),
         ("upscaler", upscaler),
@@ -634,9 +637,9 @@ mod tests {
     #[test]
     fn the_suggestion_follows_the_card_and_the_screen() {
         let r = recommendation(&hw("AMD Radeon RX 7800 XT", 16.0, 2560, 1440, 165));
-        assert_eq!(r.iter().map(|x| x.1.as_str()).collect::<Vec<_>>(), ["2560x1440", "fsr quality", "60", "full", "series-x", "default", "20"]);
+        assert_eq!(r.iter().map(|x| x.1.as_str()).collect::<Vec<_>>(), ["2560x1440", "fsr quality", "60", "full", "series-x", "default", "10"]);
         let r = recommendation(&hw("NVIDIA GeForce RTX 4060", 8.0, 1920, 1080, 60));
-        assert_eq!(r.iter().map(|x| x.1.as_str()).collect::<Vec<_>>(), ["1920x1080", "dlss ultra quality", "60", "1 level down", "series-s", "default", "default", "off"]);
+        assert_eq!(r.iter().map(|x| x.1.as_str()).collect::<Vec<_>>(), ["1920x1080", "dlss ultra quality", "60", "1 level down", "series-s", "default", "10", "off"]);
         // Native only up to 1080p: DLAA at 1080p on 12 GB, DLSS quality at 1440p, balanced at 4K.
         let up = |g: &str, v: f64, w: u32, h: u32| recommendation(&hw(g, v, w, h, 60))[1].1.clone();
         assert_eq!(up("NVIDIA GeForce RTX 3060", 12.0, 1920, 1080), "dlss native");
@@ -648,14 +651,14 @@ mod tests {
         assert_eq!((r[0].1.as_str(), r[1].1.as_str()), ("monitor", "dlss balanced"));
         // 1366x768 is in no list: its own size (1.7.2), a 768-line output.
         let r = recommendation(&hw("Intel Arc", 6.0, 1366, 768, 50));
-        assert_eq!(r.iter().map(|x| x.1.as_str()).collect::<Vec<_>>(), ["monitor", "fsr quality", "40", "2 levels down", "series-s", "default", "default", "off"]);
+        assert_eq!(r.iter().map(|x| x.1.as_str()).collect::<Vec<_>>(), ["monitor", "fsr quality", "40", "2 levels down", "series-s", "default", "10", "off"]);
         // 2560x1600 (16:10): in no list, the monitor's own size (1.7.2), a 1600-line output.
         let r = recommendation(&hw("AMD", 12.0, 2560, 1600, 60));
         assert_eq!(r[0].1, "monitor");
         assert_eq!(r[1].1, "fsr balanced");
         // 12 GB: Series X, the card's own texture detail, more texture upgrades, frame
         // generation left as chosen.
-        assert_eq!(r.iter().map(|x| x.1.as_str()).skip(3).collect::<Vec<_>>(), ["full", "series-x", "default", "20"]);
+        assert_eq!(r.iter().map(|x| x.1.as_str()).skip(3).collect::<Vec<_>>(), ["full", "series-x", "default", "10"]);
     }
 
     #[test]

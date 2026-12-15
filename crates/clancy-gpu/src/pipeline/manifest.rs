@@ -172,6 +172,13 @@ const RUNTIME_ONLY: &[&str] = &[
     "CLANCY_DYNAMIC_RECLAIM",
     "CLANCY_DRAIN_HOL_FIX",
     "CLANCY_VRAM_GOVERNOR",
+    // V3.8 fixtex: where texture bytes wait and in what order they
+    // land; never a pipeline description.
+    "CLANCY_DS_TEX_PRIO",
+    "CLANCY_LANDING_PRIO",
+    "CLANCY_TEXEVENTS_PRIO",
+    "CLANCY_HOSTED_RETRY",
+    "CLANCY_DRAIN_CARRY",
     "CLANCY_DESCRIPTOR_STRIPES",
     "CLANCY_COPY_MEMO",
     "CLANCY_DEFER_CACHED_COMPUTE",

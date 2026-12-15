@@ -73,6 +73,14 @@ pub(crate) const FLAGS: &[&str] = &[
     "CLANCY_WAITABLE_LATENCY",
     "CLANCY_DRAIN_HOL_FIX",
     "CLANCY_VRAM_GOVERNOR",
+    // V3.8 fixtex: texture priority end to end, hosted retry and the
+    // per-frame drain allowance. All opt-in, all runtime-only: an A/B
+    // toggle never cools the warm manifest.
+    "CLANCY_DS_TEX_PRIO",
+    "CLANCY_LANDING_PRIO",
+    "CLANCY_TEXEVENTS_PRIO",
+    "CLANCY_HOSTED_RETRY",
+    "CLANCY_DRAIN_CARRY",
 ];
 
 fn format_flag_log(var: &str, label: &str) -> String {
@@ -109,19 +117,186 @@ pub(crate) fn drain_hol_fix() -> bool {
 
 /// V3.5 (MEM-01): VRAM pressure governor mode: 0 off, 1 shadow
 /// (default: log the zone, act on nothing), 2 enforce (opt-in A/B:
-/// shed kept textures harder in the red zone).
+/// shed kept textures proportionally in the orange/red zones).
+/// V3.8 parse correction: `=1` used to mean enforce while the log
+/// said "1 shadow" -- whoever set `=1` wanting shadow got enforce.
+/// Now `1`/`shadow` is shadow and only `2`/`enforce` (or the legacy
+/// on-words, warned) enforce. The active config's `=shadow` is
+/// unchanged either way.
 #[inline]
 pub(crate) fn vram_governor() -> u8 {
     static MODE: OnceLock<u8> = OnceLock::new();
     *MODE.get_or_init(|| {
-        let mode = match std::env::var("CLANCY_VRAM_GOVERNOR").ok().as_deref().map(str::trim) {
-            Some("0" | "off" | "false" | "no") => 0,
-            Some("1" | "on" | "true" | "yes" | "enforce") => 2,
-            _ => 1,
-        };
+        let value = std::env::var("CLANCY_VRAM_GOVERNOR").ok();
+        let (mode, legacy) = parse_vram_governor(value.as_deref());
+        if legacy {
+            tracing::warn!(
+                "perf: CLANCY_VRAM_GOVERNOR on-word means enforce (legacy); write shadow or enforce"
+            );
+        }
         tracing::info!(mode, "perf: VRAM governor (CLANCY_VRAM_GOVERNOR: 0 off, 1 shadow, 2 enforce)");
         mode
     })
+}
+
+/// `CLANCY_VRAM_GOVERNOR`'s value: (mode, legacy on-word). Pure.
+fn parse_vram_governor(value: Option<&str>) -> (u8, bool) {
+    match value.map(str::trim) {
+        Some("0" | "off" | "false" | "no") => (0, false),
+        Some("shadow" | "1") => (1, false),
+        Some("enforce" | "2") => (2, false),
+        Some("on" | "true" | "yes") => (2, true),
+        _ => (1, false),
+    }
+}
+
+/// Texture urgency in the events drain (`CLANCY_TEXEVENTS_PRIO=1`,
+/// opt-in, V3.8 fixtex B): the waiting uploads order by tier --
+/// visible first copy, visible refill, invisible first copy, rest
+/// (32+ frames escalates to the top) -- with `ready` stamped at
+/// creation instead of read late at the drain, and the FIFO head
+/// forced only after 4 bypasses or 32 frames. Needs a cap or budget
+/// to matter, like the deadline order it replaces when set. Off:
+/// the drain as before. Runtime-only in the warm manifest.
+#[inline]
+pub(crate) fn texevents_prio() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_flag(&ON, "CLANCY_TEXEVENTS_PRIO", "perf: texevents drain by visible urgency tier (CLANCY_TEXEVENTS_PRIO)", false)
+}
+
+/// Hosted texture creation retry (`CLANCY_HOSTED_RETRY=1`, opt-in,
+/// V3.8 fixtex B): a failed allocation is no longer cached as a
+/// permanent `None` (the placeholder that never cured); it retries
+/// with frame backoff up to 6 attempts, and a mip group whose
+/// texture is in failed-not-exhausted state is deferred whole
+/// instead of recording without its bytes. Off: the permanent
+/// `None` exactly as before. Runtime-only in the warm manifest.
+#[inline]
+pub(crate) fn hosted_retry() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_flag(&ON, "CLANCY_HOSTED_RETRY", "perf: hosted texture retry with backoff + group deferral (CLANCY_HOSTED_RETRY)", false)
+}
+
+/// Per-frame drain allowance (`CLANCY_DRAIN_CARRY=1`, opt-in, V3.8
+/// fixtex B): the two drains share one allowance per frame --
+/// twice the drain cap and twice the drain budget, the nominal
+/// total of one submission today -- instead of each drain spending
+/// the full cap/budget at every submission of the frame. What the
+/// mip drain does not use, the events drain uses in the same
+/// submission; what is left carries to the frame's next submission.
+/// Progress is always allowed (first group/upload), overshoot is
+/// debt forgiven at the next frame. Off: caps per drain per
+/// submission, exactly as before. Runtime-only in the manifest.
+#[inline]
+pub(crate) fn drain_carry() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_flag(&ON, "CLANCY_DRAIN_CARRY", "perf: per-frame drain allowance shared by both drains (CLANCY_DRAIN_CARRY)", false)
+}
+
+/// The shared per-frame allowance (`CLANCY_DRAIN_CARRY`). `None`
+/// bytes/time: no cap/budget configured, nothing to share.
+#[derive(Clone, Copy)]
+struct Allowance {
+    frame: u64,
+    bytes_left: Option<u64>,
+    time_left: Option<std::time::Duration>,
+    submissions: u32,
+}
+
+impl Allowance {
+    const fn new() -> Allowance {
+        Allowance { frame: u64::MAX, bytes_left: None, time_left: None, submissions: 0 }
+    }
+
+    /// A submission of `frame` begins: refill on a frame change
+    /// (debt from overshoot is forgiven here, never spirals).
+    fn begin(&mut self, frame: u64, cap: u64, budget: std::time::Duration) {
+        if self.frame != frame {
+            self.frame = frame;
+            self.bytes_left = (cap > 0).then(|| cap.saturating_mul(2));
+            self.time_left = (!budget.is_zero()).then(|| budget * 2);
+            self.submissions = 0;
+        }
+        self.submissions += 1;
+    }
+
+    /// Debit what a drain actually spent; returns the overshoot
+    /// bytes past the allowance (progress/oversize), counted.
+    fn debit(&mut self, bytes: u64, elapsed: std::time::Duration) -> u64 {
+        let mut debt = 0;
+        if let Some(left) = &mut self.bytes_left {
+            debt = bytes.saturating_sub(*left);
+            *left = left.saturating_sub(bytes);
+        }
+        if let Some(left) = &mut self.time_left {
+            *left = left.saturating_sub(elapsed);
+        }
+        debt
+    }
+}
+
+static ALLOWANCE: std::sync::Mutex<Allowance> = std::sync::Mutex::new(Allowance::new());
+/// Carry counters for the TEX_AGE line: refills (frames), drains
+/// that ran progress-only, overshoot debt bytes.
+static CARRY_COUNTS: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// A `texture_send` of `frame` begins (`CLANCY_DRAIN_CARRY`): refill
+/// the allowance if the frame turned. No-op with the flag off.
+pub(crate) fn carry_begin(frame: u64) {
+    if !drain_carry() {
+        return;
+    }
+    let mut a = ALLOWANCE.lock().unwrap_or_else(|e| e.into_inner());
+    let before = a.frame;
+    a.begin(frame, drain_cap_effective(), drain_budget());
+    if a.frame != before {
+        CARRY_COUNTS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// The byte cap a drain takes under now: `None` uncapped (flag off
+/// or no cap configured), `Some(0)` progress-only, else the bytes
+/// left of this frame's allowance.
+pub(crate) fn carry_cap() -> Option<u64> {
+    if !drain_carry() {
+        return None;
+    }
+    let a = ALLOWANCE.lock().unwrap_or_else(|e| e.into_inner());
+    if a.bytes_left == Some(0) {
+        CARRY_COUNTS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    a.bytes_left
+}
+
+/// The time budget a drain takes under now, as [`carry_cap`].
+pub(crate) fn carry_budget() -> Option<std::time::Duration> {
+    if !drain_carry() {
+        return None;
+    }
+    ALLOWANCE.lock().unwrap_or_else(|e| e.into_inner()).time_left
+}
+
+/// Debit a drain's real spend from the allowance.
+pub(crate) fn carry_debit(bytes: u64, elapsed: std::time::Duration) {
+    if !drain_carry() {
+        return;
+    }
+    let debt = ALLOWANCE.lock().unwrap_or_else(|e| e.into_inner()).debit(bytes, elapsed);
+    if debt > 0 {
+        CARRY_COUNTS[2].fetch_add(debt, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// (frames refilled, progress-only drains, debt bytes) since the
+/// last call, for the TEX_AGE line.
+pub(crate) fn carry_report_take() -> (u64, u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (
+        CARRY_COUNTS[0].swap(0, Relaxed),
+        CARRY_COUNTS[1].swap(0, Relaxed),
+        CARRY_COUNTS[2].swap(0, Relaxed),
+    )
 }
 
 /// Owned host copies placed together in 16 MiB heaps (`crate::ownedslab`)
@@ -661,12 +836,11 @@ pub(crate) fn kept_lru2() -> bool {
 /// Kept-mip ceiling raised for a 16 GiB-class card
 /// (`CLANCY_KEPT_AUTO=1`, opt-in): a floor of a quarter of the
 /// card-memory target, clamped to 3072..4096 MiB, over the
-/// saturated 2048 MiB ceiling (`crate::mips` `kept_limit_with_auto`),
-/// with the budget-pressure eviction as the safety net. A/B it
-/// against the plain ceiling on a route that revisits areas:
-/// kept hits and placeholder age against VRAM used/budget and
-/// shared memory. Off: the old ceiling exactly. Runtime-only in
-/// the warm manifest.
+/// target-derived ceiling (`crate::mips` `kept_limit_with_auto`).
+/// V3.8: it no longer overrides an explicit `CLANCY_KEPT_MIPS_MB`
+/// cap -- the cap is a real ceiling, and a bigger kept cache is
+/// asked for by writing the bigger cap. With a cap set this flag
+/// does nothing. Runtime-only in the warm manifest.
 #[inline]
 pub(crate) fn kept_auto() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -1221,6 +1395,52 @@ mod tests {
         for bad in ["", "0", "5", "-1", "on", "garbage"] {
             assert_eq!(super::parse_waitable_latency(Some(bad)), 1, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn vram_governor_parse_says_what_the_log_says() {
+        use super::parse_vram_governor;
+        assert_eq!(parse_vram_governor(Some("0")), (0, false));
+        assert_eq!(parse_vram_governor(Some("off")), (0, false));
+        // V3.8 correction: 1 is shadow, as the log always said.
+        assert_eq!(parse_vram_governor(Some("1")), (1, false));
+        assert_eq!(parse_vram_governor(Some("shadow")), (1, false));
+        assert_eq!(parse_vram_governor(Some("enforce")), (2, false));
+        assert_eq!(parse_vram_governor(Some("2")), (2, false));
+        assert_eq!(parse_vram_governor(Some("on")), (2, true));
+        assert_eq!(parse_vram_governor(None), (1, false));
+        assert_eq!(parse_vram_governor(Some("junk")), (1, false));
+    }
+
+    #[test]
+    fn drain_allowance_refills_per_frame_and_forgives_debt() {
+        use super::Allowance;
+        use std::time::Duration;
+        let mut a = Allowance::new();
+        a.begin(10, 12 << 20, Duration::from_millis(4));
+        assert_eq!(a.bytes_left, Some(24 << 20));
+        assert_eq!(a.time_left, Some(Duration::from_millis(8)));
+        // Mips spend 5, events spend the rest of the same submission.
+        assert_eq!(a.debit(5 << 20, Duration::from_millis(2)), 0);
+        assert_eq!(a.bytes_left, Some(19 << 20));
+        // Next submission, same frame: no refill, carry stands.
+        a.begin(10, 12 << 20, Duration::from_millis(4));
+        assert_eq!(a.bytes_left, Some(19 << 20));
+        assert_eq!(a.submissions, 2);
+        // Overshoot is debt, counted, and the allowance floors at 0
+        // (progress-only), never negative.
+        assert_eq!(a.debit(25 << 20, Duration::from_millis(99)), 6 << 20);
+        assert_eq!(a.bytes_left, Some(0));
+        assert_eq!(a.time_left, Some(Duration::ZERO));
+        // Next frame refills whole: debt does not spiral.
+        a.begin(11, 12 << 20, Duration::from_millis(4));
+        assert_eq!(a.bytes_left, Some(24 << 20));
+        // No cap/budget configured: nothing to share.
+        let mut b = Allowance::new();
+        b.begin(1, 0, Duration::ZERO);
+        assert_eq!(b.bytes_left, None);
+        assert_eq!(b.time_left, None);
+        assert_eq!(b.debit(1 << 30, Duration::from_secs(1)), 0);
     }
 
     #[test]

@@ -28,9 +28,18 @@
 //!   12, clamped 1-1000).
 //!
 //! A join opened inside another join (the main thread helping run a
-//! node that joins a sub-graph) wakes nobody: the outer join already
-//! asked, and asking again only re-signals the same sleepers. It is
-//! still counted (`nested`), with no wake counted for it.
+//! node that joins a sub-graph) wakes the delta (V3.8): demand that
+//! appeared after the outer join asked (growth), or coverage that
+//! lapsed because woken workers went back to sleep with work queued
+//! (decay). Every could-help nested join is one or the other
+//! (`demand > busy`; if demand is not above what the open chain
+//! already asked, then busy fell below it), so suppressing by depth
+//! was always wrong -- measured V3.7: after a scene break 100% of
+//! joins were nested, wake calls 0, could-help 2.7-3.6k/30 s
+//! unserved. Re-asking is safe: the title's wake loop only signals
+//! flag-clear workers, so a redundant ask signals nobody twice. The
+//! open chain's watermark (`asked`) only classifies fresh/growth/
+//! decay and proves which case it was; it never suppresses.
 //!
 //! Only the title's main thread acts (learned at its world join,
 //! `World_JoinGraphUpdate` 0x14067b774, update list 2 #3, main thread); joins
@@ -235,7 +244,24 @@ struct Counters {
     overflow: AtomicU64,
     unmatched: AtomicU64,
     before_main: AtomicU64,
+    // V3.8 nested-delta counters (append-only; indices 21+ in take()).
+    could_help_outer: AtomicU64,
+    could_help_nested: AtomicU64,
+    nested_wake_calls: AtomicU64,
+    nested_woken: AtomicU64,
+    delta_fresh: AtomicU64,
+    delta_growth: AtomicU64,
+    delta_decay: AtomicU64,
+    outer_zero_nested_help: AtomicU64,
+    stale_suspect: AtomicU64,
+    depth_hist: [AtomicU64; 5],
+    would_wake_nested: AtomicU64,
+    overflow_wake_calls: AtomicU64,
 }
+
+/// Maxima over the window, swapped out by the report thread (not deltas).
+static MAX_DEPTH: AtomicU64 = AtomicU64::new(0);
+static OUTER_AGE_MAX_MS: AtomicU64 = AtomicU64::new(0);
 
 static C: Counters = Counters {
     joins: AtomicU64::new(0),
@@ -260,22 +286,100 @@ static C: Counters = Counters {
     overflow: AtomicU64::new(0),
     unmatched: AtomicU64::new(0),
     before_main: AtomicU64::new(0),
+    could_help_outer: AtomicU64::new(0),
+    could_help_nested: AtomicU64::new(0),
+    nested_wake_calls: AtomicU64::new(0),
+    nested_woken: AtomicU64::new(0),
+    delta_fresh: AtomicU64::new(0),
+    delta_growth: AtomicU64::new(0),
+    delta_decay: AtomicU64::new(0),
+    outer_zero_nested_help: AtomicU64::new(0),
+    stale_suspect: AtomicU64::new(0),
+    depth_hist: [
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+    ],
+    would_wake_nested: AtomicU64::new(0),
+    overflow_wake_calls: AtomicU64::new(0),
 };
 
-/// The joins this thread is in, outermost first (graph, start in ticks, 1 if
-/// we woke someone) and how many: a stack, not one slot, so a join opened
-/// inside another (the main thread helping run a node that joins a
-/// sub-graph) keeps the outer join's duration instead of overwriting it.
-type OpenStack = ([(u64, u64, u64); 8], usize);
+/// One open join: graph, start in ticks, whether this chain woke
+/// someone during it (itself or a nested join of it), and the wake
+/// watermark -- the largest ask already made by any join of the open
+/// chain, per pool and for the spill link. The watermark classifies
+/// a nested wake as fresh/growth/decay; it never suppresses one.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+struct Open {
+    graph: u64,
+    start: u64,
+    woke: bool,
+    asked: [u32; 2],
+    asked_spill: u32,
+    spill_pool: u8, // u8::MAX = none
+}
+
+impl Open {
+    fn new(graph: u64, start: u64) -> Open {
+        Open { graph, start, spill_pool: u8::MAX, ..Default::default() }
+    }
+}
+
+/// The joins this thread is in, outermost first, and how many: a
+/// stack, not one slot, so a join opened inside another (the main
+/// thread helping run a node that joins a sub-graph) keeps the outer
+/// join's duration instead of overwriting it.
+type OpenStack = ([Open; 8], usize);
 
 thread_local! {
-    static OPEN: Cell<OpenStack> = const { Cell::new(([(0, 0, 0); 8], 0)) };
+    static OPEN: Cell<OpenStack> = const {
+        Cell::new((
+            [Open { graph: 0, start: 0, woke: false, asked: [0; 2], asked_spill: 0, spill_pool: u8::MAX }; 8],
+            0,
+        ))
+    };
+}
+
+/// The chain watermark over the open joins: per-pool max ask, and the
+/// spill ask with the pool it was for.
+fn ancestor_asked(stack: &OpenStack) -> ([u32; 2], u32, u8) {
+    let depth = stack.1.min(stack.0.len());
+    let mut asked = [0u32; 2];
+    let (mut spill, mut spill_pool) = (0u32, u8::MAX);
+    for e in &stack.0[..depth] {
+        asked[0] = asked[0].max(e.asked[0]);
+        asked[1] = asked[1].max(e.asked[1]);
+        if e.asked_spill > spill {
+            spill = e.asked_spill;
+            spill_pool = e.spill_pool;
+        }
+    }
+    (asked, spill, spill_pool)
+}
+
+/// Records a wake plan in every open join of the chain, so a later
+/// sibling nested join classifies against the max already asked even
+/// after the join that asked has ended, and each outer join's
+/// duration is split woke/not by whether its chain woke anyone.
+fn write_back(stack: &mut OpenStack, asked: [u32; 2], spill: u32, spill_pool: u8, woke: bool) {
+    let depth = stack.1.min(stack.0.len());
+    for e in &mut stack.0[..depth] {
+        e.asked[0] = e.asked[0].max(asked[0]);
+        e.asked[1] = e.asked[1].max(asked[1]);
+        if spill > 0 && (e.spill_pool == spill_pool || spill >= e.asked_spill) {
+            e.asked_spill = e.asked_spill.max(spill);
+            e.spill_pool = spill_pool;
+        }
+        e.woke |= woke;
+    }
 }
 
 /// Pushes a join; the depth it opened at (above 0: inside another), or
 /// `Err` when the stack is full (that join's duration is then lost, counted
 /// as overflow by the caller).
-fn open_push(stack: &mut OpenStack, entry: (u64, u64, u64)) -> Result<usize, ()> {
+fn open_push(stack: &mut OpenStack, entry: Open) -> Result<usize, ()> {
     let depth = stack.1.min(stack.0.len());
     if depth == stack.0.len() {
         return Err(());
@@ -290,14 +394,14 @@ fn open_push(stack: &mut OpenStack, entry: (u64, u64, u64)) -> Result<usize, ()>
 /// end hook was missed, or its graph address was reused). `None` when this
 /// thread never opened it (another thread's join, or one that would not
 /// wait and was never pushed): not an error, and not counted.
-fn open_pop(stack: &mut OpenStack, graph: u64) -> Option<((u64, u64, u64), bool)> {
+fn open_pop(stack: &mut OpenStack, graph: u64) -> Option<(Open, bool)> {
     let depth = stack.1.min(stack.0.len());
-    let pos = (0..depth).rev().find(|&i| stack.0[i].0 == graph)?;
+    let pos = (0..depth).rev().find(|&i| stack.0[i].graph == graph)?;
     let entry = stack.0[pos];
     for i in pos..depth - 1 {
         stack.0[i] = stack.0[i + 1];
     }
-    stack.0[depth - 1] = (0, 0, 0);
+    stack.0[depth - 1] = Open::new(0, 0);
     stack.1 = depth - 1;
     Some((entry, pos != depth - 1))
 }
@@ -405,13 +509,61 @@ fn title_wake(pool: usize, ask: u32) {
     }
 }
 
-/// Whether a join at stack `depth` may call [`title_wake`]: only the
-/// outermost join of a waking mode. A nested join's wake would
-/// re-signal workers the outer join already asked for, and its
-/// counters (`woken`, `would_wake`, spill, wake calls, and the
-/// woke/not duration split) must say no wake happened.
-fn should_wake(m: Mode, depth: usize) -> bool {
-    m.wakes() && depth == 0
+/// Whether a join may call [`title_wake`]: any depth of a waking
+/// mode (V3.8 nested delta). Report/off never wake.
+fn should_wake(m: Mode) -> bool {
+    m.wakes()
+}
+
+/// How a wake's demand relates to what the open chain already asked.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Delta {
+    Fresh,
+    Growth,
+    Decay,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Wake {
+    ask: u32,
+    signal: u32,
+    delta: Delta,
+}
+
+/// The wake decision for one pool, pure: ask for the demand, signal
+/// the part above busy, classify against the chain watermark
+/// `asked`. `None` when there is nothing to signal (no queue, or
+/// every worker already busy -- a wake cannot help either way).
+fn wake_delta(mode: Mode, p: PoolState, asked: u32) -> Option<Wake> {
+    if !mode.wakes() {
+        return None;
+    }
+    let ask = match mode {
+        Mode::All => p.n,
+        _ => (p.busy + p.queued).min(p.n),
+    };
+    let signal = ask.saturating_sub(p.busy);
+    if signal == 0 {
+        return None;
+    }
+    let delta = if asked == 0 {
+        Delta::Fresh
+    } else if ask > asked {
+        Delta::Growth
+    } else {
+        // busy < ask <= asked: coverage the chain asked for lapsed.
+        Delta::Decay
+    };
+    Some(Wake { ask, signal, delta })
+}
+
+fn count_delta(delta: Delta) {
+    let c = match delta {
+        Delta::Fresh => &C.delta_fresh,
+        Delta::Growth => &C.delta_growth,
+        Delta::Decay => &C.delta_decay,
+    };
+    c.fetch_add(1, Relaxed);
 }
 
 // ---- the join ----
@@ -442,114 +594,181 @@ fn entered(graph: u64, ret_off: u64, count: u32, nodes: u32, t: u64) {
         return;
     }
     let m = mode();
-    let depth = OPEN.try_with(|o| o.get().1).unwrap_or(0);
+    let stack0 = OPEN.try_with(Cell::get).unwrap_or_default();
+    let depth = stack0.1.min(stack0.0.len());
     // Our part, guarded; the title's wake loop is called outside the guard.
-    let plan: [(usize, u32); 3] =
-        guard(|| {
-            C.joins.fetch_add(1, Relaxed);
-            if depth > 0 {
-                C.nested.fetch_add(1, Relaxed);
-                // The first few, to tell real re-entry (depth 2, the same
-                // return) from a stale entry (depth growing, never back).
-                if C.nested_said.fetch_add(1, Relaxed) < 8 {
-                    let outer = OPEN
-                        .try_with(|o| {
-                            let s = o.get();
-                            s.0[..s.1.min(s.0.len())].last().map_or(0, |e| e.0)
-                        })
-                        .unwrap_or(0);
-                    tracing::warn!(
-                        "join wake: join opened inside another: depth {depth}, outer graph {outer:#x}, inner graph {graph:#x}, inner return title+{ret_off:#x}"
-                    );
+    // Returns the plan, this join's watermark entry fields, and whether
+    // the plan wakes anyone.
+    let (plan, asked, asked_spill, spill_pool, woke): (
+        [(usize, u32); 3],
+        [u32; 2],
+        u32,
+        u8,
+        bool,
+    ) = guard(|| {
+        C.joins.fetch_add(1, Relaxed);
+        C.depth_hist[depth.min(4)].fetch_add(1, Relaxed);
+        MAX_DEPTH.fetch_max(depth as u64, Relaxed);
+        if depth > 0 {
+            C.nested.fetch_add(1, Relaxed);
+            let age_ms = t.saturating_sub(stack0.0[0].start) / ticks_ms();
+            OUTER_AGE_MAX_MS.fetch_max(age_ms, Relaxed);
+            if age_ms >= 1000 {
+                // Signature of a stale stack entry (a missed end hook):
+                // counted, never acted on, not in MUST BE ZERO.
+                C.stale_suspect.fetch_add(1, Relaxed);
+            }
+            // The first few, to tell real re-entry (depth 2, the same
+            // return) from a stale entry (depth growing, never back).
+            if C.nested_said.fetch_add(1, Relaxed) < 8 {
+                let outer = stack0.0[..depth].last().map_or(0, |e| e.graph);
+                tracing::warn!(
+                    "join wake: join opened inside another: depth {depth}, outer graph {outer:#x}, inner graph {graph:#x}, inner return title+{ret_off:#x}"
+                );
+            }
+        }
+        let (anc_asked, anc_spill, anc_spill_pool) = ancestor_asked(&stack0);
+        let mut plan = [(0usize, 0u32); 3];
+        let s: [Option<PoolState>; 2] = [state(0), state(1)];
+        for i in 0..2 {
+            if s[i].is_some() {
+                SEEN_MADE[i].store(true, Relaxed);
+            } else if SEEN_MADE[i].load(Relaxed) {
+                C.bad_pool.fetch_add(1, Relaxed);
+            }
+        }
+        if s[0].is_some_and(|p| p.queued > 0) {
+            C.queued0.fetch_add(1, Relaxed);
+        }
+        if s.iter().flatten().any(|p| p.queued > 0) {
+            C.queued_any.fetch_add(1, Relaxed);
+        }
+        let could_help = s.iter().flatten().any(|p| p.queued > 0 && p.busy < p.n);
+        if could_help {
+            C.could_help.fetch_add(1, Relaxed);
+            if depth == 0 {
+                C.could_help_outer.fetch_add(1, Relaxed);
+            } else {
+                C.could_help_nested.fetch_add(1, Relaxed);
+                if anc_asked == [0, 0] && anc_spill == 0 {
+                    C.outer_zero_nested_help.fetch_add(1, Relaxed);
                 }
             }
-            let mut plan = [(0usize, 0u32); 3];
-            let s: [Option<PoolState>; 2] = [state(0), state(1)];
-            for i in 0..2 {
-                if s[i].is_some() {
-                    SEEN_MADE[i].store(true, Relaxed);
-                } else if SEEN_MADE[i].load(Relaxed) {
-                    C.bad_pool.fetch_add(1, Relaxed);
-                }
-            }
-            if s[0].is_some_and(|p| p.queued > 0) {
-                C.queued0.fetch_add(1, Relaxed);
-            }
-            if s.iter().flatten().any(|p| p.queued > 0) {
-                C.queued_any.fetch_add(1, Relaxed);
-            }
-            if s.iter().flatten().any(|p| p.queued > 0 && p.busy < p.n) {
-                C.could_help.fetch_add(1, Relaxed);
-            }
-            // What `1` asks for: busy + queued, at most the workers.
-            for i in 0..2 {
-                if let Some(p) = s[i] {
-                    let ask = match m {
-                        Mode::All => p.n,
-                        _ => (p.busy + p.queued).min(p.n),
-                    };
-                    let wake = ask.saturating_sub(p.busy);
-                    if m == Mode::Report && depth == 0 {
-                        C.would_wake.fetch_add(
-                            u64::from((p.busy + p.queued).min(p.n).saturating_sub(p.busy)),
-                            Relaxed,
-                        );
-                    } else if wake > 0 && depth == 0 {
-                        plan[i] = (pool_addr(i), ask);
-                        C.woken[i].fetch_add(u64::from(wake), Relaxed);
+        }
+        // The plan, at any depth: each pool's delta wake. Own signals
+        // are counted per pool; the spill's share separately, so the
+        // line's total is the final plan's signal, never double-counted
+        // when the spill merges into pool 1's entry.
+        let mut own_ask = [0u32; 2];
+        let mut own_signal = 0u64;
+        for i in 0..2 {
+            if let Some(p) = s[i] {
+                if m == Mode::Report {
+                    // What `1` would signal now, nested included.
+                    let would = (p.busy + p.queued).min(p.n).saturating_sub(p.busy);
+                    C.would_wake.fetch_add(u64::from(would), Relaxed);
+                    if depth > 0 {
+                        C.would_wake_nested.fetch_add(u64::from(would), Relaxed);
                     }
+                } else if let Some(w) = wake_delta(m, p, anc_asked[i]) {
+                    plan[i] = (pool_addr(i), w.ask);
+                    own_ask[i] = w.ask;
+                    own_signal += u64::from(w.signal);
+                    C.woken[i].fetch_add(u64::from(w.signal), Relaxed);
+                    count_delta(w.delta);
                 }
             }
-            // Pool 0's demand above its workers, to its linked pool (as the
-            // title's signal spills it).
-            if m == Mode::Queued
-                && depth == 0
-                && let Some(p) = s[0]
-            {
-                let excess = (p.busy + p.queued).saturating_sub(p.n);
-                if excess > 0 {
-                    // SAFETY: pool 0's object (made, checked by `state`).
-                    let link = unsafe { ((pool_addr(0) + 0x28) as *const usize).read_volatile() };
-                    if link != 0 {
-                        match (0..4).find(|&k| pool_addr(k) == link) {
-                            Some(k) if k != 0 => {
-                                if let Some(q) = state(k) {
-                                    let ask = (q.busy + excess).min(q.n);
-                                    let wake = ask.saturating_sub(q.busy);
-                                    if wake > 0 {
-                                        // Pool 1's own entry may already ask; take the larger.
-                                        if k == 1 && plan[1].0 != 0 {
-                                            plan[1].1 = plan[1].1.max(ask);
-                                        } else {
-                                            plan[2] = (link, ask);
-                                        }
-                                        C.woken_spill.fetch_add(u64::from(wake), Relaxed);
+        }
+        // Pool 0's demand above its workers, to its linked pool (as the
+        // title's signal spills it), at any depth in mode `1`.
+        let (mut spill_ask, mut spill_pool) = (0u32, u8::MAX);
+        let mut spill_signal = 0u64;
+        if m == Mode::Queued
+            && let Some(p) = s[0]
+        {
+            let excess = (p.busy + p.queued).saturating_sub(p.n);
+            if excess > 0 {
+                // SAFETY: pool 0's object (made, checked by `state`).
+                let link = unsafe { ((pool_addr(0) + 0x28) as *const usize).read_volatile() };
+                if link != 0 {
+                    match (0..4).find(|&k| pool_addr(k) == link) {
+                        Some(k) if k != 0 => {
+                            if let Some(q) = state(k) {
+                                let ask = (q.busy + excess).min(q.n);
+                                let wake = ask.saturating_sub(q.busy);
+                                if wake > 0 {
+                                    // The spill's own share: above pool
+                                    // k's own demand and its busy count.
+                                    let own_demand = if k < 2 {
+                                        s[k].map_or(0, |p| (p.busy + p.queued).min(p.n))
+                                    } else {
+                                        0
+                                    };
+                                    spill_signal =
+                                        u64::from(ask.saturating_sub(own_demand.max(q.busy)));
+                                    if k == 1 && plan[1].0 != 0 {
+                                        plan[1].1 = plan[1].1.max(ask);
+                                    } else {
+                                        plan[2] = (link, ask);
                                     }
-                                } else {
-                                    C.bad_pool.fetch_add(1, Relaxed);
+                                    spill_ask = ask;
+                                    spill_pool = k as u8;
+                                    C.woken_spill.fetch_add(spill_signal, Relaxed);
+                                    let anc = if anc_spill_pool == k as u8 { anc_spill } else { 0 };
+                                    count_delta(if anc == 0 {
+                                        Delta::Fresh
+                                    } else if ask > anc {
+                                        Delta::Growth
+                                    } else {
+                                        Delta::Decay
+                                    });
                                 }
+                            } else {
+                                C.bad_pool.fetch_add(1, Relaxed);
                             }
-                            Some(_) => {}
-                            None => {
-                                C.bad_link.fetch_add(1, Relaxed);
-                            }
+                        }
+                        Some(_) => {}
+                        None => {
+                            C.bad_link.fetch_add(1, Relaxed);
                         }
                     }
                 }
             }
-            plan
+        }
+        if depth > 0 {
+            C.nested_woken.fetch_add(own_signal + spill_signal, Relaxed);
+        }
+        let woke = plan.iter().any(|p| p.0 != 0);
+        let asked = [anc_asked[0].max(own_ask[0]), anc_asked[1].max(own_ask[1])];
+        let asked_spill = anc_spill.max(spill_ask);
+        let spill_pool = if spill_ask > 0 { spill_pool } else { anc_spill_pool };
+        // Write the watermark back into the open chain before pushing:
+        // siblings classify against it, outers split woke/not by it.
+        let _ = OPEN.try_with(|o| {
+            let mut stack = o.get();
+            write_back(&mut stack, own_ask, spill_ask, spill_pool, woke);
+            o.set(stack);
         });
-    let mut woke = 0u64;
-    if should_wake(m, depth) {
+        (plan, asked, asked_spill, spill_pool, woke)
+    });
+    if should_wake(m) {
         for &(pool, ask) in plan.iter().filter(|p| p.0 != 0) {
             C.wake_calls.fetch_add(1, Relaxed);
+            if depth > 0 {
+                C.nested_wake_calls.fetch_add(1, Relaxed);
+            }
+            if depth >= 8 {
+                // The wake went out even though this join gets no stack
+                // entry (overflow): counted, not suppressed.
+                C.overflow_wake_calls.fetch_add(1, Relaxed);
+            }
             title_wake(pool, ask);
-            woke = 1;
         }
     }
+    let entry = Open { graph, start: t, woke, asked, asked_spill, spill_pool };
     let pushed = OPEN.try_with(|o| {
         let mut stack = o.get();
-        let ok = open_push(&mut stack, (graph, t, woke)).is_ok();
+        let ok = open_push(&mut stack, entry).is_ok();
         o.set(stack);
         ok
     });
@@ -557,7 +776,6 @@ fn entered(graph: u64, ret_off: u64, count: u32, nodes: u32, t: u64) {
         C.overflow.fetch_add(1, Relaxed);
     }
 }
-
 /// The join's end (0x145098990, rcx = the graph), any thread. Only an end
 /// out of order counts as unmatched: this hook also fires for joins this
 /// thread never opened (other threads', and ones that would not wait).
@@ -576,9 +794,9 @@ unsafe extern "C" fn ended(regs: *mut Regs) {
     }
     let t = tsc();
     guard(|| {
-        let d = t.saturating_sub(open.1);
+        let d = t.saturating_sub(open.start);
         let over = d >= MARK_MS.load(Relaxed) * ticks_ms();
-        let c = match (open.2 != 0, over) {
+        let c = match (open.woke, over) {
             (true, false) => &C.under_woke,
             (true, true) => &C.over_woke,
             (false, false) => &C.under_not,
@@ -692,7 +910,7 @@ unsafe fn setup(base: usize, mut mode: Mode) -> bool {
         match mode {
             Mode::Report => "report only: nothing is woken",
             Mode::Queued =>
-                "at a join whose graph is not done, pools 0 and 1 ask the title's wake loop 0x144da4240 for min(busy + queued, workers), pool 0's excess to its linked pool (+0x28)",
+                "at a join whose graph is not done, nested joins included, pools 0 and 1 ask the title's wake loop 0x144da4240 for min(busy + queued, workers) -- only the demand above what the open joins already asked, or re-asking what sleeping workers let lapse -- pool 0's excess to its linked pool (+0x28)",
             _ =>
                 "at a join whose graph is not done, every sleeping worker of pools 0 and 1 is signalled (the title's wake loop 0x144da4240)",
         }
@@ -711,7 +929,7 @@ unsafe fn setup(base: usize, mut mode: Mode) -> bool {
                     .map(|(a, b)| a.wrapping_sub(*b))
                     .collect();
                 before = now;
-                if std::panic::catch_unwind(|| line(&d, ": 30 s", Some(C.longest.swap(0, Relaxed)))).is_err() {
+                if std::panic::catch_unwind(|| line(&d, ": 30 s", Some(C.longest.swap(0, Relaxed)), MAX_DEPTH.swap(0, Relaxed), OUTER_AGE_MAX_MS.swap(0, Relaxed))).is_err() {
                     return;
                 }
             }
@@ -719,7 +937,7 @@ unsafe fn setup(base: usize, mut mode: Mode) -> bool {
     true
 }
 
-const N: usize = 21;
+const N: usize = 37;
 
 fn take() -> [u64; N] {
     [
@@ -744,10 +962,26 @@ fn take() -> [u64; N] {
         C.before_main.load(Relaxed),
         C.overflow.load(Relaxed),
         C.unmatched.load(Relaxed),
+        C.could_help_outer.load(Relaxed),
+        C.could_help_nested.load(Relaxed),
+        C.nested_wake_calls.load(Relaxed),
+        C.nested_woken.load(Relaxed),
+        C.delta_fresh.load(Relaxed),
+        C.delta_growth.load(Relaxed),
+        C.delta_decay.load(Relaxed),
+        C.outer_zero_nested_help.load(Relaxed),
+        C.stale_suspect.load(Relaxed),
+        C.depth_hist[0].load(Relaxed),
+        C.depth_hist[1].load(Relaxed),
+        C.depth_hist[2].load(Relaxed),
+        C.depth_hist[3].load(Relaxed),
+        C.depth_hist[4].load(Relaxed),
+        C.would_wake_nested.load(Relaxed),
+        C.overflow_wake_calls.load(Relaxed),
     ]
 }
 
-fn line(d: &[u64], when: &str, longest: Option<u64>) {
+fn line(d: &[u64], when: &str, longest: Option<u64>, max_depth: u64, outer_age_max_ms: u64) {
     let tpms = ticks_ms() as f64;
     let m = mode();
     let mark = MARK_MS.load(Relaxed);
@@ -792,6 +1026,16 @@ fn line(d: &[u64], when: &str, longest: Option<u64>) {
         d[20],
         d[17],
         d[18],
+    );
+    // V3.8 nested-delta segment, appended: fields above keep their
+    // meaning for window-to-window comparison with V3.6/V3.7 logs.
+    tracing::info!(
+        "join wake nested delta: depth 0/1/2/3/4+ {}/{}/{}/{}/{} (max {max_depth}, oldest open {outer_age_max_ms} ms); \
+         could-help outer {} nested {} (outer asked nothing {}, stale-suspect {}); nested wake calls {} workers {}; \
+         delta fresh/growth/decay {}/{}/{}; would-wake nested {}; overflow wake calls {}",
+        d[30], d[31], d[32], d[33], d[34],
+        d[21], d[22], d[28], d[29], d[23], d[24],
+        d[25], d[26], d[27], d[35], d[36],
     );
 }
 
@@ -846,7 +1090,14 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Mode, OpenStack, open_pop, open_push, queued_from, should_wake};
+    use super::{
+        Delta, Mode, Open, OpenStack, PoolState, ancestor_asked, open_pop, open_push, queued_from,
+        should_wake, wake_delta, write_back,
+    };
+
+    fn pool(n: u32, busy: u32, queued: u32) -> PoolState {
+        PoolState { n, busy, queued }
+    }
 
     #[test]
     fn queued_jobs_are_the_cursors_apart_and_a_torn_pair_counts_nothing() {
@@ -857,45 +1108,75 @@ mod tests {
     }
 
     #[test]
-    fn only_the_outermost_join_wakes() {
-        assert!(should_wake(Mode::Queued, 0));
-        assert!(should_wake(Mode::All, 0));
-        // Nested: the outer join already asked; asking again would
-        // only re-signal the same sleepers.
-        assert!(!should_wake(Mode::Queued, 1));
-        assert!(!should_wake(Mode::All, 2));
-        // Report and off never wake, at any depth.
-        assert!(!should_wake(Mode::Report, 0));
-        assert!(!should_wake(Mode::Off, 0));
+    fn nested_joins_wake_the_delta_report_and_off_never_do() {
+        assert!(should_wake(Mode::Queued));
+        assert!(should_wake(Mode::All));
+        assert!(!should_wake(Mode::Report));
+        assert!(!should_wake(Mode::Off));
+        // No queue, or everyone busy: a wake cannot help.
+        assert_eq!(wake_delta(Mode::Queued, pool(8, 2, 0), 0), None);
+        assert_eq!(wake_delta(Mode::Queued, pool(5, 5, 3), 5), None);
+        // Outer, fresh.
+        let w = wake_delta(Mode::Queued, pool(8, 2, 3), 0).unwrap();
+        assert_eq!((w.ask, w.signal, w.delta), (5, 3, Delta::Fresh));
+        // Nested growth: demand above what the chain asked.
+        let w = wake_delta(Mode::Queued, pool(8, 2, 3), 2).unwrap();
+        assert_eq!((w.ask, w.signal, w.delta), (5, 3, Delta::Growth));
+        // Nested decay: asked 5, only 2 still busy, queue present.
+        let w = wake_delta(Mode::Queued, pool(8, 2, 2), 5).unwrap();
+        assert_eq!((w.ask, w.signal, w.delta), (4, 2, Delta::Decay));
+        // All nested decay: asked every worker, some slept again.
+        let w = wake_delta(Mode::All, pool(8, 5, 1), 8).unwrap();
+        assert_eq!((w.ask, w.signal, w.delta), (8, 3, Delta::Decay));
+        // Report/off: no wake at any depth.
+        assert_eq!(wake_delta(Mode::Report, pool(8, 0, 3), 0), None);
+        assert_eq!(wake_delta(Mode::Off, pool(8, 0, 3), 0), None);
+    }
+
+    #[test]
+    fn watermark_survives_the_nested_join_that_raised_it() {
+        let mut s: OpenStack = ([Open::new(0, 0); 8], 0);
+        let mut outer = Open::new(10, 100);
+        outer.asked = [2, 0];
+        open_push(&mut s, outer).unwrap();
+        // A nested join asks 5: write-back marks the outer chain.
+        write_back(&mut s, [5, 0], 0, u8::MAX, true);
+        let mut nested = Open::new(20, 200);
+        nested.asked = [5, 0];
+        nested.woke = true;
+        open_push(&mut s, nested).unwrap();
+        open_pop(&mut s, 20).unwrap();
+        // The sibling still classifies against 5, and the outer is woke.
+        assert_eq!(ancestor_asked(&s).0, [5, 0]);
+        let (open, _) = open_pop(&mut s, 10).unwrap();
+        assert!(open.woke);
+        assert_eq!(open.asked, [5, 0]);
     }
 
     #[test]
     fn joins_stack_and_unstack_in_order_and_out_of_it() {
-        let mut s: OpenStack = ([(0, 0, 0); 8], 0);
-        // Sequential: each end takes its own join off.
-        assert_eq!(open_push(&mut s, (10, 100, 0)), Ok(0));
-        assert_eq!(open_pop(&mut s, 10), Some(((10, 100, 0), false)));
+        let mut s: OpenStack = ([Open::new(0, 0); 8], 0);
+        assert_eq!(open_push(&mut s, Open::new(10, 100)), Ok(0));
+        assert_eq!(open_pop(&mut s, 10).map(|(o, x)| (o.graph, o.start, x)), Some((10, 100, false)));
         assert_eq!(s.1, 0);
-        // Nested B inside A's wait: B ends first, A's duration survives.
-        assert_eq!(open_push(&mut s, (10, 100, 1)), Ok(0));
-        assert_eq!(open_push(&mut s, (20, 200, 0)), Ok(1));
-        assert_eq!(open_pop(&mut s, 20), Some(((20, 200, 0), false)));
-        assert_eq!(open_pop(&mut s, 10), Some(((10, 100, 1), false)));
-        // An end out of order takes the outer join and says so; the inner
-        // one is still there to end after it.
-        open_push(&mut s, (10, 100, 0)).unwrap();
-        open_push(&mut s, (20, 200, 0)).unwrap();
-        assert_eq!(open_pop(&mut s, 10), Some(((10, 100, 0), true)));
-        assert_eq!(open_pop(&mut s, 20), Some(((20, 200, 0), false)));
-        // An end never opened here changes nothing.
+        open_push(&mut s, Open::new(10, 100)).unwrap();
+        open_push(&mut s, Open::new(20, 200)).unwrap();
+        assert_eq!(open_pop(&mut s, 20).map(|(o, x)| (o.graph, x)), Some((20, false)));
+        assert_eq!(open_pop(&mut s, 10).map(|(o, x)| (o.graph, x)), Some((10, false)));
+        // An end out of order takes the outer join and says so.
+        open_push(&mut s, Open::new(10, 100)).unwrap();
+        open_push(&mut s, Open::new(20, 200)).unwrap();
+        assert_eq!(open_pop(&mut s, 10).map(|(o, x)| (o.graph, x)), Some((10, true)));
+        assert_eq!(open_pop(&mut s, 20).map(|(o, x)| (o.graph, x)), Some((20, false)));
         assert_eq!(open_pop(&mut s, 99), None);
         assert_eq!(s.1, 0);
-        // A full stack refuses the ninth join and keeps the eight.
-        for i in 0..8 {
-            assert_eq!(open_push(&mut s, (i + 1, i, 0)), Ok(i as usize));
+        // A full stack refuses the ninth join and keeps the eight; the
+        // ninth's wake decision is still made (pure function above).
+        for i in 0..8u64 {
+            assert_eq!(open_push(&mut s, Open::new(i + 1, i)), Ok(i as usize));
         }
-        assert_eq!(open_push(&mut s, (99, 0, 0)), Err(()));
+        assert_eq!(open_push(&mut s, Open::new(99, 0)), Err(()));
         assert_eq!(s.1, 8);
-        assert_eq!(open_pop(&mut s, 8), Some(((8, 7, 0), false)));
+        assert_eq!(open_pop(&mut s, 8).map(|(o, _)| o.graph), Some(8));
     }
 }

@@ -45,7 +45,10 @@ pub fn valid_name(name: &str) -> bool {
 /// `CLANCY_MIPS_DRAIN=1`, smallest-first `CLANCY_DRAIN_PRIO` and
 /// `CLANCY_ZLIB_STORE` (V3.7: its random reads of the 45 GB store
 /// queued geometry/animation behind 0.6-2.3 s waits; the store stays
-/// for BCPack) are removed, and the diff says so before applying.
+/// for BCPack) and `CLANCY_KEPT_AUTO` (V3.8: the kept cap is a real
+/// ceiling now, auto no longer raises it, and the presets manage
+/// `CLANCY_VRAM_GOVERNOR=shadow` so pressure is measured before
+/// anyone enforces) are removed, and the diff says so before applying.
 pub struct EnginePreset {
     pub id: &'static str,
     pub label_key: &'static str,
@@ -65,14 +68,14 @@ pub struct EnginePreset {
 /// refills), 6 normal-priority DirectStorage workers with a 200 ms
 /// age ceiling, 4 early-texture threads. Async-compute names stay
 /// absent until an A/B confirms them; no preset guesses them.
-pub const BASELINE_EXTRA: &str = "CLANCY_DEFER_LISTS=1;CLANCY_FILLED_LEVELS=1;CLANCY_EARLY_TEXTURES=1;CLANCY_EARLY_AT_CREATION=1;CLANCY_EARLY_THREADS=4;CLANCY_GPU_DETILE=1;CLANCY_DETILE_WIDE=1;CLANCY_DETILE_SMALL=1;CLANCY_DETILE_TILE8=1;CLANCY_UPLOAD_ARENA_SHARED=1;CLANCY_UPLOAD_ARENA_AHEAD=1;CLANCY_UPLOAD_HEAP_RETAIN=1;CLANCY_HEAP_GROW_ONE=1;CLANCY_GEOMETRY_WHOLE=1;CLANCY_POOL_NATIVE=1;CLANCY_ANISOTROPY=16;CLANCY_DRAIN_CAP_MB=12;CLANCY_DRAIN_BUDGET_MS=4;CLANCY_DRAIN_DEADLINE=1;CLANCY_JOINWAKE=1;CLANCY_KEPT_MIPS_MB=2048;CLANCY_FAST_BCPACK=1;CLANCY_MIPS_PARTITION=1;CLANCY_MIPS_READ_POOL=1;CLANCY_DSTORAGE_WORKERS=6;CLANCY_DSTORAGE_PRIORITY=normal;CLANCY_DS_AGE_BOOST_MS=200";
+pub const BASELINE_EXTRA: &str = "CLANCY_DEFER_LISTS=1;CLANCY_FILLED_LEVELS=1;CLANCY_EARLY_TEXTURES=1;CLANCY_EARLY_AT_CREATION=1;CLANCY_EARLY_THREADS=4;CLANCY_GPU_DETILE=1;CLANCY_DETILE_WIDE=1;CLANCY_DETILE_SMALL=1;CLANCY_DETILE_TILE8=1;CLANCY_UPLOAD_ARENA_SHARED=1;CLANCY_UPLOAD_ARENA_AHEAD=1;CLANCY_UPLOAD_HEAP_RETAIN=1;CLANCY_HEAP_GROW_ONE=1;CLANCY_GEOMETRY_WHOLE=1;CLANCY_POOL_NATIVE=1;CLANCY_ANISOTROPY=16;CLANCY_DRAIN_CAP_MB=12;CLANCY_DRAIN_BUDGET_MS=4;CLANCY_DRAIN_DEADLINE=1;CLANCY_JOINWAKE=1;CLANCY_KEPT_MIPS_MB=2048;CLANCY_FAST_BCPACK=1;CLANCY_MIPS_PARTITION=1;CLANCY_MIPS_READ_POOL=1;CLANCY_DSTORAGE_WORKERS=6;CLANCY_DSTORAGE_PRIORITY=normal;CLANCY_DS_AGE_BOOST_MS=200;CLANCY_VRAM_GOVERNOR=shadow";
 
 /// Baseline plus the coherent drain set: `MIPS_VISIBLE_PRIO` and
 /// `MIPS_EXPECTED_BOOST` only act under `MIPS_DRAIN=1` (alone they
 /// were dead buttons; since V3.6 they also see HELD first copies),
 /// and `DETILE_SMALL` / `MIPS_READ_POOL` are already in the baseline.
 const STREAMING_EXTRA: &str = concat!(
-    "CLANCY_DEFER_LISTS=1;CLANCY_FILLED_LEVELS=1;CLANCY_EARLY_TEXTURES=1;CLANCY_EARLY_AT_CREATION=1;CLANCY_EARLY_THREADS=4;CLANCY_GPU_DETILE=1;CLANCY_DETILE_WIDE=1;CLANCY_DETILE_SMALL=1;CLANCY_DETILE_TILE8=1;CLANCY_UPLOAD_ARENA_SHARED=1;CLANCY_UPLOAD_ARENA_AHEAD=1;CLANCY_UPLOAD_HEAP_RETAIN=1;CLANCY_HEAP_GROW_ONE=1;CLANCY_GEOMETRY_WHOLE=1;CLANCY_POOL_NATIVE=1;CLANCY_ANISOTROPY=16;CLANCY_DRAIN_CAP_MB=12;CLANCY_DRAIN_BUDGET_MS=4;CLANCY_DRAIN_DEADLINE=1;CLANCY_JOINWAKE=1;CLANCY_KEPT_MIPS_MB=2048;CLANCY_FAST_BCPACK=1;CLANCY_MIPS_PARTITION=1;CLANCY_MIPS_READ_POOL=1;CLANCY_DSTORAGE_WORKERS=6;CLANCY_DSTORAGE_PRIORITY=normal;CLANCY_DS_AGE_BOOST_MS=200",
+    "CLANCY_DEFER_LISTS=1;CLANCY_FILLED_LEVELS=1;CLANCY_EARLY_TEXTURES=1;CLANCY_EARLY_AT_CREATION=1;CLANCY_EARLY_THREADS=4;CLANCY_GPU_DETILE=1;CLANCY_DETILE_WIDE=1;CLANCY_DETILE_SMALL=1;CLANCY_DETILE_TILE8=1;CLANCY_UPLOAD_ARENA_SHARED=1;CLANCY_UPLOAD_ARENA_AHEAD=1;CLANCY_UPLOAD_HEAP_RETAIN=1;CLANCY_HEAP_GROW_ONE=1;CLANCY_GEOMETRY_WHOLE=1;CLANCY_POOL_NATIVE=1;CLANCY_ANISOTROPY=16;CLANCY_DRAIN_CAP_MB=12;CLANCY_DRAIN_BUDGET_MS=4;CLANCY_DRAIN_DEADLINE=1;CLANCY_JOINWAKE=1;CLANCY_KEPT_MIPS_MB=2048;CLANCY_FAST_BCPACK=1;CLANCY_MIPS_PARTITION=1;CLANCY_MIPS_READ_POOL=1;CLANCY_DSTORAGE_WORKERS=6;CLANCY_DSTORAGE_PRIORITY=normal;CLANCY_DS_AGE_BOOST_MS=200;CLANCY_VRAM_GOVERNOR=shadow",
     ";CLANCY_MIPS_DRAIN=1;CLANCY_MIPS_VISIBLE_PRIO=1;CLANCY_MIPS_EXPECTED_BOOST=1"
 );
 
@@ -81,7 +84,7 @@ const STREAMING_EXTRA: &str = concat!(
 /// workers/async guess. `SHADER_OPT`/`FAST_FP`/`HOST_FLOAT` change the
 /// shader-cache identity: applying it needs "Preparar shaders" first.
 const TURBO_EXTRA: &str = concat!(
-    "CLANCY_DEFER_LISTS=1;CLANCY_FILLED_LEVELS=1;CLANCY_EARLY_TEXTURES=1;CLANCY_EARLY_AT_CREATION=1;CLANCY_EARLY_THREADS=4;CLANCY_GPU_DETILE=1;CLANCY_DETILE_WIDE=1;CLANCY_DETILE_SMALL=1;CLANCY_DETILE_TILE8=1;CLANCY_UPLOAD_ARENA_SHARED=1;CLANCY_UPLOAD_ARENA_AHEAD=1;CLANCY_UPLOAD_HEAP_RETAIN=1;CLANCY_HEAP_GROW_ONE=1;CLANCY_GEOMETRY_WHOLE=1;CLANCY_POOL_NATIVE=1;CLANCY_ANISOTROPY=16;CLANCY_DRAIN_CAP_MB=12;CLANCY_DRAIN_BUDGET_MS=4;CLANCY_DRAIN_DEADLINE=1;CLANCY_JOINWAKE=1;CLANCY_KEPT_MIPS_MB=2048;CLANCY_FAST_BCPACK=1;CLANCY_MIPS_PARTITION=1;CLANCY_MIPS_READ_POOL=1;CLANCY_DSTORAGE_WORKERS=6;CLANCY_DSTORAGE_PRIORITY=normal;CLANCY_DS_AGE_BOOST_MS=200",
+    "CLANCY_DEFER_LISTS=1;CLANCY_FILLED_LEVELS=1;CLANCY_EARLY_TEXTURES=1;CLANCY_EARLY_AT_CREATION=1;CLANCY_EARLY_THREADS=4;CLANCY_GPU_DETILE=1;CLANCY_DETILE_WIDE=1;CLANCY_DETILE_SMALL=1;CLANCY_DETILE_TILE8=1;CLANCY_UPLOAD_ARENA_SHARED=1;CLANCY_UPLOAD_ARENA_AHEAD=1;CLANCY_UPLOAD_HEAP_RETAIN=1;CLANCY_HEAP_GROW_ONE=1;CLANCY_GEOMETRY_WHOLE=1;CLANCY_POOL_NATIVE=1;CLANCY_ANISOTROPY=16;CLANCY_DRAIN_CAP_MB=12;CLANCY_DRAIN_BUDGET_MS=4;CLANCY_DRAIN_DEADLINE=1;CLANCY_JOINWAKE=1;CLANCY_KEPT_MIPS_MB=2048;CLANCY_FAST_BCPACK=1;CLANCY_MIPS_PARTITION=1;CLANCY_MIPS_READ_POOL=1;CLANCY_DSTORAGE_WORKERS=6;CLANCY_DSTORAGE_PRIORITY=normal;CLANCY_DS_AGE_BOOST_MS=200;CLANCY_VRAM_GOVERNOR=shadow",
     ";CLANCY_MIPS_DRAIN=1;CLANCY_MIPS_VISIBLE_PRIO=1;CLANCY_MIPS_EXPECTED_BOOST=1",
     ";CLANCY_DETILE_BATCH_STATE=1;CLANCY_DETILE_BATCH_SMALL=1;CLANCY_POOL_ZEROS=0;CLANCY_KEPT_LRU2=1;CLANCY_MIP_BIAS=auto-soft;CLANCY_OPT_MADE_READY=1;CLANCY_OPT_SUBMIT_COALESCE=1;CLANCY_SUBMIT_AHEAD=1;CLANCY_ALLOCATOR=mimalloc;CLANCY_HOST_FLOAT=1;CLANCY_FAST_FP=graphics;CLANCY_SHADER_OPT=31999"
 );
@@ -168,16 +171,19 @@ pub fn preset_diff(settings: &Settings, preset: &EnginePreset) -> PresetDiff {
         // backup: DRED off (crash diagnosis), a visible-prio with no
         // drain to act in (a dead flag the preset must not bless),
         // V3.6's drain-prio (smallest-first starved large first
-        // copies; deadline+boost replace it) and V3.7's zlib-store
+        // copies; deadline+boost replace it), V3.7's zlib-store
         // (measured 0.6-2.3 s DirectStorage queues; BCPack keeps the
-        // store). Merely dropping either from the preset text would
-        // preserve a manual copy, so both are named here.
+        // store) and V3.8's kept-auto (the cap is the ceiling now;
+        // the preset's governor shadow watches pressure instead).
+        // Merely dropping any from the preset text would preserve a
+        // manual copy, so all are named here.
         let drain_on = merged.iter().any(|(n, v)| n == "CLANCY_MIPS_DRAIN" && v == "1")
             || manual.iter().any(|(n, v)| n == "CLANCY_MIPS_DRAIN" && v == "1");
         if (name == "CLANCY_D3D12_DRED" && value == "0")
             || (name == "CLANCY_MIPS_VISIBLE_PRIO" && !drain_on)
             || name == "CLANCY_DRAIN_PRIO"
             || name == "CLANCY_ZLIB_STORE"
+            || name == "CLANCY_KEPT_AUTO"
         {
             diff.removed.push((name.clone(), value.clone()));
             continue;
@@ -500,12 +506,14 @@ mod tests {
     #[test]
     fn engine_presets_are_aligned_and_have_no_dead_or_harmful_flag() {
         let count = |extra: &str| crate::play::parse_extra(extra).0.len();
-        assert_eq!(count(BASELINE_EXTRA), 27, "V3.7 baseline: zlib-store out, joinwake in (Neon)");
+        assert_eq!(count(BASELINE_EXTRA), 28, "V3.8 baseline: governor shadow managed");
         for preset in ENGINE_PRESETS {
             assert!(!preset.extra.contains("CLANCY_D3D12_DRED"), "{}", preset.id);
             assert!(preset.extra.contains("CLANCY_EARLY_THREADS=4"), "{}: V3.6 camada1", preset.id);
             assert!(!preset.extra.contains("CLANCY_DRAIN_PRIO"), "{}: smallest-first removed V3.6", preset.id);
             assert!(!preset.extra.contains("CLANCY_ZLIB_STORE"), "{}: zlib store queued reads V3.7", preset.id);
+            assert!(!preset.extra.contains("CLANCY_KEPT_AUTO"), "{}: kept cap is the ceiling V3.8", preset.id);
+            assert!(preset.extra.contains("CLANCY_VRAM_GOVERNOR=shadow"), "{}: governor shadow V3.8", preset.id);
             assert!(preset.extra.contains("CLANCY_JOINWAKE=1"), "{}: joinwake measured V3.7", preset.id);
             assert!(preset.extra.contains("CLANCY_DRAIN_CAP_MB=12"), "{}", preset.id);
             if !preset.experimental {
@@ -523,7 +531,7 @@ mod tests {
             }
         }
         let streaming = find_preset("streaming16").unwrap();
-        assert_eq!(count(streaming.extra), 30, "baseline + drain/visible/boost, nothing else");
+        assert_eq!(count(streaming.extra), 31, "baseline + drain/visible/boost, nothing else");
         assert!(!streaming.experimental && !streaming.needs_prepare);
         let turbo = find_preset("turbo_rdna4").unwrap();
         assert!(turbo.experimental && turbo.needs_prepare, "turbo is labelled experimental");
@@ -540,7 +548,7 @@ mod tests {
         // value, DRED off, a dead visible-prio and a rejected piece.
         s.set(
             "extra",
-            "CLANCY_MY_TUNING=7;CLANCY_KEPT_MIPS_MB=1024;CLANCY_D3D12_DRED=0;CLANCY_MIPS_VISIBLE_PRIO=1;CLANCY_ZLIB_STORE=1;CLANCY_JOINWAKE=report;bogus",
+            "CLANCY_MY_TUNING=7;CLANCY_KEPT_MIPS_MB=1024;CLANCY_D3D12_DRED=0;CLANCY_MIPS_VISIBLE_PRIO=1;CLANCY_ZLIB_STORE=1;CLANCY_KEPT_AUTO=1;CLANCY_JOINWAKE=report;bogus",
         );
         s.set("texture_detail", "full");
         s.set("metrics", "off");
@@ -554,6 +562,9 @@ mod tests {
         assert!(diff.removed.contains(&("CLANCY_D3D12_DRED".into(), "0".into())));
         assert!(diff.removed.contains(&("CLANCY_MIPS_VISIBLE_PRIO".into(), "1".into())));
         assert!(diff.removed.contains(&("CLANCY_ZLIB_STORE".into(), "1".into())), "V3.7 removal named");
+        assert!(diff.removed.contains(&("CLANCY_KEPT_AUTO".into(), "1".into())), "V3.8 removal named");
+        assert!(!diff.merged_extra.contains("CLANCY_KEPT_AUTO"));
+        assert!(diff.merged_extra.contains("CLANCY_VRAM_GOVERNOR=shadow"));
         assert!(diff.changed.contains(&("CLANCY_JOINWAKE".into(), "report".into(), "1".into())));
         assert!(diff.settings_changed.contains(&("metrics".into(), "off".into(), "on".into())));
         assert!(diff.identity_changed, "ANISOTROPY=16 joins the identity");

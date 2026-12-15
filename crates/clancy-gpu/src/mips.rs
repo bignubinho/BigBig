@@ -686,6 +686,9 @@ pub(crate) struct QueuedOp {
     pub(crate) frame: u64,
     pub(crate) bytes: u64,
     pub(crate) ready: bool,
+    /// Submissions started when queued (`CLANCY_TEX_AGE` age in
+    /// submissions; 0 when not stamped).
+    pub(crate) sub: u64,
     pub(crate) op: Op,
 }
 
@@ -766,7 +769,8 @@ fn group_by(len: usize, meta: impl Fn(usize) -> OpMeta) -> Vec<MipGroup> {
 /// when `visible_prio` is set, then earliest-deadline first under
 /// `deadline` (`crate::texevents::upload_deadline`, size breaking
 /// ties), smallest first under `prio`, else FIFO). Taking stops
-/// once the bytes taken reach `cap` (0: no cap, every group goes;
+/// once the bytes taken reach `cap` (`None`: no cap, every group
+/// goes; `Some(0)`: progress only, the head group;
 /// a time budget is spent recording, in `Host::mips_send`). What
 /// is not taken keeps its queue order and frame, so its deadline
 /// only comes closer: with the head always taken, nothing waits
@@ -778,20 +782,16 @@ fn group_by(len: usize, meta: impl Fn(usize) -> OpMeta) -> Vec<MipGroup> {
 /// frames escalates to the top tier so nothing starves behind
 /// fresh placeholders while driving.
 fn expected_tier(group: &MipGroup, now_frame: u64) -> u8 {
-    if now_frame.saturating_sub(group.frame) >= 32 {
-        return 0;
-    }
-    match (group.visible, group.ready) {
-        (true, false) => 0,
-        (true, true) => 1,
-        (false, false) => 2,
-        (false, true) => 3,
-    }
+    crate::texevents::urgency_tier(
+        group.visible,
+        group.ready,
+        now_frame.saturating_sub(group.frame),
+    )
 }
 
 fn select_groups(
     groups: &[MipGroup],
-    cap: u64,
+    cap: Option<u64>,
     deadline: bool,
     prio: bool,
     visible_prio: bool,
@@ -801,7 +801,7 @@ fn select_groups(
 
 fn select_groups_boost(
     groups: &[MipGroup],
-    cap: u64,
+    cap: Option<u64>,
     deadline: bool,
     prio: bool,
     visible_prio: bool,
@@ -812,7 +812,7 @@ fn select_groups_boost(
     let mut taken_bytes = 0u64;
     if !(deadline || prio || visible_prio || expected_boost) {
         for (at, group) in groups.iter().enumerate() {
-            if !crate::texevents::drain_cap_allows(cap, taken_bytes) {
+            if !crate::texevents::drain_cap_allows_opt(cap, taken_bytes) {
                 break;
             }
             taken_bytes = taken_bytes.saturating_add(group.bytes);
@@ -859,7 +859,7 @@ fn select_groups_boost(
             }
         });
         for at in ordered {
-            if !crate::texevents::drain_cap_allows(cap, taken_bytes) {
+            if !crate::texevents::drain_cap_allows_opt(cap, taken_bytes) {
                 return taken;
             }
             taken_bytes = taken_bytes.saturating_add(groups[at].bytes);
@@ -869,8 +869,8 @@ fn select_groups_boost(
     }
 }
 
-fn should_bypass_drain_select(cap: u64, budget: std::time::Duration) -> bool {
-    cap == 0 && budget.is_zero()
+fn should_bypass_drain_select(cap: Option<u64>, budget: std::time::Duration) -> bool {
+    cap.is_none() && budget.is_zero()
 }
 
 /// `front` ahead of `rest`, each in its own order: what a drain
@@ -891,7 +891,7 @@ fn queued_ops(handle: u64, ops: Vec<Op>, refill: bool) -> Vec<QueuedOp> {
     if !crate::perf_flags::mips_drain() {
         return ops
             .into_iter()
-            .map(|op| QueuedOp { handle, frame: 0, bytes: 0, ready: false, op })
+            .map(|op| QueuedOp { handle, frame: 0, bytes: 0, ready: false, sub: 0, op })
             .collect();
     }
     let frame = crate::frame::current();
@@ -903,10 +903,15 @@ fn queued_ops(handle: u64, ops: Vec<Op>, refill: bool) -> Vec<QueuedOp> {
     // refills looked like first copies and a found texture's first
     // showing looked like an adiable refill.
     let ready = refill;
+    let sub = if crate::perf_flags::tex_age() {
+        crate::host::started()
+    } else {
+        0
+    };
     ops.into_iter()
         .map(|op| {
             let bytes = op_bytes(&op);
-            QueuedOp { handle, frame, bytes, ready, op }
+            QueuedOp { handle, frame, bytes, ready, sub, op }
         })
         .collect()
 }
@@ -1091,6 +1096,7 @@ pub(crate) fn take() -> Vec<Vec<QueuedOp>> {
     if !crate::perf_flags::mips_drain() {
         let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
         if queued.is_empty() {
+            crate::texevents::tex_age_drain_empty(0);
             return Vec::new();
         }
         return vec![std::mem::take(&mut *queued)];
@@ -1105,6 +1111,7 @@ pub(crate) fn take() -> Vec<Vec<QueuedOp>> {
         let handles: Vec<u64> = {
             let queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
             if queued.is_empty() {
+                crate::texevents::tex_age_drain_empty(0);
                 return Vec::new();
             }
             let mut handles: Vec<u64> = queued.iter().map(|q| q.handle).collect();
@@ -1127,6 +1134,7 @@ pub(crate) fn take() -> Vec<Vec<QueuedOp>> {
     };
     let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
     if queued.is_empty() {
+        crate::texevents::tex_age_drain_empty(0);
         return Vec::new();
     }
     let mut groups = group_by(queued.len(), |at| {
@@ -1147,8 +1155,21 @@ pub(crate) fn take() -> Vec<Vec<QueuedOp>> {
             }
         }
     }
-    let cap = crate::perf_flags::drain_cap_effective();
-    let budget = crate::perf_flags::drain_budget();
+    // V3.8 drain carry: the shared allowance's remainder, or the
+    // per-drain cap exactly as before.
+    let cap: Option<u64> = if crate::perf_flags::drain_carry() {
+        crate::perf_flags::carry_cap()
+    } else {
+        match crate::perf_flags::drain_cap_effective() {
+            0 => None,
+            cap => Some(cap),
+        }
+    };
+    let budget = if crate::perf_flags::drain_carry() {
+        crate::perf_flags::carry_budget().unwrap_or(std::time::Duration::ZERO)
+    } else {
+        crate::perf_flags::drain_budget()
+    };
     // The boost orders recording even uncapped (where visible_prio
     // alone bypasses); everything else keeps the bypass.
     let taken = if should_bypass_drain_select(cap, budget) && !expected_boost {
@@ -1178,6 +1199,37 @@ pub(crate) fn take() -> Vec<Vec<QueuedOp>> {
             .max()
             .unwrap_or(0);
         crate::texevents::tex_age_deferred(deferred);
+        // Taken/deferred by class, visible subset, overshoot, open
+        // groups: cap deferral apart from budget deferral (the
+        // budget's groups come back through `tex_age_deferred_groups`).
+        let (mut taken_n, mut taken_b) = ([0u64; 2], [0u64; 2]);
+        let (mut def_n, mut def_b) = ([0u64; 2], [0u64; 2]);
+        let (mut def_vis, mut open_def) = (0u64, 0u64);
+        for (group, &is) in groups.iter().zip(&is_taken) {
+            let class = group.ready as usize;
+            if is {
+                taken_n[class] += 1;
+                taken_b[class] += group.bytes;
+            } else {
+                def_n[class] += 1;
+                def_b[class] += group.bytes;
+                if group.visible {
+                    def_vis += 1;
+                }
+                let last = group.ops.last().map(|&i| &queued[i]);
+                if !matches!(last.map(|q| &q.op), Some(Op::Shows { .. })) {
+                    open_def += 1;
+                }
+            }
+        }
+        let taken_bytes: u64 = taken_b.iter().sum();
+        let overshoot = cap.map_or(0, |cap| taken_bytes.saturating_sub(cap));
+        let head_oversize = cap.is_some_and(|cap| {
+            taken.first().is_some_and(|&at| groups[at].bytes > cap)
+        });
+        crate::texevents::tex_age_mips_drain(
+            taken_n, taken_b, def_n, def_b, def_vis, overshoot, head_oversize, open_def,
+        );
     }
     let mut slots: Vec<Option<QueuedOp>> =
         std::mem::take(&mut *queued).into_iter().map(Some).collect();
@@ -1216,7 +1268,7 @@ pub(crate) fn requeue_front(groups: Vec<Vec<QueuedOp>>) {
 /// its bytes together, in the events' drain's counters. Counted
 /// when recorded, not when taken, so a group the budget gives back
 /// is counted once, at the drain that sends it.
-pub(crate) fn tex_age_group(group: &[QueuedOp]) {
+pub(crate) fn tex_age_group(group: &[QueuedOp], number: u64) {
     if group.is_empty()
         || !crate::perf_flags::mips_drain()
         || !crate::perf_flags::tex_age()
@@ -1224,11 +1276,25 @@ pub(crate) fn tex_age_group(group: &[QueuedOp]) {
         return;
     }
     let bytes = group.iter().fold(0u64, |sum, q| sum.saturating_add(q.bytes));
-    crate::texevents::tex_age_record(
+    crate::texevents::tex_age_record_subs(
         crate::frame::current().saturating_sub(group[0].frame),
         group[0].ready,
         bytes,
+        (group[0].sub > 0).then(|| number.saturating_sub(group[0].sub)),
     );
+}
+
+/// Whether any op of `group` writes a texture whose allocation
+/// failed and may still cure (`CLANCY_HOSTED_RETRY`): the drain
+/// defers the group whole instead of recording without its bytes
+/// (the placeholder would then show an empty texture, not cure).
+pub(crate) fn group_make_failed(group: &[QueuedOp]) -> bool {
+    group.iter().any(|q| match &q.op {
+        Op::Upload { into, .. } | Op::GpuUpload { into, .. } | Op::Copy { into, .. } => {
+            into.make_failed()
+        }
+        Op::Shows { hosted, .. } => hosted.make_failed(),
+    })
 }
 
 /// The oldest group a drain's budget gave back, for
@@ -1248,6 +1314,15 @@ pub(crate) fn tex_age_deferred_groups(groups: &[Vec<QueuedOp>]) {
         .max()
         .unwrap_or(0);
     crate::texevents::tex_age_deferred(deferred);
+    let (mut n, mut bytes) = ([0u64; 2], [0u64; 2]);
+    for group in groups {
+        if let Some(first) = group.first() {
+            let class = first.ready as usize;
+            n[class] += 1;
+            bytes[class] += group.iter().map(|q| q.bytes).sum::<u64>();
+        }
+    }
+    crate::texevents::tex_age_mips_budget_deferred(n, bytes);
 }
 
 /// The record of `handle`, or the premise its use breaks: not of a
@@ -1625,13 +1700,36 @@ pub(crate) fn view_of(resource: &[u32; 14], desc: &[u32; 16], slot: u64, via_dev
 }
 
 
+/// How urgent a mip read is (V3.8 fixtex B): captured where the
+/// destination is resolved, the one place that knows the handle and
+/// whether it already shows a texture, and carried through
+/// DirectStorage to the landing queue. Tier 0 first copy (the
+/// placeholder is on screen or on its way), 1 refill of a shown
+/// texture, 2 not a mip buffer. No visibility lookup here: that
+/// would take the registry+HELD locks per request on the title's
+/// enqueue thread; visibility joins where it is already computed
+/// in batch (the drains).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct TexUrgency {
+    pub handle: u64,
+    pub first_copy: bool,
+    pub bytes: u64,
+}
+
+impl TexUrgency {
+    pub fn tier(&self) -> u8 {
+        if self.first_copy { 0 } else { 1 }
+    }
+}
+
 /// Where a storage request's destination `[at, at + len)` lies.
 pub enum Destination {
     /// In title memory (none of this module's).
     Title,
     /// Inside a transient buffer ([`read_into`]): written there, in the
-    /// memory the hold keeps until the request has ended ([`landed`]).
-    Buffer(Hold),
+    /// memory the hold keeps until the request has ended ([`landed`]),
+    /// with the read's urgency.
+    Buffer(Hold, TexUrgency),
     /// At a handle, or partly inside a buffer: no memory to write (counted,
     /// said once).
     Refused,
@@ -1655,7 +1753,16 @@ pub fn destination(at: usize, len: usize) -> Destination {
         let after = m.buffers.range(at..end).next().filter(|&(&a, _)| a > at);
         match (before, after) {
             (Some((&a, b)), None) if end <= a + b.memory.len => {
-                Some(Destination::Buffer(Hold { memory: b.memory.clone(), from: at - a, len }))
+                let urgency = TexUrgency {
+                    handle: b.handle,
+                    first_copy: record_in(&mut m.slots, b.handle)
+                        .map_or(true, |r| r.shown.is_none()),
+                    bytes: len as u64,
+                };
+                Some(Destination::Buffer(
+                    Hold { memory: b.memory.clone(), from: at - a, len },
+                    urgency,
+                ))
             }
             (None, None) => Some(Destination::Title),
             _ => None,
@@ -1692,7 +1799,7 @@ fn cover(landed: &mut BTreeMap<usize, usize>, from: usize, to: usize) -> (usize,
 /// queued, and the changes this completes are completed here. The request's
 /// hold on the buffer's memory goes at the end.
 pub fn landed(into: Destination, ok: bool) {
-    let Destination::Buffer(hold) = into else { return };
+    let Destination::Buffer(hold, _) = into else { return };
     if hold.len == 0 {
         return;
     }
@@ -2655,6 +2762,14 @@ struct Store {
     limit: u64,
     /// Last VRAM pressure zone logged (MEM-01 governor shadow).
     gov_zone: u8,
+    /// V3.8 governor: consecutive looks in zone >= 2, and the frame
+    /// of the last shed (hysteresis + cooldown against thrash).
+    gov_streak: u32,
+    gov_last_shed_frame: u64,
+    /// Minimum streamed-heap free seen since the last governor log
+    /// (shadow counter for a future zone input; V3.8 does not act
+    /// on it -- cap+drop+zone in one version would kill attribution).
+    gov_streamed_free_min: u64,
     /// Last kept ceiling logged, so the effective limit is said
     /// once per change, not the raw cap (STR-04).
     logged_limit: u64,
@@ -2715,6 +2830,10 @@ impl Store {
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
             if s.segment == 1 {
                 self.protected_bytes = self.protected_bytes.saturating_sub(s.bytes);
+            }
+            if Arc::strong_count(&s.hosted) > 1 {
+                crate::cardmem::add(crate::cardmem::KEPT_DROPPED_PINNED, 1);
+                crate::cardmem::add(crate::cardmem::KEPT_DROPPED_PINNED_BYTES, s.bytes);
             }
             add(SUPERSEDED, 1);
         }
@@ -2790,24 +2909,45 @@ impl Store {
             self.limit,
         );
         self.trim_to_limit(frame);
-        // STR-04: say the effective ceiling (kept-auto raises it far
-        // past the CLANCY_KEPT_MIPS_MB cap the old log named alone).
+        // STR-04 + V3.8: say the effective ceiling and its source.
+        // With a cap set the source is the cap, whatever kept-auto
+        // says; `effective_mb=2048 source=cap` is the V3.8 check.
         if self.logged_limit != self.limit {
             self.logged_limit = self.limit;
+            let source = if kept_cap().is_some() {
+                "cap"
+            } else if crate::perf_flags::kept_auto() {
+                "auto"
+            } else {
+                "target"
+            };
             tracing::info!(
                 effective_mb = self.limit >> 20,
+                source,
                 cap_mb = kept_cap().map_or(0, |c| c >> 20),
                 kept_auto = crate::perf_flags::kept_auto(),
                 kept_mb = self.kept_bytes >> 20,
                 "kept mip levels: effective ceiling"
             );
         }
-        // MEM-01 governor: shadow (default) logs zone changes and
-        // acts on nothing; enforce (opt-in) sheds kept textures
-        // harder in the red zone, bounded per look against thrash.
+        // MEM-01 governor, V3.8 proportional: shadow (default) logs
+        // zone changes and what it would shed, acting on nothing;
+        // enforce (opt-in) sheds releasable kept bytes toward 75%
+        // of the limit in zone 2 (128 MiB/look) and 50% in zone 3
+        // (256 MiB/look), only after 2 consecutive looks there and
+        // at most once per 30 frames, so a persistent red zone does
+        // not thrash re-reads. The cap is measured first (A/B
+        // ladder): enforce is never on by default or by preset.
         let governor = crate::perf_flags::vram_governor();
         if governor > 0 {
             let zone = crate::cardmem::pressure_zone(f.used, f.budget, f.shared);
+            if let Some([heaps, taken]) = crate::texheap::bytes() {
+                let free = heaps.saturating_sub(taken);
+                if self.gov_streamed_free_min == 0 || free < self.gov_streamed_free_min {
+                    self.gov_streamed_free_min = free;
+                }
+            }
+            self.gov_streak = if zone >= 2 { self.gov_streak + 1 } else { 0 };
             if zone != self.gov_zone {
                 tracing::info!(
                     zone,
@@ -2815,21 +2955,55 @@ impl Store {
                     budget_mb = f.budget >> 20,
                     shared_mb = f.shared >> 20,
                     kept_mb = self.kept_bytes >> 20,
+                    streamed_free_min_mb = self.gov_streamed_free_min >> 20,
                     enforce = governor == 2,
                     "VRAM governor: pressure zone changed (CLANCY_VRAM_GOVERNOR)"
                 );
                 self.gov_zone = zone;
+                self.gov_streamed_free_min = 0;
             }
-            if governor == 2 && zone == 3 {
-                let floor = self.limit / 2;
-                let mut shed = 0u64;
-                while self.kept_bytes > floor && shed < 256 << 20 {
-                    let Some(bytes) = self.drop_oldest(frame) else { break };
-                    shed += bytes;
-                }
-                if shed > 0 {
-                    tracing::info!(shed_mb = shed >> 20, kept_mb = self.kept_bytes >> 20,
-                        "VRAM governor: shed kept textures in the red zone");
+            let frames_since = frame.saturating_sub(self.gov_last_shed_frame);
+            if let Some((target, max_shed)) =
+                governor_shed(zone, self.gov_streak, frames_since, self.limit, self.kept_bytes)
+            {
+                if governor == 2 {
+                    let kept_before = self.kept_bytes;
+                    let (mut shed, mut dropped, mut pinned) = (0u64, 0usize, 0u64);
+                    while self.kept_bytes > target && shed < max_shed {
+                        if dropped >= TRIM_MAX_ENTRIES {
+                            crate::cardmem::add(crate::cardmem::KEPT_TRIM_CAPPED, 1);
+                            break;
+                        }
+                        let Some(d) = self.drop_oldest(frame) else { break };
+                        dropped += 1;
+                        shed += d.releasable;
+                        if d.releasable == 0 {
+                            pinned += d.bytes;
+                        }
+                    }
+                    if dropped > 0 {
+                        self.gov_last_shed_frame = frame;
+                        tracing::info!(
+                            zone,
+                            streak = self.gov_streak,
+                            shed_releasable_mb = shed >> 20,
+                            dropped_pinned_mb = pinned >> 20,
+                            kept_before_mb = kept_before >> 20,
+                            kept_mb = self.kept_bytes >> 20,
+                            "VRAM governor: shed kept textures (enforce)"
+                        );
+                    }
+                } else if self.gov_streak == 2 {
+                    // Shadow: say once per streak what enforce would
+                    // shed, so the ladder step is decidable.
+                    let would = self.kept_bytes.saturating_sub(target).min(max_shed);
+                    tracing::info!(
+                        zone,
+                        would_shed_mb = would >> 20,
+                        kept_mb = self.kept_bytes >> 20,
+                        limit_mb = self.limit >> 20,
+                        "VRAM governor: shadow, enforce would shed (CLANCY_VRAM_GOVERNOR)"
+                    );
                 }
             }
         }
@@ -2840,9 +3014,19 @@ impl Store {
         }
         let Some([heaps, taken]) = crate::texheap::bytes() else { return };
         let mut free = heaps.saturating_sub(taken) + going;
+        // V3.8: only releasable bytes count as freed, and the look
+        // is work-bounded (the rest goes next frame; trim runs per
+        // submission, there is a next look).
+        let (mut dropped, mut counted) = (0usize, 0u64);
         while free < asked {
-            let Some(bytes) = self.drop_oldest(frame) else { break };
-            free += bytes;
+            if dropped >= TRIM_MAX_ENTRIES || counted >= TRIM_MAX_COUNTED {
+                crate::cardmem::add(crate::cardmem::KEPT_TRIM_CAPPED, 1);
+                break;
+            }
+            let Some(d) = self.drop_oldest(frame) else { break };
+            dropped += 1;
+            counted += d.bytes;
+            free += d.releasable;
         }
     }
 
@@ -2854,9 +3038,15 @@ impl Store {
         }
     }
 
-    /// The least recently kept texture leaves the store (counted): its
-    /// bytes, none with nothing kept.
-    fn drop_oldest(&mut self, frame: u64) -> Option<u64> {
+    /// The least recently kept texture leaves the store (counted):
+    /// its bytes and how many of them the drop actually frees
+    /// (V3.8 [`Dropped`]), none with nothing kept. Within the
+    /// chosen segment the oldest releasable of the first
+    /// [`DROP_SCAN`] candidates goes first, so the drop budget is
+    /// not spent on pinned textures when a freeable one sits just
+    /// behind them; a fully pinned window drops the oldest, as
+    /// before.
+    fn drop_oldest(&mut self, frame: u64) -> Option<Dropped> {
         // Probation first; protected only where probation is empty
         // or protected has passed its share of the limit
         // (`lru2_drop_segment`). With the flag off every entry is
@@ -2868,9 +3058,31 @@ impl Store {
             self.protected_bytes,
             self.limit,
         );
-        let key = *self.kept.range((segment, 0)..).next()?.0;
+        let candidates: Vec<((u8, u64), bool)> = self
+            .kept
+            .range((segment, 0)..)
+            .take_while(|&((seg, _), _)| *seg == segment)
+            .take(DROP_SCAN)
+            .map(|(&key, name)| {
+                let releasable = self
+                    .by_name
+                    .get(name)
+                    .is_some_and(|s| Arc::strong_count(&s.hosted) == 1);
+                (key, releasable)
+            })
+            .collect();
+        let key = pick_drop(&candidates)?;
         let name = self.kept.remove(&key)?;
         let s = self.by_name.remove(&name)?;
+        let releasable = if Arc::strong_count(&s.hosted) == 1 {
+            s.bytes
+        } else {
+            crate::cardmem::add(crate::cardmem::KEPT_DROPPED_PINNED, 1);
+            crate::cardmem::add(crate::cardmem::KEPT_DROPPED_PINNED_BYTES, s.bytes);
+            add(DROPPED_PINNED, 1);
+            add(DROPPED_PINNED_BYTES, s.bytes);
+            0
+        };
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
         if s.segment == 1 {
             self.protected_bytes = self.protected_bytes.saturating_sub(s.bytes);
@@ -2878,13 +3090,67 @@ impl Store {
         } else {
             add(DROPPED_PROBATION, 1);
         }
-        self.going.push_back((crate::host::started(), frame, s.bytes));
+        // `going` models bytes on their way back to the heap: only
+        // the releasable part is on its way.
+        if releasable > 0 {
+            self.going.push_back((crate::host::started(), frame, releasable));
+        }
         add(DROPPED, 1);
         add(DROPPED_BYTES, s.bytes);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED, 1);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, s.bytes);
-        Some(s.bytes)
+        Some(Dropped { bytes: s.bytes, releasable })
     }
+}
+
+/// What a drop freed (V3.8): `bytes` left the store's account;
+/// `releasable` is what actually returns toward the heap now (the
+/// store was the texture's only owner). A pinned drop
+/// (registry/HELD/slot/linger still holds it) frees nothing yet,
+/// however the old accounting counted it.
+struct Dropped {
+    bytes: u64,
+    releasable: u64,
+}
+
+/// Candidates scanned for a releasable drop within the segment.
+const DROP_SCAN: usize = 64;
+/// Per-look work bound for pressure/governor trim: entries, and
+/// counted bytes, whichever first.
+const TRIM_MAX_ENTRIES: usize = 512;
+const TRIM_MAX_COUNTED: u64 = 512 << 20;
+
+/// Which candidate drops: the oldest releasable in the window, or
+/// the oldest when all are pinned. Pure.
+fn pick_drop<K: Copy>(candidates: &[(K, bool)]) -> Option<K> {
+    candidates
+        .iter()
+        .find(|&&(_, releasable)| releasable)
+        .or_else(|| candidates.first())
+        .map(|&(key, _)| key)
+}
+
+/// The governor's shed decision (V3.8 proportional), pure: zone 2
+/// targets 75% of the limit shedding at most 128 MiB releasable a
+/// look, zone 3 targets 50% at most 256 MiB; only after 2
+/// consecutive looks in zone >= 2 and 30 frames since the last
+/// shed; nothing when kept is already at or under target.
+fn governor_shed(
+    zone: u8,
+    streak: u32,
+    frames_since_shed: u64,
+    limit: u64,
+    kept: u64,
+) -> Option<(u64, u64)> {
+    if streak < 2 || frames_since_shed < 30 || limit == 0 {
+        return None;
+    }
+    let (target, max_shed) = match zone {
+        2 => (limit / 4 * 3, 128 << 20),
+        3 => (limit / 2, 256 << 20),
+        _ => return None,
+    };
+    (kept > target).then_some((target, max_shed))
 }
 
 /// Frames shown in one spell at or past which a kept texture enters
@@ -2945,16 +3211,16 @@ fn kept_limit(target: Option<u64>, cap: Option<u64>) -> u64 {
 }
 
 /// [`kept_limit`] with `CLANCY_KEPT_AUTO=1` (`crate::perf_flags::kept_auto`,
-/// opt-in): on a 16 GiB-class card (target at least 12 GiB; the
-/// RX 9070's target is ~13.1 GiB of its ~14 GiB budget, under the
-/// old 14 GiB tier, so without an override it kept only 512 MiB and
-/// the 2048 MiB override saturated with budget to spare) the
-/// ceiling gets a floor of a quarter of the target, clamped to
-/// 3072..4096 MiB. A larger explicit limit still wins, an explicit
-/// zero still keeps nothing, a smaller card and no budget are
-/// unchanged, and the pressure eviction in `Store::trim` (drop
-/// oldest until the budget's reserve fits) remains the safety net
-/// whatever the ceiling. Off: [`kept_limit`] exactly.
+/// opt-in): on a 16 GiB-class card (target at least 12 GiB) the
+/// target-derived ceiling gets a floor of a quarter of the target,
+/// clamped to 3072..4096 MiB. V3.8: an explicit
+/// `CLANCY_KEPT_MIPS_MB` cap is a real ceiling and auto never
+/// raises it -- measured V3.7, cap 2048 + auto kept 2,815 MB under
+/// a 3,328 MB effective ceiling while streamed free fell to
+/// 42 MB, and the configured number was not the number that held.
+/// Whoever wants 3,328 kept writes the cap 3328 and the log says
+/// so. The pressure eviction in `Store::trim` remains the safety
+/// net whatever the ceiling. Off: [`kept_limit`] exactly.
 /// V3.6 (Neon P1): the kept ceiling in 64 MiB blocks with a
 /// 64 MiB deadband against the current limit. The DXGI budget
 /// oscillates by a few MiB almost every second; unquantized, the
@@ -2967,14 +3233,20 @@ fn quantize_kept_limit(limit: u64, current: u64) -> u64 {
         return 0;
     }
     if current != 0 && limit.abs_diff(current) < BLOCK {
-        return current;
+        // The deadband may hold a ceiling at or under the computed
+        // limit, never above it (V3.8: a cap is a ceiling).
+        return current.min(limit);
     }
-    (limit / BLOCK).max(1) * BLOCK
+    ((limit / BLOCK).max(1) * BLOCK).min(limit.max(BLOCK))
 }
 
 fn kept_limit_with_auto(target: Option<u64>, cap: Option<u64>, auto: bool) -> u64 {
-    let base = kept_limit(target, cap);
-    if !auto || cap == Some(0) {
+    if cap.is_some() {
+        // The cap is the ceiling, point (V3.8).
+        return kept_limit(target, cap);
+    }
+    let base = kept_limit(target, None);
+    if !auto {
         return base;
     }
     match target {
@@ -3005,8 +3277,8 @@ fn parse_kept_cap(value: Option<&str>) -> Option<u64> {
 #[cfg(test)]
 mod kept_cap_tests {
     use super::{
-        detile_batch_small_lot, kept_limit, kept_limit_with_auto, lru2_drop_segment, lru2_segment,
-        parse_kept_cap, quantize_kept_limit,
+        detile_batch_small_lot, governor_shed, kept_limit, kept_limit_with_auto,
+        lru2_drop_segment, lru2_segment, parse_kept_cap, pick_drop, quantize_kept_limit,
     };
 
     #[test]
@@ -3068,7 +3340,9 @@ mod kept_cap_tests {
         // move the ceiling (or its log line) every second.
         let current = 3200 << 20;
         assert_eq!(quantize_kept_limit(3205 << 20, current), current);
-        assert_eq!(quantize_kept_limit(3140 << 20, current), current);
+        // V3.8: a limit under the current ceiling wins at once
+        // (a cap is a ceiling); the deadband only holds below it.
+        assert_eq!(quantize_kept_limit(3140 << 20, current), 3140 << 20);
         // A real move lands on a 64 MiB block.
         assert_eq!(quantize_kept_limit(3400 << 20, current), 3392 << 20);
         assert_eq!(quantize_kept_limit(3000 << 20, current), 2944u64 << 20);
@@ -3076,30 +3350,50 @@ mod kept_cap_tests {
         assert_eq!(quantize_kept_limit(0, current), 0);
         assert_eq!(quantize_kept_limit(10 << 20, 0), 64 << 20);
         assert_eq!(quantize_kept_limit(3205 << 20, 0), 3200 << 20);
+        // V3.8: the deadband never holds a ceiling above the limit.
+        assert_eq!(quantize_kept_limit(2048 << 20, 2112 << 20), 2048 << 20);
+        assert_eq!(quantize_kept_limit(2080 << 20, 2048 << 20), 2048 << 20);
     }
 
     #[test]
-    fn kept_auto_raises_the_ceiling_on_a_16gb_class_card_only() {
-        // The RX 9070's target (budget 13,993 MB less a sixteenth):
-        // saturated at the 2048 MiB override with budget to spare.
+    fn kept_cap_is_a_real_ceiling_auto_only_raises_uncapped() {
+        // The RX 9070's target (budget 13,993 MB less a sixteenth).
         let target = Some(13_119 << 20);
-        // Off: exactly the old ceiling, override included.
-        assert_eq!(kept_limit_with_auto(target, Some(2048 << 20), false), 2048 << 20);
-        assert_eq!(kept_limit_with_auto(target, None, false), 512 << 20);
-        // On: a floor of a quarter of the target, clamped to
-        // 3072..4096 MiB, over a smaller override; the pressure
-        // eviction in `trim` stays the safety net.
-        assert_eq!(kept_limit_with_auto(target, Some(2048 << 20), true), (13_119 << 20) / 4);
+        // V3.8: cap 2048 + auto is 2048, not target/4 (the V3.7
+        // session kept 2,815 MB under a 3,328 MB effective ceiling).
+        assert_eq!(kept_limit_with_auto(target, Some(2048 << 20), true), 2048 << 20);
+        assert_eq!(kept_limit_with_auto(target, Some(3328 << 20), true), 3328 << 20);
+        assert_eq!(kept_limit_with_auto(target, Some(6144 << 20), true), 6144 << 20);
+        assert_eq!(kept_limit_with_auto(target, Some(0), true), 0);
+        assert_eq!(kept_limit_with_auto(None, Some(256 << 20), true), 256 << 20);
+        // Uncapped, auto still raises a 16 GiB-class card's ceiling.
         assert_eq!(kept_limit_with_auto(target, None, true), (13_119 << 20) / 4);
         assert_eq!(kept_limit_with_auto(Some(24 << 30), None, true), 4096 << 20);
         assert_eq!(kept_limit_with_auto(Some(12 << 30), None, true), 3072 << 20);
-        // A larger explicit limit still wins; an explicit zero and
-        // a small card are never overridden; no budget, no auto.
-        assert_eq!(kept_limit_with_auto(target, Some(6144 << 20), true), 6144 << 20);
-        assert_eq!(kept_limit_with_auto(target, Some(0), true), 0);
         assert_eq!(kept_limit_with_auto(Some(7680 << 20), None, true), 320 << 20);
-        assert_eq!(kept_limit_with_auto(None, Some(256 << 20), true), 256 << 20);
         assert_eq!(kept_limit_with_auto(None, None, true), 0);
+        // Off: exactly the old ceiling.
+        assert_eq!(kept_limit_with_auto(target, Some(2048 << 20), false), 2048 << 20);
+        assert_eq!(kept_limit_with_auto(target, None, false), 512 << 20);
+    }
+
+    #[test]
+    fn drop_prefers_releasable_and_governor_sheds_proportionally() {
+        // Probation window: pinned first, releasable behind it.
+        assert_eq!(pick_drop(&[(1u64, false), (2, true), (3, true)]), Some(2));
+        // All pinned: the oldest, as before.
+        assert_eq!(pick_drop(&[(1u64, false), (2, false)]), Some(1));
+        assert_eq!(pick_drop::<u64>(&[]), None);
+        let limit = 2048 << 20;
+        // Zone 2: 75% target, 128 MiB a look; zone 3: 50%, 256 MiB.
+        assert_eq!(governor_shed(2, 2, 30, limit, limit), Some((1536 << 20, 128 << 20)));
+        assert_eq!(governor_shed(3, 5, 100, limit, limit), Some((1024 << 20, 256 << 20)));
+        // Hysteresis, cooldown, green/yellow, already under target.
+        assert_eq!(governor_shed(3, 1, 100, limit, limit), None);
+        assert_eq!(governor_shed(3, 5, 29, limit, limit), None);
+        assert_eq!(governor_shed(1, 9, 100, limit, limit), None);
+        assert_eq!(governor_shed(2, 9, 100, limit, 1024 << 20), None);
+        assert_eq!(governor_shed(3, 9, 100, 0, limit), None);
     }
 
     #[test]
@@ -4117,7 +4411,9 @@ const DROPPED_PROBATION: usize = 45;
 const DROPPED_PROTECTED: usize = 46;
 const BATCH_SMALL_PIECES: usize = 47;
 const BATCH_SMALL_LOTS: usize = 48;
-const COUNTS: usize = 49;
+const DROPPED_PINNED: usize = 49;
+const DROPPED_PINNED_BYTES: usize = 50;
+const COUNTS: usize = 51;
 
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
@@ -4459,16 +4755,16 @@ mod mips_drain_tests {
             group(1, 1, 10, true),
             group(2, 1, 10, false),
         ]);
-        assert_eq!(select_groups(&groups, 10_000, false, true, false), [0, 2, 1]);
-        assert_eq!(select_groups(&groups, 10_000, true, false, false), [0, 2, 1]);
+        assert_eq!(select_groups(&groups, Some(10_000), false, true, false), [0, 2, 1]);
+        assert_eq!(select_groups(&groups, Some(10_000), true, false, false), [0, 2, 1]);
         // No cap (a time budget alone bounds the drain, spent
         // recording): every group goes, in queue order.
-        assert_eq!(select_groups(&groups, 0, false, false, false), [0, 1, 2]);
-        assert_eq!(select_groups(&groups, 0, false, true, true), [0, 2, 1]);
+        assert_eq!(select_groups(&groups, None, false, false, false), [0, 1, 2]);
+        assert_eq!(select_groups(&groups, None, false, true, true), [0, 2, 1]);
         // A cap spent by the first groups still defers the rest:
         // 900 + 10 reaches 905, so the second group of handle 1
         // waits for the next drain, in queue order.
-        assert_eq!(select_groups(&groups, 905, false, true, false), [0, 2]);
+        assert_eq!(select_groups(&groups, Some(905), false, true, false), [0, 2]);
     }
 
     #[test]
@@ -4485,9 +4781,9 @@ mod mips_drain_tests {
         ]);
         groups[0].visible = true;
         groups[1].visible = true;
-        assert_eq!(select_groups(&groups, 0, false, false, true), [0, 2, 3, 1]);
+        assert_eq!(select_groups(&groups, None, false, false, true), [0, 2, 3, 1]);
         // Under a cap of 25 the invisible heads still go before it.
-        assert_eq!(select_groups(&groups, 25, false, false, true), [0, 2, 3]);
+        assert_eq!(select_groups(&groups, Some(25), false, false, true), [0, 2, 3]);
     }
 
     #[test]
@@ -4500,7 +4796,7 @@ mod mips_drain_tests {
             group(2, 1, 10, true),
             group(3, 10, 900, false),
         ]);
-        assert_eq!(select_groups(&groups, 10_000, true, false, false), [0, 2, 1]);
+        assert_eq!(select_groups(&groups, Some(10_000), true, false, false), [0, 2, 1]);
     }
 
     #[test]
@@ -4512,7 +4808,7 @@ mod mips_drain_tests {
             group(2, 20, 10, false),
             group(3, 0, 900, true),
         ]);
-        assert_eq!(select_groups(&groups, 10_000, true, false, false), [0, 2, 1]);
+        assert_eq!(select_groups(&groups, Some(10_000), true, false, false), [0, 2, 1]);
     }
 
     #[test]
@@ -4524,11 +4820,11 @@ mod mips_drain_tests {
             group(2, 0, 10, false),
             group(3, 0, 10, false),
         ]);
-        assert_eq!(select_groups(&groups, 100, false, true, false), [0]);
+        assert_eq!(select_groups(&groups, Some(100), false, true, false), [0]);
         // Under the cap before the second group, over it after:
         // the second starts, the third waits.
-        assert_eq!(select_groups(&groups, 905, false, true, false), [0, 1]);
-        assert_eq!(select_groups(&groups, 920, false, true, false), [0, 1, 2]);
+        assert_eq!(select_groups(&groups, Some(905), false, true, false), [0, 1]);
+        assert_eq!(select_groups(&groups, Some(920), false, true, false), [0, 1, 2]);
     }
 
     #[test]
@@ -4540,12 +4836,12 @@ mod mips_drain_tests {
             group(4, 0, 50, false),
         ]);
         // Smallest first past the head; the two 50s keep FIFO.
-        assert_eq!(select_groups(&groups, 0, false, true, false), [0, 2, 1, 3]);
-        assert_eq!(select_groups(&groups, 0, false, false, false), [0, 1, 2, 3]);
+        assert_eq!(select_groups(&groups, None, false, true, false), [0, 2, 1, 3]);
+        assert_eq!(select_groups(&groups, None, false, false, false), [0, 1, 2, 3]);
         // Deadline replaces prio when both are set: all due at 0,
         // size breaks the tie, the same order here by construction
         // of the frames; a later small first copy proves it above.
-        assert_eq!(select_groups(&groups, 0, true, true, false), [0, 2, 1, 3]);
+        assert_eq!(select_groups(&groups, None, true, true, false), [0, 2, 1, 3]);
     }
 
     #[test]
@@ -4556,7 +4852,7 @@ mod mips_drain_tests {
             group(3, 0, 80, false),
             group(4, 0, 70, false),
         ]);
-        let taken = select_groups(&groups, 150, false, false, false);
+        let taken = select_groups(&groups, Some(150), false, false, false);
         assert_eq!(taken, [0, 1]);
         let deferred: Vec<usize> =
             (0..groups.len()).filter(|at| !taken.contains(at)).collect();
@@ -4568,9 +4864,9 @@ mod mips_drain_tests {
 
     #[test]
     fn selection_of_nothing_and_of_one() {
-        assert!(select_groups(&[], 100, true, true, true).is_empty());
+        assert!(select_groups(&[], Some(100), true, true, true).is_empty());
         let groups = group_ops(&[group(7, 3, 10, false)]);
-        assert_eq!(select_groups(&groups, 1, true, true, true), [0]);
+        assert_eq!(select_groups(&groups, Some(1), true, true, true), [0]);
     }
 
     #[test]
@@ -4583,8 +4879,8 @@ mod mips_drain_tests {
         groups[2].visible = true;
         // Head 0 (invisible) still goes first (anti-starvation), then
         // visible handle 3 beats smaller invisible handle 2.
-        assert_eq!(select_groups(&groups, 0, false, true, true), [0, 2, 1]);
-        assert_eq!(select_groups(&groups, 0, false, false, true), [0, 2, 1]);
+        assert_eq!(select_groups(&groups, None, false, true, true), [0, 2, 1]);
+        assert_eq!(select_groups(&groups, None, false, false, true), [0, 2, 1]);
     }
 
     #[test]
@@ -4598,9 +4894,9 @@ mod mips_drain_tests {
         // Under cap=90 with deadline+visible_prio: head 0 (50 B) goes first,
         // leaving 40 B; visible handle 3 jumps invisible earlier-deadline
         // handle 2.
-        assert_eq!(select_groups(&groups, 90, true, false, true), [0, 2]);
+        assert_eq!(select_groups(&groups, Some(90), true, false, true), [0, 2]);
         // Without visible_prio, invisible earlier-deadline handle 2 wins.
-        assert_eq!(select_groups(&groups, 90, true, false, false), [0, 1]);
+        assert_eq!(select_groups(&groups, Some(90), true, false, false), [0, 1]);
     }
 
     #[test]
@@ -4619,7 +4915,7 @@ mod mips_drain_tests {
         groups[3].visible = true;
         groups[3].slots = 8;
         assert_eq!(
-            select_groups_boost(&groups, 0, false, false, false, true, 100),
+            select_groups_boost(&groups, None, false, false, false, true, 100),
             [0, 2, 3, 4, 1]
         );
         // Slot count breaks a tier tie: 8 slots before 1.
@@ -4627,7 +4923,7 @@ mod mips_drain_tests {
         groups[1].ready = false;
         groups[1].slots = 8;
         assert_eq!(
-            select_groups_boost(&groups, 0, false, false, false, true, 100),
+            select_groups_boost(&groups, None, false, false, false, true, 100),
             [0, 1, 2, 3, 4]
         );
         // Age escalation: an invisible refill queued at frame 0 is
@@ -4635,11 +4931,11 @@ mod mips_drain_tests {
         let mut aged = group_ops(&[group(1, 100, 100, true), group(2, 0, 10, true), group(3, 100, 10, false)]);
         aged[2].visible = true;
         assert_eq!(
-            select_groups_boost(&aged, 0, false, false, false, true, 100),
+            select_groups_boost(&aged, None, false, false, false, true, 100),
             [0, 1, 2]
         );
         // Boost off: plain FIFO, exactly as before.
-        assert_eq!(select_groups(&groups, 0, false, false, false), [0, 1, 2, 3, 4]);
+        assert_eq!(select_groups(&groups, None, false, false, false), [0, 1, 2, 3, 4]);
     }
 
     #[test]
@@ -4659,15 +4955,17 @@ mod mips_drain_tests {
         groups[2].visible = true;
         groups[2].slots = 1;
         assert_eq!(
-            select_groups_boost(&groups, 0, true, false, true, true, 100),
+            select_groups_boost(&groups, None, true, false, true, true, 100),
             [0, 2, 1]
         );
     }
 
     #[test]
     fn uncapped_zero_budget_bypasses_select_even_with_visible_prio() {
-        assert!(super::should_bypass_drain_select(0, std::time::Duration::ZERO));
-        assert!(!super::should_bypass_drain_select(1, std::time::Duration::ZERO));
-        assert!(!super::should_bypass_drain_select(0, std::time::Duration::from_millis(1)));
+        assert!(super::should_bypass_drain_select(None, std::time::Duration::ZERO));
+        assert!(!super::should_bypass_drain_select(Some(1), std::time::Duration::ZERO));
+        assert!(!super::should_bypass_drain_select(None, std::time::Duration::from_millis(1)));
+        // Carry progress-only (Some(0)) still selects: the head goes.
+        assert!(!super::should_bypass_drain_select(Some(0), std::time::Duration::ZERO));
     }
 }

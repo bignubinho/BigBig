@@ -9036,6 +9036,9 @@ impl Host {
     /// left the registry.
     fn texture_send(&self, number: u64) {
         let _zone = clancy_tracy::zone!("texture_send");
+        // V3.8 drain carry: refill the shared per-frame allowance
+        // before either drain spends from it.
+        crate::perf_flags::carry_begin(crate::frame::current());
         // (`CLANCY_PREP_TIMES`: the parts timed, no clock read when off.)
         let part = crate::texevents::prep_clock();
         // The mip handles' first: a handle's slots are made again after its
@@ -9196,6 +9199,32 @@ impl Host {
         crate::mips::submission();
         let groups = crate::mips::take();
         if groups.is_empty() {
+            return;
+        }
+        // V3.8 hosted retry deferral: a group whose texture failed
+        // to be made and may still cure waits whole (its bytes are
+        // not dropped), and later groups of its handle wait behind
+        // it (per-handle order is an invariant); other handles
+        // record normally in this submission.
+        let (groups, deferred_unmade) = if crate::perf_flags::hosted_retry() {
+            let mut blocked: std::collections::BTreeSet<u64> = Default::default();
+            let (mut keep, mut defer) = (Vec::new(), Vec::new());
+            for group in groups {
+                let handle = group.first().map_or(0, |q| q.handle);
+                if blocked.contains(&handle) || crate::mips::group_make_failed(&group) {
+                    blocked.insert(handle);
+                    defer.push(group);
+                } else {
+                    keep.push(group);
+                }
+            }
+            crate::texevents::note_unmade_deferred(defer.len() as u64);
+            (keep, defer)
+        } else {
+            (groups, Vec::new())
+        };
+        if groups.is_empty() {
+            crate::mips::requeue_front(deferred_unmade);
             return;
         }
         let _zone = clancy_tracy::zone!("mips: the handles' copies");
@@ -9388,12 +9417,19 @@ impl Host {
             Vec::new()
         };
         let budget = if crate::perf_flags::mips_drain() {
-            crate::perf_flags::drain_budget()
+            if crate::perf_flags::drain_carry() {
+                crate::perf_flags::carry_budget().unwrap_or(std::time::Duration::ZERO)
+            } else {
+                crate::perf_flags::drain_budget()
+            }
         } else {
             std::time::Duration::ZERO
         };
         let began = (!budget.is_zero()).then(std::time::Instant::now);
-        let mut remaining: Vec<Vec<crate::mips::QueuedOp>> = Vec::new();
+        let carry_began = crate::perf_flags::drain_carry().then(std::time::Instant::now);
+        let mut recorded_bytes = 0u64;
+        let mut remaining: Vec<Vec<crate::mips::QueuedOp>> = deferred_unmade;
+        let mut budget_from = remaining.len();
         let mut recorded = 0usize;
         let mut groups: std::collections::VecDeque<Vec<crate::mips::QueuedOp>> =
             groups.into();
@@ -9408,6 +9444,7 @@ impl Host {
                         && let Some(began) = began
                         && began.elapsed() >= budget
                     {
+                        budget_from = remaining.len();
                         remaining.extend(groups.drain(..));
                         break;
                     }
@@ -9415,7 +9452,8 @@ impl Host {
                     let chunk: Vec<Vec<crate::mips::QueuedOp>> =
                         groups.drain(..take).collect();
                     for group in &chunk {
-                        crate::mips::tex_age_group(group);
+                        crate::mips::tex_age_group(group, number);
+                        recorded_bytes += group.iter().map(|q| q.bytes).sum::<u64>();
                     }
                     recorded += chunk.len();
                     let ops: Vec<Op> =
@@ -9779,11 +9817,16 @@ impl Host {
                 "mips: uploads routed to the copy queue (CLANCY_MIPS_COPY_QUEUE)"
             );
         }
+        if let Some(began) = carry_began {
+            crate::perf_flags::carry_debit(recorded_bytes, began.elapsed());
+        }
         if !remaining.is_empty() {
             // Recorded groups are submitted above; the rest go
             // back to the queue's front for the next submission,
-            // ahead of arrivals meanwhile.
-            crate::mips::tex_age_deferred_groups(&remaining);
+            // ahead of arrivals meanwhile. Only the budget's share
+            // counts as budget deferral; the unmade share was
+            // counted at the partition.
+            crate::mips::tex_age_deferred_groups(&remaining[budget_from..]);
             crate::mips::requeue_front(remaining);
         }
         for s in &seen {
