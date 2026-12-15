@@ -8,6 +8,7 @@
 //! the DLLs a new folder is offered, fetched and checked).
 #![windows_subsystem = "windows"]
 
+mod ab_compare;
 mod cachesize;
 mod deps;
 mod donors;

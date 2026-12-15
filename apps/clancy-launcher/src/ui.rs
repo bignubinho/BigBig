@@ -18,7 +18,7 @@ use crate::settings::Settings;
 use crate::system::{self, Hardware, RES_SIZES};
 use crate::texts::{Lang, fmt, text};
 use crate::services::Progress;
-use crate::{cachesize, deps, donors, mods, optiscaler, options, play, preflight, profiles, services, update};
+use crate::{ab_compare, cachesize, deps, donors, mods, optiscaler, options, play, preflight, profiles, services, update};
 
 mod ui_colors {
     use eframe::egui::Color32;
@@ -300,6 +300,8 @@ enum Then {
     SaveProfile(String),
     /// A configuration profile applied (the game closed, checked again).
     ApplyProfile(String),
+    /// A built-in V3 engine preset applied (the game closed, checked again).
+    ApplyPreset(String),
     /// A configuration profile deleted.
     DeleteProfile(String),
 }
@@ -414,6 +416,13 @@ pub struct App {
     /// profiles as last listed (`None`: list again, after a change).
     profile_name: String,
     profiles: Option<Vec<String>>,
+    /// Native A/B metrics comparator state (`logs\metrics-*.csv`, Suporte/Apoio).
+    ab_files: Vec<PathBuf>,
+    ab_a: Option<usize>,
+    ab_b: Option<usize>,
+    ab_res_a: Option<Result<ab_compare::RunSummary, String>>,
+    ab_res_b: Option<Result<ab_compare::RunSummary, String>>,
+    ab_loaded: bool,
 }
 
 /// The Game options page's state: F10's catalogue (asked of `clancy.exe` once a language) and
@@ -509,6 +518,12 @@ impl App {
             old_offered: false,
             profile_name: String::new(),
             profiles: None,
+            ab_files: Vec::new(),
+            ab_a: None,
+            ab_b: None,
+            ab_res_a: None,
+            ab_res_b: None,
+            ab_loaded: false,
             root,
         };
         app.take_f10_changes();
@@ -760,6 +775,21 @@ impl App {
                     match profiles::apply(&self.root.ini(), &mut self.s, &name, &paths::stamp_now()) {
                         Ok(backup) => {
                             let done = fmt(self.t("m_profile_done"), &[&name]);
+                            self.say(format!("{done} ({})", backup.display()), Kind::Info);
+                        }
+                        Err(e) => self.say(fmt(self.t("m_profile_failed"), &[&e.to_string()]), Kind::Warning),
+                    }
+                }
+            }
+            Then::ApplyPreset(id) => {
+                if let Some(info) = paths::game_running_info() {
+                    self.say(format!("{} {}", self.t("m_close_game"), info.describe()), Kind::Warning);
+                } else {
+                    match profiles::apply_preset(&self.root.ini(), &mut self.s, &id, &paths::stamp_now()) {
+                        Ok((backup, preset)) => {
+                            let name = self.t(preset.label_key).to_owned();
+                            let key = if preset.needs_prepare { "m_preset_done_prepare" } else { "m_profile_done" };
+                            let done = fmt(self.t(key), &[&name]);
                             self.say(format!("{done} ({})", backup.display()), Kind::Info);
                         }
                         Err(e) => self.say(fmt(self.t("m_profile_failed"), &[&e.to_string()]), Kind::Warning),
@@ -1186,7 +1216,7 @@ impl App {
         // writing in `bin\` or the cache (deps, OptiScaler, a cache
         // move, preparing shaders): the game would start over files
         // half-written, or make pipelines beside the preparation.
-        if play_blocked(self.upd_installing, self.task.is_some()) {
+        if play_blocked(self.upd_installing, self.task.is_some(), self.cache_clean_rx.is_some()) {
             return;
         }
         let Some(layer) = self.root.layer.clone() else { return };
@@ -1668,7 +1698,7 @@ impl App {
                 play = true;
             }
         });
-        play && ctx.memory(|m| m.focused().is_none()) && !self.upd_busy && !egui::Popup::is_any_open(ctx) && self.task.is_none() && self.dialogs.is_empty() && self.folder_rx.is_none()
+        play && ctx.memory(|m| m.focused().is_none()) && !self.upd_busy && !egui::Popup::is_any_open(ctx) && self.task.is_none() && self.cache_clean_rx.is_none() && self.dialogs.is_empty() && self.folder_rx.is_none()
     }
 }
 
@@ -1691,20 +1721,16 @@ fn can_install_update(upd_installing: bool, task: bool) -> bool {
 }
 
 /// Whether PLAY is refused where it stands: during an update install,
-/// or beside any task writing in the folder ([`App::play`]).
-fn play_blocked(upd_installing: bool, task: bool) -> bool {
-    upd_installing || task
+/// beside any task writing in the folder, or while clearing caches ([`App::play`]).
+fn play_blocked(upd_installing: bool, task: bool, cleaning: bool) -> bool {
+    upd_installing || task || cleaning
 }
 
 /// Whether closing the window is refused: while the update is
-/// swapping files (never during its download), and beside any task --
-/// closing then would leave it writing in `bin\` or the cache with no
-/// window, beside the next start. A refused close during a
-/// preparation cancels it instead, so the next close goes through
-/// once it has stopped; the other tasks cannot be cancelled safely
-/// half-written, so they are waited out and said so.
-fn close_blocked(swapping: bool, task: Option<&Work>, requested: bool) -> bool {
-    requested && (swapping || task.is_some())
+/// swapping files (never during its download), beside any task, or
+/// while cache clearing is deleting files in the background.
+fn close_blocked(swapping: bool, task: Option<&Work>, cleaning: bool, requested: bool) -> bool {
+    requested && (swapping || task.is_some() || cleaning)
 }
 
 /// The prepare card's status line: the phase, and once a total exists
@@ -2436,7 +2462,7 @@ impl App {
         // Never during an update install: PLAY (with close-on-play) would
         // kill the swap midway and leave a mixed install. The Enter path
         // already refuses while `upd_busy`; the click must too.
-        let enabled = self.root.layer.is_some() && self.task.is_none() && !self.upd_installing;
+        let enabled = self.root.layer.is_some() && self.task.is_none() && !self.upd_installing && self.cache_clean_rx.is_none();
         let mut clicked = false;
         ui.scope_builder(egui::UiBuilder::new().max_rect(play_rect), |ui| {
             ui.add_enabled_ui(enabled, |ui| {
@@ -2637,7 +2663,7 @@ impl App {
                 });
                 note = format!("{note}\n{}", prepare_status_line(phase, report));
             }
-            let can = self.ok() && self.task.is_none() && !self.upd_installing && self.running.1.is_empty();
+            let can = self.ok() && self.task.is_none() && !self.upd_installing && self.cache_clean_rx.is_none() && self.running.1.is_empty();
             let (mut start, mut cancel) = (false, false);
             let (prepare_label, busy_label, cancel_label) = (
                 self.t("b_prepare").to_owned(),
@@ -3570,37 +3596,71 @@ impl App {
         }
         let names = self.profiles.clone().unwrap_or_default();
         let active = self.s.get("profile").to_owned();
-        let (title, note, none, save_label, delete_label) = (
+        let (title, note, none, save_label, delete_label, presets_title) = (
             self.t("grp_profiles"),
             self.t("profile_note"),
             self.t("profile_none"),
             self.t("b_profile_save"),
             self.t("b_profile_delete"),
+            self.t("preset_title"),
         );
+        let preset_labels: Vec<(&'static str, String, String)> = profiles::ENGINE_PRESETS
+            .iter()
+            .map(|p| (p.id, self.t(p.label_key).to_owned(), self.t(p.note_key).to_owned()))
+            .collect();
+        let active_preset = active.strip_prefix(profiles::PRESET_PREFIX).unwrap_or("");
         let mut name_field = self.profile_name.clone();
         let mut act: Option<(&str, String)> = None;
         card(ui, title, note, true, |ui| {
-            if names.is_empty() {
-                ui.label(RichText::new(none).font(body()).color(c::SUB));
-            }
-            for name in &names {
-                if chip_button(ui, name, *name == active, 90.0, 32.0).clicked() {
-                    act = Some(("apply", name.clone()));
-                }
-                if button(ui, delete_label, false, bw, 32.0).clicked() {
-                    act = Some(("delete", name.clone()));
-                }
-            }
-            ui.add_sized(
-                vec2(220.0, 36.0),
-                egui::TextEdit::singleline(&mut name_field).hint_text("FPS / Quality").font(body()).align(Align2::LEFT_CENTER).margin(vec2(10.0, 6.0)),
-            );
-            if button(ui, save_label, true, bw, 36.0).clicked() {
-                act = Some(("save", name_field.trim().to_owned()));
-            }
+            ui.vertical(|ui| {
+                ui.label(RichText::new(presets_title).font(strong()).color(c::SUB));
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                    for (id, label, tip) in &preset_labels {
+                        if chip_button(ui, label, *id == active_preset, 120.0, 32.0).on_hover_text(tip).clicked() {
+                            act = Some(("preset", (*id).to_owned()));
+                        }
+                    }
+                });
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(10.0, 8.0);
+                    if names.is_empty() {
+                        ui.label(RichText::new(none).font(body()).color(c::SUB));
+                    }
+                    for name in &names {
+                        if chip_button(ui, name, *name == active, 90.0, 32.0).clicked() {
+                            act = Some(("apply", name.clone()));
+                        }
+                        if button(ui, delete_label, false, bw, 32.0).clicked() {
+                            act = Some(("delete", name.clone()));
+                        }
+                    }
+                    ui.add_sized(
+                        vec2(220.0, 36.0),
+                        egui::TextEdit::singleline(&mut name_field).hint_text("FPS / Quality").font(body()).align(Align2::LEFT_CENTER).margin(vec2(10.0, 6.0)),
+                    );
+                    if button(ui, save_label, true, bw, 36.0).clicked() {
+                        act = Some(("save", name_field.trim().to_owned()));
+                    }
+                });
+            });
         });
         self.profile_name = name_field;
         match act {
+            Some(("preset", id)) => {
+                if let Some(info) = paths::game_running_info() {
+                    self.say(format!("{} {}", self.t("m_close_game"), info.describe()), Kind::Warning);
+                } else if let Some(preset) = profiles::find_preset(&id) {
+                    let label = self.t(preset.label_key).to_owned();
+                    let ask = fmt(
+                        self.t(if preset.needs_prepare { "m_preset_apply_prepare_ask" } else { "m_preset_apply_ask" }),
+                        &[&label],
+                    );
+                    self.ask(ask, Kind::Question, Then::ApplyPreset(id));
+                }
+            }
             Some(("save", name)) => {
                 if !profiles::valid_name(&name) {
                     self.say(self.t("m_profile_bad_name").to_owned(), Kind::Warning);
@@ -3627,8 +3687,159 @@ impl App {
         }
     }
 
+    fn reload_ab_files(&mut self) {
+        self.ab_files = self
+            .root
+            .layer
+            .as_ref()
+            .map(|l| ab_compare::list_csvs(&l.home.join("logs")))
+            .unwrap_or_default();
+        self.ab_loaded = true;
+        if self.ab_files.len() >= 2 {
+            self.ab_a = Some(1);
+            self.ab_b = Some(0);
+        } else if self.ab_files.len() == 1 {
+            self.ab_a = Some(0);
+            self.ab_b = Some(0);
+        } else {
+            self.ab_a = None;
+            self.ab_b = None;
+        }
+        self.ab_res_a = self.ab_a.and_then(|i| self.ab_files.get(i)).map(|p| ab_compare::summarize_csv(p));
+        self.ab_res_b = self.ab_b.and_then(|i| self.ab_files.get(i)).map(|p| ab_compare::summarize_csv(p));
+    }
+
+    fn ab_compare_card(&mut self, ui: &mut egui::Ui, bw: f32) {
+        if !self.ab_loaded {
+            self.reload_ab_files();
+        }
+        let (title, note, refresh_label, label_a, label_b, empty_msg) = (
+            self.t("t_ab"),
+            self.t("t_ab_note"),
+            self.t("b_ab_refresh"),
+            self.t("ab_base"),
+            self.t("ab_variant"),
+            self.t("ab_empty"),
+        );
+        let col_metric = self.t("ab_col_metric");
+        let col_delta = self.t("ab_col_delta");
+        let m_frames = self.t("ab_m_frames");
+        let m_fps = self.t("ab_m_fps");
+        let m_low1 = self.t("ab_m_low1");
+        let m_low01 = self.t("ab_m_low01");
+        let m_p50 = self.t("ab_m_p50");
+        let m_p95 = self.t("ab_m_p95");
+        let m_p99 = self.t("ab_m_p99");
+        let m_max = self.t("ab_m_max");
+        let m_vram = self.t("ab_m_vram");
+        let m_draws = self.t("ab_m_draws");
+
+        let mut refresh = false;
+        let mut pick_a = self.ab_a;
+        let mut pick_b = self.ab_b;
+        let file_name_of = |p: &PathBuf| -> String {
+            p.file_name().and_then(|n| n.to_str()).unwrap_or("?").to_owned()
+        };
+
+        card(ui, title, note, true, |ui| {
+            ui.vertical(|ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                    if button(ui, refresh_label, false, bw, 32.0).clicked() {
+                        refresh = true;
+                    }
+                    if !self.ab_files.is_empty() {
+                        ui.label(RichText::new(label_a).font(body()).color(c::SUB));
+                        let sel_a = pick_a.and_then(|i| self.ab_files.get(i)).map(file_name_of).unwrap_or_else(|| "—".into());
+                        egui::ComboBox::from_id_salt("ab_pick_a")
+                            .width(210.0)
+                            .selected_text(RichText::new(sel_a).font(body()))
+                            .show_ui(ui, |ui| {
+                                for (i, p) in self.ab_files.iter().enumerate() {
+                                    ui.selectable_value(&mut pick_a, Some(i), file_name_of(p));
+                                }
+                            });
+                        ui.label(RichText::new(label_b).font(body()).color(c::SUB));
+                        let sel_b = pick_b.and_then(|i| self.ab_files.get(i)).map(file_name_of).unwrap_or_else(|| "—".into());
+                        egui::ComboBox::from_id_salt("ab_pick_b")
+                            .width(210.0)
+                            .selected_text(RichText::new(sel_b).font(body()))
+                            .show_ui(ui, |ui| {
+                                for (i, p) in self.ab_files.iter().enumerate() {
+                                    ui.selectable_value(&mut pick_b, Some(i), file_name_of(p));
+                                }
+                            });
+                    }
+                });
+                ui.add_space(6.0);
+                if self.ab_files.is_empty() {
+                    ui.label(RichText::new(empty_msg).font(body()).color(c::SUB));
+                } else {
+                    match (&self.ab_res_a, &self.ab_res_b) {
+                        (Some(Ok(a)), Some(Ok(b))) => {
+                            let d = ab_compare::compare(a, b);
+                            let delta_color = |val: f64, higher_is_better: bool| {
+                                if val.abs() < 0.05 {
+                                    c::SUB
+                                } else if (val > 0.0) == higher_is_better {
+                                    c::GOOD
+                                } else {
+                                    c::BAD
+                                }
+                            };
+                            egui::Grid::new("ab_compare_grid").num_columns(4).spacing([18.0, 4.0]).show(ui, |ui| {
+                                ui.label(RichText::new(col_metric).font(strong()).color(c::SUB));
+                                ui.label(RichText::new(label_a).font(strong()).color(c::SUB));
+                                ui.label(RichText::new(label_b).font(strong()).color(c::SUB));
+                                ui.label(RichText::new(col_delta).font(strong()).color(c::SUB));
+                                ui.end_row();
+
+                                let rows: [(&str, String, String, String, Color32); 10] = [
+                                    (m_frames, format!("{}", a.frames), format!("{}", b.frames), format!("{:+}", b.frames as isize - a.frames as isize), c::SUB),
+                                    (m_fps, format!("{:.2}", a.avg_fps), format!("{:.2}", b.avg_fps), format!("{:+.2}", d.avg_fps), delta_color(d.avg_fps, true)),
+                                    (m_low1, format!("{:.2}", a.low1_fps), format!("{:.2}", b.low1_fps), format!("{:+.2}", d.low1_fps), delta_color(d.low1_fps, true)),
+                                    (m_low01, format!("{:.2}", a.low01_fps), format!("{:.2}", b.low01_fps), format!("{:+.2}", d.low01_fps), delta_color(d.low01_fps, true)),
+                                    (m_p50, format!("{:.2}", a.p50_ms), format!("{:.2}", b.p50_ms), format!("{:+.2}", d.p50_ms), delta_color(d.p50_ms, false)),
+                                    (m_p95, format!("{:.2}", a.p95_ms), format!("{:.2}", b.p95_ms), format!("{:+.2}", d.p95_ms), delta_color(d.p95_ms, false)),
+                                    (m_p99, format!("{:.2}", a.p99_ms), format!("{:.2}", b.p99_ms), format!("{:+.2}", d.p99_ms), delta_color(d.p99_ms, false)),
+                                    (m_max, format!("{:.2}", a.max_ms), format!("{:.2}", b.max_ms), format!("{:+.2}", d.max_ms), delta_color(d.max_ms, false)),
+                                    (m_vram, format!("{}", a.vram_max_mb), format!("{}", b.vram_max_mb), format!("{:+}", d.vram_max_mb), c::SUB),
+                                    (m_draws, format!("{:.0}", a.avg_draws), format!("{:.0}", b.avg_draws), format!("{:+.0}", d.avg_draws), c::SUB),
+                                ];
+                                for (name, va, vb, vd, dc) in rows {
+                                    ui.label(RichText::new(name).font(body()).color(c::TEXT));
+                                    ui.label(RichText::new(va).font(body()).color(c::SUB));
+                                    ui.label(RichText::new(vb).font(body()).color(c::TEXT));
+                                    ui.label(RichText::new(vd).font(strong()).color(dc));
+                                    ui.end_row();
+                                }
+                            });
+                        }
+                        (Some(Err(e)), _) | (_, Some(Err(e))) => {
+                            ui.label(RichText::new(e).font(body()).color(c::BAD));
+                        }
+                        _ => {}
+                    }
+                }
+            });
+        });
+
+        if refresh {
+            self.reload_ab_files();
+        } else {
+            if pick_a != self.ab_a {
+                self.ab_a = pick_a;
+                self.ab_res_a = pick_a.and_then(|i| self.ab_files.get(i)).map(|p| ab_compare::summarize_csv(p));
+            }
+            if pick_b != self.ab_b {
+                self.ab_b = pick_b;
+                self.ab_res_b = pick_b.and_then(|i| self.ab_files.get(i)).map(|p| ab_compare::summarize_csv(p));
+            }
+        }
+    }
+
     fn page_tools(&mut self, ui: &mut egui::Ui) {
-        let keys = ["b_open", "b_zip", "b_clear", "b_clear_old", "b_reset", "b_check", "b_import", "b_tdr_raise", "b_tdr_reset", "b_notes", "upd_check", "b_preflight", "b_preflight_busy", "b_preflight_base"];
+        let keys = ["b_open", "b_zip", "b_clear", "b_clear_old", "b_reset", "b_check", "b_import", "b_tdr_raise", "b_tdr_reset", "b_notes", "upd_check", "b_preflight", "b_preflight_busy", "b_preflight_base", "b_ab_refresh"];
         let bw = keys.iter().map(|k| ui.fonts_mut(|f| f.layout_no_wrap(self.t(k).to_owned(), body(), c::TEXT).size().x) + 36.0).fold(120.0, f32::max);
         let layer = self.root.layer.clone();
         self.support_section(ui);
@@ -3670,6 +3881,7 @@ impl App {
                 act = "logs";
             }
         });
+        self.ab_compare_card(ui, bw);
         card(ui, self.t("t_zip"), self.t("t_zip_note"), true, |ui| {
             if button(ui, self.t("b_zip"), false, bw, 32.0).clicked() {
                 act = "zip";
@@ -3879,10 +4091,12 @@ impl eframe::App for App {
         // the next start's own making: refused too, and the
         // preparation is cancelled instead, so closing again once it
         // has stopped goes through.
+        let cleaning = self.cache_clean_rx.is_some();
         let preparing = matches!(self.task.as_ref().map(|t| &t.work), Some(Work::Prepare));
         if close_blocked(
             self.upd_swapping.load(std::sync::atomic::Ordering::Relaxed),
             self.task.as_ref().map(|t| &t.work),
+            cleaning,
             ctx.input(|i| i.viewport().close_requested()),
         ) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -3892,9 +4106,8 @@ impl eframe::App for App {
                     self.prepare_close_warned = true;
                     self.say(self.t("m_prepare_close").to_owned(), Kind::Warning);
                 }
-            } else if self.task.is_some() {
-                // Deps, a cache move, OptiScaler: no safe cancel
-                // half-written, so the close waits for the task.
+            } else if self.task.is_some() || cleaning {
+                // Deps, a cache move, OptiScaler or cache cleanup: wait out.
                 if !self.task_close_warned {
                     self.task_close_warned = true;
                     self.say(self.t("m_task_close").to_owned(), Kind::Warning);
@@ -4022,12 +4235,13 @@ mod ui_tests {
         assert!(can_install_update(false, false));
         assert!(!can_install_update(true, false));
         assert!(!can_install_update(false, true));
-        // PLAY beside an install or any task: refused; alone: allowed.
-        assert!(!play_blocked(false, false));
-        assert!(play_blocked(true, false));
-        assert!(play_blocked(false, true));
-        assert!(play_blocked(true, true));
-        // Closing: the swap and every task block it, each named; no
+        // PLAY beside an install, any task, or cache cleanup: refused; alone: allowed.
+        assert!(!play_blocked(false, false, false));
+        assert!(play_blocked(true, false, false));
+        assert!(play_blocked(false, true, false));
+        assert!(play_blocked(false, false, true));
+        assert!(play_blocked(true, true, true));
+        // Closing: the swap, every task, and cache cleanup block it; no
         // request, or nothing running, never does.
         let tasks = [
             Work::Deps(Vec::new()),
@@ -4036,12 +4250,14 @@ mod ui_tests {
             Work::OptiScaler(optiscaler::Part::OptiScaler, true),
         ];
         for task in &tasks {
-            assert!(close_blocked(false, Some(task), true));
-            assert!(!close_blocked(false, Some(task), false));
+            assert!(close_blocked(false, Some(task), false, true));
+            assert!(!close_blocked(false, Some(task), false, false));
         }
-        assert!(close_blocked(true, None, true));
-        assert!(!close_blocked(true, None, false));
-        assert!(!close_blocked(false, None, true));
+        assert!(close_blocked(false, None, true, true));
+        assert!(!close_blocked(false, None, true, false));
+        assert!(close_blocked(true, None, false, true));
+        assert!(!close_blocked(true, None, false, false));
+        assert!(!close_blocked(false, None, false, true));
     }
 
     #[test]

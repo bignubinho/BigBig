@@ -36,6 +36,56 @@ pub fn valid_name(name: &str) -> bool {
         && !(stem.len() == 4 && (stem.starts_with("COM") || stem.starts_with("LPT")) && stem[3..].chars().all(|c| c.is_ascii_digit()))
 }
 
+/// Built-in V3 engine presets that tune runtime/streaming flags without ever
+/// lowering graphics quality (`texture_detail`, `upscaler`, `resolution`,
+/// saves and folders stay untouched).
+pub struct EnginePreset {
+    pub id: &'static str,
+    pub label_key: &'static str,
+    pub note_key: &'static str,
+    pub needs_prepare: bool,
+    pub priority: &'static str,
+    pub texture_upgrades: &'static str,
+    pub extra: &'static str,
+}
+
+/// Marker stored in `Settings` `profile` when one of [`ENGINE_PRESETS`] is applied.
+pub const PRESET_PREFIX: &str = "@preset:";
+
+pub const ENGINE_PRESETS: &[EnginePreset] = &[
+    EnginePreset {
+        id: "default",
+        label_key: "preset_default",
+        note_key: "preset_default_note",
+        needs_prepare: false,
+        priority: "on",
+        texture_upgrades: "20",
+        extra: "",
+    },
+    EnginePreset {
+        id: "streaming16",
+        label_key: "preset_streaming",
+        note_key: "preset_streaming_note",
+        needs_prepare: false,
+        priority: "on",
+        texture_upgrades: "40",
+        extra: "CLANCY_KEPT_MIPS_MB=2048;CLANCY_FAST_BCPACK=1;CLANCY_EARLY_AT_CREATION=1;CLANCY_EARLY_THREADS=4;CLANCY_DETILE_TILE8=1;CLANCY_DETILE_WIDE=1;CLANCY_MIPS_PARTITION=1;CLANCY_DSTORAGE_PRIORITY=normal;CLANCY_MIP_BIAS=auto-soft;CLANCY_KEPT_LRU2=1;CLANCY_MIPS_VISIBLE_PRIO=1",
+    },
+    EnginePreset {
+        id: "turbo_rdna4",
+        label_key: "preset_turbo",
+        note_key: "preset_turbo_note",
+        needs_prepare: true,
+        priority: "on",
+        texture_upgrades: "40",
+        extra: "CLANCY_D3D12_DRED=0;CLANCY_POOL_ZEROS=0;CLANCY_KEPT_MIPS_MB=2048;CLANCY_FAST_BCPACK=1;CLANCY_EARLY_AT_CREATION=1;CLANCY_EARLY_THREADS=4;CLANCY_DETILE_TILE8=1;CLANCY_DETILE_WIDE=1;CLANCY_MIPS_PARTITION=1;CLANCY_DSTORAGE_PRIORITY=normal;CLANCY_MIP_BIAS=auto-soft;CLANCY_KEPT_LRU2=1;CLANCY_MIPS_VISIBLE_PRIO=1;CLANCY_OPT_MADE_READY=1;CLANCY_OPT_SUBMIT_COALESCE=1;CLANCY_SUBMIT_AHEAD=1;CLANCY_ALLOCATOR=mimalloc;CLANCY_HOST_FLOAT=1;CLANCY_FAST_FP=graphics;CLANCY_SHADER_OPT=31999",
+    },
+];
+
+pub fn find_preset(id: &str) -> Option<&'static EnginePreset> {
+    ENGINE_PRESETS.iter().find(|p| p.id == id)
+}
+
 /// The `profiles` folder beside `launcher.ini`.
 pub fn dir(ini: &Path) -> PathBuf {
     ini.parent().map_or_else(|| PathBuf::from("profiles"), |p| p.join("profiles"))
@@ -86,17 +136,7 @@ pub fn save(ini: &Path, settings: &Settings, name: &str) -> std::io::Result<()> 
     std::fs::rename(&tmp, &path)
 }
 
-/// Applies profile `name` over `settings`: the current `launcher.ini` is
-/// copied to `launcher.ini.bak-perfil-<stamp>` first (its path returned),
-/// only the profile keys change, `profile` names the active one, and the
-/// result is saved. A profile of an older version reads as `Settings`
-/// always reads: a missing key takes its default, an unknown one drops.
-pub fn apply(ini: &Path, settings: &mut Settings, name: &str, stamp: &str) -> std::io::Result<PathBuf> {
-    let path = path_for(ini, name).ok_or_else(|| bad_name(name))?;
-    let profile = Settings::load(&path);
-    if !path.is_file() {
-        return Err(std::io::Error::new(std::io::ErrorKind::NotFound, format!("no profile {name:?}")));
-    }
+fn backup_ini(ini: &Path, stamp: &str) -> std::io::Result<PathBuf> {
     let mut backup = ini.as_os_str().to_owned();
     backup.push(format!(".bak-perfil-{stamp}"));
     let mut backup = PathBuf::from(backup);
@@ -110,6 +150,43 @@ pub fn apply(ini: &Path, settings: &mut Settings, name: &str, stamp: &str) -> st
     if ini.is_file() {
         std::fs::copy(ini, &backup)?;
     }
+    Ok(backup)
+}
+
+/// Applies built-in engine preset `preset_id` over `settings` after backing up
+/// `launcher.ini`. Only runtime tuning keys (`priority`, `texture_upgrades`,
+/// `extra`, `profile`) change; visual quality (`texture_detail`), folders,
+/// language and saves remain untouched.
+pub fn apply_preset(
+    ini: &Path,
+    settings: &mut Settings,
+    preset_id: &str,
+    stamp: &str,
+) -> std::io::Result<(PathBuf, &'static EnginePreset)> {
+    let preset = find_preset(preset_id).ok_or_else(|| bad_name(preset_id))?;
+    let backup = backup_ini(ini, stamp)?;
+    let mut next = settings.clone();
+    next.set("priority", preset.priority);
+    next.set("texture_upgrades", preset.texture_upgrades);
+    next.set("extra", preset.extra);
+    next.set("profile", &format!("{PRESET_PREFIX}{}", preset.id));
+    next.save(ini)?;
+    *settings = next;
+    Ok((backup, preset))
+}
+
+/// Applies profile `name` over `settings`: the current `launcher.ini` is
+/// copied to `launcher.ini.bak-perfil-<stamp>` first (its path returned),
+/// only the profile keys change, `profile` names the active one, and the
+/// result is saved. A profile of an older version reads as `Settings`
+/// always reads: a missing key takes its default, an unknown one drops.
+pub fn apply(ini: &Path, settings: &mut Settings, name: &str, stamp: &str) -> std::io::Result<PathBuf> {
+    let path = path_for(ini, name).ok_or_else(|| bad_name(name))?;
+    let profile = Settings::load(&path);
+    if !path.is_file() {
+        return Err(std::io::Error::new(std::io::ErrorKind::NotFound, format!("no profile {name:?}")));
+    }
+    let backup = backup_ini(ini, stamp)?;
     let mut next = settings.clone();
     for key in PROFILE_KEYS {
         next.set(key, profile.get(key));
@@ -223,6 +300,36 @@ mod tests {
         assert_eq!(s.get("profile"), "");
         assert!(list(&ini).is_empty());
         assert!(delete(&ini, &mut s, "../FPS").is_err());
+        let _ = std::fs::remove_dir_all(ini.parent().unwrap());
+    }
+
+    #[test]
+    fn engine_presets_preserve_quality_and_folders() {
+        let ini = scratch("preset");
+        let mut s = Settings::default();
+        s.set("texture_detail", "full");
+        s.set("game_dir", "D:\\Games\\x");
+        s.set("cache_dir", "D:\\cache");
+        s.set("ui_language", "pt");
+        s.save(&ini).unwrap();
+
+        for preset in ENGINE_PRESETS {
+            assert!(!preset.extra.contains("CLANCY_MIPS_READ_POOL"), "{}", preset.id);
+            assert!(!preset.extra.contains("CLANCY_DETILE_SMALL"), "{}", preset.id);
+        }
+
+        let (backup, preset) = apply_preset(&ini, &mut s, "turbo_rdna4", "20261214-230000").unwrap();
+        assert!(backup.is_file());
+        assert!(preset.needs_prepare);
+        assert!(s.get("extra").contains("CLANCY_SHADER_OPT=31999"));
+        assert_eq!(s.get("texture_detail"), "full");
+        assert_eq!(s.get("texture_upgrades"), "40");
+        assert_eq!(s.get("priority"), "on");
+        assert_eq!(s.get("game_dir"), "D:\\Games\\x");
+        assert_eq!(s.get("cache_dir"), "D:\\cache");
+        assert_eq!(s.get("ui_language"), "pt");
+        assert_eq!(s.get("profile"), "@preset:turbo_rdna4");
+
         let _ = std::fs::remove_dir_all(ini.parent().unwrap());
     }
 }
