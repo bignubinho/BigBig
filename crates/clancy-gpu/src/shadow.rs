@@ -2061,6 +2061,14 @@ impl Shadow {
         self.owned
     }
 
+    /// An owned copy with no side effects beyond the hold itself: not
+    /// a buffer object's copy (open-lock note) and not the fed heap
+    /// (feed check), so a bulk hold (`HostList::hold_copies_bulk`) is
+    /// the whole of its `owned_use` outside diagnostics.
+    pub(crate) fn plain_owned(&self) -> bool {
+        self.owned && self.uploaded.is_none() && !self.fed
+    }
+
     /// An ask of `list` for `asked` bytes at `address` (by `ask`) of a copy
     /// whose card buffer is the layer's ([`Shadow::only_held`]): nothing to
     /// bring up to date; the copy, and with it its buffer, lives until the

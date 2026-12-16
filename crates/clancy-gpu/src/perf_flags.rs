@@ -64,6 +64,8 @@ pub(crate) const FLAGS: &[&str] = &[
     "CLANCY_DRAIN_BUDGET_MS",
     "CLANCY_DETILE_STATS",
     "CLANCY_HEAP_PROBE",
+    "CLANCY_HEAP_KERNEL",
+    "CLANCY_HEAP_KERNEL_EMIT",
     "CLANCY_TEX_AGE",
     "CLANCY_DRAIN_DEADLINE",
     "CLANCY_DETILE_CACHE",
@@ -985,6 +987,26 @@ pub(crate) fn prep_times() -> bool {
 pub(crate) fn heap_probe() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_flag(&ON, "CLANCY_HEAP_PROBE", "perf: heap-buffer pass split probe (CLANCY_HEAP_PROBE)", false)
+}
+
+/// Heap-buffer C++ kernel shadow (`CLANCY_HEAP_KERNEL=1`, opt-in,
+/// default off): `crate::heap_kernel` mirrors `draw::Picks` per heap
+/// (K0: compare only, emission stays Rust). Runtime-only, like the
+/// probe. Off: the kernel is never constructed.
+#[inline]
+pub(crate) fn heap_kernel() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_flag(&ON, "CLANCY_HEAP_KERNEL", "perf: heap-buffer kernel shadow (CLANCY_HEAP_KERNEL)", false)
+}
+
+/// Kernel emission (`CLANCY_HEAP_KERNEL_EMIT=1`, opt-in, default off,
+/// needs `CLANCY_HEAP_KERNEL=1`): K1 -- candidates from the kernel's
+/// watch-interval index and refreshes from its bulk spans, with the
+/// Rust `Picks` shadow as same-pass fallback on any divergence.
+#[inline]
+pub(crate) fn heap_kernel_emit() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_flag(&ON, "CLANCY_HEAP_KERNEL_EMIT", "perf: heap-buffer kernel emission (CLANCY_HEAP_KERNEL_EMIT)", false)
 }
 
 /// GPU detile refusal counters (`CLANCY_DETILE_STATS=1`, opt-in):

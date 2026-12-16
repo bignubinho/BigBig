@@ -14596,6 +14596,36 @@ impl HostList {
         first
     }
 
+    /// [`HostList::hold_copy`] for a whole pass's plain owned copies
+    /// under one lock (the heap kernel's bulk emission,
+    /// `CLANCY_HEAP_KERNEL_EMIT`): same `copies_held`/`held_lately`
+    /// state as holding each in turn, which is unobservable in order
+    /// (a map, counted at submission). How many were first holds.
+    pub(crate) fn hold_copies_bulk(
+        &self,
+        shadows: &[std::sync::Arc<crate::shadow::Shadow>],
+    ) -> usize {
+        let mut deferred = self.deferred();
+        let mut first = 0usize;
+        for shadow in shadows {
+            let copy = std::sync::Arc::as_ptr(shadow) as usize;
+            if let std::collections::hash_map::Entry::Vacant(v) =
+                deferred.copies_held.entry(copy)
+            {
+                v.insert(shadow.clone());
+                first += 1;
+            }
+            self.held_lately[(copy >> 6) % HELD_LATELY].store(copy, Ordering::Relaxed);
+        }
+        #[cfg(feature = "diagnostics")]
+        {
+            use crate::descriptor::host::drawstat;
+            drawstat::add(drawstat::COPIES_HELD, first as u64);
+            drawstat::add(drawstat::COPIES_HELD_AGAIN, (shadows.len() - first) as u64);
+        }
+        first
+    }
+
     /// Diagnostics (the repeat check): whether the list holds `shadow`.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn holds_copy(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> bool {

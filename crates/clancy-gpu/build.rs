@@ -26,6 +26,20 @@ fn display_version() {
 
 fn main() {
     display_version();
+    // The heap-buffer kernel (`heapkernel/`, `src/heap_kernel.rs`):
+    // portable C++17 with no Win32/D3D headers, compiled on every
+    // target so its differential tests can run offline; only the
+    // flag-gated pass calls it. Same `cc` rail as d3d12ma below.
+    println!("cargo:rerun-if-changed=heapkernel/heap_kernel.h");
+    println!("cargo:rerun-if-changed=heapkernel/heap_kernel.cpp");
+    cc::Build::new()
+        .cpp(true)
+        .std("c++17")
+        .include("heapkernel")
+        .file("heapkernel/heap_kernel.cpp")
+        .flag_if_supported("/GR-")
+        .warnings(true)
+        .compile("clancy_heap_kernel");
     println!("cargo:rerun-if-changed=d3d12ma");
     // The directory line covers files added or removed; these name the files
     // compiled below and the header both of them include, so an edit of one

@@ -1743,6 +1743,11 @@ struct Picks<T = crate::shadow::Shadow> {
     /// `spans`. Adding/removing a copy or moving an outer endpoint clears
     /// the cache immediately. A pass already using the old slice owns its own reference.
     published: Option<std::sync::Arc<[(std::sync::Arc<T>, u64, u64)]>>,
+    /// The C++ kernel shadow (`crate::heap_kernel`,
+    /// `CLANCY_HEAP_KERNEL`), created on the heap's first pass with
+    /// the flag on and dropped with the heap. `None` is the Rust-only
+    /// pass, which is also the fallback the shadow keeps synchronized.
+    kernel: Option<Box<crate::heap_kernel::ShadowKernel>>,
 }
 
 impl<T> Default for Picks<T> {
@@ -1759,6 +1764,7 @@ impl<T> Default for Picks<T> {
             spans: Default::default(),
             views: 0,
             published: None,
+            kernel: None,
         }
     }
 }
@@ -4217,6 +4223,12 @@ impl State {
         // Heap probe (`CLANCY_HEAP_PROBE`): phase marks and locals, summed
         // once at the end of the pass; off, no clock beyond `started`.
         let probe = crate::perf_flags::heap_probe();
+        // Kernel K0/K1 (`crate::heap_kernel`): shadow-compare, or emit
+        // from the kernel with this Rust pass as the fallback. A
+        // divergence anywhere below clears both for the process.
+        let mut kernel_on =
+            crate::perf_flags::heap_kernel() && !crate::heap_kernel::kernel_disabled();
+        let mut emit_on = kernel_on && crate::perf_flags::heap_kernel_emit();
         let mut sample = crate::heap_probe::PassSample { frame, ..Default::default() };
         let mut t_collect = None;
         let mut t_resolve = None;
@@ -4236,6 +4248,13 @@ impl State {
             .get_or_insert_with(Default::default)
             .entry(std::ptr::from_ref(host) as usize)
             .or_default();
+        if kernel_on && picks.kernel.is_none() {
+            picks.kernel = crate::heap_kernel::ShadowKernel::new().map(Box::new);
+            if picks.kernel.is_none() {
+                kernel_on = false;
+                emit_on = false;
+            }
+        }
         // The counts before anything is resolved: what this pass finds
         // shows every change and release up to them, and a later one names
         // its slots at the next pass.
@@ -4245,38 +4264,82 @@ impl State {
         let entries = crate::descriptor::ended_in(picks.ended, ended);
         let mut slots = host.buffer_changes();
         let mut why = [0u64; 5];
+        let mut kernel_candidates: Option<Vec<u32>> = None;
         let all = match (picks.passes, changes, entries) {
             (1.., Some(changes), Some(entries)) => {
                 let written = slots.len();
-                for entry in entries {
-                    slots.extend(picks.by_entry.range((entry, 0)..=(entry, u32::MAX)).map(|&(_, slot)| slot));
-                }
-                let released = slots.len();
                 if probe {
                     sample.bywatch_keys = picks.by_watch.len() as u64;
                     sample.changes_raw = changes.len() as u64;
                 }
-                if !changes.is_empty() {
-                    let changes = joined(changes);
-                    if probe {
-                        sample.changes_joined = changes.len() as u64;
-                    }
+                let changes = joined(changes);
+                if probe {
+                    sample.changes_joined = changes.len() as u64;
+                }
+                // Kernel candidates: named union ended-entry union
+                // watch-index hits, without scanning `by_watch`. K1
+                // resolves from them; K0 keeps them for the compare
+                // after the Rust collect below. With the probe also
+                // on, `bywatch_*` then times the kernel query and
+                // counts its index size/hits instead of the scan's.
+                let mut kernel_slots: Option<Vec<u32>> = None;
+                if kernel_on {
+                    let kernel = picks.kernel.as_deref_mut().expect("kernel made above");
                     let bw_started = probe.then(std::time::Instant::now);
-                    for (watch, at) in &picks.by_watch {
-                        if meets(&changes, *watch) {
+                    match kernel.query(&slots, &entries, &changes) {
+                        Ok((named_added, ended_added, watch_added)) => {
                             if probe {
-                                sample.bywatch_hit_keys += 1;
+                                let counters = kernel.counters();
+                                sample.bywatch_keys =
+                                    counters.watch_index + counters.watch_pending;
+                                sample.bywatch_hit_keys = watch_added;
+                                if let Some(bw) = bw_started {
+                                    sample.bywatch_us = bw.elapsed().as_micros() as u64;
+                                }
                             }
-                            slots.extend(at.iter().copied());
+                            if emit_on {
+                                why[0] = named_added;
+                                why[1] = ended_added;
+                                why[2] = watch_added;
+                                kernel_slots = Some(kernel.take_candidates());
+                            } else {
+                                kernel_candidates = Some(kernel.take_candidates());
+                            }
+                        }
+                        Err(status) => {
+                            crate::heap_kernel::disable_kernel(&format!(
+                                "query status {status}"
+                            ));
+                            kernel_on = false;
+                            emit_on = false;
                         }
                     }
-                    if let Some(bw) = bw_started {
-                        sample.bywatch_us = bw.elapsed().as_micros() as u64;
-                    }
                 }
-                why[0] = written as u64;
-                why[1] = (released - written) as u64;
-                why[2] = (slots.len() - released) as u64;
+                if let Some(kernel_slots) = kernel_slots {
+                    slots = kernel_slots;
+                } else {
+                    for entry in entries {
+                        slots.extend(picks.by_entry.range((entry, 0)..=(entry, u32::MAX)).map(|&(_, slot)| slot));
+                    }
+                    let released = slots.len();
+                    if !changes.is_empty() {
+                        let bw_started = (probe && !kernel_on).then(std::time::Instant::now);
+                        for (watch, at) in &picks.by_watch {
+                            if meets(&changes, *watch) {
+                                if probe && !kernel_on {
+                                    sample.bywatch_hit_keys += 1;
+                                }
+                                slots.extend(at.iter().copied());
+                            }
+                        }
+                        if let Some(bw) = bw_started {
+                            sample.bywatch_us = bw.elapsed().as_micros() as u64;
+                        }
+                    }
+                    why[0] = written as u64;
+                    why[1] = (released - written) as u64;
+                    why[2] = (slots.len() - released) as u64;
+                }
                 false
             }
             _ => {
@@ -4287,6 +4350,16 @@ impl State {
         };
         slots.sort_unstable();
         slots.dedup();
+        if let Some(candidates) = kernel_candidates.take() {
+            if candidates != slots {
+                crate::heap_kernel::disable_kernel("K0 candidate divergence");
+                kernel_on = false;
+                emit_on = false;
+            }
+            if let Some(kernel) = picks.kernel.as_deref_mut() {
+                kernel.restore_candidates(candidates);
+            }
+        }
         if probe {
             sample.named = slots.len() as u64;
             t_collect = Some(std::time::Instant::now());
@@ -4411,8 +4484,17 @@ impl State {
                     }
                 }
             }
-            if picks.update(index, now) && probe {
-                sample.resolve_changed += 1;
+            let kernel_now =
+                kernel_on.then(|| now.as_ref().map(|p| (p.entry, p.watch, p.copy.clone())));
+            if picks.update(index, now) {
+                if probe {
+                    sample.resolve_changed += 1;
+                }
+                if let Some(kernel_now) = kernel_now
+                    && let Some(kernel) = picks.kernel.as_deref_mut()
+                {
+                    kernel.queue(index, kernel_now);
+                }
             }
         }
         // Per host copy, the span its picked views cover ([`Picks`]' own).
@@ -4424,9 +4506,50 @@ impl State {
             t_resolve = Some(std::time::Instant::now());
         }
         let spans = picks.published_spans();
+        // Kernel flush + bulk emit, compared against the Rust spans
+        // every pass (count + order-independent checksum) in both K0
+        // and K1: a mismatch refreshes from Rust this pass and
+        // disables the kernel for the process.
+        let mut kernel_spans: Option<Vec<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>> =
+            None;
+        let mut holds: Vec<std::sync::Arc<crate::shadow::Shadow>> = Vec::new();
+        if kernel_on {
+            let kernel = picks.kernel.as_deref_mut().expect("kernel made above");
+            match kernel.flush().and_then(|()| kernel.emit()) {
+                Ok(()) => {
+                    let kernel_checksum = crate::heap_kernel::spans_checksum(
+                        kernel.spans().iter().map(|(s, from, to)| (s.id(), *from, *to)),
+                    );
+                    let rust_checksum = crate::heap_kernel::spans_checksum(
+                        spans.iter().map(|(s, from, to)| (s.id(), *from, *to)),
+                    );
+                    if kernel.spans().len() != spans.len()
+                        || kernel_checksum != rust_checksum
+                    {
+                        crate::heap_kernel::disable_kernel("span divergence");
+                        kernel_on = false;
+                    } else if emit_on {
+                        holds = kernel.take_holds();
+                        kernel_spans = Some(kernel.take_spans());
+                    }
+                }
+                Err(status) => {
+                    crate::heap_kernel::disable_kernel(&format!(
+                        "apply/emit status {status}"
+                    ));
+                    kernel_on = false;
+                }
+            }
+        }
         if probe {
             sample.copies = spans.len() as u64;
             t_spans = Some(std::time::Instant::now());
+        }
+        let slots_len = slots.len();
+        if kernel_on
+            && let Some(kernel) = picks.kernel.as_deref_mut()
+        {
+            kernel.restore_candidates(std::mem::take(&mut slots));
         }
         // Refresh can defer work on the list. Let heap destruction acquire
         // HEAP_PICKS independently of that work.
@@ -4437,10 +4560,26 @@ impl State {
         // last-refreshed frame stamp (`Shadow::whole_due`) so an unwatched
         // copy is refreshed at most once per strictly newer frame without
         // keeping a map of past copy IDs.
-        for (shadow, from, to) in spans.iter() {
+        let chosen: &[(std::sync::Arc<crate::shadow::Shadow>, u64, u64)] =
+            kernel_spans.as_deref().unwrap_or(&spans);
+        for (shadow, from, to) in chosen.iter() {
             if shadow.unwatched() && !shadow.whole_due(frame) {
                 if probe {
                     sample.skip_unwatched += 1;
+                }
+                continue;
+            }
+            // K1 bulk hold: plain owned copies (the probe's whole
+            // refresh set) are held under one list lock after the
+            // loop; anything with side effects refreshes as today,
+            // in place. Holds live in `copies_held`, a map counted at
+            // submission, so their order against defer steps is not
+            // observable.
+            if kernel_spans.is_some() && shadow.plain_owned() {
+                holds.push(shadow.clone());
+                if probe {
+                    sample.owned += 1;
+                    sample.bytes_owned += to - from;
                 }
                 continue;
             }
@@ -4461,6 +4600,25 @@ impl State {
                 }
             }
         }
+        if !holds.is_empty() {
+            let first = list.hold_copies_bulk(&holds);
+            if probe {
+                sample.owned_first += first as u64;
+            }
+        }
+        if let Some(kernel_spans) = kernel_spans.take() {
+            // Return the retained scratch for the next pass; the heap
+            // may have been forgotten meanwhile, then it just drops.
+            let mut kept = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(picks) = kept
+                .as_mut()
+                .and_then(|kept| kept.get_mut(&(std::ptr::from_ref(host) as usize)))
+                && let Some(kernel) = picks.kernel.as_deref_mut()
+            {
+                kernel.restore_spans(kernel_spans);
+                kernel.restore_holds(holds);
+            }
+        }
         pass.finish();
         if probe {
             let total = started.elapsed().as_micros() as u64;
@@ -4477,7 +4635,7 @@ impl State {
             sample.why = why;
             crate::heap_probe::record_pass(&sample);
         }
-        HEAP_PASS_VIEWS[0].fetch_add(slots.len() as u64, Ordering::Relaxed);
+        HEAP_PASS_VIEWS[0].fetch_add(slots_len as u64, Ordering::Relaxed);
         HEAP_PASS_VIEWS[1].fetch_add(spans.len() as u64, Ordering::Relaxed);
         HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
         HEAP_BUFFER_MICROS.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -4487,7 +4645,7 @@ impl State {
         if u64::from(views) > seen + seen / 2 {
             LOGGED.store(u64::from(views), Ordering::Relaxed);
             tracing::debug!(
-                slots = slots.len(),
+                slots = slots_len,
                 views,
                 copies = spans.len(),
                 mb = spans.iter().map(|s| s.2 - s.1).sum::<u64>() >> 20,
