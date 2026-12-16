@@ -101,6 +101,10 @@ pub(crate) struct Shadow {
     /// `crate::heap_k2shadow`. Written only with the flag on; an
     /// ineligible update clears it, so the next span is unproven.
     k2_last_span: Mutex<Option<(usize, usize)>>,
+    /// Vodka counters (`CLANCY_VODKA_STATS`): an ask has read this
+    /// owned copy. Set only with the flag on; read at drop to split
+    /// dropped owned copies read against unread.
+    vodka_read: std::sync::atomic::AtomicBool,
     /// With [`cards`], for a big title buffer: `buffer` is in the card's
     /// own memory, and this is the rest of the copy.
     card: Option<Card>,
@@ -1648,6 +1652,10 @@ impl Drop for Shadow {
         } else if self.fed {
             // Not among the copies of memory the GPU owns.
         } else if self.owned {
+            crate::vodka_stats::note_owned_dropped(
+                self.vodka_read.load(Ordering::Relaxed),
+                self.len,
+            );
             OWNED_LIVE[0].fetch_sub(1, Ordering::Relaxed);
             OWNED_LIVE[1].fetch_sub(self.len.next_multiple_of(1 << 16), Ordering::Relaxed);
             if window {
@@ -2006,6 +2014,10 @@ impl Shadow {
     /// use of it while a write lock on it is open (a lock may open between
     /// two uses).
     pub(crate) fn used_by(self: &Arc<Self>, list: &HostList, address: u64, len: u64, ask: crate::askwhy::Ask) {
+        if self.owned && crate::vodka_stats::on() {
+            self.vodka_mark_read();
+            crate::vodka_stats::note_owned_ask(self.vodka_owned_kind(), false, len);
+        }
         self.used_again();
         if let Some(object) = &self.uploaded
             && object.lock_open()
@@ -2074,6 +2086,25 @@ impl Shadow {
         self.owned && self.uploaded.is_none() && !self.fed
     }
 
+    /// Vodka counters: this owned copy's kind.
+    pub(crate) fn vodka_owned_kind(&self) -> crate::vodka_stats::OwnedKind {
+        if self.uploaded.is_some() {
+            crate::vodka_stats::OwnedKind::Bufobj
+        } else if self.fed {
+            crate::vodka_stats::OwnedKind::Fed
+        } else {
+            crate::vodka_stats::OwnedKind::Plain
+        }
+    }
+
+    /// Vodka counters: an ask read this copy. Only with the flag on;
+    /// after the first mark it is a load, never a store.
+    pub(crate) fn vodka_mark_read(&self) {
+        if crate::vodka_stats::on() && !self.vodka_read.load(Ordering::Relaxed) {
+            self.vodka_read.store(true, Ordering::Relaxed);
+        }
+    }
+
     /// An ask of `list` for `asked` bytes at `address` (by `ask`) of a copy
     /// whose card buffer is the layer's ([`Shadow::only_held`]): nothing to
     /// bring up to date; the copy, and with it its buffer, lives until the
@@ -2086,6 +2117,10 @@ impl Shadow {
     pub(crate) fn owned_use(self: &Arc<Self>, list: &HostList, address: u64, asked: u64, ask: crate::askwhy::Ask) -> bool {
         let len = asked.min(self.start + self.len - address);
         let first = list.hold_copy(self);
+        if crate::vodka_stats::on() {
+            self.vodka_mark_read();
+            crate::vodka_stats::note_owned_ask(self.vodka_owned_kind(), first, len);
+        }
         // K2 shadow: the owned population by kind and origin, and
         // first holds against repeats. Counts only; the hold above
         // is the whole refresh either way.
@@ -2184,6 +2219,7 @@ impl Shadow {
             },
             whole_at: AtomicU64::new(0),
             k2_last_span: Mutex::new(None),
+            vodka_read: std::sync::atomic::AtomicBool::new(false),
             card: None,
             seen: AtomicU64::new(u64::MAX),
             window: false,
@@ -2290,6 +2326,7 @@ impl Shadow {
             shadow.written_in = data as usize;
             shadow.written_counted = counted;
         }
+        crate::vodka_stats::note_owned_created(size);
         OWNED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         OWNED_LIVE[1].fetch_add(size, Ordering::Relaxed);
         if window {

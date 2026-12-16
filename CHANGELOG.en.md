@@ -43,6 +43,73 @@ rollback. Measurement hardware: RX 9070 16 GB + Ryzen 5 5600 + 32 GB
 DDR4-3200, 2560×1440. Goal: everything on full, 35 native fps, no ugly
 picture.
 
+
+## Unreleased - impl322-motor (V3.22 motor: 8GB/descriptors/counters; opt-in OFF)
+
+- Selectively integrated the vodkafps-a (wait/miss/bind/owned
+  counters), vodkafps-b (yield/warm/sparse) and vodkafps-c
+  (upload/prefetch) branches, all OFF and runtime-only.
+- CLANCY_VRAM_SAVING=1 (OFF): the 8 GB form under pressure only -
+  budget at most 10 GiB and use at or past
+  CLANCY_VRAM_SAVING_TARGET_PCT (88) percent: kept-mip ceiling
+  falls to 1024 MiB and placed-buffer heap pieces are chosen true
+  best-fit. Bigger cards (16 GB included) or no pressure:
+  inactive, logged by reason, nothing changes.
+- CLANCY_PIPELINE_DEFER=1 (OFF): the first ask for an unmade
+  non-lasting, non-cull, non-quad pipeline defers instead of
+  waiting (that frame's draw drops); the next ask waits in full.
+- CLANCY_HEAP_TRIM_EMPTY=1 (OFF): under VRAM pressure an empty
+  card heap's spare is released at the once-a-second sweep
+  without the 5 s idle wait.
+- Counters OFF: CLANCY_QUAD_MASK_STATS (variants
+  asked/made/kept/skipped), CLANCY_INDIRECT_STATS
+  (ExecuteIndirect by reason, stride 12 apart) and
+  CLANCY_DESCRIPTOR_CENSUS (dynamic ring owners, unknown=0).
+- Detile job-list GROUP checked: it already exists OFF
+  (CLANCY_DETILE_JOBLIST_GROUP, inert without
+  CLANCY_DETILE_JOBLIST).
+- No default changes, no gain claimed: NOT QUANTIFIABLE WITHOUT
+  BENCHMARK. A/B one factor at a time, same route, no Frame
+  Generation, each opening asked by Diego.
+
+## Unreleased - vodkafps-b (remaining Vodka 0.7.6/RDNA pre.4 pieces; opt-in OFF)
+
+- CLANCY_THIN_STREAM_YIELD=1: a translator on a background list
+  nobody waits on yields its core every 4 chunks (never while a
+  submission drains, on a required list, with a waiter, or inline);
+  yields counted on the CLANCY_THIN_WAIT_STATS line.
+- CLANCY_DS_YIELD=1: a DirectStorage I/O worker yields its core
+  after every 4 finished jobs, before the next read; landing never
+  yields (it publishes texture completion).
+- The parallel heap pass (pre.4) is NOT ported: one mutable picks
+  map under one lock, coupled to the kernel, device-removed check
+  and spans; instead CLANCY_HEAP_BURST_STATS=1 counts slots/pass in
+  64/1024/8192 buckets with mean ms, a line every 256 passes, to
+  judge whether bursts pay for that redesign.
+- CLANCY_WARM_VRAM_CAP=1: the resident drawn-pipeline cap scaled by
+  VRAM (1/32 of the card at ~70 KiB/pipeline, clamped 1500..12000;
+  16 GiB = 7489) instead of the fixed 6000; an explicit
+  CLANCY_DRAWN_CAP and the uncapped lift still win.
+- CLANCY_SPARSE_CHECK=1: a diagnostic validating each
+  UpdateTileMappings batch and the sparse registry invariants,
+  counting and warning without altering any mapping.
+- All opt-in OFF and runtime-only; no default changes, no fps gain
+  claimed: NOT QUANTIFIABLE WITHOUT BENCHMARK. One-factor A/B, same
+  route, no Frame Generation, opening requested by Diego.
+## Unreleased - vodkafps-c (upload queue/latency + velocity prefetch; opt-in OFF)
+
+- CLANCY_UPLOAD_LATENCY_STATS=1 (OFF, runtime-only): texture
+  copy-queue counters - routed drain fence latency (upper bound,
+  polled per drain), eligible work the byte gate or partitioning
+  leaves on the graphics list, backlog and camera-speed
+  distribution, one line every 5 s. No behaviour change.
+- CLANCY_MIPS_SPEED_PREFETCH=1 (OFF, runtime-only): while the
+  camera counts as fast (EMA + hysteresis), the copy-queue gate
+  drops to 256 KiB and a set drain budget doubles. Not spatial
+  prefetch: queued mip ops carry no world position to choose by.
+- No default changes, no gain claimed: A/B one factor at a time,
+  same route, no Frame Generation.
+
 ## V3.20 - fpsports (heap K2 shadow + detile joblist group; opt-in OFF)
 
 - Rust: CLANCY_HEAP_K2_SHADOW=1 (OFF, runtime-only) classifies every

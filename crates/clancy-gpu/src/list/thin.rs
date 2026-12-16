@@ -464,6 +464,31 @@ static WORK: Condvar = Condvar::new();
 const WORKER_QUANTUM: usize = 4;
 static SUBMITTING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// Whether a translator yields now (`CLANCY_THIN_STREAM_YIELD`,
+/// Vodka v0.7.6's `THIN_STREAM_YIELD`): only a worker thread (never
+/// the submitting thread translating inline), only every
+/// [`WORKER_QUANTUM`] chunks of this recording, and only while
+/// nobody is on its critical path -- no submission draining, this
+/// recording not required, no waiter on it, and the chunk just done
+/// did not close it. Pure.
+fn stream_yield_due(
+    on: bool,
+    worker: bool,
+    chunks_done: usize,
+    required: bool,
+    submitting: bool,
+    waiters: u32,
+    closed: bool,
+) -> bool {
+    on && worker
+        && chunks_done > 0
+        && chunks_done.is_multiple_of(WORKER_QUANTUM)
+        && !required
+        && !submitting
+        && waiters == 0
+        && !closed
+}
+
 /// Demand bound (`CLANCY_THIN_DEMAND`): at most this many required
 /// recordings may jump the oldest background one in a row before a free
 /// translator takes that background one, so next-frame work cannot
@@ -613,6 +638,9 @@ struct ThinWaitStats {
     incomplete: AtomicU64,
     external_waits: AtomicU64,
     external_us: AtomicU64,
+    /// `CLANCY_THIN_STREAM_YIELD` yields (counted whether or not the
+    /// wait stats are on, said on their line when they are).
+    stream_yields: AtomicU64,
 }
 
 static THIN_WAIT: ThinWaitStats = ThinWaitStats {
@@ -626,6 +654,7 @@ static THIN_WAIT: ThinWaitStats = ThinWaitStats {
     incomplete: AtomicU64::new(0),
     external_waits: AtomicU64::new(0),
     external_us: AtomicU64::new(0),
+    stream_yields: AtomicU64::new(0),
 };
 
 const THIN_WAIT_REPORT_MS: u64 = 5_000;
@@ -695,6 +724,7 @@ fn thin_wait_maybe_report() {
     let incomplete = take(&THIN_WAIT.incomplete);
     let external_waits = take(&THIN_WAIT.external_waits);
     let external_us = take(&THIN_WAIT.external_us);
+    let stream_yields = take(&THIN_WAIT.stream_yields);
     let secs = (now_ms - last_ms) as f64 / 1e3;
     tracing::info!(
         "deferred lists wait stats (CLANCY_THIN_WAIT_STATS, last {secs:.1} s): \
@@ -708,7 +738,8 @@ fn thin_wait_maybe_report() {
         "  of it slept waiting for translators {:.1} ms in {waits} waits \
          (thin_wait {:.2} ms a submission); translated inline {:.1} ms in \
          {inline_lists} lists; external waits {external_waits}, {:.1} ms \
-         (inline translation included when claimed)",
+         (inline translation included when claimed); stream yields \
+         {stream_yields} (CLANCY_THIN_STREAM_YIELD)",
         sleep_us as f64 / 1e3,
         thin_wait_mean_us(sleep_us, submissions) as f64 / 1e3,
         inline_us as f64 / 1e3,
@@ -953,6 +984,8 @@ impl Recording {
         let mut completed = 0usize;
         let mut prev: Option<(Vec<u64>, bool)> = None;
         let tracing = trace_us() != 0;
+        let stream_yield = crate::perf_flags::thin_stream_yield();
+        let mut translated_chunks = 0usize;
         let mut chunk_us = 0u64;
         let mut back: This = std::ptr::null();
         loop {
@@ -1066,6 +1099,19 @@ impl Recording {
             let (_calls, closed) = translate(back, &chunk, &self.abandoned);
             if let Some(start) = start {
                 chunk_us = start.elapsed().as_micros() as u64;
+            }
+            translated_chunks += 1;
+            if stream_yield_due(
+                stream_yield,
+                worker,
+                translated_chunks,
+                self.required.load(Acquire),
+                SUBMITTING.load(Acquire) != 0,
+                self.waiters.load(Acquire),
+                closed,
+            ) {
+                THIN_WAIT.stream_yields.fetch_add(1, Relaxed);
+                std::thread::yield_now();
             }
             prev = Some((chunk, closed));
         }
@@ -3149,6 +3195,26 @@ mod thin_priority_tests {
         // A typo is not a mode: the legacy value, else above, stands.
         assert_eq!(parse_thin_priority(Some("junk"), Some("off")), ThinPriority::Normal);
         assert_eq!(parse_thin_priority(Some("junk"), None), ThinPriority::Above);
+    }
+
+    #[test]
+    fn stream_yield_only_off_the_critical_path() {
+        // On, a worker, a quantum boundary, nobody waiting: yield.
+        assert!(super::stream_yield_due(true, true, super::WORKER_QUANTUM, false, false, 0, false));
+        assert!(super::stream_yield_due(true, true, 2 * super::WORKER_QUANTUM, false, false, 0, false));
+        // Off is exactly as before, however quiet the path.
+        assert!(!super::stream_yield_due(false, true, super::WORKER_QUANTUM, false, false, 0, false));
+        // The submitting thread translating inline never yields.
+        assert!(!super::stream_yield_due(true, false, super::WORKER_QUANTUM, false, false, 0, false));
+        // Between quanta, and at the first chunk, no yield.
+        assert!(!super::stream_yield_due(true, true, super::WORKER_QUANTUM - 1, false, false, 0, false));
+        assert!(!super::stream_yield_due(true, true, 0, false, false, 0, false));
+        // A submission draining, a required recording, a waiter, or
+        // the closing chunk each keep the translator on its core.
+        assert!(!super::stream_yield_due(true, true, super::WORKER_QUANTUM, false, true, 0, false));
+        assert!(!super::stream_yield_due(true, true, super::WORKER_QUANTUM, true, false, 0, false));
+        assert!(!super::stream_yield_due(true, true, super::WORKER_QUANTUM, false, false, 1, false));
+        assert!(!super::stream_yield_due(true, true, super::WORKER_QUANTUM, false, false, 0, true));
     }
 
     #[test]

@@ -8259,9 +8259,11 @@ pub(crate) const MIPS_COPY_MIN_BYTES: u64 = 1 << 20;
 /// recording order is phased and the candidate indices no longer
 /// name the ops, so routing fails closed to the graphics list),
 /// only with at least one upload, and only at or over the byte
-/// gate ([`MIPS_COPY_MIN_BYTES`]). Pure, unit-tested below.
-fn copy_queue_decision(partitioned: bool, uploads: usize, bytes: u64) -> bool {
-    !partitioned && uploads > 0 && bytes >= MIPS_COPY_MIN_BYTES
+/// gate: [`MIPS_COPY_MIN_BYTES`], or the lower fast gate while
+/// the camera counts as fast under `CLANCY_MIPS_SPEED_PREFETCH`
+/// (`crate::uploadqueue::gate_bytes`). Pure, unit-tested below.
+fn copy_queue_decision(partitioned: bool, uploads: usize, bytes: u64, gate: u64) -> bool {
+    !partitioned && uploads > 0 && bytes >= gate
 }
 
 /// The order a routed drain is sent in ([`Host::mips_send`]), as a
@@ -8312,7 +8314,7 @@ fn upload_footprint_bytes(copies: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)]) 
 /// Counts one chunk's copy-queue-eligible uploads
 /// ([`copy_queue_eligible`], [`MIPS_COPY_COUNTS`]); records
 /// nothing anywhere new.
-fn note_mips_copy_eligible(ops: &[crate::mips::Op]) {
+fn note_mips_copy_eligible(ops: &[crate::mips::Op]) -> (u64, u64) {
     let keys: Vec<MipOpKey> = ops.iter().map(mip_op_key).collect();
     let eligible = copy_queue_eligible(&keys);
     let mut count = 0u64;
@@ -8335,6 +8337,7 @@ fn note_mips_copy_eligible(ops: &[crate::mips::Op]) {
         MIPS_COPY_COUNTS[1].fetch_add(count, Ordering::Relaxed);
         MIPS_COPY_COUNTS[2].fetch_add(bytes, Ordering::Relaxed);
     }
+    (count, bytes)
 }
 
 impl Host {
@@ -9351,6 +9354,14 @@ impl Host {
         use crate::texevents::Hosted;
         // The kept textures' look at the card's memory, once a submission.
         crate::mips::submission();
+        // (`CLANCY_UPLOAD_LATENCY_STATS` / `CLANCY_MIPS_SPEED_PREFETCH`:
+        // resolve routed fence latencies and sample the camera speed;
+        // with both flags off nothing is sampled and no clock is read.
+        // `speed_fast` changes behaviour only under the prefetch flag,
+        // at the budget and the copy gate below.)
+        let speed_fast = (crate::perf_flags::upload_latency_stats()
+            || crate::perf_flags::mips_speed_prefetch())
+            && crate::uploadqueue::sample_drain(unsafe { self.copy_fence.GetCompletedValue() });
         let groups = crate::mips::take();
         if groups.is_empty() {
             return;
@@ -9583,9 +9594,20 @@ impl Host {
         } else {
             std::time::Duration::ZERO
         };
+        // Fast under `CLANCY_MIPS_SPEED_PREFETCH`: a set budget
+        // doubles, so queued groups record earlier while moving
+        // fast instead of waiting for later submissions. No budget
+        // set (or the flag off): exactly the budget as before.
+        let budget = if speed_fast && crate::perf_flags::mips_speed_prefetch() && !budget.is_zero() {
+            crate::uploadqueue::note_budget_scaled();
+            budget.saturating_mul(2)
+        } else {
+            budget
+        };
         let began = (!budget.is_zero()).then(std::time::Instant::now);
         let carry_began = crate::perf_flags::drain_carry().then(std::time::Instant::now);
         let mut recorded_bytes = 0u64;
+        let mut eligible_drain = (0u64, 0u64);
         let mut remaining: Vec<Vec<crate::mips::QueuedOp>> = deferred_unmade;
         let mut budget_from = remaining.len();
         let mut recorded = 0usize;
@@ -9632,7 +9654,9 @@ impl Host {
                     let chunk_at = op_index;
                     op_index += ops.len();
                     if crate::perf_flags::mips_copy_queue() {
-                        note_mips_copy_eligible(&ops);
+                        let (n, b) = note_mips_copy_eligible(&ops);
+                        eligible_drain.0 += n;
+                        eligible_drain.1 += b;
                     }
                     for step in mip_steps(&ops, |op| matches!(op, Op::GpuUpload { .. })) {
                         let at = match step {
@@ -9814,11 +9838,22 @@ impl Host {
                         }
                     }
                 }
-                route_copy = copy_queue_decision(
-                    partitioned,
-                    stashed.len(),
-                    stashed.iter().map(|s| s.bytes).sum(),
+                let stashed_bytes: u64 = stashed.iter().map(|s| s.bytes).sum();
+                let gate = crate::uploadqueue::gate_bytes(
+                    MIPS_COPY_MIN_BYTES,
+                    speed_fast,
+                    crate::perf_flags::mips_speed_prefetch(),
                 );
+                route_copy = copy_queue_decision(partitioned, stashed.len(), stashed_bytes, gate);
+                if route_copy && gate < MIPS_COPY_MIN_BYTES && stashed_bytes < MIPS_COPY_MIN_BYTES {
+                    crate::uploadqueue::note_fast_only_routed(stashed_bytes);
+                }
+                if !route_copy && !stashed.is_empty() {
+                    crate::uploadqueue::note_below_gate(stashed_bytes);
+                }
+                if partitioned && eligible_drain.0 > 0 {
+                    crate::uploadqueue::note_partitioned(eligible_drain.1);
+                }
                 if !route_copy && !stashed.is_empty() {
                     // Below the gate (or partitioned, where nothing
                     // was stashed): the candidates record into the
@@ -9950,6 +9985,11 @@ impl Host {
             COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
             COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
             self.behind_copies(crate::queues::GRAPHICS);
+            crate::uploadqueue::note_routed(
+                self.copy_sent.load(Ordering::Acquire),
+                stashed.len() as u64,
+                stashed.iter().map(|s| s.bytes).sum(),
+            );
             self.resume_pre_sends(collecting);
             let Some((lease_c, list_c)) = self.small_list() else {
                 fail(format_args!("no host list for the mip uploads' phase C"));
@@ -12850,6 +12890,10 @@ impl Host {
                             }
                         }
                         stood(started);
+                        crate::vodka_stats::note_wait(
+                            crate::vodka_stats::WaitKind::SyncSubmission,
+                            started.elapsed().as_micros() as u64,
+                        );
                         working(true);
                     }
                     // Not sent, or sent and not waited for: what follows
@@ -14788,6 +14832,12 @@ impl HostList {
             drawstat::add(drawstat::COPIES_HELD, first as u64);
             drawstat::add(drawstat::COPIES_HELD_AGAIN, (shadows.len() - first) as u64);
         }
+        if crate::vodka_stats::on() {
+            for shadow in shadows {
+                shadow.vodka_mark_read();
+            }
+            crate::vodka_stats::note_owned_bulk(shadows.len() as u64, first as u64);
+        }
         first
     }
 
@@ -15951,6 +16001,7 @@ fn wait_card(event: HANDLE, what: &'static str) {
                 if warned {
                     tracing::warn!(what, ms = started.elapsed().as_millis() as u64, "card wait: ended after all");
                 }
+                crate::vodka_stats::note_wait_label(what, started.elapsed().as_micros() as u64);
                 return;
             }
             CardWaitOutcome::DeviceRemoved => {
@@ -21809,14 +21860,21 @@ mod mip_steps_tests {
 
     #[test]
     fn routing_needs_the_byte_gate_and_no_partition() {
-        assert!(!copy_queue_decision(false, 0, MIPS_COPY_MIN_BYTES * 4), "nothing stashed");
-        assert!(!copy_queue_decision(false, 3, MIPS_COPY_MIN_BYTES - 1), "below the gate");
-        assert!(copy_queue_decision(false, 1, MIPS_COPY_MIN_BYTES), "at the gate");
-        assert!(copy_queue_decision(false, 3, MIPS_COPY_MIN_BYTES * 4), "over the gate");
+        assert!(!copy_queue_decision(false, 0, MIPS_COPY_MIN_BYTES * 4, MIPS_COPY_MIN_BYTES), "nothing stashed");
+        assert!(!copy_queue_decision(false, 3, MIPS_COPY_MIN_BYTES - 1, MIPS_COPY_MIN_BYTES), "below the gate");
+        assert!(copy_queue_decision(false, 1, MIPS_COPY_MIN_BYTES, MIPS_COPY_MIN_BYTES), "at the gate");
+        assert!(copy_queue_decision(false, 3, MIPS_COPY_MIN_BYTES * 4, MIPS_COPY_MIN_BYTES), "over the gate");
         assert!(
-            !copy_queue_decision(true, 3, MIPS_COPY_MIN_BYTES * 4),
+            !copy_queue_decision(true, 3, MIPS_COPY_MIN_BYTES * 4, MIPS_COPY_MIN_BYTES),
             "partitioned recording fails closed to the graphics list"
         );
+        // The fast gate (CLANCY_MIPS_SPEED_PREFETCH) routes a drain
+        // the base gate would have left on the graphics list, and
+        // partitioning still fails closed under it.
+        let fast = crate::uploadqueue::FAST_GATE_BYTES;
+        assert!(copy_queue_decision(false, 2, fast, fast), "at the fast gate");
+        assert!(!copy_queue_decision(false, 2, fast - 1, fast), "below the fast gate");
+        assert!(!copy_queue_decision(true, 2, fast * 4, fast), "partitioned under the fast gate");
     }
 
     #[test]

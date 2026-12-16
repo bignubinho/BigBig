@@ -182,9 +182,12 @@ impl Fence {
     /// `self.changed` under `self.waiters` so signals from [`set`] cannot be lost.
     fn wait_null_event_with(&self, value: u64, settle: impl FnOnce()) -> HRESULT {
         if self.value.load(Ordering::Acquire) >= value {
+            crate::vodka_stats::note_title_fence(true, 0, 0);
             return S_OK;
         }
+        let vodka = crate::vodka_stats::on().then(std::time::Instant::now);
         settle();
+        let vodka_settled = vodka.map(|t| (t, t.elapsed().as_micros() as u64));
         let waiters = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
         #[cfg(test)]
         self.blocked.fetch_add(1, Ordering::Relaxed);
@@ -194,6 +197,10 @@ impl Fence {
             .unwrap_or_else(|e| e.into_inner());
         #[cfg(test)]
         self.blocked.fetch_sub(1, Ordering::Relaxed);
+        if let Some((began, settle_us)) = vodka_settled {
+            let blocked_us = (began.elapsed().as_micros() as u64).saturating_sub(settle_us);
+            crate::vodka_stats::note_title_fence(false, settle_us, blocked_us);
+        }
         S_OK
     }
 }

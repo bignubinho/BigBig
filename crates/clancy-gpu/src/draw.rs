@@ -442,7 +442,7 @@ pub(crate) struct State {
     heap_tables: [(u64, [usize; 2], u64); 2],
     /// The dynamic slots the list holds: title heap, first, count; given
     /// back when the list has run, is reset or released.
-    dynamic: Vec<(usize, u32, u32)>,
+    dynamic: Vec<(usize, u32, u32, crate::motor322::DescOwner)>,
     /// The host resources of the views made at single slots of the list's
     /// own that its tables' lists name (views not staged, unsigned twins):
     /// held until the list has run.
@@ -819,8 +819,9 @@ static UPLOAD_VIEWS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 impl Drop for State {
     fn drop(&mut self) {
-        for &(heap, first, n) in &self.dynamic {
+        for &(heap, first, n, owner) in &self.dynamic {
             crate::descriptor::release_dynamic(heap, first, n);
+            crate::motor322::note_desc_released(owner, n);
         }
     }
 }
@@ -845,8 +846,9 @@ impl State {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!("descriptor tables: a list ran again after they were given back"));
         }
-        for (heap, first, n) in self.dynamic.drain(..) {
+        for (heap, first, n, owner) in self.dynamic.drain(..) {
             crate::descriptor::release_dynamic(heap, first, n);
+            crate::motor322::note_desc_released(owner, n);
         }
         self.held.clear();
         self.root_uav_slots.clear();
@@ -1677,6 +1679,72 @@ pub(crate) static HEAP_PASS_VIEWS: [AtomicU64; 2] = [const { AtomicU64::new(0) }
 /// their logs keep); in a diagnostics build, the sweep's share
 /// (`SWEEP_PASSES`).
 pub(crate) static HEAP_PASS_WHY: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// Heap-pass burst counters (`CLANCY_HEAP_BURST_STATS`, opt-in,
+/// counters only): passes, of them looking at 64/1,024/8,192 slots
+/// or more (64 is where Vodka RDNA pre.4 starts its parallel
+/// helpers), the most slots a pass looked at, and the slots and
+/// microseconds summed, since the last line. The parallel pass is
+/// deliberately not ported: the pass holds `HEAP_PICKS`' one mutable
+/// `Picks` (slots/by_entry/by_watch/spans/kernel) under one lock for
+/// its whole run, resolves through the descriptor stripes, checks
+/// device-removed every 64 views and publishes spans/holds at the
+/// end, so helpers would need the picks split by slot range with a
+/// merge of spans, kernel candidates and holds -- a redesign whose
+/// payoff this counter judges first. If bursts at 64+ are rare or
+/// the pass is already under ~0.5 ms at them, there is nothing to
+/// parallelise; if they dominate preparing, the split is designed
+/// against these numbers, not guessed.
+pub(crate) static HEAP_BURST: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+
+/// Which burst bucket `slots` falls in: 0 under 64, 1 from 64,
+/// 2 from 1,024, 3 from 8,192. Pure.
+fn heap_burst_bucket(slots: usize) -> usize {
+    match slots {
+        0..64 => 0,
+        64..1_024 => 1,
+        1_024..8_192 => 2,
+        _ => 3,
+    }
+}
+
+/// One pass for [`HEAP_BURST`]; every 256 passes the window is said
+/// at info level and reset (the pass is once a frame, so the line
+/// is a few seconds of route).
+fn record_heap_burst(slots: usize, micros: u64) {
+    let passes = HEAP_BURST[0].fetch_add(1, Ordering::Relaxed) + 1;
+    match heap_burst_bucket(slots) {
+        1 => {
+            HEAP_BURST[1].fetch_add(1, Ordering::Relaxed);
+        }
+        2 => {
+            HEAP_BURST[1].fetch_add(1, Ordering::Relaxed);
+            HEAP_BURST[2].fetch_add(1, Ordering::Relaxed);
+        }
+        3 => {
+            HEAP_BURST[1].fetch_add(1, Ordering::Relaxed);
+            HEAP_BURST[2].fetch_add(1, Ordering::Relaxed);
+            HEAP_BURST[3].fetch_add(1, Ordering::Relaxed);
+        }
+        _ => {}
+    }
+    HEAP_BURST[4].fetch_max(slots as u64, Ordering::Relaxed);
+    HEAP_BURST[5].fetch_add(slots as u64, Ordering::Relaxed);
+    HEAP_BURST[6].fetch_add(micros, Ordering::Relaxed);
+    if passes.is_multiple_of(256) {
+        let take = |i: usize| HEAP_BURST[i].swap(0, Ordering::Relaxed);
+        let (window, ge64, ge1024, ge8192, most, total_slots, total_us) =
+            (take(0), take(1), take(2), take(3), take(4), take(5), take(6));
+        if window > 0 {
+            tracing::info!(
+                "heap pass burst (CLANCY_HEAP_BURST_STATS, last {window} passes): \
+                 {ge64} looked at 64+ slots, {ge1024} at 1024+, {ge8192} at 8192+; \
+                 most {most} slots, mean {:.0} slots and {:.2} ms a pass",
+                total_slots as f64 / window as f64,
+                total_us as f64 / window as f64 / 1e3,
+            );
+        }
+    }
+}
 /// What the sweep's looks found that none of the events had named
 /// ([`Picks::unheard`]): a view that had ended; a view whose memory has no
 /// copy any more; a copy where there was none; another copy; another range
@@ -2510,6 +2578,9 @@ impl State {
             set();
             self.host_roots[usize::from(compute)] = root;
             self.sent.begin(compute);
+            crate::vodka_stats::note_bind(crate::vodka_stats::BindPart::Root, true);
+        } else {
+            crate::vodka_stats::note_bind(crate::vodka_stats::BindPart::Root, false);
         }
     }
 
@@ -2584,8 +2655,9 @@ impl State {
             input_index,
             input_copies,
         } = self;
-        for &(heap, first, n) in dynamic.iter() {
+        for &(heap, first, n, owner) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
+            crate::motor322::note_desc_released(owner, n);
         }
         *hud_radar_group = 0;
         *pipeline = 0;
@@ -3553,6 +3625,7 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        crate::vodka_stats::note_bind_call();
         let _zone = clancy_tracy::zone_fine!("draw: bind (pipeline, roots, tables)");
         // Scope thread-local weak shadow lookups (`descriptor::host::find_in_list`)
         // to this list while binding this draw/dispatch (zero TLS traffic when off).
@@ -3592,6 +3665,9 @@ impl State {
             unsafe { l.SetDescriptorHeaps(&heaps[..n]) };
             self.host_heaps = self.heaps;
             self.host_roots = [0; 2];
+            crate::vodka_stats::note_bind(crate::vodka_stats::BindPart::Heaps, true);
+        } else {
+            crate::vodka_stats::note_bind(crate::vodka_stats::BindPart::Heaps, false);
         }
         let root = p.root.as_raw() as usize;
         self.bind_root_if_changed(compute, root, || {
@@ -3614,6 +3690,9 @@ impl State {
             // The title may release the pipeline before it submits the list.
             list.keep(&p.pso);
             list.keep(&p.root);
+            crate::vodka_stats::note_bind(crate::vodka_stats::BindPart::Pso, true);
+        } else {
+            crate::vodka_stats::note_bind(crate::vodka_stats::BindPart::Pso, false);
         }
         for stage in &p.stages {
             let t = stage.translated();
@@ -3943,11 +4022,13 @@ impl State {
             None => {
                 let shadow = address.and_then(|a| find(a).map(|s| (a, s)));
                 let Some(index) = host.dynamic(1) else {
+                    crate::motor322::note_desc_refused(crate::motor322::DescOwner::RootUav, 1);
                     return false;
                 };
                 #[cfg(feature = "diagnostics")]
                 crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::SLOTS_ROOT_UAVS, 1);
-                self.dynamic.push((key.0, index, 1));
+                self.dynamic.push((key.0, index, 1, crate::motor322::DescOwner::RootUav));
+                crate::motor322::note_desc_taken(crate::motor322::DescOwner::RootUav, 1);
                 if let Some((a, s)) = &shadow {
                     // SAFETY: a live buffer.
                     let base = unsafe { s.buffer.GetGPUVirtualAddress() };
@@ -4654,6 +4735,9 @@ impl State {
         HEAP_PASS_VIEWS[1].fetch_add(spans.len() as u64, Ordering::Relaxed);
         HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
         HEAP_BUFFER_MICROS.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        if crate::perf_flags::heap_burst_stats() {
+            record_heap_burst(slots_len, started.elapsed().as_micros() as u64);
+        }
         static LOGGED: AtomicU64 = AtomicU64::new(0);
         // The first pass and every growth of the set by half.
         let seen = LOGGED.load(Ordering::Relaxed);
@@ -7039,9 +7123,16 @@ impl State {
         }
         let (first, n) = match host.dynamic(SINGLES_AT_ONCE) {
             Some(first) => (first, SINGLES_AT_ONCE),
-            None => (host.dynamic(1)?, 1),
+            None => match host.dynamic(1) {
+                Some(first) => (first, 1),
+                None => {
+                    crate::motor322::note_desc_refused(crate::motor322::DescOwner::ListSingles, 1);
+                    return None;
+                }
+            },
         };
-        self.dynamic.push((heap_key, first, n));
+        self.dynamic.push((heap_key, first, n, crate::motor322::DescOwner::ListSingles));
+        crate::motor322::note_desc_taken(crate::motor322::DescOwner::ListSingles, n);
         #[cfg(feature = "diagnostics")]
         crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::LIST_SINGLES, u64::from(n));
         self.singles.1.extend((first + 1..first + n).rev());
@@ -7540,6 +7631,7 @@ impl State {
     ) -> bool {
         // Skip before the argument clamp can mutate the indirect buffer.
         if crate::pipeline::is_skipped(self.pipeline as This) {
+            crate::motor322::note_indirect(crate::motor322::Indirect::SkippedPipeline);
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_drop(self.pipeline as This);
@@ -7550,6 +7642,7 @@ impl State {
             return false;
         }
         if crate::pipeline::is_builder(self.pipeline as This) {
+            crate::motor322::note_indirect(crate::motor322::Indirect::BuilderPipeline);
             return false;
         }
         const DRAW: u32 = 0;
@@ -7558,6 +7651,7 @@ impl State {
         const MESH: u32 = 10;
         // (done: nothing of it exists)
         if kind != DISPATCH && self.masked_out() {
+            crate::motor322::note_indirect(crate::motor322::Indirect::MaskedOut);
             return true;
         }
         #[cfg(feature = "diagnostics")]
@@ -7565,6 +7659,7 @@ impl State {
         #[cfg(not(feature = "diagnostics"))]
         let why = |_: &str| {};
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            crate::motor322::note_indirect(crate::motor322::Indirect::NoHostPipeline);
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_drop(self.pipeline as This);
@@ -7598,6 +7693,7 @@ impl State {
             _ => false,
         };
         if !matches_kind {
+            crate::motor322::note_indirect(crate::motor322::Indirect::KindMismatch);
             why(&format!(
                 "pipeline mismatch (compute {}, mesh {}, topology {})",
                 p.compute, p.mesh, self.topology
@@ -7606,6 +7702,7 @@ impl State {
         }
         let len = u64::from(stride) * u64::from(max.max(1));
         let Some(args) = self.memo.find(arguments, len, Asker::Indirect) else {
+            crate::motor322::note_indirect(crate::motor322::Indirect::ArgsOutside);
             why("arguments outside title buffers");
             return false;
         };
@@ -7613,6 +7710,7 @@ impl State {
             Some(at) => match self.memo.find(at, 4, Asker::Indirect) {
                 Some(s) => Some((s, at)),
                 None => {
+                    crate::motor322::note_indirect(crate::motor322::Indirect::CountOutside);
                     why("count outside title buffers");
                     return false;
                 }
@@ -7623,6 +7721,7 @@ impl State {
             .then(|| host_signature(kind, stride))
             .flatten()
         else {
+            crate::motor322::note_indirect(crate::motor322::Indirect::NoHostSignature);
             why("no host signature");
             return false;
         };
@@ -7666,6 +7765,7 @@ impl State {
                 Some((args.buffer.clone(), offset))
             };
             let Some((bounded, at)) = bounded else {
+                crate::motor322::note_indirect(crate::motor322::Indirect::NotBounded);
                 why("not bounded (no clamp, or arguments not 4-byte aligned)");
                 return false;
             };
@@ -7696,6 +7796,7 @@ impl State {
             _ => false,
         };
         if !ran {
+            crate::motor322::note_indirect(crate::motor322::Indirect::PrepareFailed);
             why("prepare failed");
             return false;
         }
@@ -7761,6 +7862,13 @@ impl State {
             DISPATCHED.fetch_add(1, Ordering::Relaxed);
         } else {
             DRAWN.fetch_add(1, Ordering::Relaxed);
+        }
+        crate::motor322::note_indirect(crate::motor322::Indirect::Ran);
+        if stride == 12 && kind == DISPATCH {
+            crate::motor322::note_indirect(crate::motor322::Indirect::Stride12Dispatch);
+        }
+        if stride == 12 && kind == MESH {
+            crate::motor322::note_indirect(crate::motor322::Indirect::Stride12Mesh);
         }
         true
     }
@@ -9038,6 +9146,18 @@ mod picks_tests {
         assert_eq!(*reader[0].0, 1);
         drop(reader);
         assert_eq!(weak.strong_count(), 0, "the invalidated cache still owns the removed copy");
+    }
+
+    #[test]
+    fn heap_burst_buckets_at_the_parallel_thresholds() {
+        assert_eq!(super::heap_burst_bucket(0), 0);
+        assert_eq!(super::heap_burst_bucket(63), 0);
+        assert_eq!(super::heap_burst_bucket(64), 1);
+        assert_eq!(super::heap_burst_bucket(1_023), 1);
+        assert_eq!(super::heap_burst_bucket(1_024), 2);
+        assert_eq!(super::heap_burst_bucket(8_191), 2);
+        assert_eq!(super::heap_burst_bucket(8_192), 3);
+        assert_eq!(super::heap_burst_bucket(83_000), 3);
     }
 
     #[test]

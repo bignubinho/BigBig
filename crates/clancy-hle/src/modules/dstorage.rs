@@ -614,6 +614,35 @@ fn landing_prio() -> bool {
     })
 }
 
+/// DirectStorage yield for the translators (`CLANCY_DS_YIELD=1`,
+/// opt-in; Vodka RDNA v1.4.1-pre.3's DS yield): an I/O worker yields
+/// its core after every [`DS_YIELD_JOBS`] jobs it finishes, before
+/// taking the next read, so a burst of decompression does not queue
+/// the list translators (and the title's streaming threads) behind
+/// it on a 6c/12t part. The landing workers do not yield: landing
+/// publishes the texture's completion, so it stays on the critical
+/// path. Off: the workers exactly as before. Runtime-only in the
+/// warm manifest.
+fn ds_yield() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = clancy_core::switch::flag("CLANCY_DS_YIELD", false);
+        tracing::info!(on, "dstorage: yield for the translators (CLANCY_DS_YIELD)");
+        on
+    })
+}
+
+/// Jobs an I/O worker finishes between yields (`CLANCY_DS_YIELD`):
+/// often enough that a translator gets a core inside a burst, rare
+/// enough that the yield itself is not the burst's cost.
+const DS_YIELD_JOBS: u64 = 4;
+
+/// Whether an I/O worker yields after `jobs_done` finished jobs.
+/// Pure.
+fn ds_yield_due(on: bool, jobs_done: u64) -> bool {
+    on && jobs_done > 0 && jobs_done.is_multiple_of(DS_YIELD_JOBS)
+}
+
 /// The urgency tier of a destination: 0 first copy, 1 refill,
 /// 2 anything else.
 fn tier_of(into: &Option<Destination>) -> u8 {
@@ -1107,6 +1136,8 @@ fn work(scheduler: &'static Scheduler) {
             priority,
         );
     }
+    let yield_on = ds_yield();
+    let mut jobs_done = 0u64;
     let mut lanes = scheduler.lock();
     loop {
         let Some(mut job) = lanes.start() else {
@@ -1180,6 +1211,10 @@ fn work(scheduler: &'static Scheduler) {
                     stats::handed_to_landing();
                     drop(landing);
                     scheduler.landing_work.notify_one();
+                    jobs_done += 1;
+                    if ds_yield_due(yield_on, jobs_done) {
+                        std::thread::yield_now();
+                    }
                     lanes = scheduler.lock();
                     continue;
                 }
@@ -1198,6 +1233,10 @@ fn work(scheduler: &'static Scheduler) {
             );
         }
         finish_job(scheduler, &mut job, result, spent, false);
+        jobs_done += 1;
+        if ds_yield_due(yield_on, jobs_done) {
+            std::thread::yield_now();
+        }
         lanes = scheduler.lock();
     }
 }
@@ -3484,5 +3523,14 @@ mod queue_tests {
         assert_eq!(read_file_bytes(&in_range).unwrap(), b"ello");
         release::<File>(file.cast());
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn ds_yield_every_quantum_of_jobs_only_when_asked() {
+        assert!(!ds_yield_due(false, DS_YIELD_JOBS));
+        assert!(!ds_yield_due(true, 0));
+        assert!(!ds_yield_due(true, DS_YIELD_JOBS - 1));
+        assert!(ds_yield_due(true, DS_YIELD_JOBS));
+        assert!(ds_yield_due(true, 2 * DS_YIELD_JOBS));
     }
 }

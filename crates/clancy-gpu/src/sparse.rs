@@ -179,6 +179,84 @@ fn registry() -> std::sync::MutexGuard<'static, Registry> {
     SPARSE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Violations in one tile-mapping batch (`CLANCY_SPARSE_CHECK`):
+/// an op of no tiles, an op whose range runs past `u32`, or two ops
+/// on one resource whose tile ranges overlap. `ops` is
+/// `(resource, tile, tiles)`. Pure; the check never alters the
+/// batch it judges.
+fn sparse_check_ops(ops: &[(usize, u32, u32)]) -> u64 {
+    let mut violations = 0u64;
+    let mut ranges: Vec<(usize, u64, u64)> = Vec::with_capacity(ops.len());
+    for &(resource, tile, tiles) in ops {
+        if tiles == 0 {
+            violations += 1;
+            continue;
+        }
+        let (from, to) = (u64::from(tile), u64::from(tile) + u64::from(tiles));
+        if to > u64::from(u32::MAX) + 1 {
+            violations += 1;
+        }
+        ranges.push((resource, from, to));
+    }
+    ranges.sort_unstable();
+    for pair in ranges.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        if a.0 == b.0 && b.1 < a.2 {
+            violations += 1;
+        }
+    }
+    violations
+}
+
+/// Registry invariant violations (`CLANCY_SPARSE_CHECK`, under
+/// [`SPARSE`]'s lock, before [`send`] mutates anything): a chunk
+/// starting past its buffer's rounded width, a live buffer's mapped
+/// chunk with no user and no idle stamp (it would never be
+/// unmapped), and a to-map entry whose buffer or chunk is gone or
+/// already mapped. Counted only.
+fn sparse_check_registry(r: &Registry) -> u64 {
+    let mut violations = 0u64;
+    for e in r.buffers.values() {
+        for (&c, k) in &e.chunks {
+            if u64::from(c) * e.chunk >= e.width.saturating_add(e.chunk) {
+                violations += 1;
+            }
+            if !e.dead && k.mapped && k.users == 0 && k.idle_at.is_none() {
+                violations += 1;
+            }
+        }
+    }
+    for &(id, c) in &r.to_map {
+        let ok = r
+            .buffers
+            .get(&id)
+            .and_then(|e| e.chunks.get(&c))
+            .is_some_and(|k| !k.mapped);
+        if !ok {
+            violations += 1;
+        }
+    }
+    violations
+}
+
+/// Says a sparse-check violation count (`CLANCY_SPARSE_CHECK`): the
+/// running total, warned on the send that found them. Diagnostic
+/// only; the mappings go as they would have.
+fn sparse_check_say(found: u64, where_: &str) {
+    if found == 0 {
+        return;
+    }
+    static TOTAL: AtomicU64 = AtomicU64::new(0);
+    let total = TOTAL.fetch_add(found, Ordering::Relaxed) + found;
+    tracing::warn!(
+        found,
+        total,
+        where_,
+        "sparse check (CLANCY_SPARSE_CHECK): tile-mapping invariants violated; \
+         the mappings were sent unchanged"
+    );
+}
+
 /// Whether [`send`] has work: set under [`SPARSE`]'s lock, read without it.
 static PENDING: AtomicBool = AtomicBool::new(false);
 
@@ -542,8 +620,13 @@ pub(crate) fn send(host: &crate::host::Host) {
     let mut geometry_any = false;
     let mut back: Vec<crate::heaps::Tiles> = Vec::new();
     let mut ended: Vec<ID3D12Resource> = Vec::new();
+    let check = crate::perf_flags::sparse_check();
     {
         let mut r = registry();
+        if check {
+            let found = sparse_check_registry(&r);
+            sparse_check_say(found, "registry");
+        }
         let Registry { buffers, to_map, idle, dead, .. } = &mut *r;
         for (id, c) in std::mem::take(to_map) {
             let Some(e) = buffers.get_mut(&id) else { continue };
@@ -609,6 +692,15 @@ pub(crate) fn send(host: &crate::host::Host) {
     // for the other. `CLANCY_TILES_AFTER_COPIES=0` leaves it out.
     if geometry_any && (!unmaps.is_empty() || !maps.is_empty()) && tiles_after_copies() {
         host.tiles_behind_copies();
+    }
+    if check {
+        let ops = |list: &[Op]| {
+            list.iter()
+                .map(|o| (o.resource.as_raw() as usize, o.tile, o.tiles))
+                .collect::<Vec<_>>()
+        };
+        sparse_check_say(sparse_check_ops(&ops(&unmaps)), "unmaps");
+        sparse_check_say(sparse_check_ops(&ops(&maps)), "maps");
     }
     if !unmaps.is_empty() {
         host.tiles_send(true, |queue| update(queue, &mut unmaps));
@@ -719,7 +811,21 @@ mod span_tests {
         assert!(!super::geometry_whole_decide(0, 13_700 << 20));
     }
 
-    use super::{round_up_to_chunk, span_chunks, wine_no_sparse};
+    use super::{round_up_to_chunk, span_chunks, sparse_check_ops, wine_no_sparse};
+
+    #[test]
+    fn sparse_check_counts_zero_overflow_and_overlaps_only() {
+        // A clean batch: disjoint ranges, two resources.
+        assert_eq!(sparse_check_ops(&[(1, 0, 4), (1, 4, 4), (2, 0, 8)]), 0);
+        assert_eq!(sparse_check_ops(&[]), 0);
+        // No tiles, an overlap on one resource, a range past u32.
+        assert_eq!(sparse_check_ops(&[(1, 0, 0)]), 1);
+        assert_eq!(sparse_check_ops(&[(1, 0, 4), (1, 2, 4)]), 1);
+        assert_eq!(sparse_check_ops(&[(1, u32::MAX, 2)]), 1);
+        // The same tiles on different resources are not an overlap,
+        // and touching ranges are not either.
+        assert_eq!(sparse_check_ops(&[(1, 0, 4), (2, 0, 4), (1, 4, 1)]), 0);
+    }
 
     #[test]
     fn rounds_nonempty_width_without_overflow() {

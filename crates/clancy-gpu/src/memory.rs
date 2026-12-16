@@ -611,6 +611,9 @@ pub(crate) fn forget_heap(host: &HostHeap) {
     let gone = memory()
         .as_mut()
         .and_then(|m| m.heaps.remove(&(std::ptr::from_ref(host) as usize)));
+    if gone.is_some() {
+        crate::motor322::note_desc_released(crate::motor322::DescOwner::MemoryDirectory, COPIES + 1);
+    }
     drop(gone);
 }
 
@@ -760,7 +763,11 @@ pub(crate) fn ready(
     let key = std::ptr::from_ref(heap) as usize;
     if let std::collections::hash_map::Entry::Vacant(e) = m.heaps.entry(key) {
         // Held for the heap's life: not given back with a list's slots.
-        let base = heap.dynamic(COPIES + 1)?;
+        let Some(base) = heap.dynamic(COPIES + 1) else {
+            crate::motor322::note_desc_refused(crate::motor322::DescOwner::MemoryDirectory, COPIES + 1);
+            return None;
+        };
+        crate::motor322::note_desc_taken(crate::motor322::DescOwner::MemoryDirectory, COPIES + 1);
         heap.null_raw_uav_at(base);
         e.insert(HeapRun { base, shown: Vec::new(), handed: 0 });
     }

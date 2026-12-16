@@ -2512,6 +2512,7 @@ mod state {
         let _zone = clancy_tracy::zone_fine!("list: mesh dispatch");
         super::count_draw();
         if indirect != 0 {
+            crate::motor322::note_indirect(crate::motor322::Indirect::MeshIndirectDropped);
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!("mesh dispatches: an indirect one dropped (said once)"));
             return;
@@ -2562,6 +2563,7 @@ extern "system" fn execute_indirect(
     let _zone = clancy_tracy::zone_fine!("list: ExecuteIndirect");
     count_draw();
     let Some((stride, args)) = crate::signature::layout(signature) else {
+        crate::motor322::note_indirect(crate::motor322::Indirect::SignatureLayout);
         return;
     };
     let address = crate::resource::buffer_bytes(arguments).map(|(p, _)| p as u64 + offset);
@@ -2580,6 +2582,13 @@ extern "system" fn execute_indirect(
             }
         });
     } else {
+        crate::motor322::note_indirect(if args.len() != 1 {
+            crate::motor322::Indirect::MultiArgSignature
+        } else if address.is_none() {
+            crate::motor322::Indirect::ArgsNotBuffer
+        } else {
+            crate::motor322::Indirect::CountNotBuffer
+        });
         #[cfg(feature = "diagnostics")]
         crate::pipeline::note_why(format!(
             "indirect signature {args:?}: arguments in a buffer {}, count in a buffer {}",

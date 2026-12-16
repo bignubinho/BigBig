@@ -378,6 +378,21 @@ pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
     }
 }
 
+/// Every registered view heap's dynamic-ring snapshot, for the
+/// owner census (`CLANCY_DESCRIPTOR_CENSUS`).
+pub(crate) fn dynamic_census() -> Vec<crate::motor322::DescCensus> {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    heaps
+        .iter()
+        .filter_map(|&(_, _, heap)| {
+            // SAFETY: registered heaps are live (removed when dropped).
+            let host = unsafe { &*(heap as *const Heap) }.host.get()?.as_ref()?;
+            let snap = host.dynamic_census();
+            (snap.dynamic > 0).then_some(snap)
+        })
+        .collect()
+}
+
 impl Drop for Heap {
     fn drop(&mut self) {
         let at = std::ptr::from_ref::<Heap>(self) as usize;

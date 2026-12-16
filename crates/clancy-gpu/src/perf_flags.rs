@@ -53,6 +53,8 @@ pub(crate) const FLAGS: &[&str] = &[
     "CLANCY_KEPT_AUTO",
     "CLANCY_DETILE_BATCH_SMALL",
     "CLANCY_MIPS_COPY_QUEUE",
+    "CLANCY_UPLOAD_LATENCY_STATS",
+    "CLANCY_MIPS_SPEED_PREFETCH",
     "CLANCY_MIPS_VISIBLE_PRIO",
     "CLANCY_MIPS_EXPECTED_BOOST",
     "CLANCY_COPY_TRIM",
@@ -101,6 +103,23 @@ pub(crate) const FLAGS: &[&str] = &[
     "CLANCY_DRAIN_STATS",
     "CLANCY_MIPS_BUDGET_CHUNK_GROUPS",
     "CLANCY_DUMP_PROBE",
+    // vodkafps frente A: wait/miss/bind/owned counters, opt-in.
+    "CLANCY_VODKA_STATS",
+    // vodkafps-b: the Vodka v0.7.6/RDNA pre.4 pieces left over, all
+    // opt-in OFF, all runtime-only (an A/B never cools the manifest).
+    "CLANCY_THIN_STREAM_YIELD",
+    "CLANCY_DS_YIELD",
+    "CLANCY_HEAP_BURST_STATS",
+    "CLANCY_WARM_VRAM_CAP",
+    "CLANCY_SPARSE_CHECK",
+    // impl322-motor V3.22 cells, all opt-in OFF, all runtime-only.
+    "CLANCY_VRAM_SAVING",
+    "CLANCY_VRAM_SAVING_TARGET_PCT",
+    "CLANCY_PIPELINE_DEFER",
+    "CLANCY_HEAP_TRIM_EMPTY",
+    "CLANCY_QUAD_MASK_STATS",
+    "CLANCY_INDIRECT_STATS",
+    "CLANCY_DESCRIPTOR_CENSUS",
 ];
 
 fn format_flag_log(var: &str, label: &str) -> String {
@@ -940,6 +959,40 @@ pub(crate) fn mips_copy_queue() -> bool {
     env_flag(&ON, "CLANCY_MIPS_COPY_QUEUE", "perf: mip uploads on the copy queue over the byte gate (CLANCY_MIPS_COPY_QUEUE)", false)
 }
 
+/// Upload-queue latency counters (`CLANCY_UPLOAD_LATENCY_STATS=1`,
+/// opt-in, vodkafps-c): routed mip drains stamp the copy-fence
+/// value the graphics queue waits for and later drains poll it, so
+/// the log can say the routed fence latency (an upper bound,
+/// polled per drain), the eligible work the byte gate or
+/// partitioning left on the graphics list, the copy backlog, and
+/// the camera-speed distribution the speed thresholds are judged
+/// against (`crate::uploadqueue`). Counters only: no routing,
+/// order, budget or pipeline change with it on, so it can ride on
+/// both sides of an A/B. Off: the host never samples the camera
+/// or reads a clock for it. Runtime-only in the warm manifest.
+#[inline]
+pub(crate) fn upload_latency_stats() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_flag(&ON, "CLANCY_UPLOAD_LATENCY_STATS", "perf: upload copy-queue latency counters (CLANCY_UPLOAD_LATENCY_STATS)", false)
+}
+
+/// Velocity-adaptive mip drain (`CLANCY_MIPS_SPEED_PREFETCH=1`,
+/// opt-in, vodkafps-c): while the title camera's EMA speed counts
+/// as fast (`crate::uploadqueue`, hysteresis, uncalibrated world
+/// units), the copy-queue byte gate drops to a quarter
+/// (`crate::uploadqueue::FAST_GATE_BYTES`, inert without
+/// `CLANCY_MIPS_COPY_QUEUE`) and a set drain budget
+/// (`CLANCY_MIPS_DRAIN` + `CLANCY_DRAIN_BUDGET_MS`) doubles, so
+/// queued uploads record earlier and more of them leave the
+/// graphics list while moving fast. It is not spatial prefetch:
+/// queued mip ops carry no world position to choose by. Off: the
+/// gate and budget are exactly as before. Runtime-only.
+#[inline]
+pub(crate) fn mips_speed_prefetch() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_flag(&ON, "CLANCY_MIPS_SPEED_PREFETCH", "perf: velocity-adaptive mip drain gate/budget (CLANCY_MIPS_SPEED_PREFETCH)", false)
+}
+
 /// Visible mip groups prioritized in bounded drain (`CLANCY_MIPS_VISIBLE_PRIO=1`,
 /// opt-in): under `CLANCY_MIPS_DRAIN`, groups whose handle currently has at least
 /// one live slot in the descriptor registry (`crate::texevents::visible_handles`)
@@ -1158,6 +1211,21 @@ pub(crate) fn drain_stats() -> bool {
     env_flag(&ON, "CLANCY_DRAIN_STATS", "perf: drain cap/EMA counters (CLANCY_DRAIN_STATS)", false)
 }
 
+/// Wait / pipeline-miss / redundant-bind / owned-copy counters
+/// (`CLANCY_VODKA_STATS=1`, opt-in, vodkafps frente A):
+/// `crate::vodka_stats` aggregates blocking fence/readback waits
+/// per frame, synchronous against asynchronous pipeline misses,
+/// binds that sent a `Set*` call against the same bind repeated,
+/// and owned copies read against unread, said every 1,000
+/// submissions. Counters only, so it rides on both sides of an A/B
+/// as constant instrumentation. Off: one OnceLock load per hook.
+/// Runtime-only in the manifest.
+#[inline]
+pub(crate) fn vodka_stats() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_flag(&ON, "CLANCY_VODKA_STATS", "perf: wait/miss/bind/owned counters (CLANCY_VODKA_STATS)", false)
+}
+
 /// Handle groups recorded between two drain-budget checks
 /// (`CLANCY_MIPS_BUDGET_CHUNK_GROUPS=<1..16>`, default 16 = the
 /// behaviour there was, gptuse F5): an A/B factor, not
@@ -1287,6 +1355,69 @@ pub(crate) fn thin_demand() -> bool {
 pub(crate) fn thin_wait_stats() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_flag(&ON, "CLANCY_THIN_WAIT_STATS", "perf: thin-list wait counters (CLANCY_THIN_WAIT_STATS)", false)
+}
+
+/// Translator stream yield (`CLANCY_THIN_STREAM_YIELD=1`, opt-in;
+/// Vodka v0.7.6's `THIN_STREAM_YIELD`): a translator working a
+/// background recording nobody waits on yields its core every
+/// `WORKER_QUANTUM` chunks, so the title's streaming threads and the
+/// DirectStorage workers are not queued behind next-frame lists on a
+/// 6c/12t part. Never while a submission is draining, never on a
+/// required recording, never with a waiter on it, and never on the
+/// submitting thread translating inline (`crate::list::thin`). Off:
+/// no yield, exactly as before. Inert without `CLANCY_DEFER_LISTS`.
+/// Runtime-only in the warm manifest.
+#[inline]
+pub(crate) fn thin_stream_yield() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_flag(&ON, "CLANCY_THIN_STREAM_YIELD", "perf: translator stream yield (CLANCY_THIN_STREAM_YIELD)", false)
+}
+
+/// Heap-pass burst counters (`CLANCY_HEAP_BURST_STATS=1`, opt-in,
+/// counters only; the measurement half of Vodka RDNA pre.4's parallel
+/// heap-pass view remaking): how many slots a pass looks at, bucketed
+/// at the 64-view line pre.4 starts helpers at (and at 1,024/8,192),
+/// with the pass time, said every 256 passes (`crate::draw`). The
+/// parallel pass itself is NOT ported: `Picks` is one mutable map
+/// under one lock for the whole pass, coupled to the heap kernel and
+/// the device-removed check, so helpers would race it; this counter
+/// is the judge of whether a burst ever pays for that redesign. Off:
+/// nothing counted. Runtime-only in the warm manifest.
+#[inline]
+pub(crate) fn heap_burst_stats() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_flag(&ON, "CLANCY_HEAP_BURST_STATS", "perf: heap-pass burst counters (CLANCY_HEAP_BURST_STATS)", false)
+}
+
+/// Warm preload cap scaled by VRAM (`CLANCY_WARM_VRAM_CAP=1`,
+/// opt-in; Vodka RDNA main's warm preload cap by VRAM): the drawn
+/// pipelines kept resident are capped by a VRAM budget (a 32nd of the
+/// card at the measured ~70 KiB a pipeline) instead of the fixed
+/// 6,000, clamped 1,500..=12,000 (`crate::pipeline::created`). An
+/// explicit `CLANCY_DRAWN_CAP` and the roomy-PC uncapped lift still
+/// win; an unknown card keeps 6,000. Off: the fixed cap, exactly as
+/// before. Runtime-only in the warm manifest.
+#[inline]
+pub(crate) fn warm_vram_cap() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_flag(&ON, "CLANCY_WARM_VRAM_CAP", "perf: warm preload cap by VRAM (CLANCY_WARM_VRAM_CAP)", false)
+}
+
+/// Sparse tile-mapping check (`CLANCY_SPARSE_CHECK=1`, opt-in,
+/// diagnostic only; Vodka RDNA pre.3's sparse check for an RX 9070 XT
+/// hang): every `UpdateTileMappings` batch is validated before it is
+/// sent (no zero-tile op, no overlapping tile range on one resource,
+/// no range past `u32`) and the registry's invariants are counted
+/// (a chunk past its buffer, a live mapped chunk with no user and no
+/// idle stamp, a to-map entry gone or already mapped). Violations
+/// are warned and counted; nothing is altered, dropped or reordered,
+/// so a clean run says the mappings were well-formed and a dirty one
+/// names the send. Off: no check, no cost per submit. Runtime-only
+/// in the warm manifest.
+#[inline]
+pub(crate) fn sparse_check() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_flag(&ON, "CLANCY_SPARSE_CHECK", "perf: sparse tile-mapping check (CLANCY_SPARSE_CHECK)", false)
 }
 
 /// Host-copy change log kept for the heap pass (`CLANCY_VIEW_LOG=<n>`,
@@ -1659,6 +1790,97 @@ fn parse_waitable_latency(text: Option<&str>) -> u32 {
         .and_then(|v| v.parse::<u32>().ok())
         .filter(|n| (1..=4).contains(n))
         .unwrap_or(1)
+}
+
+
+/// 8 GB-class VRAM saving form (`CLANCY_VRAM_SAVING=1`, opt-in,
+/// impl322-motor): on a card whose budget is at most 10 GiB and
+/// only while use is at or past the target percent of the budget
+/// (`CLANCY_VRAM_SAVING_TARGET_PCT`, 88 by default), the kept-mip
+/// ceiling falls to 1024 MiB and placed-buffer heap pieces are
+/// chosen true best-fit (`crate::motor322`). No pressure or a
+/// bigger card (the RX 9070 16 GB included): inactive, logged by
+/// reason, nothing changes. Off: exactly as before. Runtime-only.
+#[inline]
+pub(crate) fn vram_saving() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_flag(&ON, "CLANCY_VRAM_SAVING", "perf: 8GB-class VRAM saving under pressure (CLANCY_VRAM_SAVING)", false)
+}
+
+/// `CLANCY_VRAM_SAVING_TARGET_PCT=<50..95>`: the budget percent at
+/// which the saving form engages; 88 by default, junk reads as 88.
+pub(crate) fn vram_saving_target_pct() -> u64 {
+    static PCT: OnceLock<u64> = OnceLock::new();
+    *PCT.get_or_init(|| {
+        let pct = parse_vram_saving_target_pct(
+            std::env::var("CLANCY_VRAM_SAVING_TARGET_PCT").ok().as_deref(),
+        );
+        tracing::info!(pct, "perf: VRAM saving target percent (CLANCY_VRAM_SAVING_TARGET_PCT)");
+        pct
+    })
+}
+
+fn parse_vram_saving_target_pct(raw: Option<&str>) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .map_or(88, |n| n.clamp(50, 95))
+}
+
+/// Deferred-pipeline cell (`CLANCY_PIPELINE_DEFER=1`, opt-in,
+/// impl322-motor): the first ask for a not-yet-made, non-lasting,
+/// non-cull, non-quad pipeline defers instead of waiting (the draw
+/// is dropped that frame, the workers keep making it); the next
+/// ask waits in full, so a pipeline costs at most one frame.
+/// Lasting and culling pipelines never defer. Off: the standing
+/// wait. Runtime-only.
+#[inline]
+pub(crate) fn pipeline_defer() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_flag(&ON, "CLANCY_PIPELINE_DEFER", "perf: defer first ask for an unmade pipeline (CLANCY_PIPELINE_DEFER)", false)
+}
+
+/// Empty-heap trim cell (`CLANCY_HEAP_TRIM_EMPTY=1`, opt-in,
+/// impl322-motor): under card pressure (use at the layer target)
+/// an empty card heap's spare is released at the once-a-second
+/// sweep without the standing 5 s idle wait (`crate::heaps`
+/// `trim_idle_card_spare`). Without pressure nothing is trimmed;
+/// `CLANCY_SPARE_TRIM=0` still disables the sweep entirely.
+/// Runtime-only.
+#[inline]
+pub(crate) fn heap_trim_empty() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_flag(&ON, "CLANCY_HEAP_TRIM_EMPTY", "perf: trim empty card heap spare under pressure (CLANCY_HEAP_TRIM_EMPTY)", false)
+}
+
+/// Quad-mask variant counters (`CLANCY_QUAD_MASK_STATS=1`, opt-in,
+/// impl322-motor): variants asked/made/kept/not-kept and asks that
+/// skipped to the base pipeline, in every build (the diagnostics
+/// quad report needs the diagnostics feature). Counters only.
+/// Runtime-only.
+#[inline]
+pub(crate) fn quad_mask_stats() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_flag(&ON, "CLANCY_QUAD_MASK_STATS", "perf: quad-mask variant counters (CLANCY_QUAD_MASK_STATS)", false)
+}
+
+/// ExecuteIndirect reason counters (`CLANCY_INDIRECT_STATS=1`,
+/// opt-in, impl322-motor): ran/masked-out and every fail-closed
+/// drop by reason, stride-12 dispatch/mesh apart. Counters only:
+/// nothing runs or drops differently. Runtime-only.
+#[inline]
+pub(crate) fn indirect_stats() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_flag(&ON, "CLANCY_INDIRECT_STATS", "perf: ExecuteIndirect reason counters (CLANCY_INDIRECT_STATS)", false)
+}
+
+/// Dynamic-descriptor owner census (`CLANCY_DESCRIPTOR_CENSUS=1`,
+/// opt-in, impl322-motor): live slots by owner (root UAV, list
+/// singles, memory directory) against the ring snapshot (fixed,
+/// chunk remainder, unknown must be 0). Counters only; the ring
+/// is neither widened nor pruned. Runtime-only.
+#[inline]
+pub(crate) fn descriptor_census() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_flag(&ON, "CLANCY_DESCRIPTOR_CENSUS", "perf: dynamic descriptor owner census (CLANCY_DESCRIPTOR_CENSUS)", false)
 }
 
 #[cfg(test)]

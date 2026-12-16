@@ -3012,13 +3012,27 @@ impl Store {
             kept_limit_with_auto(Some(f.target()), kept_cap(), crate::perf_flags::kept_auto()),
             self.limit,
         );
+        // impl322-motor: the 8 GB saving form caps the ceiling only
+        // under pressure on an 8 GB-class card (CLANCY_VRAM_SAVING,
+        // OFF); applied after the quantize so the cap really holds.
+        let saving = crate::motor322::vram_saving_limit(
+            self.limit,
+            f.budget,
+            f.used,
+            crate::perf_flags::vram_saving(),
+            crate::perf_flags::vram_saving_target_pct(),
+        );
+        crate::motor322::note_vram_saving(saving);
+        self.limit = saving.limit;
         self.trim_to_limit(frame);
         // STR-04 + V3.8: say the effective ceiling and its source.
         // With a cap set the source is the cap, whatever kept-auto
         // says; `effective_mb=2048 source=cap` is the V3.8 check.
         if self.logged_limit != self.limit {
             self.logged_limit = self.limit;
-            let source = if kept_cap().is_some() {
+            let source = if saving.active {
+                "vram-saving"
+            } else if kept_cap().is_some() {
                 "cap"
             } else if crate::perf_flags::kept_auto() {
                 "auto"
