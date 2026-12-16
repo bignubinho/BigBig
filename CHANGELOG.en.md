@@ -1,4 +1,39 @@
-## V3.22 - a launcher that reflects the game (front B, no deploy)
+# BIGBIG — changelog
+
+[Português (Brasil)](CHANGELOG.md) · **English**
+
+Own versioning: a normal deploy bumps the minor (V2.1, V2.2, ...); a large
+change bumps the major. **V3 only when car, terrain and pedestrian textures
+are fixed in a driving test**, without losing fps. Full rule in
+[docs/bigbig-versioning.md](docs/bigbig-versioning.md).
+
+Base: official Clancy v1.8.3, forked side by side, upstream kept intact as
+rollback. Measurement hardware: RX 9070 16 GB + Ryzen 5 5600 + 32 GB
+DDR4-3200, 2560×1440. Goal: everything on full, 35 native fps, no ugly
+picture.
+
+## V3.22 - a launcher that reflects the game + opt-in OFF engine (impl322 integration)
+
+- Integration of fronts A-E: the GPT V3.21 diagnostics, the
+  launcher (front B), the engine (front C), config/profile
+  restored from the good base (front D) and the audit (front
+  E). Every new performance piece is born opt-in OFF and
+  runtime-only; no engine default changes. No FPS/texture gain
+  claimed: NOT QUANTIFIABLE WITHOUT BENCHMARK (A/B one factor
+  at a time, same route, no Frame Generation, each opening
+  asked by Diego). F10 is V3.23's.
+- Detile: a panic-poisoned scratch pool is now discarded whole
+  AND the poison is cleared (`clear_poison`), with an
+  injected-panic test proving the discard, the cleared poison
+  and retention after recovery (before, the fresh pool was
+  discarded again on every lock). `Prepared` documents its
+  lifetime invariant via `gpu_holds`, no fence wait in Drop.
+- V322 profile captured from the good V319 base (texture full,
+  FSR native, vsync off, the good base's FG), not from the
+  degraded config (FSR Quality/FSR FG/vsync on) that was
+  installed.
+
+### A launcher that reflects the game (front B)
 
 - Catalog of the published versions with each zip's SHA-256 shown
   before any click; installing stays a click after a question, never
@@ -22,29 +57,10 @@
   10 GB or more) warns; `fg_backend=streamline` where it cannot run
   warns and a stale `menu_style.ini` is forced back to `ngx`. A test
   of the option -> profile -> env chain.
-- VIctory Bogdy launcher ideas reimplemented in our own code, credit
+- Victory Bogdy launcher ideas reimplemented in our own code, credit
   in NOTICE. No FPS gain claimed; F10 is V3.23's.
 
-## V3.21 - descriptor exhaustion diagnostics
-
-- Dynamic descriptor allocation refusal logs now identify the exact Rust call site that requested the slots, including the reclaim-and-retry diagnostic.
-- This is diagnostic instrumentation only. It does not yet fix descriptor-ring saturation, texture quality/streaming, or native gameplay FPS.
-# BIGBIG — changelog
-
-[Português (Brasil)](CHANGELOG.md) · **English**
-
-Own versioning: a normal deploy bumps the minor (V2.1, V2.2, ...); a large
-change bumps the major. **V3 only when car, terrain and pedestrian textures
-are fixed in a driving test**, without losing fps. Full rule in
-[docs/bigbig-versioning.md](docs/bigbig-versioning.md).
-
-Base: official Clancy v1.8.3, forked side by side, upstream kept intact as
-rollback. Measurement hardware: RX 9070 16 GB + Ryzen 5 5600 + 32 GB
-DDR4-3200, 2560×1440. Goal: everything on full, 35 native fps, no ugly
-picture.
-
-
-## Unreleased - impl322-motor (V3.22 motor: 8GB/descriptors/counters; opt-in OFF)
+### Engine: 8 GB, descriptors and counters (front C; opt-in OFF)
 
 - Selectively integrated the vodkafps-a (wait/miss/bind/owned
   counters), vodkafps-b (yield/warm/sparse) and vodkafps-c
@@ -72,7 +88,7 @@ picture.
   BENCHMARK. A/B one factor at a time, same route, no Frame
   Generation, each opening asked by Diego.
 
-## Unreleased - vodkafps-b (remaining Vodka 0.7.6/RDNA pre.4 pieces; opt-in OFF)
+### Vodkafps-b (remaining Vodka 0.7.6/RDNA pre.4 pieces; opt-in OFF)
 
 - CLANCY_THIN_STREAM_YIELD=1: a translator on a background list
   nobody waits on yields its core every 4 chunks (never while a
@@ -96,7 +112,7 @@ picture.
 - All opt-in OFF and runtime-only; no default changes, no fps gain
   claimed: NOT QUANTIFIABLE WITHOUT BENCHMARK. One-factor A/B, same
   route, no Frame Generation, opening requested by Diego.
-## Unreleased - vodkafps-c (upload queue/latency + velocity prefetch; opt-in OFF)
+### Vodkafps-c (upload queue/latency + velocity prefetch; opt-in OFF)
 
 - CLANCY_UPLOAD_LATENCY_STATS=1 (OFF, runtime-only): texture
   copy-queue counters - routed drain fence latency (upper bound,
@@ -109,6 +125,21 @@ picture.
   prefetch: queued mip ops carry no world position to choose by.
 - No default changes, no gain claimed: A/B one factor at a time,
   same route, no Frame Generation.
+
+## V3.21 - descriptor exhaustion diagnostics (GPT)
+
+- Dynamic descriptor allocation refusal logs now name the exact
+  call site that requested the slots (`caller=` on the circuit
+  breaker and no-free-run refusal logs; the reclaim-and-retry
+  log did not gain the field).
+- Texture ingress counters (`title texture ingress
+  create/map/unmap/write/evented/video/feed`, every 1,000
+  submissions, behind `CLANCY_TEX_AGE`): counting only, no
+  behaviour changes.
+- Diagnostic milestone only: it does not fix descriptor-ring
+  saturation, texture quality/streaming or native FPS. The
+  driving `failures` delta stays unmeasured until the session
+  Diego asks for.
 
 ## V3.20 - fpsports (heap K2 shadow + detile joblist group; opt-in OFF)
 

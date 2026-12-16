@@ -1,4 +1,37 @@
-## V3.22 - launcher que reflete o jogo (frente B, sem deploy)
+# BIGBIG — changelog
+
+**Português (Brasil)** · [English](CHANGELOG.en.md)
+
+Versionamento próprio: deploy comum sobe o minor (V2.1, V2.2, ...); mudança
+grande sobe o major. **V3 só quando a textura de carros, terreno e humanos
+estiver corrigida no teste dirigindo**, sem perder fps. Regra completa em
+[docs/bigbig-versioning.md](docs/bigbig-versioning.md).
+
+Base: Clancy oficial v1.8.3, fork lado a lado, oficial intacto como rollback.
+Hardware de medição: RX 9070 16 GB + Ryzen 5 5600 + 32 GB DDR4-3200,
+2560×1440. Meta: tudo no full, 35 fps nativos, sem gráfico feio.
+
+## V3.22 - launcher que reflete o jogo + motor opt-in OFF (integracao impl322)
+
+- Integracao das frentes A-E: diagnostico V3.21 do GPT, launcher
+  (frente B), motor (frente C), config/perfil restaurado da base
+  boa (frente D) e auditoria (frente E). Tudo que e peca nova de
+  desempenho nasce opt-in OFF e runtime-only; nenhum default de
+  motor muda. Nenhum ganho de FPS/textura declarado: NAO
+  QUANTIFICAVEL SEM BENCHMARK (A/B um fator por vez, mesma rota,
+  sem Frame Generation, abertura pedida pelo Diego). F10 fica
+  para a V3.23.
+- Detile: pool scratch envenenado por panic agora e descartado
+  inteiro E o poison e limpo (`clear_poison`), com teste de
+  panic injetado provando descarte, poison limpo e retencao
+  depois da recuperacao (antes o pool novo era descartado de
+  novo a cada lock). `Prepared` documenta o invariante de
+  lifetime via `gpu_holds`, sem fence wait no Drop.
+- Perfil V322 capturado da base boa V319 (textura full, FSR
+  native, vsync off, FG da base boa), nao da config degradada
+  (FSR Quality/FG FSR/vsync on) que estava instalada.
+
+### Launcher que reflete o jogo (frente B)
 
 - Catalogo de versoes publicadas com SHA-256 do zip visivel antes do
   clique; instalar continua sendo clique apos pergunta, nunca
@@ -21,28 +54,10 @@
   inerte (budget padrao, placa >=10 GB) avisa; `fg_backend=streamline`
   onde nao roda avisa e o `menu_style.ini` velho e forcado de volta
   para `ngx`. Teste da cadeia opcao -> perfil -> env.
-- Ideias do launcher VIctory Bogdy reimplementadas em codigo proprio,
+- Ideias do launcher Victory Bogdy reimplementadas em codigo proprio,
   credito no NOTICE. Sem ganho de FPS declarado; F10 fica para V3.23.
 
-## V3.21 - descriptor exhaustion diagnostics
-
-- Dynamic descriptor allocation refusal logs now identify the exact Rust call site that requested the slots, including the reclaim-and-retry diagnostic.
-- This is diagnostic instrumentation only. It does not yet fix descriptor-ring saturation, texture quality/streaming, or native gameplay FPS.
-# BIGBIG — changelog
-
-**Português (Brasil)** · [English](CHANGELOG.en.md)
-
-Versionamento próprio: deploy comum sobe o minor (V2.1, V2.2, ...); mudança
-grande sobe o major. **V3 só quando a textura de carros, terreno e humanos
-estiver corrigida no teste dirigindo**, sem perder fps. Regra completa em
-[docs/bigbig-versioning.md](docs/bigbig-versioning.md).
-
-Base: Clancy oficial v1.8.3, fork lado a lado, oficial intacto como rollback.
-Hardware de medição: RX 9070 16 GB + Ryzen 5 5600 + 32 GB DDR4-3200,
-2560×1440. Meta: tudo no full, 35 fps nativos, sem gráfico feio.
-
-
-## Nao lancado - impl322-motor (V3.22 motor: 8GB/descritores/contadores; opt-in OFF)
+### Motor: 8 GB, descritores e contadores (frente C; opt-in OFF)
 
 - Integradas seletivo as branches vodkafps-a (contadores
   espera/miss/bind/owned), vodkafps-b (yield/warm/sparse) e
@@ -67,7 +82,7 @@ Hardware de medição: RX 9070 16 GB + Ryzen 5 5600 + 32 GB DDR4-3200,
   SEM BENCHMARK. A/B um fator por vez, mesma rota, sem Frame
   Generation, abertura pedida pelo Diego.
 
-## Nao lancado - vodkafps-b (pecas restantes Vodka 0.7.6/RDNA pre.4; opt-in OFF)
+### Vodkafps-b (pecas restantes Vodka 0.7.6/RDNA pre.4; opt-in OFF)
 
 - CLANCY_THIN_STREAM_YIELD=1: tradutor em lista de fundo que ninguem
   espera cede o nucleo a cada 4 chunks (nunca com submissao drenando,
@@ -91,7 +106,7 @@ Hardware de medição: RX 9070 16 GB + Ryzen 5 5600 + 32 GB DDR4-3200,
 - Tudo opt-in OFF e runtime-only; nenhum default muda, nenhum ganho
   de fps declarado: NAO QUANTIFICAVEL SEM BENCHMARK. A/B um fator por
   vez, mesma rota, sem Frame Generation, abertura pedida pelo Diego.
-## Nao lancado - vodkafps-c (upload fila/latencia + prefetch por velocidade; opt-in OFF)
+### Vodkafps-c (upload fila/latencia + prefetch por velocidade; opt-in OFF)
 
 - CLANCY_UPLOAD_LATENCY_STATS=1 (OFF, runtime-only): contadores da
   fila de copia de textura - latencia da fence dos drains roteados
@@ -104,6 +119,21 @@ Hardware de medição: RX 9070 16 GB + Ryzen 5 5600 + 32 GB DDR4-3200,
   mip na fila nao tem posicao no mundo para escolher textura.
 - Nenhum default muda, nenhum ganho declarado: A/B um fator por
   vez, mesma rota, sem Frame Generation.
+
+## V3.21 - diagnostico de esgotamento de descritores (GPT)
+
+- Log de recusa de alocacao de descritor dinamico agora nomeia
+  o call site exato que pediu os slots (`caller=` nos logs de
+  recusa do circuit breaker e de sem-run-livre; o log de
+  reclaim-and-retry nao ganhou o campo).
+- Contadores de ingress de textura (`title texture ingress
+  create/map/unmap/write/evented/video/feed`, a cada 1.000
+  submissions, atras de `CLANCY_TEX_AGE`): so contagem, nenhum
+  comportamento muda.
+- Marco diagnostico apenas: nao corrige a saturacao do anel de
+  descritores, qualidade/streaming de textura nem FPS nativo.
+  Delta de `failures` dirigindo segue nao medido ate a sessao
+  pedida pelo Diego.
 
 ## V3.20 - fpsports (heap K2 shadow + detile joblist group; opt-in OFF)
 

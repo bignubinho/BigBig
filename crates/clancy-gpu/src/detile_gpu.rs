@@ -178,15 +178,20 @@ impl<T> ScratchPool<T> {
     }
 }
 
+impl<T> Default for ScratchPool<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 static SCRATCH: Mutex<ScratchPool<ID3D12Resource>> = Mutex::new(ScratchPool::new());
 
-/// Locks a scratch pool, recovering from poison with a warning and an
-/// invariant repair instead of silently: a panic while the lock was
-/// held can leave `creating` counting a creation that will never
-/// finish (the increment and the decrement both happen under this
-/// lock), which would refuse every later arena for the rest of the
-/// run. On poison the counter is clamped to what the pool can still
-/// be creating, so the pool keeps working and the log says why.
+/// Locks a scratch pool, recovering from poison by invalidating the entire pool
+/// and forcing clean recreation. A panic while the lock was held can leave
+/// `creating` counting a creation that will never finish (the increment and
+/// the decrement both happen under this lock), and arenas in a partially
+/// created state. On poison we discard the entire pool state so no corrupted
+/// arenas or counters persist.
 fn lock_scratch<T>(scratch: &Mutex<ScratchPool<T>>) -> std::sync::MutexGuard<'_, ScratchPool<T>> {
     match scratch.lock() {
         Ok(pool) => pool,
@@ -194,11 +199,19 @@ fn lock_scratch<T>(scratch: &Mutex<ScratchPool<T>>) -> std::sync::MutexGuard<'_,
             static SAID: std::sync::Once = std::sync::Once::new();
             SAID.call_once(|| {
                 tracing::warn!(
-                    "GPU detile scratch pool lock was poisoned by a panic; recovering with the creating counter clamped"
+                    "GPU detile scratch pool lock was poisoned by a panic; discarding pool and forcing clean recreation"
                 );
             });
+            // Discard the poisoned pool entirely — its arenas and creating
+            // counter may be in an inconsistent state. Return a fresh pool.
             let mut pool = poisoned.into_inner();
-            pool.creating = pool.creating.min(pool.arenas.len());
+            *pool = ScratchPool::new();
+            // Clear the poison flag itself: without this every later
+            // lock re-enters this branch and discards the fresh pool
+            // again, so the scratch never retains an arena after the
+            // first panic (impl322-e). The state above is already the
+            // clean replacement, so clearing is sound here.
+            scratch.clear_poison();
             pool
         }
     }
@@ -355,7 +368,23 @@ impl Prepared {
     }
 }
 
-// SAFETY: D3D12 resources are free-threaded; the source mapping is copied before publication.
+impl Drop for Prepared {
+    fn drop(&mut self) {
+        // The scratch arena lifetime is managed by `gpu_holds` in
+        // `Host::mips_send`, which retains a clone of `_scratch` via
+        // `scratch_hold()` until the submission retires (after GPU
+        // completion on the same queue). This `Drop` does nothing;
+        // releasing `_scratch` here is safe because `gpu_holds` holds
+        // the last strong reference until the GPU work is done.
+    }
+}
+
+// SAFETY: All fields are `Send` (COM interfaces and `Arc<Scratch<T>>` where
+// `Scratch<T>` contains only `Send` types). The `_scratch` Arc's lifetime
+// is bounded by the submission via `gpu_holds` + `retire`, not by this
+// value's thread affinity. Moving `Prepared` across threads is safe as
+// long as it reaches `gpu_batch` before being dropped, which the call
+// graph guarantees (prepare -> Op -> queue -> gpu_batch -> gpu_holds).
 unsafe impl Send for Prepared {}
 
 /// One GPU detile attempt, for the refusal counters: declined attempts
@@ -1630,8 +1659,10 @@ mod tests {
     }
 
     #[test]
-    fn scratch_pool_recovers_from_poison_with_creating_clamped() {
+    fn scratch_pool_recovers_from_poison_discarding_pool_and_clearing_poison() {
         let pool = Mutex::new(ScratchPool::<u64>::new());
+        // Retain one arena first, so the discard is observable.
+        let kept = output_buffer_in(&pool, 512, NARROW_SCRATCH, Some).unwrap();
         // Poison the lock the way a panic under it would, leaving a
         // creating count no finished creation will ever decrement.
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1641,10 +1672,20 @@ mod tests {
         }));
         assert!(pool.is_poisoned());
         // The next reservation recovers instead of refusing forever:
-        // creating is clamped to the arenas the pool actually holds.
+        // the whole pool (arenas + creating) is discarded and the
+        // poison flag is cleared, not just worked around.
         let made = output_buffer_in(&pool, 512, NARROW_SCRATCH, Some).unwrap();
         assert_eq!(made.1, 0);
+        assert!(!Arc::ptr_eq(&kept.2, &made.2));
+        assert!(!pool.is_poisoned(), "clear_poison must run on recovery");
         assert_eq!(lock_scratch(&pool).creating, 0);
+        // And the fresh pool retains: a later reservation reuses the
+        // arena made after recovery instead of discarding it again.
+        drop(made);
+        let reused =
+            output_buffer_in(&pool, 512, NARROW_SCRATCH, |_| panic!("should reuse")).unwrap();
+        assert_eq!(reused.1, 0);
+        assert!(!pool.is_poisoned());
     }
 
     #[test]
