@@ -12,6 +12,33 @@ rollback. Measurement hardware: RX 9070 16 GB + Ryzen 5 5600 + 32 GB
 DDR4-3200, 2560×1440. Goal: everything on full, 35 native fps, no ugly
 picture.
 
+## V3.20 - fpsports (heap K2 shadow + detile joblist group; opt-in OFF)
+
+- Rust: CLANCY_HEAP_K2_SHADOW=1 (OFF, runtime-only) classifies every
+  heap_buffers refresh (owned/plain/exact/dirty/clean) without
+  skipping anything: same set, same order, same holds. False-skip
+  oracle (clean with copied bytes = proof failed, counted whole)
+  and measured savable cost (clean_update_us - decide_us) per
+  origin, logged every 256 passes. Decides whether K2 deserves to
+  exist before any skip; gate: false_skip=0 and >=0.5 ms median or
+  >=2 ms P95 per frame on the route.
+- HLSL detile job-list: CLANCY_DETILE_JOBLIST_GROUP=1 (OFF,
+  runtime-only, inert without CLANCY_DETILE_JOBLIST) groups
+  non-consecutive segments of the same arena (A-B-A becomes one
+  dispatch/table), with a two-level fallback never worse than the
+  segmented path and group counters (attempts, merged, captured
+  pieces, fallback by reason). HLSL kernel unchanged; only the host
+  builds the table.
+- fpsports research (no code): other ports/emulators converge on
+  never blocking the frame, usage-profiled caches, no needless
+  CPU-GPU sync, event-driven coherence and less per-draw work;
+  read-only RE of the Xbox copy confirms DirectStorage as the
+  streaming path, paged/scatter memory, Scarlett-swizzled textures
+  and prebuilt batched BVH. GTA original untouched.
+- No default changes, no fps gain claimed: impact NOT QUANTIFIABLE
+  WITHOUT BENCHMARK. One-factor A/B, same route, no Frame
+  Generation, opening requested by Diego.
+
 ## V3.19 - C++/HLSL/Rust cppnext (detile job-list gate + drain stats; opt-in OFF)
 
 - HLSL detile job-list: fallback counted by reason (too small, no pass,
