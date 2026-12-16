@@ -210,6 +210,22 @@ static TEX_AGE_SUM: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static TEX_AGE_MAX: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static TEX_AGE_DEFERRED_MAX: AtomicU64 = AtomicU64::new(0);
 static TEX_AGE_SUBMISSIONS: AtomicU64 = AtomicU64::new(0);
+// Event ingress counters for the 1,000-submission texture-age window.
+static TEX_AGE_EVENTS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+const AGE_CREATED: usize = 0;
+const AGE_MAPPED: usize = 1;
+const AGE_UNMAPPED: usize = 2;
+const AGE_UNMAP_WRITTEN: usize = 3;
+const AGE_UNMAP_EVENTED: usize = 4;
+const AGE_VIDEO_WRITEBACK: usize = 5;
+const AGE_FEED_UPLOADS: usize = 6;
+
+#[inline]
+fn age_event(index: usize, amount: u64) {
+    if crate::perf_flags::tex_age() {
+        TEX_AGE_EVENTS[index].fetch_add(amount, Relaxed);
+    }
+}
 /// V3.8 (fixtex A2) stage-age counters, same flag and window: where
 /// the placeholder's age is spent, decomposed. Submissions per
 /// observed frame (a frame with no `texture_send` is invisible, so
@@ -470,6 +486,7 @@ fn tex_age_submission() {
     let subs_total = SUBS_FRAME_TOTAL.swap(0, Relaxed);
     let subs_max = SUBS_FRAME_MAX.swap(0, Relaxed);
     let drain_empty = take2(&DRAIN_EMPTY);
+    let age_events = TEX_AGE_EVENTS.each_ref().map(|s| s.swap(0, Relaxed));
     let (mt, mtb) = (take2(&MIPS_TAKEN), take2(&MIPS_TAKEN_BYTES));
     let (mdc, mdcb) = (take2(&MIPS_DEFERRED_CAP), take2(&MIPS_DEFERRED_CAP_BYTES));
     let (mdb, mdbb) = (take2(&MIPS_DEFERRED_BUDGET), take2(&MIPS_DEFERRED_BUDGET_BYTES));
@@ -498,7 +515,7 @@ fn tex_age_submission() {
          subs lag buckets first {subs_lag0:?} refill {subs_lag1:?}; \
          held now max {}, slot-subs due/unsent/waiting-fin {held_subs:?}, oldest unsent {} frames, waiting-fin lag max {} subs, no-texture {}; \
          flips {} mean {:.1} frames buckets {flip_buckets:?}, sent-to-flip mean {:.1} frames ({} stamped), given up due/unsent/waiting-fin {given_up:?}; \
-         drain carry frames {carry_frames} progress-only {carry_progress} debt {:.2} MiB; hosted retry attempts {retry_attempts} suppressed {retry_suppressed} ok {retry_ok} exhausted {retry_exhausted}",
+         drain carry frames {carry_frames} progress-only {carry_progress} debt {:.2} MiB; hosted retry attempts {retry_attempts} suppressed {retry_suppressed} ok {retry_ok} exhausted {retry_exhausted}; title texture ingress create/map/unmap/write/evented/video/feed {age_events:?}",
         if frames_obs > 0 { subs_total as f64 / frames_obs as f64 } else { 0.0 },
         drain_empty[0],
         drain_empty[1],
@@ -4320,6 +4337,7 @@ pub(crate) fn seen(resource: crate::object::This) -> String {
 
 /// A title texture was created (`kind`); counted if the title fills it.
 pub(crate) fn object_created(resource: crate::object::This, kind: crate::resource::Creation) {
+    age_event(AGE_CREATED, 1);
     if crate::resource::title_fills(resource) {
         add(OBJECT_CREATED + kind.index(), 1);
     }
@@ -4356,6 +4374,7 @@ pub(crate) fn object_released(resource: crate::object::This) {
 
 /// A Map of texture `resource` gave the title its memory.
 pub(crate) fn object_mapped(resource: crate::object::This) {
+    age_event(AGE_MAPPED, 1);
     let frame = crate::frame::current();
     with_objects(|o| {
         o.open.entry(resource as usize).or_default().maps.push(frame);
@@ -4379,6 +4398,7 @@ pub(crate) fn object_mapped(resource: crate::object::This) {
 /// lock among them stated a mode that may write ([`lock_written`]); with no
 /// mode stated it is not uploaded (counted).
 pub(crate) fn object_unmapped(resource: crate::object::This) {
+    age_event(AGE_UNMAPPED, 1);
     let mode = UNLOCKING.get();
     let flagged = !crate::resource::title_fills(resource);
     let wrote = crate::texture::host_wrote(resource as usize);
@@ -4390,6 +4410,7 @@ pub(crate) fn object_unmapped(resource: crate::object::This) {
         _ => {}
     }
     let written = mode != READ_LOCK;
+    age_event(AGE_UNMAP_WRITTEN, u64::from(written));
     let stated = mode != 0 && mode != READ_LOCK;
     let frame = crate::frame::current();
     let last = with_objects(|o| {
@@ -4444,6 +4465,7 @@ pub(crate) fn object_unmapped(resource: crate::object::This) {
         add(UNMAP_NOT_EVENTED, 1);
         return;
     }
+    age_event(AGE_UNMAP_EVENTED, 1);
     let Some((memory, desc)) = crate::resource::texture_memory(resource) else { return };
     add(UNMAPS_WRITTEN, 1);
     let address = memory as u64;
@@ -4642,6 +4664,7 @@ fn feed(address: u64, found: Vec<crate::resource::AtAddress>, fill: Fill, counts
             crate::descriptor::MAKINGS[crate::descriptor::COPY_AT_STATEMENT].fetch_add(1, Relaxed);
         }
     }
+    age_event(AGE_FEED_UPLOADS, uploaded as u64);
     uploaded
 }
 
@@ -4846,6 +4869,7 @@ pub fn video_written(windows: crate::streamed::Windows, player: usize, set: u32,
     #[cfg(feature = "diagnostics")]
     let began = std::time::Instant::now();
     add(VIDEO_WRITEBACKS, 1);
+    age_event(AGE_VIDEO_WRITEBACK, 1);
     if with_objects(|o| o.last_set.insert(player, set)) == Some(set) {
         add(VIDEO_SAME_SET, 1);
     }
