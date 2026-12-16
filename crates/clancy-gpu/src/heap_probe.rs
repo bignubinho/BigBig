@@ -1,0 +1,460 @@
+//! `CLANCY_HEAP_PROBE=1` (opt-in, default off, runtime-only): the split of
+//! the heap-buffer pass (`draw::State::heap_buffers`) and of what its
+//! refreshes cost at submission, said in the log every 256 normal passes
+//! as two `heap_probe v1 kind=pass|submit` key=value lines.
+//!
+//! Design: `hlslcpp2-probe-design.md`. No clock per item: phase marks in
+//! the pass only, and the per-copy update time is the one `Batch::update`
+//! already reads. No atomic per copy on the pass thread (locals summed
+//! once a pass); wide-flush jobs write sharded counters (job index % 8).
+//! Off: one `OnceLock` load per pass/submission and predictable branches.
+//! A complete (`all`) pass is counted apart and kept out of the phase
+//! averages/histograms: the decision is about the steady regime.
+//! Detile is deliberately not counted here (separate front).
+
+use std::sync::atomic::{AtomicU64, Ordering};
+
+pub(crate) const WINDOW: u64 = 256;
+const PHASE_EDGES: [u64; 7] = [100, 250, 500, 1000, 2000, 4000, 8000];
+const PREP_EDGES: [u64; 11] = [
+    500, 1000, 2000, 3000, 4000, 5000, 6500, 8000, 10000, 13000, 16000,
+];
+
+/// Bucket of `us` under `edges`: first edge above it, else the last bucket.
+fn bucket(us: u64, edges: &[u64]) -> usize {
+    edges.iter().position(|&e| us < e).unwrap_or(edges.len())
+}
+
+/// Which origin class a gathered copy's plain refreshes came from.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Class {
+    HeapWatched = 0,
+    HeapUnwatched = 1,
+    Mixed = 2,
+    Other = 3,
+    Exact = 4,
+}
+
+const CLASSES: usize = 5;
+/// Per class: copies, dirty (copied > 0), span bytes, copied bytes, update us.
+const COPY_FIELDS: usize = 5;
+const SHARDS: usize = 8;
+
+pub(crate) fn classify(heap_members: u32, other_members: u32, unwatched: bool) -> Class {
+    match (heap_members > 0, other_members > 0) {
+        (true, true) => Class::Mixed,
+        (true, false) if unwatched => Class::HeapUnwatched,
+        (true, false) => Class::HeapWatched,
+        _ => Class::Other,
+    }
+}
+
+/// One normal (or complete) pass, measured by the caller.
+#[derive(Default, Clone, Copy)]
+pub(crate) struct PassSample {
+    pub all: bool,
+    pub frame: u64,
+    pub collect_us: u64,
+    pub bywatch_us: u64,
+    pub resolve_us: u64,
+    pub spans_us: u64,
+    pub refresh_us: u64,
+    pub other_us: u64,
+    pub total_us: u64,
+    pub bywatch_keys: u64,
+    pub bywatch_hit_keys: u64,
+    pub changes_raw: u64,
+    pub changes_joined: u64,
+    pub named: u64,
+    pub why: [u64; 5],
+    pub resolve_changed: u64,
+    pub views: u64,
+    pub slots_total: u64,
+    pub copies: u64,
+    pub spans_rebuild: u64,
+    pub skip_unwatched: u64,
+    pub owned: u64,
+    pub owned_first: u64,
+    pub defer: u64,
+    pub defer_dup: u64,
+    pub bytes_defer: u64,
+    pub bytes_owned: u64,
+}
+
+// Pass aggregates, by index.
+const P_PASSES: usize = 0;
+const P_ALL_PASSES: usize = 1;
+const P_ALL_US: usize = 2;
+const P_COLLECT: usize = 3;
+const P_BYWATCH: usize = 4;
+const P_RESOLVE: usize = 5;
+const P_SPANS: usize = 6;
+const P_REFRESH: usize = 7;
+const P_OTHER: usize = 8;
+const P_TOTAL: usize = 9;
+const P_BYWATCH_KEYS: usize = 10;
+const P_BYWATCH_HIT: usize = 11;
+const P_CHANGES_RAW: usize = 12;
+const P_CHANGES_JOINED: usize = 13;
+const P_NAMED: usize = 14;
+const P_WHY: usize = 15; // 5
+const P_RESOLVE_CHANGED: usize = 20;
+const P_VIEWS: usize = 21;
+const P_SLOTS_TOTAL: usize = 22;
+const P_COPIES: usize = 23;
+const P_SPANS_REBUILD: usize = 24;
+const P_SKIP: usize = 25;
+const P_OWNED: usize = 26;
+const P_OWNED_FIRST: usize = 27;
+const P_DEFER: usize = 28;
+const P_DEFER_DUP: usize = 29;
+const P_BYTES_DEFER: usize = 30;
+const P_BYTES_OWNED: usize = 31;
+const P_FRAME_LAST: usize = 32;
+const P_N: usize = 33;
+
+static PASS: [AtomicU64; P_N] = [const { AtomicU64::new(0) }; P_N];
+/// Phase histograms: collect, bywatch, resolve, spans, refresh, total.
+static HIST: [[AtomicU64; 8]; 6] = [const { [const { AtomicU64::new(0) }; 8] }; 6];
+
+// Submission aggregates, by index.
+const S_SUBMISSIONS: usize = 0;
+const S_PREP_US: usize = 1;
+const S_STEPS: usize = 2; // 7: refresh_heap, refresh_other, exact, copy, fill, run_host, gpu_write
+const S_FLUSHES: usize = 9;
+const S_WIDE_FLUSHES: usize = 10;
+const S_WIDE_JOBS: usize = 11;
+const S_FLUSH_WALL_US: usize = 12;
+const S_N: usize = 13;
+
+static SUBMIT: [AtomicU64; S_N] = [const { AtomicU64::new(0) }; S_N];
+static PREP_HIST: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+static COPY: [[AtomicU64; CLASSES * COPY_FIELDS]; SHARDS] =
+    [const { [const { AtomicU64::new(0) }; CLASSES * COPY_FIELDS] }; SHARDS];
+
+fn add(at: &AtomicU64, v: u64) {
+    if v != 0 {
+        at.fetch_add(v, Ordering::Relaxed);
+    }
+}
+
+/// One gathered copy updated at submission. `shard` spreads wide jobs.
+pub(crate) fn record_copy(
+    shard: usize,
+    class: Class,
+    span_bytes: u64,
+    copied_bytes: u64,
+    update_us: u64,
+) {
+    let base = class as usize * COPY_FIELDS;
+    let row = &COPY[shard % SHARDS];
+    row[base].fetch_add(1, Ordering::Relaxed);
+    if copied_bytes > 0 {
+        row[base + 1].fetch_add(1, Ordering::Relaxed);
+    }
+    add(&row[base + 2], span_bytes);
+    add(&row[base + 3], copied_bytes);
+    add(&row[base + 4], update_us);
+}
+
+/// Steps of one submission, by kind (see `S_STEPS`).
+pub(crate) fn record_steps(steps: [u64; 7]) {
+    for (i, v) in steps.into_iter().enumerate() {
+        add(&SUBMIT[S_STEPS + i], v);
+    }
+}
+
+/// Flushes of one submission: all, wide, wide jobs, wide wall us.
+pub(crate) fn record_flushes(flushes: u64, wide: u64, wide_jobs: u64, wide_wall_us: u64) {
+    add(&SUBMIT[S_FLUSHES], flushes);
+    add(&SUBMIT[S_WIDE_FLUSHES], wide);
+    add(&SUBMIT[S_WIDE_JOBS], wide_jobs);
+    add(&SUBMIT[S_FLUSH_WALL_US], wide_wall_us);
+}
+
+/// One submission's preparing microseconds (histogram + sum + count).
+pub(crate) fn record_preparing(us: u64) {
+    SUBMIT[S_SUBMISSIONS].fetch_add(1, Ordering::Relaxed);
+    add(&SUBMIT[S_PREP_US], us);
+    PREP_HIST[bucket(us, &PREP_EDGES)].fetch_add(1, Ordering::Relaxed);
+}
+
+/// One heap pass. Every [`WINDOW`] normal passes, the two lines are said
+/// and the window's counters (pass, submission, copies) begin again.
+/// Submission counters may skew by the submissions in flight between the
+/// two threads; over 256 passes that is noise, declared in the design.
+pub(crate) fn record_pass(s: &PassSample) {
+    if s.all {
+        PASS[P_ALL_PASSES].fetch_add(1, Ordering::Relaxed);
+        add(&PASS[P_ALL_US], s.total_us);
+        return;
+    }
+    let pairs: [(usize, u64); 24] = [
+        (P_COLLECT, s.collect_us),
+        (P_BYWATCH, s.bywatch_us),
+        (P_RESOLVE, s.resolve_us),
+        (P_SPANS, s.spans_us),
+        (P_REFRESH, s.refresh_us),
+        (P_OTHER, s.other_us),
+        (P_TOTAL, s.total_us),
+        (P_BYWATCH_KEYS, s.bywatch_keys),
+        (P_BYWATCH_HIT, s.bywatch_hit_keys),
+        (P_CHANGES_RAW, s.changes_raw),
+        (P_CHANGES_JOINED, s.changes_joined),
+        (P_NAMED, s.named),
+        (P_RESOLVE_CHANGED, s.resolve_changed),
+        (P_VIEWS, s.views),
+        (P_SLOTS_TOTAL, s.slots_total),
+        (P_COPIES, s.copies),
+        (P_SPANS_REBUILD, s.spans_rebuild),
+        (P_SKIP, s.skip_unwatched),
+        (P_OWNED, s.owned),
+        (P_OWNED_FIRST, s.owned_first),
+        (P_DEFER, s.defer),
+        (P_DEFER_DUP, s.defer_dup),
+        (P_BYTES_DEFER, s.bytes_defer),
+        (P_BYTES_OWNED, s.bytes_owned),
+    ];
+    for (i, v) in pairs {
+        add(&PASS[i], v);
+    }
+    for (i, v) in s.why.into_iter().enumerate() {
+        add(&PASS[P_WHY + i], v);
+    }
+    PASS[P_FRAME_LAST].store(s.frame, Ordering::Relaxed);
+    for (phase, us) in [
+        s.collect_us,
+        s.bywatch_us,
+        s.resolve_us,
+        s.spans_us,
+        s.refresh_us,
+        s.total_us,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        HIST[phase][bucket(us, &PHASE_EDGES)].fetch_add(1, Ordering::Relaxed);
+    }
+    let passes = PASS[P_PASSES].fetch_add(1, Ordering::Relaxed) + 1;
+    if passes >= WINDOW {
+        report();
+    }
+}
+
+fn take<const N: usize>(cells: &[AtomicU64; N]) -> [u64; N] {
+    std::array::from_fn(|i| cells[i].swap(0, Ordering::Relaxed))
+}
+
+fn report() {
+    let pass = take(&PASS);
+    let hist: [[u64; 8]; 6] = std::array::from_fn(|p| take(&HIST[p]));
+    let submit = take(&SUBMIT);
+    let prep_hist = take(&PREP_HIST);
+    let mut copy = [0u64; CLASSES * COPY_FIELDS];
+    for shard in &COPY {
+        for (i, v) in take(shard).into_iter().enumerate() {
+            copy[i] += v;
+        }
+    }
+    tracing::info!("{}", format_pass(&pass, &hist));
+    tracing::info!(
+        "{}",
+        format_submit(&submit, &prep_hist, &copy, pass[P_PASSES].max(1))
+    );
+}
+
+fn avg(total: u64, n: u64) -> f64 {
+    total as f64 / n.max(1) as f64
+}
+
+fn hist_str(hist: &[u64]) -> String {
+    hist.iter()
+        .map(u64::to_string)
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn format_pass(p: &[u64; P_N], hist: &[[u64; 8]; 6]) -> String {
+    let n = p[P_PASSES].max(1);
+    format!(
+        "heap_probe v1 kind=pass window={} frame_last={} all_passes={} all_us={} \
+         named={:.1} why={}/{}/{}/{}/{} views={:.0} slots={:.0} copies={:.1} \
+         collect_us={:.1} bywatch_us={:.1} bywatch_keys={:.0} bywatch_hit_keys={:.1} \
+         changes_raw={:.1} changes_joined={:.1} resolve_us={:.1} resolve_changed={:.1} \
+         spans_us={:.1} spans_rebuild={:.2} refresh_us={:.1} other_us={:.1} total_us={:.1} \
+         hist_collect={} hist_bywatch={} hist_resolve={} hist_spans={} hist_refresh={} hist_total={} \
+         skip_unwatched={:.1} owned={:.1} owned_first={:.1} defer={:.1} defer_dup={:.1} \
+         bytes_defer_mb={:.2} bytes_owned_mb={:.2}",
+        p[P_PASSES],
+        p[P_FRAME_LAST],
+        p[P_ALL_PASSES],
+        p[P_ALL_US],
+        avg(p[P_NAMED], n),
+        p[P_WHY],
+        p[P_WHY + 1],
+        p[P_WHY + 2],
+        p[P_WHY + 3],
+        p[P_WHY + 4],
+        avg(p[P_VIEWS], n),
+        avg(p[P_SLOTS_TOTAL], n),
+        avg(p[P_COPIES], n),
+        avg(p[P_COLLECT], n),
+        avg(p[P_BYWATCH], n),
+        avg(p[P_BYWATCH_KEYS], n),
+        avg(p[P_BYWATCH_HIT], n),
+        avg(p[P_CHANGES_RAW], n),
+        avg(p[P_CHANGES_JOINED], n),
+        avg(p[P_RESOLVE], n),
+        avg(p[P_RESOLVE_CHANGED], n),
+        avg(p[P_SPANS], n),
+        avg(p[P_SPANS_REBUILD], n),
+        avg(p[P_REFRESH], n),
+        avg(p[P_OTHER], n),
+        avg(p[P_TOTAL], n),
+        hist_str(&hist[0]),
+        hist_str(&hist[1]),
+        hist_str(&hist[2]),
+        hist_str(&hist[3]),
+        hist_str(&hist[4]),
+        hist_str(&hist[5]),
+        avg(p[P_SKIP], n),
+        avg(p[P_OWNED], n),
+        avg(p[P_OWNED_FIRST], n),
+        avg(p[P_DEFER], n),
+        avg(p[P_DEFER_DUP], n),
+        avg(p[P_BYTES_DEFER], n) / 1_048_576.0,
+        avg(p[P_BYTES_OWNED], n) / 1_048_576.0,
+    )
+}
+
+fn format_submit(
+    s: &[u64; S_N],
+    prep_hist: &[u64; 12],
+    copy: &[u64; CLASSES * COPY_FIELDS],
+    passes: u64,
+) -> String {
+    let n = passes.max(1);
+    let f = |class: Class, field: usize| copy[class as usize * COPY_FIELDS + field];
+    let heap_copies = f(Class::HeapWatched, 0) + f(Class::HeapUnwatched, 0);
+    let heap_span = f(Class::HeapWatched, 2) + f(Class::HeapUnwatched, 2);
+    let heap_copied = f(Class::HeapWatched, 3) + f(Class::HeapUnwatched, 3);
+    let heap_us = f(Class::HeapWatched, 4) + f(Class::HeapUnwatched, 4);
+    format!(
+        "heap_probe v1 kind=submit window_passes={} submissions={:.1} prep_us={:.1} prep_hist={} \
+         steps_refresh_heap={:.1} steps_refresh_other={:.1} steps_exact={:.1} steps_copy={:.1} \
+         steps_fill={:.1} steps_run_host={:.1} steps_gpu_write={:.1} \
+         heap_only={:.1} heap_watched_dirty={:.1} heap_watched_clean={:.1} heap_unwatched={:.1} \
+         heap_unwatched_dirty={:.1} heap_span_mb={:.2} heap_copied_mb={:.3} heap_update_us={:.1} \
+         mixed={:.1} mixed_dirty={:.1} mixed_span_mb={:.2} mixed_copied_mb={:.3} mixed_update_us={:.1} \
+         other_only={:.1} other_dirty={:.1} other_span_mb={:.2} other_copied_mb={:.3} other_update_us={:.1} \
+         exact={:.1} exact_dirty={:.1} exact_span_mb={:.2} exact_copied_mb={:.3} exact_update_us={:.1} \
+         flushes={:.2} wide_flushes={:.2} wide_jobs={:.1} wide_wall_us={:.1}",
+        passes,
+        avg(s[S_SUBMISSIONS], n),
+        avg(s[S_PREP_US], s[S_SUBMISSIONS].max(1)),
+        hist_str(prep_hist),
+        avg(s[S_STEPS], n),
+        avg(s[S_STEPS + 1], n),
+        avg(s[S_STEPS + 2], n),
+        avg(s[S_STEPS + 3], n),
+        avg(s[S_STEPS + 4], n),
+        avg(s[S_STEPS + 5], n),
+        avg(s[S_STEPS + 6], n),
+        avg(heap_copies, n),
+        avg(f(Class::HeapWatched, 1), n),
+        avg(
+            f(Class::HeapWatched, 0).saturating_sub(f(Class::HeapWatched, 1)),
+            n
+        ),
+        avg(f(Class::HeapUnwatched, 0), n),
+        avg(f(Class::HeapUnwatched, 1), n),
+        avg(heap_span, n) / 1_048_576.0,
+        avg(heap_copied, n) / 1_048_576.0,
+        avg(heap_us, n),
+        avg(f(Class::Mixed, 0), n),
+        avg(f(Class::Mixed, 1), n),
+        avg(f(Class::Mixed, 2), n) / 1_048_576.0,
+        avg(f(Class::Mixed, 3), n) / 1_048_576.0,
+        avg(f(Class::Mixed, 4), n),
+        avg(f(Class::Other, 0), n),
+        avg(f(Class::Other, 1), n),
+        avg(f(Class::Other, 2), n) / 1_048_576.0,
+        avg(f(Class::Other, 3), n) / 1_048_576.0,
+        avg(f(Class::Other, 4), n),
+        avg(f(Class::Exact, 0), n),
+        avg(f(Class::Exact, 1), n),
+        avg(f(Class::Exact, 2), n) / 1_048_576.0,
+        avg(f(Class::Exact, 3), n) / 1_048_576.0,
+        avg(f(Class::Exact, 4), n),
+        avg(s[S_FLUSHES], n),
+        avg(s[S_WIDE_FLUSHES], n),
+        avg(s[S_WIDE_JOBS], n),
+        avg(s[S_FLUSH_WALL_US], n),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn buckets_are_first_edge_above() {
+        assert_eq!(bucket(0, &PHASE_EDGES), 0);
+        assert_eq!(bucket(99, &PHASE_EDGES), 0);
+        assert_eq!(bucket(100, &PHASE_EDGES), 1);
+        assert_eq!(bucket(7999, &PHASE_EDGES), 6);
+        assert_eq!(bucket(8000, &PHASE_EDGES), 7);
+        assert_eq!(bucket(u64::MAX, &PREP_EDGES), 11);
+        assert_eq!(bucket(499, &PREP_EDGES), 0);
+        assert_eq!(bucket(500, &PREP_EDGES), 1);
+    }
+
+    #[test]
+    fn classification_separates_origin_and_unwatched() {
+        assert_eq!(classify(3, 0, false), Class::HeapWatched);
+        assert_eq!(classify(3, 0, true), Class::HeapUnwatched);
+        assert_eq!(classify(1, 1, false), Class::Mixed);
+        assert_eq!(classify(1, 1, true), Class::Mixed);
+        assert_eq!(classify(0, 2, false), Class::Other);
+        assert_eq!(classify(0, 0, false), Class::Other);
+    }
+
+    #[test]
+    fn lines_are_key_value_with_averages() {
+        let mut p = [0u64; P_N];
+        p[P_PASSES] = 256;
+        p[P_TOTAL] = 256 * 4000;
+        p[P_COLLECT] = 256 * 800;
+        p[P_BYWATCH_KEYS] = 256 * 24000;
+        p[P_COPIES] = 256 * 6192;
+        let hist = [[0u64; 8]; 6];
+        let line = format_pass(&p, &hist);
+        assert!(
+            line.starts_with("heap_probe v1 kind=pass window=256 "),
+            "{line}"
+        );
+        assert!(line.contains("total_us=4000.0"), "{line}");
+        assert!(line.contains("collect_us=800.0"), "{line}");
+        assert!(line.contains("bywatch_keys=24000"), "{line}");
+        assert!(line.contains("copies=6192.0"), "{line}");
+        assert!(line.contains("hist_total=0,0,0,0,0,0,0,0"), "{line}");
+
+        let mut s = [0u64; S_N];
+        s[S_SUBMISSIONS] = 512;
+        s[S_PREP_US] = 512 * 3000;
+        let mut copy = [0u64; CLASSES * COPY_FIELDS];
+        // HeapWatched: 2560 copies, 256 dirty over 256 passes.
+        copy[0] = 2560;
+        copy[1] = 256;
+        let line = format_submit(&s, &[0; 12], &copy, 256);
+        assert!(
+            line.starts_with("heap_probe v1 kind=submit window_passes=256 "),
+            "{line}"
+        );
+        assert!(line.contains("submissions=2.0"), "{line}");
+        assert!(line.contains("prep_us=3000.0"), "{line}");
+        assert!(line.contains("heap_watched_dirty=1.0"), "{line}");
+        assert!(line.contains("heap_watched_clean=9.0"), "{line}");
+        assert!(line.contains("prep_hist=0,0,0,0,0,0,0,0,0,0,0,0"), "{line}");
+    }
+}

@@ -91,6 +91,10 @@ const WHO_WORDS: [&str; WHOS] = [
 /// outside diagnostics builds.
 #[derive(Clone, Copy)]
 pub(crate) struct Ask {
+    /// Scheduled by the heap-buffer pass (`Who::HeapViews`). Always kept
+    /// (unlike `who`): the heap probe (`CLANCY_HEAP_PROBE`) classifies a
+    /// gathered copy by the origin of its refreshes in release too.
+    heap: bool,
     #[cfg(feature = "diagnostics")]
     who: Who,
     /// `u64::MAX`: unknown.
@@ -102,14 +106,20 @@ impl Ask {
     #[cfg(feature = "diagnostics")]
     #[inline]
     pub(crate) fn new(who: Who, declared: Option<u64>) -> Ask {
-        Ask { who, declared: declared.unwrap_or(u64::MAX) }
+        Ask { heap: who == Who::HeapViews, who, declared: declared.unwrap_or(u64::MAX) }
     }
 
     #[cfg(not(feature = "diagnostics"))]
     #[inline]
     pub(crate) fn new(who: Who, declared: Option<u64>) -> Ask {
-        let _ = (who, declared);
-        Ask {}
+        let _ = declared;
+        Ask { heap: who == Who::HeapViews }
+    }
+
+    /// Whether the heap-buffer pass scheduled it.
+    #[inline]
+    pub(crate) fn heap(&self) -> bool {
+        self.heap
     }
 
     /// Declaring `bytes`.
@@ -128,6 +138,13 @@ impl Ask {
     #[cfg(feature = "diagnostics")]
     pub(crate) fn who_words(&self) -> &'static str {
         WHO_WORDS[self.who as usize]
+    }
+
+    /// Whether the heap-buffer pass scheduled it.
+    #[cfg(feature = "diagnostics")]
+    #[inline]
+    pub(crate) fn heap(&self) -> bool {
+        self.heap
     }
 
     /// Who asked.

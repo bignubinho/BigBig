@@ -62,6 +62,7 @@ pub(crate) const FLAGS: &[&str] = &[
     "CLANCY_DRAIN_PRIO",
     "CLANCY_DRAIN_BUDGET_MS",
     "CLANCY_DETILE_STATS",
+    "CLANCY_HEAP_PROBE",
     "CLANCY_TEX_AGE",
     "CLANCY_DRAIN_DEADLINE",
     "CLANCY_DETILE_CACHE",
@@ -951,6 +952,20 @@ pub(crate) fn mips_read_pool() -> bool {
 pub(crate) fn prep_times() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_flag(&ON, "CLANCY_PREP_TIMES", "perf: preparing/drain instrumentation (CLANCY_PREP_TIMES)", false)
+        || heap_probe()
+}
+
+/// Heap-buffer pass split probe (`CLANCY_HEAP_PROBE=1`, opt-in, default
+/// off): `crate::heap_probe` counts collect/by_watch/resolve/spans/refresh
+/// and what the pass's refreshes cost at submission, said every 256
+/// passes. It also turns the preparing instrumentation on (above), so one
+/// flag gives the whole picture. Runtime-only in the warm manifest, like
+/// `CLANCY_PREP_TIMES`: toggling it does not cool the manifest. Off: one
+/// OnceLock load per pass/submission, no clock read.
+#[inline]
+pub(crate) fn heap_probe() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_flag(&ON, "CLANCY_HEAP_PROBE", "perf: heap-buffer pass split probe (CLANCY_HEAP_PROBE)", false)
 }
 
 /// GPU detile refusal counters (`CLANCY_DETILE_STATS=1`, opt-in):

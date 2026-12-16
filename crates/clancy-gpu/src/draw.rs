@@ -1915,16 +1915,19 @@ impl<T> Picks<T> {
 
     /// Updates `slot` to `now`, skipping all index/span mutations when nothing
     /// changed.
-    fn update(&mut self, slot: u32, now: Option<Picked<T>>) {
+    /// Whether the slot's record changed (the heap probe's resolve split:
+    /// a changed slot paid take/put, an unchanged one only the lookup).
+    fn update(&mut self, slot: u32, now: Option<Picked<T>>) -> bool {
         match (self.slots.get(&slot), now.as_ref()) {
-            (None, None) => return,
-            (Some(was), Some(next)) if was.same(next) => return,
+            (None, None) => return false,
+            (Some(was), Some(next)) if was.same(next) => return false,
             _ => {}
         }
         self.take(slot);
         if let Some(now) = now {
             self.put(slot, now);
         }
+        true
     }
 
     /// Returns the cached snapshot of `(shadow, min_from, max_to)` for every
@@ -4211,6 +4214,13 @@ impl State {
             return Some(gpu);
         };
         let started = std::time::Instant::now();
+        // Heap probe (`CLANCY_HEAP_PROBE`): phase marks and locals, summed
+        // once at the end of the pass; off, no clock beyond `started`.
+        let probe = crate::perf_flags::heap_probe();
+        let mut sample = crate::heap_probe::PassSample { frame, ..Default::default() };
+        let mut t_collect = None;
+        let mut t_resolve = None;
+        let mut t_spans = None;
         // Diagnostics: the pass is a phase of its own (`crate::vmcalls`).
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::HeapPass);
         // Per host heap: what each slot's buffer view reads, kept from pass
@@ -4242,12 +4252,26 @@ impl State {
                     slots.extend(picks.by_entry.range((entry, 0)..=(entry, u32::MAX)).map(|&(_, slot)| slot));
                 }
                 let released = slots.len();
+                if probe {
+                    sample.bywatch_keys = picks.by_watch.len() as u64;
+                    sample.changes_raw = changes.len() as u64;
+                }
                 if !changes.is_empty() {
                     let changes = joined(changes);
+                    if probe {
+                        sample.changes_joined = changes.len() as u64;
+                    }
+                    let bw_started = probe.then(std::time::Instant::now);
                     for (watch, at) in &picks.by_watch {
                         if meets(&changes, *watch) {
+                            if probe {
+                                sample.bywatch_hit_keys += 1;
+                            }
                             slots.extend(at.iter().copied());
                         }
+                    }
+                    if let Some(bw) = bw_started {
+                        sample.bywatch_us = bw.elapsed().as_micros() as u64;
                     }
                 }
                 why[0] = written as u64;
@@ -4263,6 +4287,10 @@ impl State {
         };
         slots.sort_unstable();
         slots.dedup();
+        if probe {
+            sample.named = slots.len() as u64;
+            t_collect = Some(std::time::Instant::now());
+        }
         if all {
             why[3] = slots.len() as u64;
         }
@@ -4383,11 +4411,23 @@ impl State {
                     }
                 }
             }
-            picks.update(index, now);
+            if picks.update(index, now) && probe {
+                sample.resolve_changed += 1;
+            }
         }
         // Per host copy, the span its picked views cover ([`Picks`]' own).
         let views = picks.views;
+        if probe {
+            sample.views = u64::from(views);
+            sample.slots_total = picks.slots.len() as u64;
+            sample.spans_rebuild = u64::from(picks.published.is_none());
+            t_resolve = Some(std::time::Instant::now());
+        }
         let spans = picks.published_spans();
+        if probe {
+            sample.copies = spans.len() as u64;
+            t_spans = Some(std::time::Instant::now());
+        }
         // Refresh can defer work on the list. Let heap destruction acquire
         // HEAP_PICKS independently of that work.
         drop(kept);
@@ -4399,11 +4439,44 @@ impl State {
         // keeping a map of past copy IDs.
         for (shadow, from, to) in spans.iter() {
             if shadow.unwatched() && !shadow.whole_due(frame) {
+                if probe {
+                    sample.skip_unwatched += 1;
+                }
                 continue;
             }
-            shadow.refresh(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));
+            let fresh = shadow.refresh(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));
+            if probe {
+                if shadow.only_held() {
+                    sample.owned += 1;
+                    sample.bytes_owned += to - from;
+                    if fresh {
+                        sample.owned_first += 1;
+                    }
+                } else {
+                    sample.defer += 1;
+                    sample.bytes_defer += to - from;
+                    if !fresh {
+                        sample.defer_dup += 1;
+                    }
+                }
+            }
         }
         pass.finish();
+        if probe {
+            let total = started.elapsed().as_micros() as u64;
+            let at = |t: Option<std::time::Instant>| t.map_or(total, |t| t.duration_since(started).as_micros() as u64);
+            sample.collect_us = at(t_collect);
+            sample.resolve_us = at(t_resolve).saturating_sub(sample.collect_us);
+            sample.spans_us = at(t_spans).saturating_sub(at(t_resolve));
+            sample.refresh_us = total.saturating_sub(at(t_spans));
+            sample.other_us = total.saturating_sub(
+                sample.collect_us + sample.resolve_us + sample.spans_us + sample.refresh_us,
+            );
+            sample.total_us = total;
+            sample.all = all;
+            sample.why = why;
+            crate::heap_probe::record_pass(&sample);
+        }
         HEAP_PASS_VIEWS[0].fetch_add(slots.len() as u64, Ordering::Relaxed);
         HEAP_PASS_VIEWS[1].fetch_add(spans.len() as u64, Ordering::Relaxed);
         HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);

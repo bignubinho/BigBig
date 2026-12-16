@@ -1679,6 +1679,9 @@ static SUBMISSION_TOTAL_US: [std::sync::atomic::AtomicU64; 2] =
     [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
 
 fn add_submission_us(which: usize, us: u64) {
+    if which == 0 && crate::perf_flags::heap_probe() {
+        crate::heap_probe::record_preparing(us);
+    }
     SUBMISSION_US[which].fetch_add(us, Ordering::Relaxed);
     SUBMISSION_TOTAL_US[which].fetch_add(us, Ordering::Relaxed);
 }
@@ -12162,6 +12165,9 @@ impl Host {
             static BATCH_POOL: std::cell::RefCell<Batch> = std::cell::RefCell::new(Batch::default());
         }
         let mut batch = BATCH_POOL.with(|b| std::mem::take(&mut *b.borrow_mut()));
+        batch.probe = crate::perf_flags::heap_probe();
+        batch.probe_steps = [0; 7];
+        batch.probe_flushes = [0; 4];
         // The time a settle of flights takes inside this preparing: the
         // wait for the card and the copy-back have their own places on the
         // frame line (one run showed them twice, "preparing" 250 ms for 135).
@@ -12339,6 +12345,15 @@ impl Host {
         }
         crate::submitzones::to(crate::submitzones::Place::Flush);
         batch.flush();
+        if batch.probe {
+            crate::heap_probe::record_steps(batch.probe_steps);
+            crate::heap_probe::record_flushes(
+                batch.probe_flushes[0],
+                batch.probe_flushes[1],
+                batch.probe_flushes[2],
+                batch.probe_flushes[3],
+            );
+        }
         batch.refreshes.reuse();
         batch.index.reuse();
         BATCH_POOL.with(|b| *b.borrow_mut() = batch);
@@ -14082,19 +14097,23 @@ impl HostList {
     /// Brings `[address, address + len)` of a buffer's host copy up to date
     /// when the list is submitted (once per range until a title copy
     /// intervenes), keeping the copy alive until the list is reset.
+    /// Whether the range was new to the list (not already deferred).
     pub(crate) fn defer_refresh(
         &self,
         shadow: &std::sync::Arc<crate::shadow::Shadow>,
         address: usize,
         len: usize,
         ask: Ask,
-    ) {
+    ) -> bool {
         let mut deferred = self.deferred();
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
         if deferred.refreshed.insert(key) {
             deferred
                 .copies
                 .push(Step::Refresh(shadow.clone(), address, len, ask));
+            true
+        } else {
+            false
         }
     }
 
@@ -14719,6 +14738,20 @@ impl HostList {
             } else {
                 clancy_tracy::Zone::off()
             };
+            if batch.probe {
+                // Heap probe: steps by kind, plain increments in the match
+                // that already exists; no clock, no atomic per step.
+                let at = match step {
+                    Step::Refresh(.., ask) if ask.heap() => 0,
+                    Step::Refresh(..) => 1,
+                    Step::Exact(..) => 2,
+                    Step::Copy(..) => 3,
+                    Step::Fill(..) => 4,
+                    Step::Run(_) | Step::Host(_) | Step::HostRead(..) => 5,
+                    Step::GpuWrite(..) => 6,
+                };
+                batch.probe_steps[at] += 1;
+            }
             // Timed only where it is counted (the CPU's copies, fills and
             // steps of ours): most steps are refreshes and shader-write
             // declarations, 14,000 a frame, and a clock read each was part
@@ -14936,6 +14969,13 @@ static WIDE_REFRESH: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::ato
 /// once, it is checked again only after a step that writes title memory.
 #[derive(Default)]
 struct Batch {
+    /// Heap probe (`CLANCY_HEAP_PROBE`): cached at the submission's start;
+    /// the counters below are plain fields, summed into the probe's
+    /// globals once per submission.
+    probe: bool,
+    probe_steps: [u64; 7],
+    /// Flushes, wide flushes, wide jobs, wide wall us.
+    probe_flushes: [u64; 4],
     refreshes: Vec<Gathered>,
     /// Where each copy (by address) is in `refreshes`: the list that makes
     /// the heap's buffers ready adds some 4,100 copies, and searching them
@@ -14953,6 +14993,10 @@ struct Gathered {
     to: usize,
     /// The ranges to bring up to date exactly (`Step::Exact`).
     exact: Vec<(usize, usize)>,
+    /// Heap probe: plain refreshes gathered from the heap pass and from
+    /// everywhere else (the copy's origin class at the flush).
+    heap_members: u32,
+    other_members: u32,
     /// With `CLANCY_ASK_WHY=1`: the plain refreshes (address, bytes, who
     /// asked) and the exact ones (`crate::askwhy`), in order.
     #[cfg(feature = "diagnostics")]
@@ -14974,6 +15018,8 @@ impl Batch {
                     from: usize::MAX,
                     to: 0,
                     exact: Vec::new(),
+                    heap_members: 0,
+                    other_members: 0,
                     #[cfg(feature = "diagnostics")]
                     members: Vec::new(),
                     #[cfg(feature = "diagnostics")]
@@ -14987,8 +15033,16 @@ impl Batch {
 
     fn add(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize, ask: Ask) {
         let end = address + len;
+        let probe = self.probe;
         let r = self.entry(shadow);
         (r.from, r.to) = (r.from.min(address), r.to.max(end));
+        if probe {
+            if ask.heap() {
+                r.heap_members += 1;
+            } else {
+                r.other_members += 1;
+            }
+        }
         #[cfg(feature = "diagnostics")]
         if crate::askwhy::on() {
             r.members.push((address, len, ask));
@@ -15026,7 +15080,7 @@ impl Batch {
         if let Some(moved) = self.refreshes.get(at) {
             self.index.insert(std::sync::Arc::as_ptr(&moved.shadow) as usize, at);
         }
-        PREPARING[0].fetch_add(Self::update(gathered), Ordering::Relaxed);
+        PREPARING[0].fetch_add(Self::update(gathered, self.probe, 0), Ordering::Relaxed);
     }
 
     /// Brings what was gathered for a copy up to date, timed. Returns the
@@ -15034,7 +15088,7 @@ impl Batch {
     /// them, a wide flush discards them and counts its wall time instead
     /// (see [`count_wide_wall`]), so this never writes `PREPARING[0]`
     /// itself. The bytes copied still go in `PREPARING[1]`.
-    fn update(gathered: Gathered) -> u64 {
+    fn update(gathered: Gathered, probe: bool, shard: usize) -> u64 {
         let Gathered { shadow, from, to, .. } = &gathered;
         let mut took_ns = 0u64;
         // (Plain refreshes there were: `from` is their lowest address.)
@@ -15059,6 +15113,17 @@ impl Batch {
             crate::copystat::range(*from, to - from, us, 0);
             took_ns += took.as_nanos() as u64;
             PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
+            if probe {
+                // The clock above already ran; the probe only sums it by
+                // origin class (sharded, so wide jobs do not contend).
+                crate::heap_probe::record_copy(
+                    shard,
+                    crate::heap_probe::classify(gathered.heap_members, gathered.other_members, shadow.unwatched()),
+                    (to - from) as u64,
+                    copied as u64,
+                    took.as_micros() as u64,
+                );
+            }
         }
         if !gathered.exact.is_empty() {
             let started = std::time::Instant::now();
@@ -15076,6 +15141,16 @@ impl Batch {
             }
             took_ns += took.as_nanos() as u64;
             PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
+            if probe {
+                let span: u64 = gathered.exact.iter().map(|r| (r.1 - r.0) as u64).sum();
+                crate::heap_probe::record_copy(
+                    shard,
+                    crate::heap_probe::Class::Exact,
+                    span,
+                    copied as u64,
+                    took.as_micros() as u64,
+                );
+            }
         }
         took_ns
     }
@@ -15088,6 +15163,9 @@ impl Batch {
 
     fn flush(&mut self) {
         let _zone = clancy_tracy::zone!("flush: refreshes");
+        if self.probe && !self.refreshes.is_empty() {
+            self.probe_flushes[0] += 1;
+        }
         self.index.clear();
         let _phase = crate::vmcalls::enter(if self.refreshes.len() >= WIDE_FROM {
             crate::vmcalls::Phase::RefreshWide
@@ -15122,14 +15200,16 @@ impl Batch {
             let me = std::thread::current().id();
             let times = std::sync::Arc::new([const { std::sync::atomic::AtomicU64::new(0) }; 3]);
             let n = self.refreshes.len() as u64;
+            let probe = self.probe;
             let jobs: Vec<Box<dyn FnOnce() + Send>> = self
                 .refreshes
                 .drain(..)
-                .map(|gathered| {
+                .enumerate()
+                .map(|(job, gathered)| {
                     let times = times.clone();
                     Box::new(move || {
                         let at = std::time::Instant::now();
-                        let _ = Self::update(gathered);
+                        let _ = Self::update(gathered, probe, job);
                         let us = at.elapsed().as_micros() as u64;
                         times[0].fetch_add(us, Ordering::Relaxed);
                         times[1].fetch_max(us, Ordering::Relaxed);
@@ -15141,6 +15221,11 @@ impl Batch {
                 .collect();
             crate::shadow::wide_run(jobs);
             let wall = started.elapsed().as_micros() as u64;
+            if self.probe {
+                self.probe_flushes[1] += 1;
+                self.probe_flushes[2] += n;
+                self.probe_flushes[3] += wall;
+            }
             for (i, v) in [1, wall, n, times[0].load(Ordering::Relaxed), times[1].load(Ordering::Relaxed), times[2].load(Ordering::Relaxed)]
                 .into_iter()
                 .enumerate()
@@ -15150,7 +15235,7 @@ impl Batch {
             count_wide_wall(&PREPARING[0], started.elapsed().as_nanos() as u64);
         } else {
             for gathered in self.refreshes.drain(..) {
-                PREPARING[0].fetch_add(Self::update(gathered), Ordering::Relaxed);
+                PREPARING[0].fetch_add(Self::update(gathered, self.probe, 0), Ordering::Relaxed);
             }
         }
         if ahead {

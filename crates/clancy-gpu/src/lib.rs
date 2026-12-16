@@ -92,6 +92,7 @@ pub mod descriptor;
 pub mod device;
 mod draw;
 mod perf_flags;
+mod heap_probe;
 mod record_stats;
 pub use perf_flags::opt_fence_wait;
 pub mod dxgi;

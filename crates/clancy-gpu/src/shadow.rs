@@ -2027,15 +2027,17 @@ impl Shadow {
     /// Brings `len` bytes at `address` up to date when `list` is submitted,
     /// and keeps the copy alive until the list is reset. `ask`: who asks,
     /// and what the title declared (diagnostics, `crate::askwhy`).
-    pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64, ask: crate::askwhy::Ask) {
+    /// Whether it was new to the list: the first hold of an owned copy, or
+    /// a refresh range the list had not already deferred (the heap probe
+    /// counts the duplicates this discards).
+    pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64, ask: crate::askwhy::Ask) -> bool {
         let _zone = clancy_tracy::zone_fine!("mirror: refresh asked");
         // The layer's card buffer: only held.
         if self.owned {
-            self.owned_use(list, address, len, ask);
-            return;
+            return self.owned_use(list, address, len, ask);
         }
         let len = len.min(self.start + self.len - address);
-        list.defer_refresh(self, address as usize, len as usize, ask);
+        list.defer_refresh(self, address as usize, len as usize, ask)
     }
 
     /// Diagnostics (the bind path's repeat check, `crate::draw`): whether
