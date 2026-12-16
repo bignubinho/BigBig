@@ -55,7 +55,7 @@ Hardware de medição: RX 9070 16 GB + Ryzen 5 5600 + 32 GB DDR4-3200,
   onde nao roda avisa e o `menu_style.ini` velho e forcado de volta
   para `ngx`. Teste da cadeia opcao -> perfil -> env.
 - Ideias do launcher Victory Bogdy reimplementadas em codigo proprio,
-  credito no NOTICE. Sem ganho de FPS declarado; F10 fica para V3.23.
+  credito no NOTICE. Sem ganho de FPS declarado; F10 fica para depois da V4.01.
 
 ### Motor: 8 GB, descritores e contadores (frente C; opt-in OFF)
 

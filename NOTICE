@@ -50,7 +50,7 @@ code came from:
   (a version catalog with hashes, one-click rollback to the previous
   version, a redacted problem report with preview, an opt-in crash
   minidump, updates never silent, informational memory settings) were
-  reimplemented in our own code in the BIGBIG launcher (V3.22); no
+  reimplemented in our own code in the BIGBIG launcher (V4.00); no
   Bogdy launcher code was copied.
 - The weather fix (crates/clancy-hle/src/weather.rs, the `weather_fix`
   option), carried from larp: after lowbit's ps5-gta6-weather (GPL-3.0,
