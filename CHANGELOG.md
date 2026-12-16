@@ -11,6 +11,23 @@ Base: Clancy oficial v1.8.3, fork lado a lado, oficial intacto como rollback.
 Hardware de medição: RX 9070 16 GB + Ryzen 5 5600 + 32 GB DDR4-3200,
 2560×1440. Meta: tudo no full, 35 fps nativos, sem gráfico feio.
 
+## V3.19 - C++/HLSL/Rust cppnext (detile job-list gate + drain stats; opt-in OFF)
+
+- HLSL detile job-list: fallback contado por motivo (segmento pequeno,
+  sem passe, plano recusado, sem tabela), totais como denominador e log
+  mesmo quando tudo cai no fallback. Gate em device real na RX 9070:
+  harness job-list e base byte a byte verdes com TILE8 desligado e
+  ligado, em processos separados, jogo fechado. Flag continua OFF;
+  A/B um fator por vez, mesma rota, sem Frame Generation.
+- Rust: CLANCY_DRAIN_STATS=1 (OFF, runtime-only) com EMA, nivel do cap,
+  transicoes/dwell, bytes, deferidos cap x budget e tempo de selecao,
+  para julgar a histerese do drain com contador.
+- Kernel C++ heap K2 na forma original nao entrou: o probe mostrou
+  copias owned sem journal para pular por versao; proxima peca segura e
+  shadow medindo custo economizavel sem pular nada.
+- Nenhum default muda, nenhum ganho de fps declarado: impacto NAO
+  QUANTIFICAVEL SEM BENCHMARK.
+
 ## V3.18 - rodada de limpeza clean317 (robustez + codigo morto + docs; sem ganho declarado)
 
 Auditorias read-only A (textura), B (codigo/flags) e C (robustez) da
