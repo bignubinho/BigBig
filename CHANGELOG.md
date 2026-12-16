@@ -30,6 +30,13 @@ Hardware de medição: RX 9070 16 GB + Ryzen 5 5600 + 32 GB DDR4-3200,
   Sem writer (ou sem a flag), submit sincrono como antes. Testes
   offline de ordem/integridade/falha. Runtime-only no manifesto.
   Nenhum ganho declarado sem A/B mesma rota sem FG.
+## Nao lancado (proximo deploy) - Clancy 1.9.2 seletivo (pecas C, opt-in)
+- `CLANCY_INFLATE=libdeflate` (opt-in, padrao inalterado `zlib` streaming):
+  inflate zlib whole-buffer via libdeflate nos workers do DirectStorage,
+  adaptado do Clancy 1.9.2 (73a4017), com fallback para o streaming quando
+  o decoder recusa e `=check` comparando os dois (usa o streaming).
+  Runtime-only, testes de igualdade byte a byte e recusas. Sem ganho
+  declarado sem A/B na mesma rota.
 
 ## V3.11 - mineracao Zer0/larp-amd: equivalentes conferidos, probes opt-in
 - Conferido mecanismo a mecanismo: DRED, residency priorities, fed GPU

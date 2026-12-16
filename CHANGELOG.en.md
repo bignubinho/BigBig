@@ -31,6 +31,13 @@ picture.
   writer (or the flag), the submit writes inline as before. Offline
   order/integrity/failure tests. Runtime-only in the manifest. No
   gain claimed without a same-route A/B, no FG.
+## Unreleased (next deploy) - selective Clancy 1.9.2 (C pieces, opt-in)
+- `CLANCY_INFLATE=libdeflate` (opt-in, default unchanged `zlib` streaming):
+  whole-buffer zlib inflate via libdeflate in the DirectStorage workers,
+  adapted from Clancy 1.9.2 (73a4017), falling back to the streaming
+  inflate when the decoder refuses, with `=check` comparing both (the
+  streaming result is used). Runtime-only, byte-for-byte equality and
+  refusal tests. No gain declared without an A/B on the same route.
 
 ## V3.11 - Zer0/larp-amd mining: equivalents checked, opt-in probes
 - Checked mechanism by mechanism: DRED, residency priorities, fed GPU

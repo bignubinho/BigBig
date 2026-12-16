@@ -302,6 +302,9 @@ const RUNTIME_ONLY: &[&str] = &[
     "CLANCY_HEAP_PROBE",
     "CLANCY_HEAP_KERNEL",
     "CLANCY_HEAP_KERNEL_EMIT",
+    // How the storage workers inflate zlib (clancy_hle dstorage): the
+    // same bytes either way, never a pipeline description.
+    "CLANCY_INFLATE",
     "CLANCY_TEX_AGE",
     "CLANCY_DRAIN_DEADLINE",
     "CLANCY_MIPS_TAKE_UNLOCKED",

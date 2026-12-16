@@ -38,6 +38,10 @@ memchr = "2.8.3"
 iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder", "instr_info"] }
 # SIMD-accelerated pure-Rust zlib/deflate (Zlib license, runtime AVX2/SSE4.2 dispatch).
 zlib-rs = { version = "0.6.8", default-features = false, features = ["std"] }
+# Whole-buffer zlib inflate for DirectStorage requests of known size, opt-in
+# (CLANCY_INFLATE=libdeflate; libdeflater, Apache-2.0; it bundles libdeflate,
+# MIT, built with the host C compiler). From Clancy 1.9.2 (73a4017).
+libdeflater = "1.27.1"
 # BCPack decoding with AVX2 rANS lanes, behind CLANCY_FAST_BCPACK (MIT OR
 # Apache-2.0; Sergey Aksenov, fork of Ahmet Dedeler's bcpack-rs; see NOTICE).
 # Pinned exactly: a new decoder version must pass the byte-equality bench

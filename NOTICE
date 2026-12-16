@@ -69,6 +69,15 @@ and the bcdec BC6H field layouts by Sergii "iOrange" Kudlai (MIT or
 Unlicense, Copyright (c) 2022 Sergii Kudlai). The MDU rANS design is also
 described in patent US11234023B2.
 
+Linked into the game binary: libdeflate (https://github.com/ebiggers/libdeflate),
+MIT, "Copyright 2016 Eric Biggers, Copyright 2024 Google LLC", built from
+source through the libdeflater crate (Apache-2.0), for the DirectStorage
+workers' opt-in whole-buffer zlib inflate (CLANCY_INFLATE=libdeflate,
+crates/clancy-hle/src/modules/dstorage/inflate.rs). That switch is adapted
+from Clancy 1.9.2 by ka1qux (commit 73a4017, GPL-3.0-or-later; upstream's
+NOTICE credits the whole-buffer idea as read in the bandaid tree and
+rewritten).
+
 Changes in this tree were made with Claude Code (https://claude.com/claude-code).
 
 This repository contains no game files, code or assets, and it is not
