@@ -1290,7 +1290,79 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
     // look or a change of the pause that came while it ran, or loans taken
     // back, are not left to the next hand-out or release (review on #2203).
     t.settle();
+    drop(t);
+    if pager_yield() {
+        if done {
+            REFUSAL_STREAK.set((0, 0));
+        } else if past_refusal_burst(GIVEN_BACK.load(Relaxed)) {
+            // Out of the title's lock: the threads that give memory back get it and the core.
+            YIELDS.fetch_add(1, Relaxed);
+            std::thread::yield_now();
+        }
+    }
     done
+}
+
+/// `CLANCY_PAGER_YIELD=1` (opt-in, off by default in BIGBIG; Clancy 1.9.2
+/// `920c68effd` yields unconditionally): a refused hand-out past a burst
+/// yields its core ([`past_refusal_burst`]). Read once.
+fn pager_yield() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_pager_yield(std::env::var("CLANCY_PAGER_YIELD").ok().as_deref());
+        if on {
+            tracing::info!(
+                "streamed memory: a hand-out refused past a burst yields its core \
+                 (CLANCY_PAGER_YIELD=1; yields counted in the admission line)"
+            );
+        }
+        on
+    })
+}
+
+/// On only for `1` / `on` (or another on word): opt-in, off by default.
+fn parse_pager_yield(asked: Option<&str>) -> bool {
+    matches!(
+        asked.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "on" | "true" | "yes")
+    )
+}
+
+/// Releases that gave memory back ([`free_map`], counted only with
+/// [`pager_yield`] on): a thread refused again and again with none of these
+/// between its tries asks for what is not there.
+static GIVEN_BACK: AtomicU64 = AtomicU64::new(0);
+
+/// Yields made with [`pager_yield`] on, since the start (the admission line).
+static YIELDS: AtomicU64 = AtomicU64::new(0);
+
+/// Refusals in a row on one thread with nothing given back between them
+/// before it yields its core on each further one. A short run (the title
+/// trying a smaller level of detail) goes back to it at once.
+const REFUSAL_BURST: u32 = 16;
+
+thread_local! {
+    /// This thread's refusals in a row, and the count of [`GIVEN_BACK`] at the last one.
+    static REFUSAL_STREAK: std::cell::Cell<(u64, u32)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// Counts a refusal of this thread's, `given_back` the count of releases
+/// that gave memory back as it is now; true once the streak is past
+/// [`REFUSAL_BURST`].
+///
+/// With the pool full, the title's streaming threads (its frame thread
+/// among them) try their hand-outs again in a tight loop, each try taking
+/// the title's lock and a core from the threads that would free memory. Past
+/// the burst the refused thread yields: a yield returns at once when no other
+/// thread is ready to run, and never sleeps out a timer tick as a timed wait
+/// would (about 15.6 ms on Windows), so the title's frame thread is never held.
+/// A release in between starts the streak again. What is handed out or
+/// refused is unchanged.
+fn past_refusal_burst(given_back: u64) -> bool {
+    let (seen, streak) = REFUSAL_STREAK.get();
+    let streak = if streak == 0 || seen != given_back { 1 } else { streak.saturating_add(1) };
+    REFUSAL_STREAK.set((given_back, streak));
+    streak > REFUSAL_BURST
 }
 
 /// [`alloc_map`] under the title's lock, `t`.
@@ -1443,6 +1515,10 @@ pub unsafe fn free_map(map: *mut u8) {
         }
     }
     t.settle();
+    if pager_yield() {
+        // Refused threads start their streak again: something may fit now.
+        GIVEN_BACK.fetch_add(1, Relaxed);
+    }
 }
 
 /// The trim of the chunk at `at`, `size` bytes, to its first `kept` slots
@@ -1899,7 +1975,7 @@ fn admission_line(
     format!(
         "streamed memory admission: pool in use {} MB of a {} MB budget (peak {} MB, pool_native={}, \
          category target {} MB); refused since the start: {} for the budget, {} for room in the arena; \
-         loans {}",
+         loans {}; pager yields {}",
         mb(used),
         mb(budget),
         mb(peak),
@@ -1908,6 +1984,7 @@ fn admission_line(
         refused_budget,
         refused_room,
         loans,
+        YIELDS.load(Relaxed),
     )
 }
 
@@ -2099,6 +2176,29 @@ mod tests {
         assert_eq!(pause_ceiling_for(mb(2377), mb(3977), None, true), mb(3977));
         // Never under the use.
         assert_eq!(pause_ceiling_for(mb(4100), mb(3977), Some(0), true), mb(4100));
+    }
+
+    /// Refusals go back at once for a burst, then yield; a success or a
+    /// release between two refusals starts the streak again. The switch is
+    /// opt-in: off unless asked on.
+    #[test]
+    fn refusals_past_a_burst_yield_until_memory_comes_back() {
+        assert!(!parse_pager_yield(None));
+        assert!(!parse_pager_yield(Some("0")));
+        assert!(!parse_pager_yield(Some("x")));
+        assert!(parse_pager_yield(Some(" 1 ")));
+        assert!(parse_pager_yield(Some("on")));
+        REFUSAL_STREAK.set((0, 0));
+        assert!((0..REFUSAL_BURST).all(|_| !past_refusal_burst(7)));
+        assert!(past_refusal_burst(7));
+        assert!(past_refusal_burst(7));
+        // A release since the last refusal: a new burst.
+        assert!(!past_refusal_burst(8));
+        assert!((1..REFUSAL_BURST).all(|_| !past_refusal_burst(8)));
+        assert!(past_refusal_burst(8));
+        // A hand-out that succeeded ends the streak.
+        REFUSAL_STREAK.set((0, 0));
+        assert!(!past_refusal_burst(8));
     }
 
     #[test]

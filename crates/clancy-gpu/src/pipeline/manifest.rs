@@ -259,6 +259,9 @@ const RUNTIME_ONLY: &[&str] = &[
     "CLANCY_COPY_SLAB",
     "CLANCY_RESIDENCY_PRIORITY",
     "CLANCY_STREAM_LOAN",
+    // Clancy 1.9.2 pager yield: scheduling of a refused hand-out, never a
+    // pipeline's description.
+    "CLANCY_PAGER_YIELD",
     "CLANCY_STREAM_LOAN_PAST_ROOM",
     // Memory sizes: heap and pool budgets, not descriptions.
     "CLANCY_HEAP_MB",
