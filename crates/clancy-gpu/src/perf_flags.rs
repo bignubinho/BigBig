@@ -66,6 +66,7 @@ pub(crate) const FLAGS: &[&str] = &[
     "CLANCY_HEAP_PROBE",
     "CLANCY_HEAP_KERNEL",
     "CLANCY_HEAP_KERNEL_EMIT",
+    "CLANCY_HEAP_K2_SHADOW",
     // Clancy 1.9.2 piece (upstream f3a455a053), opt-in here.
     "CLANCY_MESH_WARM",
     "CLANCY_TEX_AGE",
@@ -1019,6 +1020,17 @@ pub(crate) fn heap_kernel() -> bool {
 pub(crate) fn heap_kernel_emit() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_flag(&ON, "CLANCY_HEAP_KERNEL_EMIT", "perf: heap-buffer kernel emission (CLANCY_HEAP_KERNEL_EMIT)", false)
+}
+
+/// K2 skip-by-version shadow (`CLANCY_HEAP_K2_SHADOW=1`, opt-in,
+/// default off): `crate::heap_k2shadow` classifies every refresh
+/// dirty/clean/ineligible and oracles the would-skip class against
+/// the real update, skipping nothing. Runtime-only, like the probe.
+/// Off: one OnceLock load per pass/submission/owned use, no clock.
+#[inline]
+pub(crate) fn heap_k2_shadow() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_flag(&ON, "CLANCY_HEAP_K2_SHADOW", "perf: heap K2 dirty/clean shadow (CLANCY_HEAP_K2_SHADOW)", false)
 }
 
 /// Mesh pipeline warm-up (`CLANCY_MESH_WARM=1`, opt-in, default off;
