@@ -36,6 +36,19 @@ picture.
 - All opt-in OFF and runtime-only; no default changes, no fps gain
   claimed: NOT QUANTIFIABLE WITHOUT BENCHMARK. One-factor A/B, same
   route, no Frame Generation, opening requested by Diego.
+## Unreleased - vodkafps-c (upload queue/latency + velocity prefetch; opt-in OFF)
+
+- CLANCY_UPLOAD_LATENCY_STATS=1 (OFF, runtime-only): texture
+  copy-queue counters - routed drain fence latency (upper bound,
+  polled per drain), eligible work the byte gate or partitioning
+  leaves on the graphics list, backlog and camera-speed
+  distribution, one line every 5 s. No behaviour change.
+- CLANCY_MIPS_SPEED_PREFETCH=1 (OFF, runtime-only): while the
+  camera counts as fast (EMA + hysteresis), the copy-queue gate
+  drops to 256 KiB and a set drain budget doubles. Not spatial
+  prefetch: queued mip ops carry no world position to choose by.
+- No default changes, no gain claimed: A/B one factor at a time,
+  same route, no Frame Generation.
 
 ## V3.20 - fpsports (heap K2 shadow + detile joblist group; opt-in OFF)
 

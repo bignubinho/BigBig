@@ -264,6 +264,8 @@ The F10 unit tests set `CLANCY_TEST_F10_CONTROLS_CHILD` to the parent test proce
 | `CLANCY_HEAP_K2_SHADOW` | `1`/`on` | off | Opt-in: K2 dirty/clean shadow counters with false-skip oracle (skips nothing; measures the would-skip population and its update cost). |
 | `CLANCY_HEAP_PROBE` | `1`/`on` | off | Opt-in: heap-buffer pass split probe (timings in the log). |
 | `CLANCY_MIPS_COPY_QUEUE` | `1`/`on` | off | Opt-in: mip uploads over the byte gate go on the copy queue instead of the graphics list. |
+| `CLANCY_UPLOAD_LATENCY_STATS` | `1`/`on` | off | Opt-in counters: routed copy-queue fence latency (upper bound, polled per drain), eligible work left on the graphics list by the byte gate/partitioning, copy backlog and camera-speed distribution, one log line every 5 s. No behaviour change. Runtime-only. |
+| `CLANCY_MIPS_SPEED_PREFETCH` | `1`/`on` | off | Opt-in: while camera EMA speed counts as fast (hysteresis, uncalibrated world units), the copy-queue gate drops to 256 KiB (needs `CLANCY_MIPS_COPY_QUEUE`) and a set drain budget doubles (needs `CLANCY_MIPS_DRAIN` + `CLANCY_DRAIN_BUDGET_MS`). Not spatial prefetch: queued mip ops carry no world position. Runtime-only. |
 | `CLANCY_MIPS_PARTITION` | `1`/`on` | off | Opt-in: the mip drain is recorded in kind phases (partitioned recording). |
 | `CLANCY_MIPS_READ_POOL` | `1`/`on` | off | Opt-in: pooled mip read buffers instead of a fresh allocation a read. |
 | `CLANCY_MIPS_TAKE_UNLOCKED` | `1`/`on` | off | Opt-in: mip drain selection happens outside the queue lock. |

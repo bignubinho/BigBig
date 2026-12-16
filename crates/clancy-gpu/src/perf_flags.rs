@@ -53,6 +53,8 @@ pub(crate) const FLAGS: &[&str] = &[
     "CLANCY_KEPT_AUTO",
     "CLANCY_DETILE_BATCH_SMALL",
     "CLANCY_MIPS_COPY_QUEUE",
+    "CLANCY_UPLOAD_LATENCY_STATS",
+    "CLANCY_MIPS_SPEED_PREFETCH",
     "CLANCY_MIPS_VISIBLE_PRIO",
     "CLANCY_MIPS_EXPECTED_BOOST",
     "CLANCY_COPY_TRIM",
@@ -947,6 +949,40 @@ pub(crate) fn detile_batch_small() -> bool {
 pub(crate) fn mips_copy_queue() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_flag(&ON, "CLANCY_MIPS_COPY_QUEUE", "perf: mip uploads on the copy queue over the byte gate (CLANCY_MIPS_COPY_QUEUE)", false)
+}
+
+/// Upload-queue latency counters (`CLANCY_UPLOAD_LATENCY_STATS=1`,
+/// opt-in, vodkafps-c): routed mip drains stamp the copy-fence
+/// value the graphics queue waits for and later drains poll it, so
+/// the log can say the routed fence latency (an upper bound,
+/// polled per drain), the eligible work the byte gate or
+/// partitioning left on the graphics list, the copy backlog, and
+/// the camera-speed distribution the speed thresholds are judged
+/// against (`crate::uploadqueue`). Counters only: no routing,
+/// order, budget or pipeline change with it on, so it can ride on
+/// both sides of an A/B. Off: the host never samples the camera
+/// or reads a clock for it. Runtime-only in the warm manifest.
+#[inline]
+pub(crate) fn upload_latency_stats() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_flag(&ON, "CLANCY_UPLOAD_LATENCY_STATS", "perf: upload copy-queue latency counters (CLANCY_UPLOAD_LATENCY_STATS)", false)
+}
+
+/// Velocity-adaptive mip drain (`CLANCY_MIPS_SPEED_PREFETCH=1`,
+/// opt-in, vodkafps-c): while the title camera's EMA speed counts
+/// as fast (`crate::uploadqueue`, hysteresis, uncalibrated world
+/// units), the copy-queue byte gate drops to a quarter
+/// (`crate::uploadqueue::FAST_GATE_BYTES`, inert without
+/// `CLANCY_MIPS_COPY_QUEUE`) and a set drain budget
+/// (`CLANCY_MIPS_DRAIN` + `CLANCY_DRAIN_BUDGET_MS`) doubles, so
+/// queued uploads record earlier and more of them leave the
+/// graphics list while moving fast. It is not spatial prefetch:
+/// queued mip ops carry no world position to choose by. Off: the
+/// gate and budget are exactly as before. Runtime-only.
+#[inline]
+pub(crate) fn mips_speed_prefetch() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_flag(&ON, "CLANCY_MIPS_SPEED_PREFETCH", "perf: velocity-adaptive mip drain gate/budget (CLANCY_MIPS_SPEED_PREFETCH)", false)
 }
 
 /// Visible mip groups prioritized in bounded drain (`CLANCY_MIPS_VISIBLE_PRIO=1`,

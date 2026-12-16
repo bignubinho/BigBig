@@ -35,6 +35,19 @@ Hardware de medição: RX 9070 16 GB + Ryzen 5 5600 + 32 GB DDR4-3200,
 - Tudo opt-in OFF e runtime-only; nenhum default muda, nenhum ganho
   de fps declarado: NAO QUANTIFICAVEL SEM BENCHMARK. A/B um fator por
   vez, mesma rota, sem Frame Generation, abertura pedida pelo Diego.
+## Nao lancado - vodkafps-c (upload fila/latencia + prefetch por velocidade; opt-in OFF)
+
+- CLANCY_UPLOAD_LATENCY_STATS=1 (OFF, runtime-only): contadores da
+  fila de copia de textura - latencia da fence dos drains roteados
+  (limite superior, poll por drain), elegiveis que o gate de bytes
+  ou a particao deixam na fila grafica, backlog e distribuicao de
+  velocidade da camera, linha a cada 5 s. Nao muda comportamento.
+- CLANCY_MIPS_SPEED_PREFETCH=1 (OFF, runtime-only): com a camera
+  rapida (EMA + histerese), gate da fila de copia cai para 256 KiB
+  e budget de drain definido dobra. Nao e prefetch espacial: op de
+  mip na fila nao tem posicao no mundo para escolher textura.
+- Nenhum default muda, nenhum ganho declarado: A/B um fator por
+  vez, mesma rota, sem Frame Generation.
 
 ## V3.20 - fpsports (heap K2 shadow + detile joblist group; opt-in OFF)
 

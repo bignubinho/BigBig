@@ -22,6 +22,7 @@ mod hitch;
 pub mod mipgap;
 mod drain_stats;
 mod vodka_stats;
+mod uploadqueue;
 mod submitahead;
 mod submitzones;
 pub mod framewaits;
