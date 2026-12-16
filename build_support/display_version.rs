@@ -13,7 +13,7 @@
 /// The fallback when no source names a valid version: the current
 /// release, updated at each version bump (it was a stale `V2.1` in
 /// both copies before this file existed).
-const FALLBACK: &str = "V3.19";
+const FALLBACK: &str = "V3.20";
 
 fn valid_display_version(v: &str) -> Option<String> {
     let v = v.trim().split_whitespace().next().unwrap_or_default();
