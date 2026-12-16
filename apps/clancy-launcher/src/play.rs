@@ -69,6 +69,67 @@ fn fg_backend_choice(has_nvidia: bool, usable: bool, asked: &str) -> &'static st
     }
 }
 
+/// Whether the screen asks for Streamline where it cannot run (an AMD
+/// card, its files missing, or no DLSS frame generation): the picker is
+/// hidden there, so without this the ini's `streamline` would silently
+/// mean `ngx` in the game -- or worse, a stale `streamline` left in
+/// `menu_style.ini` would be read by the game as asked for. The Quality
+/// page shows this as a warning; [`write_title_inis`] forces the file
+/// back to the effective value.
+pub fn fg_backend_streamline_off(s: &Settings, has_nvidia: bool, usable: bool) -> bool {
+    s.get("fg_backend").eq_ignore_ascii_case("streamline")
+        && fg_backend_choice(has_nvidia, usable, s.get("fg_backend")) == "ngx"
+}
+
+/// Whether `CLANCY_POOL_NATIVE` in `extra` is inert on this card: the
+/// engine only scales the pool inside its budget lowering, which needs
+/// a numeric `stream_budget` (or the automatic budget of a card under
+/// 10 GiB). On a 16 GB card with the default budget the flag is on in
+/// the log and does nothing -- the presets ship it, so the launcher
+/// says so instead of letting it look active. `vram_gb` unknown counts
+/// as inert only with the default budget, which is the audited case.
+pub fn pool_native_inert(s: &Settings, vram_gb: Option<f64>) -> bool {
+    let (vars, _) = parse_extra(s.get("extra"));
+    let asked = vars
+        .iter()
+        .rev()
+        .find(|(n, _)| n == "CLANCY_POOL_NATIVE")
+        .is_some_and(|(_, v)| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
+    asked && stream_budget(s.get("stream_budget")).is_none() && vram_gb.is_none_or(|gb| gb >= 10.0)
+}
+
+/// The card-memory saving state the Quality page reports (information
+/// only, no switch): cards of the 8 GB class get the automatic budget
+/// and the saving that comes with it; a 16 GB card gets neither, and
+/// the page says that plainly instead of offering an economy preset
+/// that would blur textures. `None`: the card is not known yet.
+pub fn vram_saving_small_card(vram_gb: Option<f64>) -> Option<bool> {
+    vram_gb.filter(|gb| *gb > 0.0).map(|gb| gb < 10.0)
+}
+
+/// Where `extra` wins over the screen: each variable `extra` sets that
+/// the choices already set to a different value, as (name, the screen's
+/// value, extra's value), in extra's order, last piece of a name only.
+/// `extra` keeping the last word is the A/B mechanism and stays; what
+/// changes is that it is no longer silent -- the Advanced page lists
+/// these, so "selected" and "running" can be compared at a glance.
+pub fn extra_overrides(s: &Settings, layer: &Layer) -> Vec<(String, String, String)> {
+    let mut screen = s.clone();
+    screen.set("extra", "");
+    let base = environment(&screen, layer, true, "0");
+    let (vars, _) = parse_extra(s.get("extra"));
+    let mut out: Vec<(String, String, String)> = Vec::new();
+    for (name, value) in vars {
+        if let Some((_, was)) = base.iter().find(|(n, _)| n.eq_ignore_ascii_case(&name))
+            && was != &value
+        {
+            out.retain(|(n, _, _)| n != &name);
+            out.push((name, was.clone(), value));
+        }
+    }
+    out
+}
+
 /// A native-size upscaler choice as Series S made quality (+0x2219650: no room at boot).
 pub fn upscaler_for_console(upscaler: &str, series_s: bool) -> String {
     match upscaler.strip_suffix(" native") {
@@ -893,6 +954,14 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
     if let Some(owned) = owned_env(s) {
         set(&mut e, "CLANCY_OWNED", owned);
     }
+    // The crash minidump opt-in (off by default): the variable is the
+    // contract with the engine and the record in the launch line; the
+    // dump itself is armed per user in Windows Error Reporting by
+    // `services::set_minidump`, so it works even where the engine's own
+    // crash path never runs. Absent while off, as every opt-in here.
+    if s.on("crash_minidump") {
+        set(&mut e, "CLANCY_CRASH_MINIDUMP", "1".into());
+    }
     // The extra variables last, so they replace earlier ones; a piece
     // that is not CLANCY_NAME=value is said, not silently dropped (the
     // V2.0 bug: space-separated extras parsed as one garbage variable
@@ -962,9 +1031,26 @@ fn write_title_inis(s: &Settings, layer: &Layer, id: &str) -> anyhow::Result<Vec
     let controls = controls_choices(s);
     // A file that cannot be written (made read-only by hand, #569) does not stop the Play: the
     // game takes it as it is, and the record is left as it was, so the next Play tries again.
+    // `fg_backend` is forced where the file disagrees with the effective
+    // choice and that choice is `ngx`: a stale `streamline` in
+    // `menu_style.ini` (an ini from an NVIDIA PC, an F10 pick, a hand
+    // edit) otherwise survives `to_write` -- the launcher last wrote
+    // `ngx`, its pages did not change it, so nothing was written and
+    // the game read `streamline` on an AMD card and went looking for
+    // `sl.interposer.dll`. An F10 change to a value that can run here
+    // still stays; only the impossible one is put back.
+    let menu_text = read(&menu_ini);
+    let mut menu_write = to_write("menu", &menu, &before, &menu_text);
+    if let Some((_, effective)) = menu.iter().find(|(k, _)| *k == "fg_backend")
+        && effective == "ngx"
+        && crate::options::value_in(&menu_text, "fg_backend").is_some_and(|v| !v.eq_ignore_ascii_case("ngx"))
+        && !menu_write.iter().any(|(k, _)| *k == "fg_backend")
+    {
+        menu_write.push(("fg_backend", effective.clone()));
+    }
     let wrote = [
         ("settings.ini", set_ini_values(&ini, &to_write("settings", &file, &before, &read(&ini)))),
-        ("menu_style.ini", set_ini_values(&menu_ini, &to_write("menu", &menu, &before, &read(&menu_ini)))),
+        ("menu_style.ini", set_ini_values(&menu_ini, &menu_write)),
         (
             "controls.ini",
             crate::options::set_values(&controls_ini, &to_write("controls", &controls, &before, &crate::options::read_text(&controls_ini))),
@@ -1955,6 +2041,107 @@ mod tests {
         let a = arguments(&s);
         assert_eq!(a[0], "run");
         assert_eq!(a[3..5], ["--console".to_owned(), "series-x".to_owned()]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn pool_native_is_said_inert_where_it_cannot_act() {
+        let mut s = Settings::default();
+        s.set("extra", "CLANCY_POOL_NATIVE=1");
+        // 16 GB, default budget: the audited inert case.
+        assert!(pool_native_inert(&s, Some(16.0)));
+        assert!(pool_native_inert(&s, None));
+        // A numeric budget gives it a target; an 8 GB card's automatic
+        // budget does too. Neither is inert.
+        s.set("stream_budget", "2800");
+        assert!(!pool_native_inert(&s, Some(16.0)));
+        s.set("stream_budget", "default");
+        assert!(!pool_native_inert(&s, Some(8.0)));
+        // Off, or absent: nothing to say. The last piece wins.
+        s.set("extra", "CLANCY_POOL_NATIVE=1;CLANCY_POOL_NATIVE=0");
+        assert!(!pool_native_inert(&s, Some(16.0)));
+        s.set("extra", "");
+        assert!(!pool_native_inert(&s, Some(16.0)));
+        // The memory line's state: saving on the 8 GB class, off at 16.
+        assert_eq!(vram_saving_small_card(Some(8.0)), Some(true));
+        assert_eq!(vram_saving_small_card(Some(16.0)), Some(false));
+        assert_eq!(vram_saving_small_card(Some(0.0)), None);
+        assert_eq!(vram_saving_small_card(None), None);
+    }
+
+    #[test]
+    fn extra_winning_over_the_screen_is_listed_not_silent() {
+        let d = scratch("extra-diff");
+        let mut s = Settings::default();
+        s.set("audio_lock", "off");
+        s.set("priority", "on");
+        // AUDIO_LOCK replaces the screen's 0; PRIORITY restates it;
+        // POOL_NATIVE is extra-only. Only the real override is listed.
+        s.set("extra", "CLANCY_AUDIO_LOCK=1;CLANCY_PRIORITY=above_normal;CLANCY_POOL_NATIVE=1");
+        assert_eq!(
+            extra_overrides(&s, &layer_in(&d, false, false)),
+            vec![("CLANCY_AUDIO_LOCK".to_owned(), "0".to_owned(), "1".to_owned())]
+        );
+        s.set("extra", "");
+        assert!(extra_overrides(&s, &layer_in(&d, false, false)).is_empty());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_stale_streamline_in_the_menu_file_is_put_back_on_amd() {
+        let d = scratch("fg-stale");
+        let layer = layer_in(&d, false, false);
+        let mut s = Settings::default();
+        s.set("fg_backend", "streamline");
+        // The warning the Quality page shows (no NVIDIA here in the
+        // test's terms: asked streamline, effective ngx).
+        assert!(fg_backend_streamline_off(&s, false, true));
+        assert!(!fg_backend_streamline_off(&s, true, true));
+        // First write, then the file is hand-edited to streamline while
+        // the launcher's record already says ngx: the next write must
+        // force ngx back instead of leaving the impossible value.
+        s.set("fg_backend", "ngx");
+        write_title_inis(&s, &layer, "7952987A").unwrap();
+        let menu_ini = d.join("data").join("7952987A").join("menu_style.ini");
+        let text = std::fs::read_to_string(&menu_ini).unwrap();
+        assert!(text.contains("fg_backend = ngx"), "{text}");
+        std::fs::write(&menu_ini, text.replace("fg_backend = ngx", "fg_backend = streamline")).unwrap();
+        write_title_inis(&s, &layer, "7952987A").unwrap();
+        let text = std::fs::read_to_string(&menu_ini).unwrap();
+        assert!(text.contains("fg_backend = ngx"), "stale streamline survived: {text}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn an_option_rides_a_profile_into_the_environment() {
+        // The whole chain, one option of each kind: a page switch
+        // (priority), an extra flag and the minidump opt-in's neighbour
+        // (check_updates must NOT ride). Save, change everything, apply,
+        // and the environment PLAY builds must show the profile's.
+        let d = scratch("option-profile-env");
+        let ini = d.join("launcher.ini");
+        let mut s = Settings::default();
+        s.set("priority", "on");
+        s.set("audio_lock", "off");
+        s.set("extra", "CLANCY_POOL_NATIVE=1;CLANCY_KEPT_MIPS_MB=2048");
+        s.set("check_updates", "off");
+        crate::profiles::save(&ini, &s, "CHAIN").unwrap();
+        let mut now = Settings::default();
+        crate::profiles::apply(&ini, &mut now, "CHAIN", "20261216-200000").unwrap();
+        assert_eq!(now.get("profile"), "CHAIN");
+        assert_eq!(now.get("check_updates"), "on", "a launcher choice rode the profile");
+        let e = environment(&now, &layer_in(&d, false, false), true, "20261216-200000");
+        let get = |k: &str| e.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("CLANCY_PRIORITY"), Some("above_normal"));
+        assert_eq!(get("CLANCY_AUDIO_LOCK"), Some("0"));
+        assert_eq!(get("CLANCY_KEPT_MIPS_MB"), Some("2048"));
+        // The minidump opt-in: absent off, present on, and extra can
+        // still override it (the diff list would say so).
+        assert_eq!(get("CLANCY_CRASH_MINIDUMP"), None);
+        now.set("crash_minidump", "on");
+        assert_eq!(now.get("profile"), "CHAIN", "a non-profile key cleared the chip");
+        let e = environment(&now, &layer_in(&d, false, false), true, "20261216-200000");
+        assert!(e.iter().any(|(n, v)| n == "CLANCY_CRASH_MINIDUMP" && v == "1"));
         let _ = std::fs::remove_dir_all(&d);
     }
 }

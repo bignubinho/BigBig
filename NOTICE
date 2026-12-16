@@ -46,7 +46,12 @@ code came from:
   GPL-3.0-or-later, v2.4.0, carried in Clancy 1.9.3 (87084ed) and adapted
   here opt-in: the console's 16-bit depth bias scaled to the host's 24-bit
   depth (CLANCY_D16_BIAS=1). Its secondary sampler level bias was already
-  here as CLANCY_SECONDARY_BIAS (on by default).
+  here as CLANCY_SECONDARY_BIAS (on by default). Its launcher ideas
+  (a version catalog with hashes, one-click rollback to the previous
+  version, a redacted problem report with preview, an opt-in crash
+  minidump, updates never silent, informational memory settings) were
+  reimplemented in our own code in the BIGBIG launcher (V3.22); no
+  Bogdy launcher code was copied.
 - The weather fix (crates/clancy-hle/src/weather.rs, the `weather_fix`
   option), carried from larp: after lowbit's ps5-gta6-weather (GPL-3.0,
   ported by boludoz), FIocker's single-hook form, and sov87's larp-weather-fix

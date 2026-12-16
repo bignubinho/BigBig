@@ -8,7 +8,19 @@
 //! backs the current executables up as `.old`, swaps `BIGBIG.exe` and
 //! `bin\BigBig.exe` (plus `VERSION`/`BIGBIG_VERSION`/`LICENSE`/`NOTICE` when
 //! the zip carries them) and rolls back from the backup on any failure.
-//! `launcher.ini`, `data\` and `cache\` are never touched.
+//! `launcher.ini`, `data\` and `cache\` are never touched by an install.
+//!
+//! V3.22 (the Victory/Bogdy launcher ideas, reimplemented in our own
+//! code): a catalog of the published releases with each zip's SHA-256
+//! shown before any click, and a one-click rollback to the previous
+//! version. Before an install swaps anything, the version being
+//! replaced -- its executables and the profile choices then in force --
+//! is kept whole in `backups\previous-version\` with a manifest of
+//! hashes; the rollback verifies that manifest, swaps the two versions
+//! (so rolling back is itself reversible) and restores the profile
+//! choices that version ran with. The shader cache and the saves are
+//! never touched by either direction, and nothing here ever installs
+//! without the player's click after a question.
 
 use std::path::{Path, PathBuf};
 
@@ -18,6 +30,9 @@ use crate::paths::{self, Root};
 
 /// The latest-release endpoint of that repository (public, no token).
 pub const UPDATE_API: &str = "https://api.github.com/repos/bignubinho/BigBig/releases/latest";
+/// The catalog endpoint: the newest published releases, for the
+/// versions list. Same repository, same pinning as the install.
+pub const CATALOG_API: &str = "https://api.github.com/repos/bignubinho/BigBig/releases?per_page=10";
 /// The releases page, for a human.
 pub const UPDATE_PAGE: &str = "https://github.com/bignubinho/BigBig/releases";
 /// Where a release asset is downloaded from: this repository's releases,
@@ -42,6 +57,10 @@ pub struct Release {
     pub page: String,
     pub zip: Option<String>,
     pub sha256: Option<String>,
+    /// The zip's SHA-256 as its `.sha256` asset states it, where the
+    /// catalog fetched it: shown in the versions list, and the install
+    /// verifies the download against the asset again regardless.
+    pub hash: Option<String>,
 }
 
 /// `V2.13`, `v2.13.1` or `2.13` as comparable numbers; `None` for anything
@@ -258,7 +277,7 @@ pub fn parse_release(json: &str) -> Result<Release> {
     let sha256 = zip
         .as_ref()
         .and_then(|z| urls.iter().find(|u| u.eq_ignore_ascii_case(&format!("{z}.sha256"))).cloned());
-    Ok(Release { tag, page, zip, sha256 })
+    Ok(Release { tag, page, zip, sha256, hash: None })
 }
 
 /// The latest BIGBIG release, when it is newer than `current`.
@@ -266,6 +285,89 @@ pub fn check(current: &str) -> Result<Option<Release>> {
     let json = clancy_net::text(UPDATE_API).context("checking for BIGBIG updates")?;
     let release = parse_release(&json)?;
     Ok(newer(&release.tag, current).then_some(release))
+}
+
+/// The top-level objects of a JSON array text, each whole (strings and
+/// their escapes passed over), for the catalog's list of releases.
+fn array_objects(json: &str) -> Vec<&str> {
+    let Some(start) = json.find('[') else { return Vec::new() };
+    let mut out = Vec::new();
+    let mut rest = &json[start + 1..];
+    loop {
+        let Some(at) = rest.find('{') else { break };
+        let span = &rest[at..];
+        // `array_span` closes a bracketed span; an object is the same
+        // walk from its `{`.
+        let mut depth = 0usize;
+        let mut in_string = false;
+        let mut escaped = false;
+        let mut end = None;
+        for (i, c) in span.char_indices() {
+            if in_string {
+                if escaped {
+                    escaped = false;
+                } else if c == '\\' {
+                    escaped = true;
+                } else if c == '"' {
+                    in_string = false;
+                }
+                continue;
+            }
+            match c {
+                '"' => in_string = true,
+                '{' | '[' => depth += 1,
+                '}' | ']' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        end = Some(i + c.len_utf8());
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(end) = end else { break };
+        out.push(&span[..end]);
+        rest = &span[end..];
+    }
+    out
+}
+
+/// The catalog from the releases list's JSON: every release that names
+/// a version, newest first, a tag once. A release without its BIGBIG
+/// zip or checksum stays listed (its page can be opened) but carries
+/// no install, exactly as [`parse_release`] leaves it.
+pub fn parse_catalog(json: &str) -> Vec<Release> {
+    let mut out: Vec<Release> = Vec::new();
+    for object in array_objects(json) {
+        let Ok(release) = parse_release(object) else { continue };
+        if version_of(&release.tag).is_none() || out.iter().any(|r| r.tag == release.tag) {
+            continue;
+        }
+        out.push(release);
+    }
+    out.sort_by_key(|r| std::cmp::Reverse(version_of(&r.tag)));
+    out
+}
+
+/// The published releases with each zip's stated SHA-256 fetched, for
+/// the versions list. Reading only: nothing is downloaded but the
+/// checksum texts, and installing stays a separate click.
+pub fn catalog() -> Result<Vec<Release>> {
+    let json = clancy_net::text(CATALOG_API).context("listing BIGBIG releases")?;
+    let mut releases = parse_catalog(&json);
+    for release in &mut releases {
+        if let Some(sha_url) = &release.sha256
+            && pinned_asset(sha_url, &release.tag)
+            && let Ok(text) = clancy_net::text(sha_url)
+        {
+            let hash = text.split_whitespace().next().unwrap_or_default();
+            if hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+                release.hash = Some(hash.to_ascii_lowercase());
+            }
+        }
+    }
+    Ok(releases)
 }
 
 fn old_of(path: &Path) -> PathBuf {
@@ -286,13 +388,13 @@ fn swap(src: &Path, dst: &Path) -> Result<()> {
     }
     if let Err(e) = std::fs::copy(src, dst) {
         // Never leave dst missing: put the backup back before failing.
-        rollback(dst);
+        rollback_file(dst);
         return Err(e).with_context(|| format!("installing {}", dst.display()));
     }
     Ok(())
 }
 
-fn rollback(dst: &Path) {
+fn rollback_file(dst: &Path) {
     let old = old_of(dst);
     if old.is_file() {
         let _ = std::fs::remove_file(dst);
@@ -313,6 +415,194 @@ fn extracted_root(dir: &Path) -> Option<PathBuf> {
         return Some(dir.to_path_buf());
     }
     std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).find(|p| p.is_dir() && p.join(paths::LAUNCHER_EXE).is_file())
+}
+
+
+/// The files an install swaps, relative to the install folder: the
+/// rollback bundle keeps exactly these, no more (the cache, the saves
+/// and the settings files of the title are never versioned here).
+const SWAPPED: [&str; 6] = [
+    paths::LAUNCHER_EXE,
+    "bin\\BigBig.exe",
+    "VERSION",
+    "BIGBIG_VERSION",
+    "LICENSE",
+    "NOTICE",
+];
+
+/// Where the previous version is kept whole, beside the saves' backups.
+pub fn previous_dir(root: &Root) -> PathBuf {
+    root.dir.join("backups").join("previous-version")
+}
+
+/// The previous version a rollback would restore, as its manifest says.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Previous {
+    pub version: String,
+}
+
+fn manifest_of(dir: &Path) -> Option<Vec<(String, String)>> {
+    let text = std::fs::read_to_string(dir.join("manifest.ini")).ok()?;
+    Some(
+        text.lines()
+            .filter_map(|l| l.split_once('='))
+            .map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned()))
+            .collect(),
+    )
+}
+
+/// The kept previous version, where a bundle with a manifest is there.
+pub fn previous(root: &Root) -> Option<Previous> {
+    let manifest = manifest_of(&previous_dir(root))?;
+    let version = manifest.iter().find(|(k, _)| k == "version").map(|(_, v)| v.clone())?;
+    (!version.is_empty()).then_some(Previous { version })
+}
+
+/// The version label of the install as it is on disk (its VERSION
+/// file's first token), for a bundle kept in the same session as the
+/// install that replaced it, where the window's display version is
+/// still the old one.
+fn version_label(root: &Root) -> String {
+    for name in ["BIGBIG_VERSION", "VERSION"] {
+        if let Ok(text) = std::fs::read_to_string(root.dir.join(name))
+            && let Some(token) = text.split_whitespace().next()
+            && version_of(token).is_some()
+        {
+            return token.to_owned();
+        }
+    }
+    root.display_version.clone()
+}
+
+/// The install as it is now -- the swapped files and the profile
+/// choices in force -- kept whole in `into` (a fresh folder), with a
+/// manifest of SHA-256 hashes. A file that is not there is recorded
+/// absent, so a rollback removes what the newer version brought.
+fn snapshot_previous(root: &Root, version: &str, into: &Path) -> Result<()> {
+    let _ = std::fs::remove_dir_all(into);
+    std::fs::create_dir_all(into.join("files")).with_context(|| format!("creating {}", into.display()))?;
+    let mut manifest = format!("version = {version}\r\n");
+    for rel in SWAPPED {
+        let src = root.dir.join(rel);
+        if src.is_file() {
+            let dst = into.join("files").join(rel);
+            if let Some(parent) = dst.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::copy(&src, &dst).with_context(|| format!("keeping {}", src.display()))?;
+            let hash = clancy_net::sha256_file(&dst)?;
+            manifest.push_str(&format!("file.{} = {hash}\r\n", rel.replace('\\', "/")));
+        } else {
+            manifest.push_str(&format!("file.{} = absent\r\n", rel.replace('\\', "/")));
+        }
+    }
+    // The profile choices this version ran with (and the chip's name):
+    // a rollback restores binary and profile together, never a new
+    // binary over a degraded profile or the other way round.
+    let settings = crate::settings::Settings::load(&root.ini());
+    let mut profile = String::new();
+    for key in crate::settings::PROFILE_KEYS {
+        profile.push_str(&format!("{key} = {}\r\n", settings.get(key)));
+    }
+    profile.push_str(&format!("profile = {}\r\n", settings.get("profile")));
+    std::fs::write(into.join("profile.ini"), profile)?;
+    std::fs::write(into.join("manifest.ini"), manifest)?;
+    Ok(())
+}
+
+/// A bundle checked against its manifest: every kept file present with
+/// its hash, every absent one absent. A bundle that fails is refused
+/// whole -- a half-restored version is worse than staying put.
+fn verify_bundle(dir: &Path) -> Result<String> {
+    let manifest = manifest_of(dir).context("the previous version has no manifest")?;
+    let version = manifest
+        .iter()
+        .find(|(k, _)| k == "version")
+        .map(|(_, v)| v.clone())
+        .filter(|v| !v.is_empty())
+        .context("the previous version's manifest names no version")?;
+    for rel in SWAPPED {
+        let key = format!("file.{}", rel.replace('\\', "/"));
+        let want = manifest
+            .iter()
+            .find(|(k, _)| *k == key)
+            .map(|(_, v)| v.as_str())
+            .with_context(|| format!("the manifest does not name {rel}"))?;
+        let kept = dir.join("files").join(rel);
+        if want == "absent" {
+            if kept.is_file() {
+                bail!("the previous version's bundle holds {rel} its manifest calls absent");
+            }
+        } else {
+            let got = clancy_net::sha256_file(&kept)
+                .with_context(|| format!("reading the kept {rel}"))?;
+            if !got.eq_ignore_ascii_case(want) {
+                bail!("the kept {rel} does not match its SHA-256 (wanted {want}, got {got}); not restored");
+            }
+        }
+    }
+    Ok(version)
+}
+
+/// The bundle in `dir` put in place over the install, and its profile
+/// choices restored into `launcher.ini`. The caller has verified the
+/// bundle and kept the current version aside first.
+fn restore_bundle(root: &Root, dir: &Path) -> Result<()> {
+    for rel in SWAPPED {
+        let kept = dir.join("files").join(rel);
+        let dst = root.dir.join(rel);
+        if kept.is_file() {
+            swap(&kept, &dst)?;
+            // The `.old` is the version just left, already kept whole
+            // as the new previous bundle; leaving it would only be
+            // tidied away at the next open, saying nothing.
+            let _ = std::fs::remove_file(old_of(&dst));
+        } else if dst.is_file() {
+            std::fs::remove_file(&dst).with_context(|| format!("removing {}", dst.display()))?;
+        }
+    }
+    let profile = crate::settings::Settings::parse(
+        &std::fs::read_to_string(dir.join("profile.ini")).unwrap_or_default(),
+    );
+    let mut settings = crate::settings::Settings::load(&root.ini());
+    for key in crate::settings::PROFILE_KEYS {
+        settings.set(key, profile.get(key));
+    }
+    settings.set("profile", profile.get("profile"));
+    settings.save(&root.ini())?;
+    Ok(())
+}
+
+/// One click back: the kept previous version restored (binaries and
+/// profile together, hashes verified first), the version left kept in
+/// its place, so the rollback itself can be rolled back. The cache
+/// and the saves are not touched. The restored version's name.
+fn rollback_files(root: &Root) -> Result<String> {
+    let bundle = previous_dir(root);
+    let version = verify_bundle(&bundle)?;
+    let staging = root.dir.join("backups").join(".rollback-staging");
+    snapshot_previous(root, &version_label(root), &staging)
+        .context("keeping the current version before rolling back")?;
+    if let Err(e) = restore_bundle(root, &bundle) {
+        // Put the current version back before failing: a mixed install
+        // is the one outcome worse than not rolling back.
+        let _ = restore_bundle(root, &staging);
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(e);
+    }
+    let _ = std::fs::remove_dir_all(&bundle);
+    std::fs::rename(&staging, &bundle)
+        .with_context(|| format!("keeping the version left in {}", bundle.display()))?;
+    Ok(version)
+}
+
+/// [`rollback_files`] with the game-closed guard an install has: the
+/// game's exe is swapped, so it cannot be running.
+pub fn rollback(root: &Root) -> Result<String> {
+    if let Some(info) = paths::game_running_info() {
+        bail!("the game is running {}: close it before rolling back", info.describe());
+    }
+    rollback_files(root)
 }
 
 /// Downloads and installs `release` over this folder; the installed tag.
@@ -360,6 +650,12 @@ pub fn apply(root: &Root, release: &Release, progress: &dyn Fn(&str)) -> Result<
         if let Some(info) = paths::game_running_info() {
             bail!("the game started during the download {}: close it before updating", info.describe());
         }
+        // The version being replaced, kept whole before anything is
+        // swapped: this is the one-click rollback's bundle. Failing to
+        // keep it stops the install here, with nothing changed yet.
+        let kept = work.join("previous-staging");
+        snapshot_previous(root, &version_label(root), &kept)
+            .context("keeping the current version for rollback")?;
         progress("installing");
         let mut swapped: Vec<PathBuf> = Vec::new();
         let mut install = |src: &Path, dst: PathBuf| -> Result<()> {
@@ -380,10 +676,20 @@ pub fn apply(root: &Root, release: &Release, progress: &dyn Fn(&str)) -> Result<
         })();
         if let Err(e) = result {
             for dst in &swapped {
-                rollback(dst);
+                rollback_file(dst);
             }
             return Err(e);
         }
+        // The kept version becomes the rollback bundle. Best effort
+        // after a good install: the new version is in place either
+        // way, and a bundle that could not be moved is simply absent
+        // (the button then does not offer a rollback).
+        let bundle = previous_dir(root);
+        if let Some(parent) = bundle.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::remove_dir_all(&bundle);
+        let _ = std::fs::rename(&kept, &bundle);
         Ok(release.tag.clone())
     })();
     let _ = std::fs::remove_dir_all(&work);
@@ -522,15 +828,85 @@ mod tests {
         std::fs::write(&src, "new").unwrap();
         swap(&src, &dst).unwrap();
         assert_eq!(std::fs::read_to_string(&dst).unwrap(), "new");
-        rollback(&dst);
+        rollback_file(&dst);
         assert_eq!(std::fs::read_to_string(&dst).unwrap(), "old");
         // A file the zip brought new: after a rollback it is absent again,
         // not left behind in a mixed install.
         let fresh = dir.join("LICENSE");
         swap(&src, &fresh).unwrap();
         assert!(fresh.is_file());
-        rollback(&fresh);
+        rollback_file(&fresh);
         assert!(!fresh.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_catalog_lists_versions_newest_first_with_their_pairs() {
+        let rel = |tag: &str| {
+            format!(
+                r#"{{"tag_name":"{tag}","html_url":"https://github.com/bignubinho/BigBig/releases/tag/{tag}","assets":[{{"browser_download_url":"https://github.com/bignubinho/BigBig/releases/download/{tag}/BIGBIG-{tag}.zip"}},{{"browser_download_url":"https://github.com/bignubinho/BigBig/releases/download/{tag}/BIGBIG-{tag}.zip.sha256"}}]}}"#
+            )
+        };
+        // Out of order, a duplicate and a non-version: sorted, once, kept out.
+        let json = format!("[{},{},{},{}]", rel("V3.20"), rel("V3.22"), rel("V3.20"), rel("nightly"));
+        let catalog = parse_catalog(&json);
+        assert_eq!(catalog.iter().map(|r| r.tag.as_str()).collect::<Vec<_>>(), ["V3.22", "V3.20"]);
+        assert!(catalog.iter().all(|r| r.zip.is_some() && r.sha256.is_some() && r.hash.is_none()));
+        assert!(parse_catalog("[]").is_empty());
+        assert!(parse_catalog("not json").is_empty());
+        assert!(CATALOG_API.contains("bignubinho/BigBig"));
+    }
+
+    #[test]
+    fn a_rollback_restores_binary_and_profile_and_can_itself_be_undone() {
+        let dir = std::env::temp_dir().join(format!("bigbig-rollback-bundle-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        let root = Root {
+            dir: dir.clone(),
+            layer: None,
+            packaged: true,
+            version: "V3.22".into(),
+            display_version: "V3.22".into(),
+        };
+        // The old version, with the profile it ran.
+        std::fs::write(dir.join(paths::LAUNCHER_EXE), "launcher-321").unwrap();
+        std::fs::write(dir.join("bin").join("BigBig.exe"), "game-321").unwrap();
+        std::fs::write(dir.join("VERSION"), "V3.21").unwrap();
+        let mut s = crate::settings::Settings::default();
+        s.set("texture_detail", "full");
+        s.set("extra", "CLANCY_POOL_NATIVE=1");
+        s.set("profile", "V320");
+        s.save(&root.ini()).unwrap();
+        snapshot_previous(&root, "V3.21", &previous_dir(&root)).unwrap();
+        assert_eq!(previous(&root).map(|p| p.version), Some("V3.21".to_owned()));
+        // The new version over it, a degraded profile, a file it brought.
+        std::fs::write(dir.join(paths::LAUNCHER_EXE), "launcher-322").unwrap();
+        std::fs::write(dir.join("bin").join("BigBig.exe"), "game-322").unwrap();
+        std::fs::write(dir.join("VERSION"), "V3.22").unwrap();
+        std::fs::write(dir.join("LICENSE"), "new").unwrap();
+        s.set("texture_detail", "1 level down");
+        s.save(&root.ini()).unwrap();
+        // One click back: binaries and profile together, the brought
+        // file gone, the cache (never in the bundle) untouched.
+        std::fs::create_dir_all(dir.join("cache")).unwrap();
+        std::fs::write(dir.join("cache").join("keep"), "warm").unwrap();
+        assert_eq!(rollback_files(&root).unwrap(), "V3.21");
+        assert_eq!(std::fs::read_to_string(dir.join("bin").join("BigBig.exe")).unwrap(), "game-321");
+        assert!(!dir.join("LICENSE").exists());
+        assert!(dir.join("cache").join("keep").is_file());
+        let back = crate::settings::Settings::load(&root.ini());
+        assert_eq!(back.get("texture_detail"), "full");
+        assert_eq!(back.get("profile"), "V320");
+        // And back again: the version left was kept in its place.
+        assert_eq!(previous(&root).map(|p| p.version), Some("V3.22".to_owned()));
+        assert_eq!(rollback_files(&root).unwrap(), "V3.22");
+        assert_eq!(std::fs::read_to_string(dir.join("bin").join("BigBig.exe")).unwrap(), "game-322");
+        // A tampered bundle is refused whole, nothing restored.
+        let kept = previous_dir(&root).join("files").join("bin").join("BigBig.exe");
+        std::fs::write(&kept, "tampered").unwrap();
+        assert!(rollback_files(&root).is_err());
+        assert_eq!(std::fs::read_to_string(dir.join("bin").join("BigBig.exe")).unwrap(), "game-322");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

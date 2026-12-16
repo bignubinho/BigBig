@@ -103,6 +103,83 @@ pub fn redact_profile(text: &str, profile: &str) -> String {
     out
 }
 
+/// `text` with every `Users\<name>` / `Users/<name>` segment's name
+/// replaced, whoever the name is: a log line can carry another
+/// account's folder, a path copied from somewhere else, or the name in
+/// a form `USERPROFILE` does not match.
+fn redact_users_segment(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let lower = text.to_ascii_lowercase();
+    let mut at = 0;
+    while at < text.len() {
+        let rest = &lower[at..];
+        let hit = ["users\\", "users/"].iter().filter_map(|n| rest.find(n).map(|i| (i, n.len()))).min();
+        let Some((i, n)) = hit else {
+            out.push_str(&text[at..]);
+            break;
+        };
+        let name_at = at + i + n;
+        let name_len = text[name_at..]
+            .find(['\\', '/', ' ', '\t', '"', '\'', ',', ';', ')', ']'])
+            .unwrap_or(text.len() - name_at);
+        if name_len == 0 {
+            out.push_str(&text[at..name_at]);
+            at = name_at;
+            continue;
+        }
+        out.push_str(&text[at..name_at]);
+        out.push_str("<redacted>");
+        at = name_at + name_len;
+    }
+    out
+}
+
+/// One identifier (a user name, a PC name) replaced wherever it stands
+/// as its own word, any case. Short or generic names are left alone:
+/// redacting `pc` or `user` would mangle the report for nothing.
+fn redact_word(text: &str, word: &str) -> String {
+    let word = word.trim();
+    if word.len() < 3 || ["user", "users", "admin", "default", "public"].contains(&word.to_ascii_lowercase().as_str()) {
+        return text.to_owned();
+    }
+    let lower = text.to_ascii_lowercase();
+    let needle = word.to_ascii_lowercase();
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    while let Some(i) = lower[at..].find(&needle) {
+        let (start, end) = (at + i, at + i + needle.len());
+        let before_ok = start == 0 || !text[..start].chars().last().is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+        let after_ok = end >= text.len() || !text[end..].chars().next().is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+        out.push_str(&text[at..start]);
+        out.push_str(if before_ok && after_ok { "<redacted>" } else { &text[start..end] });
+        at = end;
+    }
+    out.push_str(&text[at..]);
+    out
+}
+
+/// A report text made shareable: the profile folder, any
+/// `Users\<name>` segment, the user name and the PC name taken out.
+/// This is the one redaction every report the launcher makes goes
+/// through (the preflight snapshot and the crash report alike), and
+/// the preview the player sees is this text, byte for byte.
+pub fn redact(text: &str, profile: &str, user: &str, computer: &str) -> String {
+    let out = redact_profile(text, profile);
+    let out = redact_users_segment(&out);
+    let out = redact_word(&out, user);
+    redact_word(&out, computer)
+}
+
+/// [`redact`] with this PC's own identifiers from the environment.
+pub fn redact_own(text: &str) -> String {
+    redact(
+        text,
+        &std::env::var("USERPROFILE").unwrap_or_default(),
+        &std::env::var("USERNAME").unwrap_or_default(),
+        &std::env::var("COMPUTERNAME").unwrap_or_default(),
+    )
+}
+
 fn yes_no(on: bool) -> &'static str {
     if on { "yes" } else { "no" }
 }
@@ -147,8 +224,7 @@ fn top_names(dir: &Path) -> (usize, String) {
 /// The snapshot of this folder, these choices and this hardware (`hw` as the window already read
 /// it; `None` while it is still being read, said as pending rather than read again here).
 pub fn collect(root: &Root, s: &Settings, hw: Option<&Hardware>, lang: Lang) -> Snapshot {
-    let profile = std::env::var("USERPROFILE").unwrap_or_default();
-    let red = |text: &str| redact_profile(text, &profile);
+    let red = |text: &str| redact_own(text);
     let stamp = paths::stamp_now();
     let running = paths::game_running();
     let mut snap = Snapshot::default();
@@ -242,6 +318,29 @@ pub fn collect(root: &Root, s: &Settings, hw: Option<&Hardware>, lang: Lang) -> 
         snap.push("meta.layer", "error: BigBig.exe not found");
     }
 
+    // The launcher-reflecting warnings, in the snapshot too: what the
+    // screen shows is what a report shows.
+    if play::pool_native_inert(s, hw.map(|h| h.vram_gb)) {
+        snap.push("warn.pool_native", "inert: CLANCY_POOL_NATIVE=1 with the default stream budget on a card of 10 GB or more");
+    }
+    if s.get("fg_backend").eq_ignore_ascii_case("streamline") && !system::has_nvidia() {
+        snap.push("warn.fg_backend", "streamline asked where it cannot run (no NVIDIA card); ngx is written");
+    }
+    if let Some(layer) = &root.layer {
+        for (name, screen, extra) in play::extra_overrides(s, layer) {
+            snap.push(format!("warn.extra_override.{name}"), red(&format!("screen {screen} -> extra {extra}")));
+        }
+        // Crash minidumps kept (opt-in): named, never attached by the
+        // launcher itself.
+        let dumps = layer.home.join("logs").join("dumps");
+        let (count, names) = top_names(&dumps);
+        snap.push("crash.minidump_opt_in", yes_no(s.on("crash_minidump")));
+        snap.push("crash.dumps_count", count.to_string());
+        if count > 0 {
+            snap.push("crash.dumps_names", red(&names));
+        }
+    }
+
     let launcher = std::env::current_exe().unwrap_or_else(|_| root.dir.join(paths::LAUNCHER_EXE));
     file_lines(&mut snap, "hash.launcher_exe", &launcher, &red);
 
@@ -333,13 +432,22 @@ pub fn diff(baseline: &Snapshot, actual: &Snapshot) -> Vec<String> {
     out
 }
 
-/// One click's work, on a thread of its own: collect, write `logs\preflight-latest.txt`, and
-/// compare with the baseline where one is kept. No setting is changed.
-pub fn run(root: &Root, s: &Settings, hw: Option<&Hardware>, lang: Lang) -> Result<Report, String> {
+/// The snapshot collected and redacted, not yet written: the preview
+/// the player reads (and can refuse) before anything is saved. What
+/// [`save`] writes is this snapshot's render, byte for byte.
+pub fn preview(root: &Root, s: &Settings, hw: Option<&Hardware>, lang: Lang) -> Result<Snapshot, String> {
+    if root.layer.is_none() {
+        return Err("BigBig.exe not found".to_owned());
+    }
+    Ok(collect(root, s, hw, lang))
+}
+
+/// A previewed snapshot written to `logs\preflight-latest.txt` and
+/// compared with the baseline where one is kept. No setting is changed.
+pub fn save(root: &Root, s: &Settings, snap: &Snapshot) -> Result<Report, String> {
     let Some(layer) = &root.layer else {
         return Err("BigBig.exe not found".to_owned());
     };
-    let snap = collect(root, s, hw, lang);
     let path = latest_path(&layer.home);
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -347,7 +455,7 @@ pub fn run(root: &Root, s: &Settings, hw: Option<&Hardware>, lang: Lang) -> Resu
     std::fs::write(&path, snap.render()).map_err(|e| format!("{}: {e}", path.display()))?;
     let diff = std::fs::read_to_string(baseline_path(&layer.home))
         .ok()
-        .map(|text| diff(&Snapshot::parse(&text), &snap));
+        .map(|text| diff(&Snapshot::parse(&text), snap));
     Ok(Report { path, diff, metrics_off: !s.on("metrics") })
 }
 
@@ -421,6 +529,48 @@ mod tests {
         assert_eq!(snap.get("flags.extra_rejected.1"), Some("FOO=2"));
         assert_eq!(snap.get("hw.status"), Some("pending (hardware still being read)"));
         assert_eq!(snap.get("hash.game_exe.present"), Some("no"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_report_carries_no_user_or_pc_name_in_any_form() {
+        let text = "C:\\Users\\dih_t\\AppData and c:/users/DIH_T/x and \\\\PC-DIEGO\\share\\dih_t\\f                     and user dih_t on PC-DIEGO, another C:\\Users\\maria\\y, kept: dih_t2 and D:\\Jogos";
+        let out = redact(text, r"C:\Users\dih_t", "dih_t", "PC-DIEGO");
+        for leak in ["dih_t\\", "DIH_T", "PC-DIEGO", "maria", "user dih_t"] {
+            assert!(!out.contains(leak), "{leak} leaked: {out}");
+        }
+        assert!(out.contains("%USERPROFILE%"), "{out}");
+        assert!(out.contains(r"Users\<redacted>"), "{out}");
+        // A longer identifier that merely starts with the name is not
+        // the name, and an ordinary path stays readable.
+        assert!(out.contains("dih_t2"), "{out}");
+        assert!(out.contains(r"D:\Jogos"), "{out}");
+        // Generic names are not redacted into mush.
+        assert_eq!(redact_word("the user profile", "user"), "the user profile");
+    }
+
+    #[test]
+    fn the_preview_is_the_file_byte_for_byte() {
+        let dir = std::env::temp_dir().join(format!("clancy-launcher-preview-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        let root = Root {
+            dir: dir.clone(),
+            layer: Some(paths::Layer { exe: dir.join("bin").join("BigBig.exe"), bin: dir.join("bin"), replace: None, home: dir.clone() }),
+            packaged: true,
+            version: "V3.22".to_owned(),
+            display_version: "V3.22".to_owned(),
+        };
+        let mut s = Settings::default();
+        s.set("extra", "CLANCY_POOL_NATIVE=1;CLANCY_AUDIO_LOCK=1");
+        s.set("audio_lock", "off");
+        let snap = preview(&root, &s, None, Lang::En).unwrap();
+        // The reflecting warnings ride the report.
+        assert!(snap.get("warn.pool_native").is_some_and(|v| v.starts_with("inert")), "{:?}", snap.lines);
+        assert_eq!(snap.get("warn.extra_override.CLANCY_AUDIO_LOCK"), Some("screen 0 -> extra 1"));
+        assert_eq!(snap.get("crash.minidump_opt_in"), Some("no"));
+        let report = save(&root, &s, &snap).unwrap();
+        assert_eq!(std::fs::read_to_string(&report.path).unwrap(), snap.render());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

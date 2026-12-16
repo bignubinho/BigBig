@@ -72,6 +72,12 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("nv_heap_crash", "0"),
     ("saves_import", "ask"),
     ("crash_seen", "0"),
+    // V3.22 (Victory/Bogdy launcher ideas, reimplemented): checking for an
+    // update on open can be turned off (installing was and stays a click
+    // after a question, never silent), and a small crash minidump is
+    // opt-in, off until asked for (`services::set_minidump`).
+    ("check_updates", "on"),
+    ("crash_minidump", "off"),
 ];
 
 /// The keys a Reset puts back to their defaults: every choice of the pages (the game folder is
@@ -90,6 +96,11 @@ pub const RESET_KEEPS: &[&str] = &[
     "nv_heap_crash",
     "saves_import",
     "crash_seen",
+    // The update check and the minidump opt-in are the player's standing
+    // choices (the minidump one is armed in the registry): a Reset of the
+    // pages must not silently re-arm or disarm either.
+    "check_updates",
+    "crash_minidump",
     "prompts_version",
     "cache_old_seen",
 ];
@@ -117,7 +128,7 @@ pub const PROFILE_KEYS: &[&str] = &[
 pub const PROFILE_NEVER: &[&str] = &[
     "ui_language", "game_dir", "prompts_version", "cache_dir", "cache_old_seen", "store_owned",
     "reco_version", "driver_dismissed", "shaders_seen", "rebar_seen", "last_tab", "profile",
-    "nv_heap", "nv_heap_crash", "saves_import", "crash_seen",
+    "nv_heap", "nv_heap_crash", "saves_import", "crash_seen", "check_updates", "crash_minidump",
 ];
 
 /// Keys whose value is a choice of the pages, written lower-case by the
@@ -133,6 +144,7 @@ const CHOICE_KEYS: &[&str] = &[
     "first_person", "perf_panel", "audio_lock", "weather_fix", "rt_omm", "quality_ultra",
     "metrics", "pipeline_wait", "priority", "mmcss", "mods", "store_ultimate", "store_vice_city",
     "save_backup", "memory_check", "close_on_play", "last_tab", "nv_heap", "saves_import",
+    "check_updates", "crash_minidump",
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -152,8 +164,23 @@ impl Settings {
     }
 
     pub fn set(&mut self, key: &str, value: impl Into<String>) {
+        let value = value.into();
+        let changed = self.get(key) != value;
         if let Some(slot) = self.values.iter_mut().find(|(k, _)| *k == key) {
-            slot.1 = value.into();
+            slot.1 = value;
+        }
+        // The profile chip names the profile the choices on screen are.
+        // Editing a choice a profile carries after applying one used to
+        // leave the chip lit over a different configuration (the screen
+        // said V320, the game ran something else): a real change to a
+        // profile key clears the marker. Applying/saving a profile sets
+        // the marker last, so those stay correct; writing the same value
+        // (the pages do that every frame) clears nothing, and keys no
+        // profile carries (navigation, folders, markers) never clear it.
+        if changed && PROFILE_KEYS.contains(&key) && !self.get("profile").is_empty() {
+            if let Some(slot) = self.values.iter_mut().find(|(k, _)| *k == "profile") {
+                slot.1.clear();
+            }
         }
     }
 
@@ -180,6 +207,11 @@ impl Settings {
     pub fn parse(text: &str) -> Settings {
         let mut s = Settings::default();
         let mut prompts_version = None;
+        // The profile marker is applied after every other line: a file
+        // edited by hand may name it before the choices it stands for,
+        // and `set` clearing it on a profile-key change must not eat a
+        // marker that was only written early.
+        let mut profile = None;
         for line in text.lines() {
             let line = line.trim_start_matches('\u{feff}');
             let Some((key, value)) = line.split_once('=') else { continue };
@@ -195,11 +227,18 @@ impl Settings {
             if key == "prompts_version" {
                 prompts_version = Some(value);
             }
+            if key == "profile" {
+                profile = Some(value.to_owned());
+                continue;
+            }
             if CHOICE_KEYS.contains(&key.as_str()) {
                 s.set(&key, value.to_ascii_lowercase());
             } else {
                 s.set(&key, value);
             }
+        }
+        if let Some(profile) = profile {
+            s.set("profile", profile);
         }
         // Written before 1.7.4 (see [`PROMPTS_VERSION`]): `xbox`, the old default, becomes `auto`.
         if prompts_version != Some(PROMPTS_VERSION) {
@@ -360,7 +399,53 @@ mod tests {
         for key in ["game_dir", "cache_dir", "ui_language", "last_tab", "profile"] {
             assert!(PROFILE_NEVER.contains(&key), "{key} must never ride a profile");
         }
-        // Reset keeps the active profile's name with the choices it names.
+        // Reset keeps the marker key itself; the choices it puts back
+        // clear the marker through `set` when they actually change.
         assert!(RESET_KEEPS.contains(&"profile"));
+    }
+
+    #[test]
+    fn editing_a_profile_choice_clears_the_chip_and_nothing_else_does() {
+        let mut s = Settings::default();
+        s.set("profile", "V320");
+        // The same value written again (the pages do it every frame).
+        s.set("texture_detail", "full");
+        assert_eq!(s.get("profile"), "V320");
+        // Keys no profile carries never clear it.
+        s.set("last_tab", "tools");
+        s.set("game_dir", "D:\\Games");
+        s.set("check_updates", "off");
+        assert_eq!(s.get("profile"), "V320");
+        // A real change to a carried choice: the chip no longer names
+        // what is on screen, so it goes.
+        s.set("texture_detail", "1 level down");
+        assert_eq!(s.get("profile"), "");
+        // Applying a profile sets the keys first and the marker last.
+        s.set("texture_detail", "full");
+        s.set("profile", "@preset:baseline");
+        s.set("extra", "CLANCY_POOL_NATIVE=1");
+        assert_eq!(s.get("profile"), "", "extra is a profile key too");
+        // A hand-edited file naming the marker before its choices keeps
+        // it, and the round trip preserves it.
+        let parsed = Settings::parse("profile = V320\r\ntexture_detail = full\r\n");
+        assert_eq!(parsed.get("profile"), "V320");
+        assert_eq!(Settings::parse(&parsed.text()).get("profile"), "V320");
+        // Reset putting choices back clears a stale marker too.
+        let mut r = Settings::default();
+        r.set("upscaler", "fsr quality");
+        r.set("profile", "V320");
+        r.reset("C:\\g");
+        assert_eq!(r.get("profile"), "");
+    }
+
+    #[test]
+    fn update_check_and_minidump_defaults_are_the_safe_ones() {
+        let s = Settings::default();
+        assert!(s.on("check_updates"), "checking on open, as before");
+        assert!(!s.on("crash_minidump"), "minidump is opt-in");
+        for key in ["check_updates", "crash_minidump"] {
+            assert!(PROFILE_NEVER.contains(&key), "{key} must not ride a shared profile");
+            assert!(RESET_KEEPS.contains(&key), "{key} survives a Reset");
+        }
     }
 }

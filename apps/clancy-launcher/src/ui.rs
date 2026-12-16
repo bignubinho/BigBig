@@ -429,6 +429,11 @@ enum Then {
     OptiScaler(optiscaler::Part),
     /// A newer BIGBIG release, downloaded and installed over this folder.
     Update(update::Release),
+    /// The kept previous version, restored over this folder (one click
+    /// back; the version left is kept in its place).
+    Rollback,
+    /// A previewed preflight snapshot, written as previewed.
+    PreflightSave(preflight::Snapshot),
     /// A configuration profile saved over one of the same name.
     SaveProfile(String),
     /// A configuration profile applied (the game closed, checked again).
@@ -449,6 +454,10 @@ enum Then {
 enum UpdMsg {
     Checked(Result<Option<update::Release>, String>, bool),
     Applied(Result<String, String>),
+    /// The versions catalog, asked for from the update card.
+    Catalog(Result<Vec<update::Release>, String>),
+    /// A rollback finished: the version restored.
+    RolledBack(Result<String, String>),
 }
 
 /// Slow file work off the window's thread (the logs' zip, clearing the
@@ -458,8 +467,9 @@ enum BgMsg {
     /// The cache clear finished: whether it ran (a refused folder
     /// deleted nothing and is said, not silently "cleared").
     Cleared(bool),
-    /// A measurement preflight written and compared with its baseline (Suporte/Apoio).
-    Preflight(Result<preflight::Report, String>),
+    /// A preflight collected and redacted, for the preview question:
+    /// nothing is written until the player says yes to this text.
+    PreflightPreview(Result<preflight::Snapshot, String>),
 }
 
 /// A shader-cache cleanup off the window's thread (Suporte/Apoio): deleting gigabytes of
@@ -537,6 +547,10 @@ pub struct App {
     /// whether a check or an install is running.
     upd_rx: Option<Receiver<UpdMsg>>,
     upd: Option<update::Release>,
+    /// The versions catalog as last fetched (`None`: not asked yet).
+    upd_catalog: Option<Vec<update::Release>>,
+    /// The kept previous version a rollback would restore, as last read.
+    upd_previous: Option<String>,
     upd_busy: bool,
     /// Busy installing (not just checking): the header says so.
     upd_installing: bool,
@@ -624,12 +638,18 @@ impl App {
             let _ = tx.send(system::hardware(layer.as_ref()));
         });
         // The update check on open, silent: a newer BIGBIG turns the header
-        // button into the install offer, nothing pops up by itself.
+        // button into the install offer, nothing pops up by itself -- and
+        // installing is always a click after a question, never silent.
+        // `check_updates` off means not even the check runs on open; the
+        // header button still checks when the player asks.
         let (upd_tx, upd_rx) = channel();
-        let current = root.display_version.clone();
-        std::thread::spawn(move || {
-            let _ = upd_tx.send(UpdMsg::Checked(update::check(&current).map_err(|e| format!("{e:#}")), false));
-        });
+        let check_on_open = s.on("check_updates");
+        if check_on_open {
+            let current = root.display_version.clone();
+            std::thread::spawn(move || {
+                let _ = upd_tx.send(UpdMsg::Checked(update::check(&current).map_err(|e| format!("{e:#}")), false));
+            });
+        }
         // The top supporters, beside the update check: any failure is an
         // empty list, never an error shown to the player.
         let (donors_tx, donors_rx) = channel();
@@ -663,9 +683,11 @@ impl App {
             opts: OptionsView::default(),
             running: (None, Vec::new()),
             tdr: (None, None),
-            upd_rx: Some(upd_rx),
+            upd_rx: check_on_open.then_some(upd_rx),
             upd: None,
-            upd_busy: true,
+            upd_catalog: None,
+            upd_previous: update::previous(&root).map(|p| p.version),
+            upd_busy: check_on_open,
             upd_installing: false,
             upd_swapping: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             upd_close_warned: false,
@@ -1057,6 +1079,51 @@ impl App {
                     };
                     let _ = tx.send(UpdMsg::Applied(update::apply(&root, &rel, &progress).map_err(|e| format!("{e:#}"))));
                 });
+            }
+            Then::Rollback => {
+                // The same guards as an install: never beside a task,
+                // and the game closed (its exe is swapped).
+                if !can_install_update(self.upd_installing, self.task.is_some()) {
+                    return;
+                }
+                if let Some(info) = paths::game_running_info() {
+                    self.say(format!("{} {}", self.t("m_close_game"), info.describe()), Kind::Warning);
+                    return;
+                }
+                self.upd_busy = true;
+                self.upd_installing = true;
+                self.upd_swapping.store(true, std::sync::atomic::Ordering::Relaxed);
+                let (tx, rx) = channel();
+                self.upd_rx = Some(rx);
+                let root = self.root.clone();
+                std::thread::spawn(move || {
+                    let _ = tx.send(UpdMsg::RolledBack(update::rollback(&root).map_err(|e| format!("{e:#}"))));
+                });
+            }
+            Then::PreflightSave(snap) => {
+                // The previewed snapshot, written byte for byte as
+                // previewed; the comparison with the baseline follows.
+                match preflight::save(&self.root, &self.s, &snap) {
+                    Ok(report) => {
+                        self.preflight_latest = true;
+                        let mut text = fmt(self.t("m_preflight_done"), &[&report.path.display().to_string()]);
+                        match &report.diff {
+                            None => text = format!("{text}\n\n{}", self.t("m_preflight_no_base")),
+                            Some(d) if d.is_empty() => text = format!("{text}\n\n{}", self.t("m_preflight_same")),
+                            Some(d) => {
+                                let shown = d.iter().take(10).cloned().collect::<Vec<_>>().join("\n");
+                                let more = if d.len() > 10 { "\n..." } else { "" };
+                                let head = fmt(self.t("m_preflight_diff"), &[&d.len().to_string(), &format!("{shown}{more}")]);
+                                text = format!("{text}\n\n{head}");
+                            }
+                        }
+                        if report.metrics_off {
+                            text = format!("{text}\n\n{}", self.t("m_preflight_no_metrics"));
+                        }
+                        self.say(text, Kind::Info);
+                    }
+                    Err(e) => self.say(fmt(self.t("m_preflight_failed"), &[&e]), Kind::Warning),
+                }
             }
             Then::RestoreSession => {
                 // Back to the choices as opened; the page shown and the
@@ -1783,25 +1850,23 @@ impl App {
                         self.say(self.t("m_cache_in_use").to_owned(), Kind::Warning);
                     }
                 }
-                BgMsg::Preflight(Ok(report)) => {
-                    self.preflight_latest = true;
-                    let mut text = fmt(self.t("m_preflight_done"), &[&report.path.display().to_string()]);
-                    match &report.diff {
-                        None => text = format!("{text}\n\n{}", self.t("m_preflight_no_base")),
-                        Some(d) if d.is_empty() => text = format!("{text}\n\n{}", self.t("m_preflight_same")),
-                        Some(d) => {
-                            let shown = d.iter().take(10).cloned().collect::<Vec<_>>().join("\n");
-                            let more = if d.len() > 10 { "\n..." } else { "" };
-                            let head = fmt(self.t("m_preflight_diff"), &[&d.len().to_string(), &format!("{shown}{more}")]);
-                            text = format!("{text}\n\n{head}");
-                        }
+                BgMsg::PreflightPreview(Ok(snap)) => {
+                    // The redacted report, previewed before it is
+                    // written anywhere: the first lines as they will
+                    // land in the file, and how many there are. No is
+                    // a real answer: nothing is saved.
+                    let rendered = snap.render();
+                    let total = rendered.lines().count();
+                    let shown: Vec<&str> = rendered.lines().take(40).collect();
+                    let mut text = fmt(self.t("m_preflight_preview"), &[&total.to_string()]);
+                    text.push_str("\n\n");
+                    text.push_str(&shown.join("\n"));
+                    if total > shown.len() {
+                        text.push_str("\n...");
                     }
-                    if report.metrics_off {
-                        text = format!("{text}\n\n{}", self.t("m_preflight_no_metrics"));
-                    }
-                    self.say(text, Kind::Info);
+                    self.ask(text, Kind::Question, Then::PreflightSave(snap));
                 }
-                BgMsg::Preflight(Err(e)) => self.say(fmt(self.t("m_preflight_failed"), &[&e]), Kind::Warning),
+                BgMsg::PreflightPreview(Err(e)) => self.say(fmt(self.t("m_preflight_failed"), &[&e]), Kind::Warning),
             }
         }
         if let Some(rx) = &self.upd_rx
@@ -1831,9 +1896,21 @@ impl App {
                 }
                 UpdMsg::Applied(Ok(tag)) => {
                     self.upd = None;
+                    self.upd_previous = update::previous(&self.root).map(|p| p.version);
                     self.say(fmt(self.t("upd_done"), &[&tag]), Kind::Info);
                 }
                 UpdMsg::Applied(Err(e)) => self.say(fmt(self.t("upd_failed"), &[&e]), Kind::Warning),
+                UpdMsg::Catalog(Ok(releases)) => self.upd_catalog = Some(releases),
+                UpdMsg::Catalog(Err(e)) => self.say(fmt(self.t("upd_failed"), &[&e]), Kind::Warning),
+                UpdMsg::RolledBack(Ok(version)) => {
+                    self.upd_previous = update::previous(&self.root).map(|p| p.version);
+                    // The profile choices were restored with the
+                    // binaries: the screen reads them back.
+                    self.s = crate::settings::Settings::load(&self.root.ini());
+                    self.saved = self.s.clone();
+                    self.say(fmt(self.t("upd_rollback_done"), &[&version]), Kind::Info);
+                }
+                UpdMsg::RolledBack(Err(e)) => self.say(fmt(self.t("upd_rollback_failed"), &[&e]), Kind::Warning),
             }
         }
         if let Some(rx) = &self.hw_rx
@@ -3529,6 +3606,16 @@ impl App {
             let usable = play::streamline_usable(&self.s, self.root.layer.as_ref());
             self.picker_card(ui, "fg_backend", "fg_backend", "fg_backend_note", usable);
         }
+        // Asked where it cannot run (AMD, files missing, no DLSS frame
+        // generation): said here, where the picker is hidden, instead
+        // of the ini silently meaning ngx in the game.
+        if play::fg_backend_streamline_off(
+            &self.s,
+            self.has_nvidia,
+            play::streamline_usable(&self.s, self.root.layer.as_ref()),
+        ) {
+            banner(ui, self.t("fg_streamline_off"), true);
+        }
         let up = self.s.get("upscaler");
         if !fsr && !dlss {
             banner(ui, self.t("no_upscaler"), true);
@@ -3543,6 +3630,24 @@ impl App {
         head(ui, self.t("grp_memory"), false);
         self.picker_card(ui, "texture_detail", "texture", "texture_note", true);
         self.slider_card(ui, "stream_budget", "budget", "budget_note", true);
+        // Card memory, information only (no switch): the saving of the
+        // 8 GB class is visible where it applies and plainly off on a
+        // 16 GB card, where an economy preset would only blur textures.
+        if let Some(hw) = &self.hw
+            && let Some(small) = play::vram_saving_small_card(Some(hw.vram_gb))
+        {
+            let budget = if self.s.get("stream_budget") == "default" {
+                self.t("v_default").to_owned()
+            } else {
+                format!("{} MB", self.s.get("stream_budget"))
+            };
+            let state = self.t(if small { "mem_saving_small" } else { "mem_saving_off" });
+            let text = fmt(self.t("mem_info"), &[&format!("{:.0}", hw.vram_gb), &budget, state]);
+            banner(ui, &text, false);
+        }
+        if play::pool_native_inert(&self.s, self.hw.as_ref().map(|h| h.vram_gb)) {
+            banner(ui, self.t("pool_native_inert"), true);
+        }
         self.slider_card(ui, "texture_upgrades", "upgrades", "upgrades_note", true);
         head(ui, self.t("grp_population"), false);
         self.slider_card(ui, "crowd_density", "dens_crowd", "dens_crowd_note", true);
@@ -3702,6 +3807,22 @@ impl App {
         head(ui, self.t("grp_debug"), true);
         self.toggle_card(ui, "perf_panel", "perf", "perf_note", true);
         self.toggle_card(ui, "metrics", "metrics", "metrics_note", true);
+        // The crash minidump opt-in: turning it arms/disarms Windows
+        // Error Reporting for the game's exe at once; a failure puts
+        // the switch back, so the screen never claims a dump that
+        // Windows was not told to write.
+        let minidump_was = self.s.on("crash_minidump");
+        self.toggle_card(ui, "crash_minidump", "crash_minidump", "crash_minidump_note", true);
+        if self.s.on("crash_minidump") != minidump_was {
+            let armed = match &self.root.layer {
+                Some(layer) => services::set_minidump(self.s.on("crash_minidump"), layer),
+                None => Err(std::io::Error::new(std::io::ErrorKind::NotFound, self.t("m_no_layer"))),
+            };
+            if let Err(e) = armed {
+                self.s.set("crash_minidump", if minidump_was { "on" } else { "off" });
+                self.say(fmt(self.t("m_minidump_failed"), &[&e.to_string()]), Kind::Warning);
+            }
+        }
         head(ui, self.t("grp_audio"), false);
         self.picker_card(ui, "audio_lock", "audio_lock", "audio_lock_note", true);
         head(ui, self.t("grp_weather"), false);
@@ -3726,6 +3847,23 @@ impl App {
                 .has_focus();
         });
         self.s.set("extra", if extra_focused { extra.as_str() } else { extra.trim() });
+        // What extra wins over the screen, listed where it is typed:
+        // the last word stays extra's (the A/B mechanism), the silence
+        // about it does not.
+        if let Some(layer) = &self.root.layer {
+            let overrides = play::extra_overrides(&self.s, layer);
+            if !overrides.is_empty() {
+                let list = overrides
+                    .iter()
+                    .map(|(name, screen, extra)| format!("{name}: {screen} -> {extra}"))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                banner(ui, &fmt(self.t("extra_override"), &[&list]), true);
+            }
+        }
+        if play::pool_native_inert(&self.s, self.hw.as_ref().map(|h| h.vram_gb)) {
+            banner(ui, self.t("pool_native_inert"), true);
+        }
     }
 
     /// Where the shader cache lives: Clancy's own `cache` folder by default, or one chosen (another
@@ -4590,20 +4728,76 @@ impl App {
         } else {
             self.t("upd_check").to_owned()
         };
+        let catalog = self.upd_catalog.clone();
+        let previous = self.upd_previous.clone();
+        let mut catalog_pick: Option<update::Release> = None;
         card(ui, self.t("t_update"), self.t("upd_manual_note"), true, |ui| {
             if button(ui, &upd_label, self.upd.is_some(), bw, 32.0).clicked() {
                 act = "updcheck";
             }
+            if button(ui, self.t("upd_versions"), false, bw, 32.0).clicked() {
+                act = "updversions";
+            }
+            if let Some(prev) = &previous
+                && button(ui, &fmt(self.t("upd_rollback"), &[prev]), false, bw, 32.0).clicked()
+            {
+                act = "updrollback";
+            }
             if button(ui, self.t("b_notes"), false, bw, 32.0).clicked() {
                 act = "updnotes";
             }
+            // The catalog as fetched: each published version with its
+            // zip's SHA-256 (the first digits; the install verifies
+            // the whole hash), installable only by its own click and
+            // the question that follows. A release without its pair
+            // is listed without an install, never a dead button.
+            if let Some(releases) = &catalog {
+                ui.add_space(6.0);
+                for rel in releases {
+                    ui.horizontal_wrapped(|ui| {
+                        let hash = rel
+                            .hash
+                            .as_deref()
+                            .map(|h| format!("SHA-256 {}...", &h[..12.min(h.len())]))
+                            .unwrap_or_else(|| self.t("upd_no_hash").to_owned());
+                        let current = if rel.tag == self.root.display_version { " *" } else { "" };
+                        ui.label(RichText::new(format!("{}{current}  {hash}", rel.tag)).font(body()).color(c::TEXT));
+                        if rel.zip.is_some() && rel.sha256.is_some() && rel.tag != self.root.display_version
+                            && button(ui, &fmt(self.t("upd_install"), &[&rel.tag]), false, bw, 32.0).clicked()
+                        {
+                            catalog_pick = Some(rel.clone());
+                        }
+                    });
+                }
+            }
         });
+        self.toggle_card(ui, "check_updates", "check_updates", "check_updates_note", true);
+        if let Some(rel) = catalog_pick {
+            let text = fmt(self.t("upd_install_ask"), &[&rel.tag, &self.root.display_version]);
+            self.ask(text, Kind::Info, Then::Update(rel));
+        }
         if matches!(act, "logs" | "saves" | "import" | "zip" | "cache" | "cache_old" | "driver_cache" | "preflight" | "preflight_base") && layer.is_none() {
             self.say(self.t("m_no_layer"), Kind::Warning);
             return;
         }
         match act {
             "updcheck" => self.update_click(),
+            "updversions" => {
+                if can_update(self.upd_busy, self.task.is_some()) {
+                    self.upd_busy = true;
+                    let (tx, rx) = channel();
+                    self.upd_rx = Some(rx);
+                    std::thread::spawn(move || {
+                        let _ = tx.send(UpdMsg::Catalog(update::catalog().map_err(|e| format!("{e:#}"))));
+                    });
+                }
+            }
+            "updrollback" => {
+                if let Some(prev) = self.upd_previous.clone() {
+                    let text = fmt(self.t("upd_rollback_ask"), &[&prev, &self.root.display_version]);
+                    self.ask(text, Kind::Question, Then::Rollback);
+                }
+            }
             "updnotes" => paths::open(self.upd.as_ref().map_or(update::UPDATE_PAGE, |r| r.page.as_str())),
             "logs" | "saves" => {
                 if let Some(l) = layer {
@@ -4617,7 +4811,7 @@ impl App {
                     let (root, s, hw, lang) = (self.root.clone(), self.s.clone(), self.hw.clone(), self.lang);
                     let (tx, rx) = channel();
                     std::thread::spawn(move || {
-                        let _ = tx.send(BgMsg::Preflight(preflight::run(&root, &s, hw.as_ref(), lang)));
+                        let _ = tx.send(BgMsg::PreflightPreview(preflight::preview(&root, &s, hw.as_ref(), lang)));
                     });
                     self.bg_rx = Some(rx);
                 }

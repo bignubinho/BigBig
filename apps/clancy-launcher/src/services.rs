@@ -99,12 +99,116 @@ fn newest_in(text: &str) -> Option<Crash> {
 /// there by mistake.
 pub fn report_text(crash: &Crash, version: &str, gpu: &str, vram_gb: f64, ram_gb: f64, when: &str, zip: Option<&Path>) -> String {
     let zip_name = zip.and_then(|z| z.file_name()).map_or_else(|| "from the logs folder".to_owned(), |n| n.to_string_lossy().into_owned());
+    // The crash line can carry a path with the user name in it: the
+    // report is made to be pasted somewhere, so it goes through the
+    // same redaction as the preflight snapshot.
+    let what = crate::preflight::redact_own(&crash.what);
     format!(
-        "**BIGBIG** {version}\n**GPU** {gpu} ({:.0} GB)\n**RAM** {:.0} GB\n**When** {when}\n\n```\n{}\n```\n\nWhat was happening in the game: \n\n(Logs zip: {zip_name}.)\n\n(BIGBIG is a public fork of Clancy with its own repository: do not send this to the upstream repo without reproducing it on the official Clancy. / O BIGBIG e um fork publico do Clancy com repositorio proprio: nao envie isto ao repo upstream sem reproduzir no Clancy oficial.)\n",
+        "**BIGBIG** {version}\n**GPU** {gpu} ({:.0} GB)\n**RAM** {:.0} GB\n**When** {when}\n\n```\n{what}\n```\n\nWhat was happening in the game: \n\n(Logs zip: {zip_name}.)\n\n(BIGBIG is a public fork of Clancy with its own repository: do not send this to the upstream repo without reproducing it on the official Clancy. / O BIGBIG e um fork publico do Clancy com repositorio proprio: nao envie isto ao repo upstream sem reproduzir no Clancy oficial.)\n",
         vram_gb.round(),
-        ram_gb.round(),
-        crash.what
+        ram_gb.round()
     )
+}
+
+/// How many crash minidumps Windows keeps for the game (its own
+/// rotation, `DumpCount`): the newest few, never a folder of them.
+pub const MINIDUMPS_KEPT: u32 = 5;
+
+/// Where the opt-in crash minidumps land: `logs\dumps` beside the logs.
+pub fn dumps_dir(layer: &Layer) -> PathBuf {
+    layer.home.join("logs").join("dumps")
+}
+
+/// The Windows Error Reporting values the minidump opt-in arms, as
+/// (name, text-or-number): a mini dump (stacks and modules, not the
+/// whole heap), the folder, and the rotation count.
+pub fn minidump_plan(folder: &Path) -> [(&'static str, MinidumpValue); 3] {
+    [
+        ("DumpFolder", MinidumpValue::Text(folder.display().to_string())),
+        ("DumpType", MinidumpValue::Number(1)),
+        ("DumpCount", MinidumpValue::Number(MINIDUMPS_KEPT)),
+    ]
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MinidumpValue {
+    Text(String),
+    Number(u32),
+}
+
+/// The per-user WER key for one executable's local dumps. Per user,
+/// so arming it needs no administrator and touches no other program.
+fn minidump_key(exe_name: &str) -> String {
+    format!(r"Software\Microsoft\Windows\Windows Error Reporting\LocalDumps\{exe_name}")
+}
+
+/// The crash minidump opt-in, armed or disarmed for the game's exe:
+/// Windows itself writes a small dump into `logs\dumps` when the game
+/// crashes, so it works even where the engine's own crash path never
+/// runs, and nothing is sent anywhere. Off removes our key whole.
+/// This is the Victory/Bogdy opt-in idea, reimplemented; the setting
+/// (`crash_minidump`) is off until the player turns it on.
+pub fn set_minidump(on: bool, layer: &Layer) -> std::io::Result<()> {
+    use windows_sys::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, KEY_WRITE, REG_DWORD, REG_EXPAND_SZ, RegCloseKey, RegCreateKeyExW,
+        RegDeleteTreeW, RegSetValueExW,
+    };
+    let exe_name = layer
+        .exe
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "BigBig.exe".to_owned());
+    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let key = wide(&minidump_key(&exe_name));
+    if !on {
+        // SAFETY: a terminated key name under the current user.
+        let status = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, key.as_ptr()) };
+        // Already gone is disarmed, not a failure.
+        return if status == 0 || status == 2 { Ok(()) } else { Err(std::io::Error::from_raw_os_error(status as i32)) };
+    }
+    let folder = dumps_dir(layer);
+    std::fs::create_dir_all(&folder)?;
+    let mut handle: HKEY = std::ptr::null_mut();
+    // SAFETY: terminated key name; the handle is closed below.
+    let status = unsafe {
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            key.as_ptr(),
+            0,
+            std::ptr::null(),
+            0,
+            KEY_WRITE,
+            std::ptr::null(),
+            &mut handle,
+            std::ptr::null_mut(),
+        )
+    };
+    if status != 0 {
+        return Err(std::io::Error::from_raw_os_error(status as i32));
+    }
+    let mut result = Ok(());
+    for (name, value) in minidump_plan(&folder) {
+        let name_w = wide(name);
+        // SAFETY: terminated name; the data is the value's own bytes.
+        let status = unsafe {
+            match &value {
+                MinidumpValue::Text(text) => {
+                    let data = wide(text);
+                    RegSetValueExW(handle, name_w.as_ptr(), 0, REG_EXPAND_SZ, data.as_ptr().cast(), (data.len() * 2) as u32)
+                }
+                MinidumpValue::Number(n) => {
+                    RegSetValueExW(handle, name_w.as_ptr(), 0, REG_DWORD, std::ptr::from_ref(n).cast(), 4)
+                }
+            }
+        };
+        if status != 0 {
+            result = Err(std::io::Error::from_raw_os_error(status as i32));
+            break;
+        }
+    }
+    // SAFETY: the handle RegCreateKeyExW gave.
+    unsafe { RegCloseKey(handle) };
+    result
 }
 
 /// The logs' zip (`clancy.exe zip-logs`), the newest in `logs`; shown in Explorer.
@@ -359,6 +463,20 @@ mod tests {
             assert!(!link.exists(), "the link itself stayed");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_minidump_plan_is_a_small_rotated_dump_in_the_logs() {
+        let folder = Path::new(r"D:\BigBig\logs\dumps");
+        let plan = minidump_plan(folder);
+        assert_eq!(plan[0], ("DumpFolder", MinidumpValue::Text(r"D:\BigBig\logs\dumps".to_owned())));
+        // 1 is WER's mini dump, never a full heap dump.
+        assert_eq!(plan[1], ("DumpType", MinidumpValue::Number(1)));
+        assert_eq!(plan[2], ("DumpCount", MinidumpValue::Number(MINIDUMPS_KEPT)));
+        assert_eq!(
+            minidump_key("BigBig.exe"),
+            r"Software\Microsoft\Windows\Windows Error Reporting\LocalDumps\BigBig.exe"
+        );
     }
 
     #[test]

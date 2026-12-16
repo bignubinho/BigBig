@@ -1,3 +1,29 @@
+## V3.22 - launcher que reflete o jogo (frente B, sem deploy)
+
+- Catalogo de versoes publicadas com SHA-256 do zip visivel antes do
+  clique; instalar continua sendo clique apos pergunta, nunca
+  silencioso, e verificar ao abrir pode ser desligado
+  (`check_updates`).
+- Rollback em 1 clique para a versao anterior: binarios + perfil
+  guardados juntos em `backups\previous-version` com manifesto de
+  hashes conferido antes de restaurar; a versao deixada fica guardada
+  (rollback reversivel). Cache e saves intocados.
+- Relatorio redigido com previa: o pre-voo mostra o texto redigido
+  (usuario, nome do PC e qualquer `Users\<nome>` fora) antes de
+  gravar; o relato de crash passa pela mesma redacao.
+- Minidump de crash opt-in (`crash_minidump`, desligado por padrao):
+  Windows Error Reporting por usuario grava dump pequeno em
+  `logs\dumps`, ultimos 5, nada enviado.
+- Memoria informacional na pagina Qualidade: economia de 8 GB visivel
+  onde vale, desligada e dita na placa de 16 GB, sem preset economia.
+- Launcher refletindo: chip de perfil limpa ao editar opcao do perfil;
+  `extra` vencendo a tela aparece como diff; `CLANCY_POOL_NATIVE`
+  inerte (budget padrao, placa >=10 GB) avisa; `fg_backend=streamline`
+  onde nao roda avisa e o `menu_style.ini` velho e forcado de volta
+  para `ngx`. Teste da cadeia opcao -> perfil -> env.
+- Ideias do launcher VIctory Bogdy reimplementadas em codigo proprio,
+  credito no NOTICE. Sem ganho de FPS declarado; F10 fica para V3.23.
+
 ## V3.21 - descriptor exhaustion diagnostics
 
 - Dynamic descriptor allocation refusal logs now identify the exact Rust call site that requested the slots, including the reclaim-and-retry diagnostic.
