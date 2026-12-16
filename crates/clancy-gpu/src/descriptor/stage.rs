@@ -144,7 +144,8 @@ const SWEEP_FRAMES: u64 = 4;
 /// nothing for a long time has no frames to end one).
 const FRAMED_MOST: usize = 1 << 15;
 /// Changes of host copies kept for those that ask what was told since a
-/// count ([`met_since`], [`changes_in`]).
+/// count ([`met_since`], [`changes_in`]): this many by default, up to
+/// 32,768 with `CLANCY_VIEW_LOG` (`crate::perf_flags::view_log_cap`).
 const LOG: usize = 4096;
 const BUFFER: u32 = 1;
 
@@ -597,7 +598,7 @@ pub(crate) fn changed(start: u64, end: u64) {
         // Under the lock: the log's counts are in order. (After the change
         // itself: a making that began after this count saw the change.)
         let seq = SEQ.fetch_add(1, SeqCst) + 1;
-        if log.len() == LOG {
+        if log.len() >= crate::perf_flags::view_log_cap().max(LOG) {
             log.pop_front();
         }
         log.push_back((seq, start, end));

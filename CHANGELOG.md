@@ -11,6 +11,37 @@ Base: Clancy oficial v1.8.3, fork lado a lado, oficial intacto como rollback.
 Hardware de medição: RX 9070 16 GB + Ryzen 5 5600 + 32 GB DDR4-3200,
 2560×1440. Meta: tudo no full, 35 fps nativos, sem gráfico feio.
 
+## Nao lancado - mineracao Vodka v0.7.6 + Vodka RDNA v1.4.1-pre.3/.4: logger assincrono, thin_wait, prioridade demand e view log (opt-in)
+- Equivalentes conferidos mecanismo a mecanismo: prioridade por epoca
+  do pipeline::make, boost/retry/reclaim do DirectStorage, detile em
+  batch/job-list, copy queue coalescida, query chunks, heap upload e
+  audio em cores rapidos ja existiam no BIGBIG (varios ligados); o
+  contra-relato de CPU saturada/textura tardia da 0.7.6 desaconselha
+  mexer em prioridade/workers sem contador nosso.
+- `CLANCY_LOG_ASYNC=1` (opt-in, desligado): eventos de log formatados
+  vao para uma thread escritora por fila limitada (4096 eventos), fora
+  da thread que loga (submit/recording); fila cheia descarta e conta,
+  nunca bloqueia quem loga; se a thread nao subir, volta ao escritor
+  sincrono. Perda possivel do que estiver na fila se o processo morrer.
+- `CLANCY_THIN_WAIT_STATS=1` (opt-in, so contadores): thin_wait da
+  submissao (sono no condvar esperando traducao), traducao inline e
+  esperas externas, linha info a cada 5 s; a espera de pipeline::make
+  ja tinha contador. Desligado: nenhum relogio lido nesses caminhos.
+- Vodka RDNA conferido (v1.4.0 Fast-FP Navi 48, pre.1 TLAS lifetime,
+  pre.3 prioridade demand/FG, pre.4 heap-pass paralelo/stripes/view
+  log 32768, commits main 16/12 warm preload por VRAM): stripes
+  (64 locks + modos 1/2), JOIN_EDGES, amdgen Navi 48, holds de RT e
+  cap de drawn ja existiam; heap-pass paralelo, warm cap e DS yield
+  ficaram fora (invasivo/colide com o port Clancy); FG nao conta FPS.
+- `CLANCY_THIN_PRIORITY=demand` (opt-in; padrao `above`, o de antes):
+  tradutores thin em prioridade normal, sobem para acima do normal
+  so enquanto uma submissao drena ou a gravacao em maos e a que ela
+  espera. `CLANCY_VIEW_LOG=<4096..32768>` (padrao 4096, o de antes):
+  log de mudancas de copias host que o heap pass consulta; maior
+  evita o fallback de varrer todos os slots numa rajada.
+- Runtime-only no manifesto; nenhum tuning ligado, nenhum ganho de
+  fps/textura declarado sem A/B na mesma rota sem Frame Generation.
+
 ## V3.11 - mineracao Zer0/larp-amd: equivalentes conferidos, probes opt-in
 - Conferido mecanismo a mecanismo: DRED, residency priorities, fed GPU
   upload (GPU_UPLOAD/ReBAR confirmado), texheap e perf_flags ja existiam
