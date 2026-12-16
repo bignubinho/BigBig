@@ -50,14 +50,25 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
-    cc::Build::new()
+    let mut d3d12ma = cc::Build::new();
+    d3d12ma
         .cpp(true)
         .std("c++17")
         .include("d3d12ma")
         .file("d3d12ma/D3D12MemAlloc.cpp")
         .file("d3d12ma/shim.cpp")
-        .warnings(false)
-        .compile("clancy_d3d12ma");
+        .warnings(false);
+    if d3d12ma.get_compiler().is_like_msvc() {
+        // The allocator's std::mutex built at run time, as the Visual C++
+        // runtime of before 14.40 (msvcp140.dll) expects: a newer compiler
+        // builds it constant, and an older runtime installed on the PC then
+        // reads a null where it looks for the lock's table at the first
+        // lock (MSVCP140.dll+0x18c34 at the start). Microsoft's own switch
+        // for this; a newer runtime takes either form. (Clancy 1.9.3
+        // fe32263; no runtime behaviour change on a current runtime.)
+        d3d12ma.define("_DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR", None);
+    }
+    d3d12ma.compile("clancy_d3d12ma");
     cc::Build::new()
         .file("d3d12ma/seh_guard.c")
         .warnings(false)
