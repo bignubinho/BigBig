@@ -591,6 +591,131 @@ fn trace_us() -> u64 {
     })
 }
 
+/// Thin-list wait counters (`CLANCY_THIN_WAIT_STATS=1`, opt-in,
+/// counters only; Vodka v0.7.6's `thin_wait_ms`): since the last
+/// line, the submissions that drained here, their whole time on the
+/// calling thread, the part of it slept on the condvar waiting for
+/// translators, the part spent translating inline, and the external
+/// waits of [`Recording::wait`]. Said at info level every
+/// [`THIN_WAIT_REPORT_MS`] from a submission, so the figure reaches
+/// a release play log; the pipeline-make wait keeps its own counter
+/// (`crate::copystat::C::PipelineWaitUs`). Off, nothing here is
+/// touched and no clock is read for it.
+#[derive(Default)]
+struct ThinWaitStats {
+    submissions: AtomicU64,
+    total_us: AtomicU64,
+    max_total_us: AtomicU64,
+    sleep_us: AtomicU64,
+    waits: AtomicU64,
+    inline_us: AtomicU64,
+    inline_lists: AtomicU64,
+    incomplete: AtomicU64,
+    external_waits: AtomicU64,
+    external_us: AtomicU64,
+}
+
+static THIN_WAIT: ThinWaitStats = ThinWaitStats {
+    submissions: AtomicU64::new(0),
+    total_us: AtomicU64::new(0),
+    max_total_us: AtomicU64::new(0),
+    sleep_us: AtomicU64::new(0),
+    waits: AtomicU64::new(0),
+    inline_us: AtomicU64::new(0),
+    inline_lists: AtomicU64::new(0),
+    incomplete: AtomicU64::new(0),
+    external_waits: AtomicU64::new(0),
+    external_us: AtomicU64::new(0),
+};
+
+const THIN_WAIT_REPORT_MS: u64 = 5_000;
+
+fn thin_wait_on() -> bool {
+    crate::perf_flags::thin_wait_stats()
+}
+
+/// Whether a report is due `now_ms` after the counters started, the
+/// last one having been claimed at `last_ms`. Pure.
+fn thin_wait_report_due(now_ms: u64, last_ms: u64) -> bool {
+    now_ms.saturating_sub(last_ms) >= THIN_WAIT_REPORT_MS
+}
+
+/// `total` over `n`, 0 when there were none. Pure.
+fn thin_wait_mean_us(total_us: u64, n: u64) -> u64 {
+    total_us.checked_div(n).unwrap_or(0)
+}
+
+fn thin_wait_record_submitted(
+    total_us: u64,
+    sleep_us: u64,
+    waits: u64,
+    inline_us: u64,
+    inline_lists: u64,
+    incomplete: u64,
+) {
+    THIN_WAIT.submissions.fetch_add(1, Relaxed);
+    THIN_WAIT.total_us.fetch_add(total_us, Relaxed);
+    THIN_WAIT.max_total_us.fetch_max(total_us, Relaxed);
+    THIN_WAIT.sleep_us.fetch_add(sleep_us, Relaxed);
+    THIN_WAIT.waits.fetch_add(waits, Relaxed);
+    THIN_WAIT.inline_us.fetch_add(inline_us, Relaxed);
+    THIN_WAIT.inline_lists.fetch_add(inline_lists, Relaxed);
+    THIN_WAIT.incomplete.fetch_add(incomplete, Relaxed);
+    thin_wait_maybe_report();
+}
+
+fn thin_wait_record_external(us: u64) {
+    THIN_WAIT.external_waits.fetch_add(1, Relaxed);
+    THIN_WAIT.external_us.fetch_add(us, Relaxed);
+}
+
+/// Says and resets the counters when the interval is up; one
+/// submission claims the line, the rest go on.
+fn thin_wait_maybe_report() {
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    static LAST_MS: AtomicU64 = AtomicU64::new(0);
+    let start = *START.get_or_init(std::time::Instant::now);
+    let now_ms = start.elapsed().as_millis() as u64;
+    let last_ms = LAST_MS.load(Relaxed);
+    if !thin_wait_report_due(now_ms, last_ms)
+        || LAST_MS
+            .compare_exchange(last_ms, now_ms, Relaxed, Relaxed)
+            .is_err()
+    {
+        return;
+    }
+    let take = |a: &AtomicU64| a.swap(0, Relaxed);
+    let submissions = take(&THIN_WAIT.submissions);
+    let total_us = take(&THIN_WAIT.total_us);
+    let max_total_us = take(&THIN_WAIT.max_total_us);
+    let sleep_us = take(&THIN_WAIT.sleep_us);
+    let waits = take(&THIN_WAIT.waits);
+    let inline_us = take(&THIN_WAIT.inline_us);
+    let inline_lists = take(&THIN_WAIT.inline_lists);
+    let incomplete = take(&THIN_WAIT.incomplete);
+    let external_waits = take(&THIN_WAIT.external_waits);
+    let external_us = take(&THIN_WAIT.external_us);
+    let secs = (now_ms - last_ms) as f64 / 1e3;
+    tracing::info!(
+        "deferred lists wait stats (CLANCY_THIN_WAIT_STATS, last {secs:.1} s): \
+         {submissions} submissions drained here, {:.1} ms on the calling thread \
+         (mean {} us, max {max_total_us} us a submission), {incomplete} lists \
+         still untranslated at the drain",
+        total_us as f64 / 1e3,
+        thin_wait_mean_us(total_us, submissions),
+    );
+    tracing::info!(
+        "  of it slept waiting for translators {:.1} ms in {waits} waits \
+         (thin_wait {:.2} ms a submission); translated inline {:.1} ms in \
+         {inline_lists} lists; external waits {external_waits}, {:.1} ms \
+         (inline translation included when claimed)",
+        sleep_us as f64 / 1e3,
+        thin_wait_mean_us(sleep_us, submissions) as f64 / 1e3,
+        inline_us as f64 / 1e3,
+        external_us as f64 / 1e3,
+    );
+}
+
 
 /// Lists of ours no recording uses.
 static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
@@ -764,6 +889,16 @@ impl Recording {
     /// `whole`, until it is done); translates it here if no thread of ours
     /// has taken it.
     fn wait(self: &Arc<Self>, whole: bool) {
+        // `CLANCY_THIN_WAIT_STATS`: the whole external wait, inline
+        // translation included when this thread claims the recording.
+        let t0 = thin_wait_on().then(std::time::Instant::now);
+        self.wait_inner(whole);
+        if let Some(t0) = t0 {
+            thin_wait_record_external(t0.elapsed().as_micros() as u64);
+        }
+    }
+
+    fn wait_inner(self: &Arc<Self>, whole: bool) {
         let target = self.handed.load(Acquire);
         loop {
             let finished = if whole { self.done() } else { self.translated.load(Acquire) >= target };
@@ -1035,13 +1170,85 @@ fn disable_thread_power_throttling() -> bool {
     }
 }
 
+/// Translator thread priority (`CLANCY_THIN_PRIORITY`, opt-in;
+/// Vodka RDNA v1.4.1-pre.3's demand priority): `above` is what
+/// there was (above-normal for the run), `normal` never raises, and
+/// `demand` runs at normal and raises to above-normal only while a
+/// submission is draining or the recording in hand is one it waits
+/// on, lowering again after. On a 6c/12t part the always-above
+/// translators compete with the title's own threads even for
+/// next-frame work nobody waits on; demand keeps the raise for the
+/// work a submission blocks on. The legacy `LARP_THIN_PRIORITY`
+/// (`normal`/`off`/`0`) still works alone; the `CLANCY_` name wins.
+/// Runtime-only in the warm manifest.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ThinPriority {
+    Above,
+    Normal,
+    Demand,
+}
+
+fn parse_thin_priority(clancy: Option<&str>, legacy: Option<&str>) -> ThinPriority {
+    let word = |v: Option<&str>| v.map(|v| v.trim().to_ascii_lowercase());
+    match word(clancy).as_deref() {
+        Some("demand") => return ThinPriority::Demand,
+        Some("normal" | "off" | "0") => return ThinPriority::Normal,
+        Some("above" | "1" | "on") => return ThinPriority::Above,
+        _ => {}
+    }
+    match word(legacy).as_deref() {
+        Some("demand") => ThinPriority::Demand,
+        Some("normal" | "off" | "0") => ThinPriority::Normal,
+        _ => ThinPriority::Above,
+    }
+}
+
+/// Whether a translator is raised now. Pure.
+fn thin_priority_raised(mode: ThinPriority, submitting: bool, required: bool) -> bool {
+    match mode {
+        ThinPriority::Above => true,
+        ThinPriority::Normal => false,
+        ThinPriority::Demand => submitting || required,
+    }
+}
+
+fn thin_priority() -> ThinPriority {
+    static MODE: OnceLock<ThinPriority> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = parse_thin_priority(
+            std::env::var("CLANCY_THIN_PRIORITY").ok().as_deref(),
+            std::env::var("LARP_THIN_PRIORITY").ok().as_deref(),
+        );
+        tracing::info!(?mode, "thin translators: priority mode (CLANCY_THIN_PRIORITY: above, normal or demand)");
+        mode
+    })
+}
+
+/// This translator thread's priority, set only on a change.
+fn set_translator_priority(raised: &mut bool, want: bool) {
+    if *raised == want {
+        return;
+    }
+    *raised = want;
+    // SAFETY: plain call on our own translator thread.
+    unsafe {
+        use windows::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+            THREAD_PRIORITY_NORMAL,
+        };
+        let priority = if want {
+            THREAD_PRIORITY_ABOVE_NORMAL
+        } else {
+            THREAD_PRIORITY_NORMAL
+        };
+        let _ = SetThreadPriority(GetCurrentThread(), priority);
+    }
+}
+
 fn start() {
     let n = threads();
     let demand = crate::perf_flags::thin_demand();
-    let boost_prio = !matches!(
-        std::env::var("LARP_THIN_PRIORITY").ok().as_deref().map(str::trim),
-        Some("0" | "normal" | "off" | "NORMAL" | "OFF")
-    );
+    let priority = thin_priority();
     let fast_cores = matches!(
         std::env::var("LARP_THIN_CORES").ok().as_deref().map(str::trim),
         Some("1" | "fast" | "pcores" | "FAST" | "PCORES")
@@ -1053,18 +1260,16 @@ fn start() {
             if fast_cores {
                 crate::host::frame_thread();
             }
-            if boost_prio {
+            let mut raised = false;
+            if priority != ThinPriority::Normal {
                 let ecoqos_off = disable_thread_power_throttling();
                 if i == 0 {
                     tracing::info!(ecoqos_off, "thin translators: EcoQoS execution-speed throttling opted out");
                 }
-                // SAFETY: plain call on our own translator thread.
-                unsafe {
-                    use windows::Win32::System::Threading::{
-                        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
-                    };
-                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
-                }
+                set_translator_priority(
+                    &mut raised,
+                    thin_priority_raised(priority, false, false),
+                );
             }
             loop {
                 let mut recording = {
@@ -1084,9 +1289,25 @@ fn start() {
                         ready = WORK.wait(ready).unwrap_or_else(|e| e.into_inner());
                     }
                 };
-                while let Some(next) = recording.run_slice(true) {
-                    recording = next;
+                loop {
+                    set_translator_priority(
+                        &mut raised,
+                        thin_priority_raised(
+                            priority,
+                            SUBMITTING.load(Acquire) != 0,
+                            recording.required.load(Acquire),
+                        ),
+                    );
+                    match recording.run_slice(true) {
+                        Some(next) => recording = next,
+                        None => break,
+                    }
                 }
+                // Idle translators are nobody's critical path.
+                set_translator_priority(
+                    &mut raised,
+                    thin_priority_raised(priority, false, false),
+                );
             }
         };
         // A draw can make the pipeline it needs on this thread (make_here).
@@ -1099,7 +1320,7 @@ fn start() {
         threads = n,
         largest_first = largest_first(),
         demand = demand,
-        priority = if boost_prio { "above_normal" } else { "normal" },
+        priority = ?priority,
         cores = if fast_cores { "fast" } else { "all" },
         "deferred lists: list calls are written down and translated by threads of ours (CLANCY_DEFER_LISTS=1, or auto: as tried)"
     );
@@ -1205,8 +1426,11 @@ fn promote_pending(
 /// the batch before ever sleeping on a condvar.
 pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
     let threshold = trace_us();
-    // No clock read a submission when the trace is off.
-    let thin_t0 = (threshold != 0).then(std::time::Instant::now);
+    // No clock read a submission when neither the trace nor the
+    // wait counters (`CLANCY_THIN_WAIT_STATS`) are on.
+    let stats = thin_wait_on();
+    let timing = threshold != 0 || stats;
+    let thin_t0 = timing.then(std::time::Instant::now);
     let mut priority = None;
     let mut inline_us = 0u64;
     let mut sleep_us = 0u64;
@@ -1241,7 +1465,7 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
     let incomplete = pending.len();
     if !pending.is_empty() {
         let mut run_inline = |rec: Arc<Recording>| {
-            let start = (threshold != 0).then(std::time::Instant::now);
+            let start = timing.then(std::time::Instant::now);
             rec.run_guarded();
             if let Some(start) = start {
                 inline_us += start.elapsed().as_micros() as u64;
@@ -1279,7 +1503,7 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
             let target = &pending[0];
             let inner = held(&target.inner);
             if !target.done() {
-                let start = (threshold != 0).then(std::time::Instant::now);
+                let start = timing.then(std::time::Instant::now);
                 target.wait_for_change(inner, true, std::time::Duration::from_millis(1));
                 if let Some(start) = start {
                     sleep_us += start.elapsed().as_micros() as u64;
@@ -1330,6 +1554,16 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
                 "deferred lists: lifetime of the last recording to finish in this batch"
             );
         }
+    }
+    if stats {
+        thin_wait_record_submitted(
+            total_us,
+            sleep_us,
+            waits as u64,
+            inline_us,
+            inline_lists as u64,
+            incomplete as u64,
+        );
     }
     final_out
 }
@@ -2875,5 +3109,54 @@ mod upload_tests {
         // Leaving/dropping the recording must release the pinned ref and free `Dummy`.
         list.thin.leave();
         assert!(dropped.load(Ordering::SeqCst), "pinned COM object must be released when recording ends");
+    }
+}
+
+#[cfg(test)]
+mod thin_wait_stats_tests {
+    use super::{THIN_WAIT_REPORT_MS, thin_wait_mean_us, thin_wait_report_due};
+
+    #[test]
+    fn thin_wait_report_is_due_once_an_interval_has_passed() {
+        assert!(!thin_wait_report_due(0, 0));
+        assert!(!thin_wait_report_due(THIN_WAIT_REPORT_MS - 1, 0));
+        assert!(thin_wait_report_due(THIN_WAIT_REPORT_MS, 0));
+        assert!(thin_wait_report_due(60_000, 1_000));
+        // A clock read before the claimed line never reports twice.
+        assert!(!thin_wait_report_due(1_000, 60_000));
+    }
+
+    #[test]
+    fn thin_wait_mean_is_zero_without_submissions() {
+        assert_eq!(thin_wait_mean_us(1_000, 0), 0);
+        assert_eq!(thin_wait_mean_us(1_000, 4), 250);
+        assert_eq!(thin_wait_mean_us(0, 4), 0);
+    }
+}
+
+#[cfg(test)]
+mod thin_priority_tests {
+    use super::{ThinPriority, parse_thin_priority, thin_priority_raised};
+
+    #[test]
+    fn thin_priority_defaults_to_above_and_clancy_name_wins() {
+        assert_eq!(parse_thin_priority(None, None), ThinPriority::Above);
+        assert_eq!(parse_thin_priority(None, Some("normal")), ThinPriority::Normal);
+        assert_eq!(parse_thin_priority(None, Some("0")), ThinPriority::Normal);
+        assert_eq!(parse_thin_priority(Some("demand"), Some("normal")), ThinPriority::Demand);
+        assert_eq!(parse_thin_priority(Some(" DEMAND "), None), ThinPriority::Demand);
+        assert_eq!(parse_thin_priority(Some("above"), Some("normal")), ThinPriority::Above);
+        // A typo is not a mode: the legacy value, else above, stands.
+        assert_eq!(parse_thin_priority(Some("junk"), Some("off")), ThinPriority::Normal);
+        assert_eq!(parse_thin_priority(Some("junk"), None), ThinPriority::Above);
+    }
+
+    #[test]
+    fn demand_raises_only_while_a_submission_waits() {
+        assert!(thin_priority_raised(ThinPriority::Above, false, false));
+        assert!(!thin_priority_raised(ThinPriority::Normal, true, true));
+        assert!(!thin_priority_raised(ThinPriority::Demand, false, false));
+        assert!(thin_priority_raised(ThinPriority::Demand, true, false));
+        assert!(thin_priority_raised(ThinPriority::Demand, false, true));
     }
 }

@@ -39,8 +39,22 @@
 //! - A count that shows a wrong premise when it is not 0 says `expected 0`.
 //! - A long report continues on lines indented two spaces; no line much
 //!   past 200 characters.
+//!
+//! `CLANCY_LOG_ASYNC=1` (opt-in, off by default; mined from Vodka
+//! v0.7.6's bounded asynchronous logger): formatted events are handed
+//! to one writer thread through a bounded queue instead of being
+//! written to stderr on the calling thread, so a submit/recording
+//! thread never waits on the log file. The queue never blocks a
+//! caller: when it is full the event is dropped and counted, and the
+//! writer says how many were dropped. The trade is a loss window --
+//! events still queued when the process dies are gone -- so it stays
+//! opt-in until an A/B on the same route shows the synchronous write
+//! costing frame time. Unset/`0` is exactly the writer there was.
 
 use std::io::Write;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
 
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::filter::LevelFilter;
@@ -67,15 +81,237 @@ pub fn init() {
         std::env::var("CLANCY_LOG").ok(),
         std::env::var("RUST_LOG").ok(),
     );
-    let _ = tracing_subscriber::registry()
-        .with(CAP)
-        .with(filter)
-        .with(
-            tracing_subscriber::fmt::layer()
-                .with_target(true)
-                .with_writer(std::io::stderr),
+    // Read before tracing exists, so a bad value is said on stderr
+    // directly and reads as off (a typo must not turn an opt-in on).
+    let async_asked = parse_async_log(std::env::var_os("CLANCY_LOG_ASYNC").as_deref());
+    let async_writer = async_asked.then(|| {
+        spawn_async_writer(
+            ASYNC_CAPACITY,
+            std::io::BufWriter::with_capacity(64 << 10, std::io::stderr()),
         )
-        .try_init();
+    });
+    let installed = match async_writer {
+        Some(Some(writer)) => {
+            let ok = tracing_subscriber::registry()
+                .with(CAP)
+                .with(filter)
+                .with(
+                    tracing_subscriber::fmt::layer()
+                        .with_target(true)
+                        .with_writer(writer),
+                )
+                .try_init()
+                .is_ok();
+            if ok {
+                tracing::info!(
+                    capacity = ASYNC_CAPACITY,
+                    "logging: asynchronous bounded log writer on (CLANCY_LOG_ASYNC); \
+                     a full queue drops lines and the writer counts them; \
+                     unset or 0 is the synchronous writer"
+                );
+            }
+            ok
+        }
+        Some(None) => {
+            let _ = writeln!(
+                std::io::stderr(),
+                "clancy: CLANCY_LOG_ASYNC asked for but the log writer thread \
+                 could not start; logging synchronously"
+            );
+            tracing_subscriber::registry()
+                .with(CAP)
+                .with(filter)
+                .with(
+                    tracing_subscriber::fmt::layer()
+                        .with_target(true)
+                        .with_writer(std::io::stderr),
+                )
+                .try_init()
+                .is_ok()
+        }
+        None => tracing_subscriber::registry()
+            .with(CAP)
+            .with(filter)
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .with_target(true)
+                    .with_writer(std::io::stderr),
+            )
+            .try_init()
+            .is_ok(),
+    };
+    let _ = installed;
+}
+
+/// `CLANCY_LOG_ASYNC`'s value: on only for an on word, off for
+/// unset/empty/an off word, and off with a stderr warning for
+/// anything else. Pure but for the warning.
+fn parse_async_log(value: Option<&std::ffi::OsStr>) -> bool {
+    let Some(value) = value else { return false };
+    let Some(text) = value.to_str() else {
+        let _ = writeln!(
+            std::io::stderr(),
+            "clancy: CLANCY_LOG_ASYNC value {value:?} is not Unicode text, read as off; use 1 or 0"
+        );
+        return false;
+    };
+    let word = text.trim().trim_matches('"').trim().to_ascii_lowercase();
+    match word.as_str() {
+        "1" | "on" | "true" | "yes" => true,
+        "" | "0" | "off" | "false" | "no" => false,
+        _ => {
+            let _ = writeln!(
+                std::io::stderr(),
+                "clancy: CLANCY_LOG_ASYNC value {text:?} is not a switch word, read as off; use 1 or 0"
+            );
+            false
+        }
+    }
+}
+
+/// Events the asynchronous writer queues before dropping
+/// (`CLANCY_LOG_ASYNC`). At a few hundred bytes an event this is a
+/// couple of megabytes at most, and a burst past it is counted, not
+/// waited for.
+const ASYNC_CAPACITY: usize = 4096;
+/// The most of one event kept (`CLANCY_LOG_ASYNC`); the rest is cut
+/// and the cut is said in the event itself.
+const ASYNC_MAX_EVENT_BYTES: usize = 64 << 10;
+
+#[derive(Default)]
+struct AsyncStats {
+    enqueued: AtomicU64,
+    dropped: AtomicU64,
+    dropped_bytes: AtomicU64,
+    truncated: AtomicU64,
+}
+
+static ASYNC_STATS: std::sync::OnceLock<Arc<AsyncStats>> = std::sync::OnceLock::new();
+
+/// `(enqueued, dropped, dropped bytes)` of the asynchronous writer
+/// (`CLANCY_LOG_ASYNC`), `None` when it is not running.
+pub fn async_log_stats() -> Option<(u64, u64, u64)> {
+    let stats = ASYNC_STATS.get()?;
+    Some((
+        stats.enqueued.load(Ordering::Relaxed),
+        stats.dropped.load(Ordering::Relaxed),
+        stats.dropped_bytes.load(Ordering::Relaxed),
+    ))
+}
+
+/// The `MakeWriter` of `CLANCY_LOG_ASYNC`: each event is formatted
+/// into its own buffer and handed to the writer thread on drop.
+#[derive(Clone)]
+struct AsyncMakeWriter {
+    tx: SyncSender<Vec<u8>>,
+    stats: Arc<AsyncStats>,
+}
+
+struct AsyncWriter {
+    buf: Vec<u8>,
+    truncated: bool,
+    tx: SyncSender<Vec<u8>>,
+    stats: Arc<AsyncStats>,
+}
+
+impl Write for AsyncWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let room = ASYNC_MAX_EVENT_BYTES.saturating_sub(self.buf.len());
+        let kept = room.min(bytes.len());
+        self.buf.extend_from_slice(&bytes[..kept]);
+        if kept < bytes.len() && !self.truncated {
+            self.truncated = true;
+            self.stats.truncated.fetch_add(1, Ordering::Relaxed);
+        }
+        // All of it is taken, kept or cut: the formatter must not
+        // retry the cut part.
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Drop for AsyncWriter {
+    fn drop(&mut self) {
+        if self.buf.is_empty() {
+            return;
+        }
+        if self.truncated {
+            self.buf
+                .extend_from_slice(b"\nclancy: log event truncated (CLANCY_LOG_ASYNC)\n");
+        }
+        let bytes = std::mem::take(&mut self.buf);
+        let len = bytes.len() as u64;
+        match self.tx.try_send(bytes) {
+            Ok(()) => {
+                self.stats.enqueued.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
+                self.stats.dropped.fetch_add(1, Ordering::Relaxed);
+                self.stats.dropped_bytes.fetch_add(len, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for AsyncMakeWriter {
+    type Writer = AsyncWriter;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        AsyncWriter {
+            buf: Vec::with_capacity(256),
+            truncated: false,
+            tx: self.tx.clone(),
+            stats: Arc::clone(&self.stats),
+        }
+    }
+}
+
+/// Starts the one writer thread of `CLANCY_LOG_ASYNC`, writing queued
+/// events to `sink` in the order they were handed over, a batch at a
+/// time. `None` when the thread cannot start; the caller then logs
+/// synchronously, as without the flag.
+fn spawn_async_writer<W: Write + Send + 'static>(
+    capacity: usize,
+    mut sink: W,
+) -> Option<AsyncMakeWriter> {
+    let (tx, rx) = sync_channel::<Vec<u8>>(capacity);
+    let stats = Arc::new(AsyncStats::default());
+    let writer_stats = Arc::clone(&stats);
+    std::thread::Builder::new()
+        .name("clancy-log".into())
+        .spawn(move || {
+            let mut said_dropped = 0u64;
+            while let Ok(first) = rx.recv() {
+                let _ = sink.write_all(&first);
+                for _ in 0..255 {
+                    match rx.try_recv() {
+                        Ok(event) => {
+                            let _ = sink.write_all(&event);
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let dropped = writer_stats.dropped.load(Ordering::Relaxed);
+                if dropped > said_dropped {
+                    let _ = writeln!(
+                        sink,
+                        "clancy: asynchronous log queue full: {} events dropped so far \
+                         ({} bytes; CLANCY_LOG_ASYNC)",
+                        dropped,
+                        writer_stats.dropped_bytes.load(Ordering::Relaxed)
+                    );
+                    said_dropped = dropped;
+                }
+                let _ = sink.flush();
+            }
+            let _ = sink.flush();
+        })
+        .ok()?;
+    let _ = ASYNC_STATS.set(Arc::clone(&stats));
+    Some(AsyncMakeWriter { tx, stats })
 }
 
 /// The filter `CLANCY_LOG`'s value asks for, else `RUST_LOG`'s, else
@@ -360,5 +596,100 @@ mod tests {
         let (_, warning) = read_warning(Some(&long), None);
         assert!(!warning.contains(&"x".repeat(201)), "value not truncated");
         assert!(warning.contains('…'), "{warning}");
+    }
+}
+
+#[cfg(test)]
+mod async_log_tests {
+    use super::{AsyncMakeWriter, AsyncStats, parse_async_log, spawn_async_writer};
+    use std::io::Write;
+    use std::sync::atomic::Ordering;
+    use std::sync::{Arc, Mutex};
+    use tracing_subscriber::fmt::MakeWriter;
+
+    #[test]
+    fn async_log_is_off_until_asked() {
+        use std::ffi::OsStr;
+        assert!(!parse_async_log(None));
+        assert!(!parse_async_log(Some(OsStr::new(""))));
+        assert!(!parse_async_log(Some(OsStr::new("0"))));
+        assert!(!parse_async_log(Some(OsStr::new(" off "))));
+        assert!(!parse_async_log(Some(OsStr::new("junk"))));
+        assert!(parse_async_log(Some(OsStr::new("1"))));
+        assert!(parse_async_log(Some(OsStr::new(" ON "))));
+        assert!(parse_async_log(Some(OsStr::new("\"yes\""))));
+    }
+
+    #[derive(Clone, Default)]
+    struct SharedSink(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for SharedSink {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn async_writer_keeps_order_and_never_blocks() {
+        let sink = SharedSink::default();
+        let out = Arc::clone(&sink.0);
+        let maker = spawn_async_writer(64, sink).expect("writer thread");
+        for i in 0..50 {
+            let mut w = maker.make_writer();
+            writeln!(w, "line {i}").unwrap();
+        }
+        drop(maker);
+        // The writer thread ends when every sender is gone; wait for
+        // the last line instead of joining a thread we do not own.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let text = String::from_utf8(out.lock().unwrap().clone()).unwrap();
+            if text.contains("line 49\n") {
+                let mut last = 0;
+                for i in 0..50 {
+                    let at = text.find(&format!("line {i}\n")).expect("every line kept");
+                    assert!(at >= last, "order kept");
+                    last = at;
+                }
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "writer drained: {text:?}");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn a_full_queue_drops_and_counts_instead_of_waiting() {
+        // Capacity 1 and no receiver draining: the first event queues,
+        // the rest drop and are counted.
+        let (tx, _rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(1);
+        let stats = Arc::new(AsyncStats::default());
+        let maker = AsyncMakeWriter { tx, stats: Arc::clone(&stats) };
+        for _ in 0..4 {
+            let mut w = maker.make_writer();
+            writeln!(w, "event").unwrap();
+        }
+        assert_eq!(stats.enqueued.load(Ordering::Relaxed), 1);
+        assert_eq!(stats.dropped.load(Ordering::Relaxed), 3);
+        assert_eq!(stats.dropped_bytes.load(Ordering::Relaxed), 3 * 6);
+    }
+
+    #[test]
+    fn an_oversized_event_is_cut_and_the_cut_is_said() {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(1);
+        let stats = Arc::new(AsyncStats::default());
+        let maker = AsyncMakeWriter { tx, stats: Arc::clone(&stats) };
+        {
+            let mut w = maker.make_writer();
+            w.write_all(&vec![b'x'; super::ASYNC_MAX_EVENT_BYTES + 10]).unwrap();
+        }
+        let event = rx.recv().unwrap();
+        assert!(event.len() <= super::ASYNC_MAX_EVENT_BYTES + 64);
+        assert!(String::from_utf8_lossy(&event).contains("log event truncated"));
+        assert_eq!(stats.truncated.load(Ordering::Relaxed), 1);
     }
 }

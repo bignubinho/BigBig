@@ -79,6 +79,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "CLANCY_PIPELINE_BLOBS_MEMORY_MB",
     "CLANCY_WORKER_STACK_MB",
     "CLANCY_LOG",
+    "CLANCY_LOG_ASYNC",
     "CLANCY_CARD_TIMES",
     "CLANCY_TRACY_FINE",
     "CLANCY_TRACY_WAIT",
@@ -107,6 +108,9 @@ const RUNTIME_ONLY: &[&str] = &[
     "CLANCY_ASYNC_COMPUTE",
     "CLANCY_DEFER_LISTS",
     "CLANCY_THIN_DEMAND",
+    "CLANCY_THIN_WAIT_STATS",
+    "CLANCY_THIN_PRIORITY",
+    "CLANCY_VIEW_LOG",
     // V2.24 thin knobs: who translates and in what hand-over size, never
     // a pipeline's description. The legacy `LARP_THIN_*` names never
     // entered the identity (only `CLANCY_`/`VKD3D_` are hashed); listed

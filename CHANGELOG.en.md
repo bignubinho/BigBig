@@ -76,6 +76,39 @@ route, no Frame Generation.
   texture upgrades a frame), adapted from Clancy 1.9.2 (784fefa) to the
   local counters. One line a minute, no new line; off, nothing counted.
 
+
+## Unreleased - Vodka v0.7.6 + Vodka RDNA v1.4.1-pre.3/.4 mining: asynchronous logger, thin_wait, demand priority and view log (opt-in)
+- Equivalents checked mechanism by mechanism: pipeline::make epoch
+  priority, DirectStorage boost/retry/reclaim, batch/job-list detile,
+  coalesced copy queue, query chunks, heap upload and audio on fast
+  cores already existed in BIGBIG (several on); the 0.7.6 counter-report
+  of saturated CPU/late textures argues against touching priority or
+  workers without our own counter first.
+- `CLANCY_LOG_ASYNC=1` (opt-in, off): formatted log events go to one
+  writer thread through a bounded queue (4096 events), off the calling
+  (submit/recording) thread; a full queue drops and counts, never
+  blocks the caller; if the thread cannot start, the synchronous
+  writer is used. Events still queued when the process dies are lost.
+- `CLANCY_THIN_WAIT_STATS=1` (opt-in, counters only): the submission
+  thin wait (condvar sleep waiting for translation), inline
+  translation and external waits, an info line every 5 s; the
+  pipeline::make wait already had its counter. Off: no clock is read
+  on those paths.
+- Vodka RDNA checked (v1.4.0 Navi 48 Fast-FP, pre.1 TLAS lifetime,
+  pre.3 demand priority/FG, pre.4 parallel heap pass/stripes/32768
+  view log, 16/12 main warm preload by VRAM): stripes (64 locks plus
+  modes 1/2), JOIN_EDGES, Navi 48 amdgen, RT holds and the drawn cap
+  already existed; parallel heap pass, warm cap and DS yield stayed
+  out (invasive / collides with the Clancy port); FG is not FPS.
+- `CLANCY_THIN_PRIORITY=demand` (opt-in; default `above`, as before):
+  thin translators at normal priority, raised to above-normal only
+  while a submission drains or the recording in hand is the one it
+  waits on. `CLANCY_VIEW_LOG=<4096..32768>` (default 4096, as
+  before): the host-copy change log the heap pass asks; a larger one
+  keeps a burst from forcing the scan-every-slot fallback.
+- Runtime-only in the warm manifest; no tuning turned on, no fps or
+  texture gain claimed without an A/B on the same route, no Frame
+  Generation.
 ## V3.11 - Zer0/larp-amd mining: equivalents checked, opt-in probes
 - Checked mechanism by mechanism: DRED, residency priorities, fed GPU
   upload (GPU_UPLOAD/ReBAR confirmed), texheap and perf_flags already

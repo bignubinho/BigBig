@@ -73,6 +73,8 @@ pub(crate) const FLAGS: &[&str] = &[
     "CLANCY_DETILE_CACHE",
     "CLANCY_BLOB_FSYNC",
     "CLANCY_THIN_DEMAND",
+    "CLANCY_THIN_WAIT_STATS",
+    "CLANCY_VIEW_LOG",
     "CLANCY_INDIRECT_PARTS",
     "CLANCY_COPY_SLAB",
     "CLANCY_WAITABLE_SWAPCHAIN",
@@ -1103,6 +1105,50 @@ pub(crate) fn blob_fsync() -> bool {
 pub(crate) fn thin_demand() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_flag(&ON, "CLANCY_THIN_DEMAND", "perf: demand-driven thin-list scheduling (CLANCY_THIN_DEMAND)", false)
+}
+
+/// Thin-list wait counters (`CLANCY_THIN_WAIT_STATS=1`, opt-in,
+/// counters only; mined from Vodka v0.7.6's `thin_wait_ms`): how
+/// long a submission sleeps on the condvar waiting for its lists to
+/// be translated, how much it translates inline instead, and the
+/// external waits of `Recording::wait`, summed and said at info
+/// level every few seconds (`crate::list::thin`). The pipeline-make
+/// wait already has its counter (`copystat::C::PipelineWaitUs`, the
+/// recording line's "waiting for pipelines"); this is the thin half
+/// that had none outside `LARP_THIN_TRACE_MS`'s per-submission
+/// lines. Off: no clock is read on those paths. Inert without
+/// `CLANCY_DEFER_LISTS`. Runtime-only in the warm manifest.
+#[inline]
+pub(crate) fn thin_wait_stats() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_flag(&ON, "CLANCY_THIN_WAIT_STATS", "perf: thin-list wait counters (CLANCY_THIN_WAIT_STATS)", false)
+}
+
+/// Host-copy change log kept for the heap pass (`CLANCY_VIEW_LOG=<n>`,
+/// opt-in; Vodka RDNA v1.4.1-pre.4 raised its view change log from
+/// 4,096 to 32,768 entries so a burst no longer falls back to
+/// scanning every slot): entries kept in `descriptor::stage`'s log
+/// before the oldest goes and an asker is told it does not have them
+/// all (the heap pass then looks at every slot). Unset is exactly
+/// the 4,096 there were; a value clamps to 4,096..=32,768. The
+/// readers scan only since their stamp, so a longer log costs
+/// memory (24 bytes an entry) and the fallback it avoids, not a
+/// longer scan. Runtime-only in the warm manifest.
+pub(crate) fn view_log_cap() -> usize {
+    static CAP: OnceLock<usize> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        let cap = parse_view_log_cap(std::env::var("CLANCY_VIEW_LOG").ok().as_deref());
+        tracing::info!(cap, "perf: host-copy change log entries kept (CLANCY_VIEW_LOG)");
+        cap
+    })
+}
+
+/// `CLANCY_VIEW_LOG`'s value: unset or not a number is 4,096, a
+/// number clamps to 4,096..=32,768. Pure.
+fn parse_view_log_cap(value: Option<&str>) -> usize {
+    value
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map_or(4096, |n| n.clamp(4096, 32_768))
 }
 
 /// The drain's byte budget a submission (`CLANCY_DRAIN_CAP_MB=<n>`,
