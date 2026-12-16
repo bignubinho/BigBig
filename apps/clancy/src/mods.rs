@@ -41,12 +41,6 @@ fn load_library(_path: &Path) -> Result<(), u32> {
     Err(0)
 }
 
-/// Whether an external MFG Unlocker DLL was loaded.
-#[allow(dead_code)]
-pub fn mfg_loaded() -> bool {
-    clancy_hle::mfg::external_loaded()
-}
-
 /// Whether MFG Unlocker is asked for: `CLANCY_MFG_UNLOCKER=1`/`true`/`on` (the
 /// environment's, or the settings menu's start option),
 /// `CLANCY_MFG_UNLOCKER_DLL`, or the unlocker itself in clancy's folder

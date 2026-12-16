@@ -140,7 +140,7 @@ static CAM_HISTORY: Mutex<Option<CameraHistory>> = Mutex::new(None);
 /// Whether `CLANCY_REFLEX_WARP=1` was set in the process environment.
 fn env_requested() -> bool {
     static REQ: OnceLock<bool> = OnceLock::new();
-    *REQ.get_or_init(|| parse_bool_env(std::env::var("CLANCY_REFLEX_WARP").ok().as_deref()))
+    *REQ.get_or_init(|| clancy_core::switch::flag("CLANCY_REFLEX_WARP", false))
 }
 
 /// Whether the user currently wants Reflex 2 Frame Warp enabled (F10 menu or env).
@@ -156,15 +156,7 @@ pub(crate) fn requested() -> bool {
 /// (`CLANCY_REFLEX_WARP_SUBFRAME`, default `true`).
 fn subframe_enabled() -> bool {
     static SUB: OnceLock<bool> = OnceLock::new();
-    *SUB.get_or_init(|| parse_subframe_env(std::env::var("CLANCY_REFLEX_WARP_SUBFRAME").ok().as_deref()))
-}
-
-fn parse_subframe_env(value: Option<&str>) -> bool {
-    match value.map(|v| v.trim().to_ascii_lowercase()) {
-        None => true,
-        Some(v) if v.is_empty() => true,
-        Some(v) => !matches!(v.as_str(), "0" | "off" | "false" | "no"),
-    }
+    *SUB.get_or_init(|| clancy_core::switch::flag("CLANCY_REFLEX_WARP_SUBFRAME", true))
 }
 
 /// Optional diagnostic yaw delta in degrees (`CLANCY_REFLEX_WARP_TEST_YAW=<deg>`),
@@ -185,13 +177,7 @@ fn max_warp_deg() -> f64 {
 /// Off by default: rotation-only warp avoids foreground character parallax tearing in 3rd-person.
 fn include_translation() -> bool {
     static TRANS: OnceLock<bool> = OnceLock::new();
-    *TRANS.get_or_init(|| parse_bool_env(std::env::var("CLANCY_REFLEX_WARP_TRANSLATION").ok().as_deref()))
-}
-
-fn parse_bool_env(value: Option<&str>) -> bool {
-    value.is_some_and(|v| {
-        matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
-    })
+    *TRANS.get_or_init(|| clancy_core::switch::flag("CLANCY_REFLEX_WARP_TRANSLATION", false))
 }
 
 fn parse_test_yaw(value: Option<&str>) -> f32 {
@@ -1362,13 +1348,18 @@ mod tests {
 
     #[test]
     fn env_parsing_defaults_off_and_clamps_yaw_and_max_deg() {
-        assert!(!parse_bool_env(None));
-        assert!(!parse_bool_env(Some("")));
-        assert!(!parse_bool_env(Some("0")));
-        assert!(!parse_bool_env(Some("false")));
-        assert!(parse_bool_env(Some("1")));
-        assert!(parse_bool_env(Some("TRUE")));
-        assert!(parse_bool_env(Some("on")));
+        // The one parser (`switch::flag_in`): default off for the
+        // warp itself, default on for sub-frame (below).
+        let flag = |v: Option<&str>, default: bool| {
+            clancy_core::switch::flag_in("CLANCY_REFLEX_WARP", v.map(std::ffi::OsStr::new), default)
+        };
+        assert!(!flag(None, false));
+        assert!(!flag(Some(""), false));
+        assert!(!flag(Some("0"), false));
+        assert!(!flag(Some("false"), false));
+        assert!(flag(Some("1"), false));
+        assert!(flag(Some("TRUE"), false));
+        assert!(flag(Some("on"), false));
 
         assert_eq!(parse_test_yaw(None), 0.0);
         assert_eq!(parse_test_yaw(Some("bad")), 0.0);
@@ -1381,11 +1372,11 @@ mod tests {
         assert_eq!(parse_max_warp_deg(Some("0.1")), 0.5);
         assert_eq!(parse_max_warp_deg(Some("90")), 30.0);
 
-        assert!(parse_subframe_env(None));
-        assert!(parse_subframe_env(Some("")));
-        assert!(parse_subframe_env(Some("1")));
-        assert!(!parse_subframe_env(Some("0")));
-        assert!(!parse_subframe_env(Some("off")));
+        assert!(flag(None, true));
+        assert!(flag(Some(""), true));
+        assert!(flag(Some("1"), true));
+        assert!(!flag(Some("0"), true));
+        assert!(!flag(Some("off"), true));
     }
 
     #[test]

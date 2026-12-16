@@ -152,18 +152,10 @@ fn trigger_setting() -> TriggerSetting {
     *SETTING
 }
 
-/// Trimmed boolean flag parser (`1`/`on`/`true`/`yes`).
-pub(super) fn parse_flag(raw: Option<&str>) -> bool {
-    raw.map(str::trim).is_some_and(|v| {
-        v == "1"
-            || v.eq_ignore_ascii_case("on")
-            || v.eq_ignore_ascii_case("true")
-            || v.eq_ignore_ascii_case("yes")
-    })
-}
-
+/// A boolean flag from the environment, by the one parser
+/// (`switch::flag`, default off: a typo warns and stays off).
 pub(super) fn env_flag(name: &str) -> bool {
-    parse_flag(std::env::var(name).ok().as_deref())
+    clancy_core::switch::flag(name, false)
 }
 
 /// Whether a PlayStation pad is currently connected (initialized from
@@ -2638,11 +2630,14 @@ mod tests {
         assert_eq!(parse_dualsense_mode(Some(" off ")), Mode::Off);
         assert_eq!(parse_dualsense_mode(Some("1 ")), Mode::Both);
 
-        assert!(parse_flag(Some("1")));
-        assert!(parse_flag(Some("1 ")));
-        assert!(parse_flag(Some(" true ")));
-        assert!(!parse_flag(Some("0 ")));
-        assert!(!parse_flag(None));
+        let flag = |v: Option<&str>| {
+            clancy_core::switch::flag_in("CLANCY_PAD_EFFECTS_LOG", v.map(std::ffi::OsStr::new), false)
+        };
+        assert!(flag(Some("1")));
+        assert!(flag(Some("1 ")));
+        assert!(flag(Some(" true ")));
+        assert!(!flag(Some("0 ")));
+        assert!(!flag(None));
 
         assert!(parse_wall_mode(Some("wall")));
         assert!(parse_wall_mode(Some("wall ")));

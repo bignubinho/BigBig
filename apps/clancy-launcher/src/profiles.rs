@@ -297,7 +297,7 @@ pub fn save(ini: &Path, settings: &Settings, name: &str) -> std::io::Result<()> 
         text.push_str("\r\n");
     }
     let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
+    tmp.push(format!(".tmp-{}", std::process::id()));
     let tmp = PathBuf::from(tmp);
     std::fs::write(&tmp, text)?;
     std::fs::rename(&tmp, &path)
@@ -367,7 +367,7 @@ pub fn restore_backup(
     let safety = backup_ini(ini, stamp)?;
     let bytes = std::fs::read(backup)?;
     let mut tmp = ini.as_os_str().to_owned();
-    tmp.push(".tmp");
+    tmp.push(format!(".tmp-{}", std::process::id()));
     let tmp = PathBuf::from(tmp);
     std::fs::write(&tmp, bytes)?;
     std::fs::rename(&tmp, ini)?;
@@ -382,10 +382,28 @@ pub fn restore_backup(
 /// always reads: a missing key takes its default, an unknown one drops.
 pub fn apply(ini: &Path, settings: &mut Settings, name: &str, stamp: &str) -> std::io::Result<PathBuf> {
     let path = path_for(ini, name).ok_or_else(|| bad_name(name))?;
-    let profile = Settings::load(&path);
     if !path.is_file() {
         return Err(std::io::Error::new(std::io::ErrorKind::NotFound, format!("no profile {name:?}")));
     }
+    // An empty, unreadable or unknown-keys-only profile must not read
+    // as "every default" and silently reset the choices (and `extra`)
+    // over the player's: refuse it by name, before any backup or
+    // write, so nothing changes at all.
+    let bytes = std::fs::read(&path)?;
+    let text = crate::options::decode(&bytes);
+    let known = text.lines().any(|line| {
+        let line = line.trim_start_matches('\u{feff}');
+        line.split_once('=').is_some_and(|(key, _)| {
+            PROFILE_KEYS.contains(&key.trim().to_ascii_lowercase().as_str())
+        })
+    });
+    if !known {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("profile {name:?} is empty or holds no known key; nothing was changed"),
+        ));
+    }
+    let profile = Settings::parse(&text);
     let backup = backup_ini(ini, stamp)?;
     let mut next = settings.clone();
     for key in PROFILE_KEYS {
@@ -464,6 +482,38 @@ mod tests {
         assert_eq!(current.get("profile"), "FPS");
         // The marker round-trips through launcher.ini (not dropped).
         assert_eq!(Settings::load(&ini).get("profile"), "FPS");
+        let _ = std::fs::remove_dir_all(ini.parent().unwrap());
+    }
+
+    #[test]
+    fn an_empty_or_unknown_profile_is_refused_and_changes_nothing() {
+        let ini = scratch("refused");
+        let mut current = Settings::default();
+        current.set("extra", "CLANCY_GPU_DETILE=1");
+        current.set("upscaler", "dlss quality");
+        current.save(&ini).unwrap();
+        let before = std::fs::read(&ini).unwrap();
+        std::fs::create_dir_all(dir(&ini)).unwrap();
+        for (name, text) in [
+            ("Empty", ""),
+            ("Garbage", "this is not an ini at all\r\n"),
+            ("Unknown", "bogus = 1\r\ngame_dir = D:\\Games\\x\r\n"),
+        ] {
+            std::fs::write(dir(&ini).join(format!("{name}.ini")), text).unwrap();
+            let err = apply(&ini, &mut current, name, "20261216-120000").unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{name}");
+            // No reset: `extra` and the choices stand, the ini is
+            // byte-identical and no backup was made for a refusal.
+            assert_eq!(current.get("extra"), "CLANCY_GPU_DETILE=1", "{name}");
+            assert_eq!(current.get("upscaler"), "dlss quality", "{name}");
+            assert_eq!(std::fs::read(&ini).unwrap(), before, "{name}");
+        }
+        let backups = std::fs::read_dir(ini.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains("bak-perfil"))
+            .count();
+        assert_eq!(backups, 0);
         let _ = std::fs::remove_dir_all(ini.parent().unwrap());
     }
 

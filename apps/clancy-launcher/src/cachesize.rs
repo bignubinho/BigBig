@@ -149,8 +149,15 @@ fn empty(dir: &Path) -> usize {
         .flatten()
         .filter(|e| {
             let p = e.path();
-            let is_dir = e.file_type().is_ok_and(|t| t.is_dir() && !t.is_symlink());
-            if is_dir { std::fs::remove_dir_all(&p).is_err() } else { std::fs::remove_file(&p).is_err() }
+            let kind = e.file_type().ok();
+            if kind.is_some_and(|t| t.is_dir() && !t.is_symlink()) {
+                std::fs::remove_dir_all(&p).is_err()
+            } else if kind.is_some_and(|t| t.is_symlink()) {
+                // A junction: `remove_dir` takes the link itself.
+                std::fs::remove_dir(&p).or_else(|_| std::fs::remove_file(&p)).is_err()
+            } else {
+                std::fs::remove_file(&p).is_err()
+            }
         })
         .count()
 }

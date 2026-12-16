@@ -46,6 +46,18 @@ fn bare(name: &str) -> &str {
 /// Whether the program named `name` builds the depth pyramid, resets the
 /// culling's counts or culls (DILIH's `Role::chain`).
 pub(crate) fn in_chain(name: &str) -> bool {
+    in_chain_with(name, extra_on())
+}
+
+/// [`in_chain`] with the opt-in extension decided by the caller (the
+/// pure form the tests pin): `extra` adds the two culls the chain
+/// missed (`CS_CullWaterPatchesUsingCalmingInfo`,
+/// `CS_RayBudgeting_Cull_RayBinning`) -- a dropped dispatch of either
+/// leaves the water/ray counts stale for a frame or more, the same
+/// flicker class the window cull was added for. Opt-in
+/// (`CLANCY_CULL_FIRST_EXTRA=1`, off) because the full wait can cost
+/// a hitch: A/B one factor at a time before any default.
+fn in_chain_with(name: &str, extra: bool) -> bool {
     let n = bare(name);
     let has = |s: &str| n.contains(s);
     has("DepthPyramid")
@@ -60,12 +72,60 @@ pub(crate) fn in_chain(name: &str) -> bool {
         || has("CullMaskPass")
         || has("WindowEmissivesCulling")
         || n == "CS_Visibility"
+        || (extra && (has("CullWaterPatches") || has("RayBudgeting_Cull")))
+}
+
+/// `CLANCY_CULL_FIRST_EXTRA` (opt-in, off): the two extra culls of
+/// [`in_chain_with`] join the chain. Runtime-only in the manifest.
+fn extra_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = clancy_core::switch::flag("CLANCY_CULL_FIRST_EXTRA", false);
+        tracing::info!(on, "culling: the water/ray-binning culls join the chain (CLANCY_CULL_FIRST_EXTRA)");
+        on
+    })
+}
+
+/// Whether a program outside the chain still looks like a cull (its
+/// name says `Cull`, `Visibility` or `Window`): the hole in the
+/// chain's name list, made visible instead of silent. The known
+/// consumers (`CS_WindowEmissives`) are suspects by this rule on
+/// purpose -- one log line a name, and the reader judges.
+fn suspect(name: &str) -> bool {
+    let n = bare(name);
+    !in_chain_with(name, true)
+        && (n.contains("Cull") || n.contains("Visibility") || n.contains("Window"))
+}
+
+/// A suspect name said once a session (bounded: the first 64 names).
+fn note_suspect(name: &str) {
+    static SAID: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+    if let Ok(mut said) = SAID.lock()
+        && said.len() < 64
+        && said.insert(name.to_owned())
+    {
+        tracing::warn!(
+            program = name,
+            "culling: a program that looks like a cull is outside the cull-first chain;              if its dispatch drops, its counts stay stale (CLANCY_CULL_FIRST)"
+        );
+    }
 }
 
 /// Whether a `stage` shader with `container` is part of the culling chain
 /// (compute and pixel programs only, as DILIH).
 pub(crate) fn of_container(stage: &str, container: &[u8]) -> bool {
-    matches!(stage, "compute" | "pixel") && program_name(container).is_some_and(in_chain)
+    if !matches!(stage, "compute" | "pixel") {
+        return false;
+    }
+    let Some(name) = program_name(container) else { return false };
+    if in_chain(name) {
+        return true;
+    }
+    if suspect(name) {
+        note_suspect(name);
+    }
+    false
 }
 
 /// `CLANCY_CULL_FIRST` (on by default; `0` / `off` disables it).
@@ -115,5 +175,23 @@ mod tests {
         }
         assert!(of_container("compute", b"a:CS_Tree_BatchCull_0123abcd_Wrapped"));
         assert!(!of_container("vertex", b"a:CS_Tree_BatchCull_0123abcd_Wrapped"));
+    }
+
+    #[test]
+    fn the_extra_culls_join_only_when_asked_and_suspects_are_named() {
+        for n in ["CS_CullWaterPatchesUsingCalmingInfo", "g:CS_RayBudgeting_Cull_RayBinning_0123abcd"] {
+            assert!(!in_chain_with(n, false), "{n} joined without the flag");
+            assert!(in_chain_with(n, true), "{n} did not join with the flag");
+            // Covered by the extension, so not a suspect either way.
+            assert!(!suspect(n), "{n}");
+        }
+        // Outside the chain but cull-shaped: named once, never waited.
+        for n in ["CS_WindowEmissives", "PS_Visibility2", "CS_SomeNewCullPass"] {
+            assert!(suspect(n), "{n}");
+            assert!(!in_chain_with(n, true), "{n}");
+        }
+        for n in ["CS_Tonemap", "CS_BatchCullMeshlets", "CS_Visibility"] {
+            assert!(!suspect(n), "{n}");
+        }
     }
 }
