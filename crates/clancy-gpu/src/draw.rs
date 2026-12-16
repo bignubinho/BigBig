@@ -4223,6 +4223,7 @@ impl State {
         // Heap probe (`CLANCY_HEAP_PROBE`): phase marks and locals, summed
         // once at the end of the pass; off, no clock beyond `started`.
         let probe = crate::perf_flags::heap_probe();
+        let k2shadow = crate::perf_flags::heap_k2_shadow();
         // Kernel K0/K1 (`crate::heap_kernel`): shadow-compare, or emit
         // from the kernel with this Rust pass as the fallback. A
         // divergence anywhere below clears both for the process.
@@ -4601,9 +4602,20 @@ impl State {
             }
         }
         if !holds.is_empty() {
+            // K2 shadow: the bulk hold's own clock, only with the
+            // flag on (the hold set is the residual target if the
+            // would-skip population is empty).
+            let hold_started = k2shadow.then(std::time::Instant::now);
             let first = list.hold_copies_bulk(&holds);
             if probe {
                 sample.owned_first += first as u64;
+            }
+            if let Some(started) = hold_started {
+                crate::heap_k2shadow::record_hold_bulk(
+                    holds.len() as u64,
+                    first as u64,
+                    started.elapsed().as_micros() as u64,
+                );
             }
         }
         if let Some(kernel_spans) = kernel_spans.take() {
@@ -4634,6 +4646,9 @@ impl State {
             sample.all = all;
             sample.why = why;
             crate::heap_probe::record_pass(&sample);
+        }
+        if k2shadow {
+            crate::heap_k2shadow::record_pass(all);
         }
         HEAP_PASS_VIEWS[0].fetch_add(slots_len as u64, Ordering::Relaxed);
         HEAP_PASS_VIEWS[1].fetch_add(spans.len() as u64, Ordering::Relaxed);

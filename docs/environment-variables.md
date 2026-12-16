@@ -239,6 +239,7 @@ The F10 unit tests set `CLANCY_TEST_F10_CONTROLS_CHILD` to the parent test proce
 | `CLANCY_DETILE_BATCH_STATE` | `1`/`on` | off | Opt-in, needs `CLANCY_GPU_DETILE`: the detile dispatch state is set once a run instead of per dispatch. |
 | `CLANCY_DETILE_CACHE` | `1`/`on` | off | Opt-in, count only: detile-cache gate counters in the log; no behaviour change. |
 | `CLANCY_DETILE_JOBLIST` | `1`/`on` | off | Opt-in, needs `CLANCY_GPU_DETILE`: job-list GPU detile dispatch per run segment (HLSL detile). |
+| `CLANCY_DETILE_JOBLIST_GROUP` | `1`/`on` | off | Opt-in, needs `CLANCY_DETILE_JOBLIST`: merge non-consecutive run segments sharing one arena pair into one job-list dispatch; fallback to segments, then per piece. |
 | `CLANCY_DETILE_SMALL` | `1`/`on` | off | Opt-in, needs `CLANCY_GPU_DETILE` + `CLANCY_DETILE_WIDE`: lowers the GPU-detile floor to 4 KiB. |
 | `CLANCY_DETILE_STATS` | `1`/`on` | off | Opt-in: GPU detile refusal counters in the log (only counted while `CLANCY_GPU_DETILE` is on). |
 | `CLANCY_DETILE_TILE8` | `1`/`on` | off | Opt-in, needs `CLANCY_GPU_DETILE`: 8x8 GPU detile workgroups. |
@@ -255,6 +256,7 @@ The F10 unit tests set `CLANCY_TEST_F10_CONTROLS_CHILD` to the parent test proce
 | `CLANCY_HEAP_GROW_ONE` | `1`/`on` | off | Opt-in: one heap creation per kind at a time, upload heaps made ahead. |
 | `CLANCY_HEAP_KERNEL` | `1`/`on` | off | Opt-in: heap-buffer C++ kernel shadow (counted against the Rust pass, emits nothing by itself). |
 | `CLANCY_HEAP_KERNEL_EMIT` | `1`/`on` | off | Opt-in, needs `CLANCY_HEAP_KERNEL`: heap-buffer candidates are emitted from the kernel's output. |
+| `CLANCY_HEAP_K2_SHADOW` | `1`/`on` | off | Opt-in: K2 dirty/clean shadow counters with false-skip oracle (skips nothing; measures the would-skip population and its update cost). |
 | `CLANCY_HEAP_PROBE` | `1`/`on` | off | Opt-in: heap-buffer pass split probe (timings in the log). |
 | `CLANCY_MIPS_COPY_QUEUE` | `1`/`on` | off | Opt-in: mip uploads over the byte gate go on the copy queue instead of the graphics list. |
 | `CLANCY_MIPS_PARTITION` | `1`/`on` | off | Opt-in: the mip drain is recorded in kind phases (partitioned recording). |

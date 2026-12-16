@@ -95,6 +95,7 @@ pub mod device;
 mod draw;
 mod perf_flags;
 mod heap_probe;
+mod heap_k2shadow;
 mod heap_kernel;
 mod record_stats;
 pub use perf_flags::opt_fence_wait;

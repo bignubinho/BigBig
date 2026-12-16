@@ -38,6 +38,7 @@ pub(crate) const FLAGS: &[&str] = &[
     "CLANCY_DETILE_BATCH_STATE",
     "CLANCY_DETILE_TILE8",
     "CLANCY_DETILE_JOBLIST",
+    "CLANCY_DETILE_JOBLIST_GROUP",
     "CLANCY_UPLOAD_HEAP_RETAIN",
     "CLANCY_HEAP_GROW_ONE",
     "CLANCY_FILLED_LEVELS",
@@ -66,6 +67,7 @@ pub(crate) const FLAGS: &[&str] = &[
     "CLANCY_HEAP_PROBE",
     "CLANCY_HEAP_KERNEL",
     "CLANCY_HEAP_KERNEL_EMIT",
+    "CLANCY_HEAP_K2_SHADOW",
     // Clancy 1.9.2 piece (upstream f3a455a053), opt-in here.
     "CLANCY_MESH_WARM",
     "CLANCY_TEX_AGE",
@@ -710,6 +712,27 @@ pub(crate) fn detile_joblist() -> bool {
     env_flag(&ON, "CLANCY_DETILE_JOBLIST", "perf: GPU detile job-list dispatch per run segment (CLANCY_DETILE_JOBLIST)", false)
 }
 
+/// Grouped job-list detile (`CLANCY_DETILE_JOBLIST_GROUP=1`, opt-in;
+/// inert without [`detile_joblist`]): segments of one run that share
+/// the same source/scratch arena pair but are separated by another
+/// arena pair record as one job list instead of one per segment
+/// (`crate::detile_gpu::record_dispatches`), so an arena rolling
+/// A-B-A costs two dispatches, not three, and two too-small A
+/// segments can together reach the job-list floor. The caller's
+/// contract already allows every dispatch of a run to precede the
+/// first copy (footprints never overlap, copy order is kept), so
+/// only the dispatch order inside the run changes; each job record
+/// is the per-piece addressing unchanged. A group that cannot form
+/// a job list falls back to its own segments, then per piece,
+/// exactly as without grouping. Off: maximal consecutive segments,
+/// as before. Runtime-only in the warm manifest, like
+/// `CLANCY_DETILE_JOBLIST`.
+#[inline]
+pub(crate) fn detile_joblist_group() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_flag(&ON, "CLANCY_DETILE_JOBLIST_GROUP", "perf: GPU detile job-list grouping across arena rolls (CLANCY_DETILE_JOBLIST_GROUP)", false)
+}
+
 /// Bounded upload heap reserve (`crate::heaps`), opt-in
 /// (`CLANCY_UPLOAD_HEAP_RETAIN=1` or `on`; ported from the vodka
 /// launcher, where it is on by default — here off until measured):
@@ -1019,6 +1042,17 @@ pub(crate) fn heap_kernel() -> bool {
 pub(crate) fn heap_kernel_emit() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_flag(&ON, "CLANCY_HEAP_KERNEL_EMIT", "perf: heap-buffer kernel emission (CLANCY_HEAP_KERNEL_EMIT)", false)
+}
+
+/// K2 skip-by-version shadow (`CLANCY_HEAP_K2_SHADOW=1`, opt-in,
+/// default off): `crate::heap_k2shadow` classifies every refresh
+/// dirty/clean/ineligible and oracles the would-skip class against
+/// the real update, skipping nothing. Runtime-only, like the probe.
+/// Off: one OnceLock load per pass/submission/owned use, no clock.
+#[inline]
+pub(crate) fn heap_k2_shadow() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_flag(&ON, "CLANCY_HEAP_K2_SHADOW", "perf: heap K2 dirty/clean shadow (CLANCY_HEAP_K2_SHADOW)", false)
 }
 
 /// Mesh pipeline warm-up (`CLANCY_MESH_WARM=1`, opt-in, default off;

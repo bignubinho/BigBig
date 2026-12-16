@@ -151,6 +151,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "CLANCY_DETILE_BATCH_STATE",
     "CLANCY_DETILE_TILE8",
     "CLANCY_DETILE_JOBLIST",
+    "CLANCY_DETILE_JOBLIST_GROUP",
     "CLANCY_UPLOAD_ARENA_SHARED",
     "CLANCY_UPLOAD_ARENA_AHEAD",
     "CLANCY_UPLOAD_HEAP_RETAIN",
@@ -313,6 +314,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "CLANCY_HEAP_PROBE",
     "CLANCY_HEAP_KERNEL",
     "CLANCY_HEAP_KERNEL_EMIT",
+    "CLANCY_HEAP_K2_SHADOW",
     // How the storage workers inflate zlib (clancy_hle dstorage): the
     // same bytes either way, never a pipeline description.
     "CLANCY_INFLATE",

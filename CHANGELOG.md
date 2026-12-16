@@ -11,6 +11,33 @@ Base: Clancy oficial v1.8.3, fork lado a lado, oficial intacto como rollback.
 Hardware de medição: RX 9070 16 GB + Ryzen 5 5600 + 32 GB DDR4-3200,
 2560×1440. Meta: tudo no full, 35 fps nativos, sem gráfico feio.
 
+## V3.20 - fpsports (heap K2 shadow + detile joblist group; opt-in OFF)
+
+- Rust: CLANCY_HEAP_K2_SHADOW=1 (OFF, runtime-only) classifica cada
+  refresh do heap_buffers (owned/plain/exact/dirty/clean) sem pular
+  nada: mesmo conjunto, mesma ordem, mesmos holds. Oraculo de
+  falso-skip (clean com bytes copiados = prova falhou, contado
+  inteiro) e custo economizavel medido (clean_update_us - decide_us)
+  por origem, log a cada 256 passes. Decide se o K2 merece existir
+  antes de qualquer skip; gate: false_skip=0 e >=0,5 ms mediana ou
+  >=2 ms P95 por frame na rota.
+- HLSL detile job-list: CLANCY_DETILE_JOBLIST_GROUP=1 (OFF,
+  runtime-only, inerte sem CLANCY_DETILE_JOBLIST) agrupa segmentos
+  nao-consecutivos da mesma arena (A-B-A vira um dispatch/tabela),
+  com fallback em dois niveis nunca pior que o caminho segmentado e
+  contadores de grupo (tentativas, fundidos, pecas capturadas,
+  fallback por motivo). Kernel HLSL inalterado; so o host monta a
+  tabela.
+- Pesquisa fpsports (sem codigo): outros ports/emuladores convergem
+  em nao bloquear o frame, cache perfilado pelo uso, nao sincronizar
+  CPU-GPU sem necessidade, coerencia por evento e menos trabalho por
+  draw; RE somente leitura da copia Xbox confirma DirectStorage como
+  caminho de streaming, memoria paginada/scatter, textura swizzled
+  Scarlett e BVH pre-construido em lote. Original do GTA intocada.
+- Nenhum default muda, nenhum ganho de fps declarado: impacto NAO
+  QUANTIFICAVEL SEM BENCHMARK. A/B um fator por vez, mesma rota, sem
+  Frame Generation, abertura pedida pelo Diego.
+
 ## V3.19 - C++/HLSL/Rust cppnext (detile job-list gate + drain stats; opt-in OFF)
 
 - HLSL detile job-list: fallback contado por motivo (segmento pequeno,

@@ -96,6 +96,11 @@ pub(crate) struct Shadow {
     /// whole by `draw::State::heap_buffers`; `0` means never refreshed
     /// ([`Shadow::whole_due`], [`advance_whole_stamp`]).
     whole_at: AtomicU64,
+    /// K2 shadow (`CLANCY_HEAP_K2_SHADOW`): the span of the last
+    /// fully eligible plain update, for the same-span test of
+    /// `crate::heap_k2shadow`. Written only with the flag on; an
+    /// ineligible update clears it, so the next span is unproven.
+    k2_last_span: Mutex<Option<(usize, usize)>>,
     /// With [`cards`], for a big title buffer: `buffer` is in the card's
     /// own memory, and this is the rest of the copy.
     card: Option<Card>,
@@ -2081,6 +2086,24 @@ impl Shadow {
     pub(crate) fn owned_use(self: &Arc<Self>, list: &HostList, address: u64, asked: u64, ask: crate::askwhy::Ask) -> bool {
         let len = asked.min(self.start + self.len - address);
         let first = list.hold_copy(self);
+        // K2 shadow: the owned population by kind and origin, and
+        // first holds against repeats. Counts only; the hold above
+        // is the whole refresh either way.
+        if crate::perf_flags::heap_k2_shadow() {
+            use crate::heap_k2shadow::{Origin, OwnedKind};
+            let kind = if self.uploaded.is_some() {
+                OwnedKind::Bufobj
+            } else if self.fed {
+                OwnedKind::Fed
+            } else {
+                OwnedKind::Plain
+            };
+            crate::heap_k2shadow::record_owned(
+                if ask.heap() { Origin::Heap } else { Origin::Other },
+                kind,
+                first,
+            );
+        }
         // A buffer object's copy: its truth is title memory, which is not
         // the GPU's. A list that uses it while a write lock on it is open is
         // noted (the open-lock count), and the first use of each list said
@@ -2160,6 +2183,7 @@ impl Shadow {
                 NEXT.fetch_add(1, Ordering::Relaxed)
             },
             whole_at: AtomicU64::new(0),
+            k2_last_span: Mutex::new(None),
             card: None,
             seen: AtomicU64::new(u64::MAX),
             window: false,
@@ -3040,6 +3064,99 @@ impl Shadow {
             }
         }
         false
+    }
+
+    /// K2 shadow (`CLANCY_HEAP_K2_SHADOW`): what is known of the
+    /// plain (or exact) update of `[from, to)` before it runs, for
+    /// `crate::heap_k2shadow::classify`. Reads only: the standing
+    /// journal asking (`crate::watch::asked`, never the kernel), the
+    /// copied stamps `copy_stale` itself compares, pending ranges and
+    /// finals. The one write is the shadow's own last-span latch,
+    /// set only by a fully eligible update and cleared by any other,
+    /// so an unproven span can never read clean later. Called only
+    /// with the flag on.
+    pub(crate) fn k2shadow_facts(
+        &self,
+        from: usize,
+        to: usize,
+        exact: bool,
+        intervening: bool,
+    ) -> crate::heap_k2shadow::Facts {
+        use crate::heap_k2shadow::{Facts, OwnedKind, SpanState};
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (from.max(start), to.min(end));
+        let owned = self.owned.then(|| {
+            if self.uploaded.is_some() {
+                OwnedKind::Bufobj
+            } else if self.fed {
+                OwnedKind::Fed
+            } else {
+                OwnedKind::Plain
+            }
+        });
+        let pending = self
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|&(a, e)| a < to && e > from);
+        let journal = if from < to {
+            crate::watch::asked(from, to)
+        } else {
+            None
+        };
+        // Per page of the span, as `copy_stale` decides stale: stamp
+        // 0 (never copied whole -- a partly covered page keeps it)
+        // or a journal write after the stamp.
+        let (mut never, mut dirty) = (false, false);
+        if from < to {
+            let base = start / PAGE;
+            let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+            let mut writes = journal.as_ref().map(|(_, w)| w.iter().peekable());
+            for page in from / PAGE..=(to - 1) / PAGE {
+                let write = match writes.as_mut().and_then(|w| w.peek()) {
+                    Some(&&(p, w)) if p == page => {
+                        writes.as_mut().expect("peeked").next();
+                        w
+                    }
+                    _ => 0,
+                };
+                let stamp = copied.get(page - base).copied().unwrap_or(0);
+                never |= stamp == 0;
+                dirty |= stamp == 0 || write > stamp;
+            }
+        }
+        let facts = Facts {
+            owned,
+            unwatched: self.unwatched(),
+            exact,
+            pending,
+            finals: from < to && crate::finals::touches(from, to),
+            pieces_taken: self.pieces || self.taken || self.card.is_some(),
+            intervening,
+            never,
+            span: SpanState::Unknown,
+            journal_dirty: journal.map(|_| dirty),
+        };
+        let eligible = facts.owned.is_none()
+            && !facts.unwatched
+            && !facts.exact
+            && !facts.pending
+            && !facts.finals
+            && !facts.pieces_taken
+            && !facts.intervening
+            && facts.journal_dirty.is_some();
+        let span = {
+            let mut last = self.k2_last_span.lock().unwrap_or_else(|e| e.into_inner());
+            let span = match *last {
+                Some(s) if s == (from, to) => SpanState::Same,
+                Some(_) => SpanState::Changed,
+                None => SpanState::Unknown,
+            };
+            *last = eligible.then_some((from, to));
+            span
+        };
+        Facts { span, ..facts }
     }
 
     /// At submission: copies what changed of `[address, address + len)`
