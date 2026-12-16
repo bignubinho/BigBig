@@ -23,6 +23,15 @@ picture.
   never involved, runtime-only in the manifest. Without the flag,
   identical to before. No gain claimed without a same-route A/B, no FG.
 
+- **`CLANCY_ASYNC_SAVES=1` (opt-in, off; upstream 1.9.2 bc439701f8
+  defaults it on):** save updates written on a thread of ours, one at
+  a time in submission order, same staging/flush/rename; the async
+  result comes only after the commit, reads/listings/quota/delete wait
+  for earlier updates and the process waits at the end. Without a
+  writer (or the flag), the submit writes inline as before. Offline
+  order/integrity/failure tests. Runtime-only in the manifest. No
+  gain claimed without a same-route A/B, no FG.
+
 ## V3.11 - Zer0/larp-amd mining: equivalents checked, opt-in probes
 - Checked mechanism by mechanism: DRED, residency priorities, fed GPU
   upload (GPU_UPLOAD/ReBAR confirmed), texheap and perf_flags already

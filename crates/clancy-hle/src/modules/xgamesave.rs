@@ -77,8 +77,122 @@ const READABLE: usize = 100;
 /// Every save operation, so none sees another's half-made version.
 static SAVES: Mutex<()> = Mutex::new(());
 
+/// The lock of [`SAVES`] for an operation the title asked for, once every
+/// update submitted before it is written ([`wait_for_writes`]): a read, an
+/// enumeration, the quota or a delete sees the saves as if each submit had
+/// written at once.
 fn saves_lock() -> std::sync::MutexGuard<'static, ()> {
+    wait_for_writes();
+    saves_lock_now()
+}
+
+/// The lock of [`SAVES`] without waiting for the writer: for the writer.
+fn saves_lock_now() -> std::sync::MutexGuard<'static, ()> {
     SAVES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Whether a submitted update is written by [`writer`], not on the title's
+/// thread in the submit (`CLANCY_ASYNC_SAVES=1`, opt-in here; upstream
+/// Clancy 1.9.2 bc439701f8 has it on by default). Off: the submit writes
+/// inline, exactly as before.
+fn async_saves() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = clancy_core::switch::flag("CLANCY_ASYNC_SAVES", false);
+        tracing::info!(
+            on,
+            "game save: updates written on a thread of ours, in order, completing once on disk (CLANCY_ASYNC_SAVES)"
+        );
+        on
+    })
+}
+
+/// Updates handed to [`writer`] and updates it has written, counted.
+struct Writes {
+    submitted: u64,
+    written: u64,
+}
+
+static WRITES: Mutex<Writes> = Mutex::new(Writes { submitted: 0, written: 0 });
+static WRITTEN: std::sync::Condvar = std::sync::Condvar::new();
+
+fn writes() -> std::sync::MutexGuard<'static, Writes> {
+    WRITES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Returns once every update handed to [`writer`] before the call is
+/// written (or failed). Never called on the writer's thread. With the
+/// switch off nothing is ever queued, so this returns at once.
+pub(crate) fn wait_for_writes() {
+    let mut w = writes();
+    let target = w.submitted;
+    while w.written < target {
+        w = WRITTEN.wait(w).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
+/// An update to write and where its result goes.
+type Write = (Update, std::sync::mpsc::Sender<HRESULT>);
+
+/// The thread that writes submitted updates one at a time, in the order they
+/// were submitted; `None` if it could not be started (updates are then
+/// written in the submit, as with the switch off).
+fn writer() -> Option<&'static std::sync::mpsc::Sender<Write>> {
+    static WRITER: std::sync::OnceLock<Option<std::sync::mpsc::Sender<Write>>> =
+        std::sync::OnceLock::new();
+    WRITER
+        .get_or_init(|| {
+            let (send, receive) = std::sync::mpsc::channel::<Write>();
+            let spawned = std::thread::Builder::new()
+                .name("clancy-game-saves".into())
+                .spawn(move || {
+                    for (update, result) in receive {
+                        let hr = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            let _saves = saves_lock_now();
+                            update.apply(std::time::Instant::now())
+                        }))
+                        .unwrap_or_else(|_| {
+                            tracing::error!(
+                                container = %update.name,
+                                "game save: writing the update panicked"
+                            );
+                            NO_ACCESS
+                        });
+                        // Counted before the result is given: the completion
+                        // can run the title's callback, which may read the
+                        // save.
+                        {
+                            let mut w = writes();
+                            w.written += 1;
+                            WRITTEN.notify_all();
+                        }
+                        let _ = result.send(hr);
+                    }
+                });
+            match spawned {
+                Ok(_) => Some(send),
+                Err(e) => {
+                    tracing::warn!(%e, "game save: no writer thread; updates are written in the submit");
+                    None
+                }
+            }
+        })
+        .as_ref()
+}
+
+/// Hands `update` to [`writer`], behind every update handed to it before:
+/// where its result will come, or `None` (no writer) for the caller to
+/// write it itself. The caller keeps its own copy for that fallback: the
+/// one handed here is consumed either way.
+fn queue_write(update: Update) -> Option<std::sync::mpsc::Receiver<HRESULT>> {
+    let writer = writer()?;
+    let (send, receive) = std::sync::mpsc::channel();
+    // Counted and sent under one lock: a waiter that saw it counted waits
+    // for it, and the channel's order is the order of the counts.
+    let mut w = writes();
+    writer.send((update, send)).ok()?;
+    w.submitted += 1;
+    Some(receive)
 }
 
 /// `name` as a file name: letters, digits, `-` and `_` stay, every other
@@ -484,6 +598,7 @@ struct Container {
     name: String,
     dir: PathBuf,
 }
+#[derive(Clone)]
 struct Update {
     name: String,
     dir: PathBuf,
@@ -568,13 +683,20 @@ fn io_error(dir: &Path, e: &std::io::Error) -> HRESULT {
 }
 
 impl Update {
-    /// Applies the update as one new version of the container.
+    /// Applies the update as one new version of the container, on this
+    /// thread, after the updates submitted before it.
     fn submit(&self) -> HRESULT {
         // Timed from before the lock: lock wait plus commit is the stall
         // the title thread feels on an autosave (Research Pack claim:
         // 15-19 ms). One log line per committed save below.
         let started = std::time::Instant::now();
         let _saves = saves_lock();
+        self.apply(started)
+    }
+
+    /// [`Update::submit`] with [`SAVES`] held; `started` is when the
+    /// writing thread took it up (the log line's clock).
+    fn apply(&self, started: std::time::Instant) -> HRESULT {
         let current = match current(&self.dir) {
             Ok(v) => v,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -1287,9 +1409,29 @@ extern "system" fn delete_blob(_: This, update: *mut Update, name: *const c_char
     }
 }
 
+/// With `CLANCY_ASYNC_SAVES=1` (opt-in here; upstream 1.9.2
+/// bc439701f8 defaults it on), the update is copied and handed to
+/// [`writer`] here, so the title's thread does not wait for the disk
+/// (each blob file is flushed to it before the version's rename); the
+/// call completes only once the version is committed, with what writing
+/// it gave. Updates are written in the order they were submitted, and
+/// every other save operation waits for those submitted before it
+/// ([`saves_lock`]). As before, an update handed over is written even
+/// if the async call could not be begun. Without a writer, or with the
+/// switch off, the submit writes inline as before.
 extern "system" fn submit_async(_: This, update: *const Update, block: *mut AsyncBlock) -> HRESULT {
-    let hr = get(update).map_or(E_INVALIDARG, Update::submit);
-    xasync::finished(block, (&raw const SUBMIT).cast(), hr)
+    let Some(update) = get(update) else {
+        return xasync::finished(block, (&raw const SUBMIT).cast(), E_INVALIDARG);
+    };
+    if async_saves()
+        && let Some(written) = queue_write(update.clone())
+    {
+        return xasync::pending_with(block, (&raw const SUBMIT).cast(), move || {
+            let hr = written.recv().unwrap_or(NO_ACCESS);
+            if hr < 0 { Err(hr) } else { Ok(Vec::new()) }
+        });
+    }
+    xasync::finished(block, (&raw const SUBMIT).cast(), update.submit())
 }
 extern "system" fn submit_result(_: This, block: *mut AsyncBlock) -> HRESULT {
     let none = std::ptr::null_mut();
@@ -1328,6 +1470,97 @@ static VTABLE: Methods<30> = Methods([
     submit_async as *const (),         // 0xe0
     submit_result as *const (),        // 0xe8
 ]);
+
+/// The switch is opt-in here (upstream 1.9.2 defaults it on).
+#[cfg(test)]
+#[test]
+fn the_async_saves_switch_is_off_unless_asked() {
+    assert!(!clancy_core::switch::flag_in("CLANCY_ASYNC_SAVES", None, false));
+    assert!(!clancy_core::switch::flag_in(
+        "CLANCY_ASYNC_SAVES",
+        Some(std::ffi::OsStr::new("0")),
+        false
+    ));
+    assert!(clancy_core::switch::flag_in(
+        "CLANCY_ASYNC_SAVES",
+        Some(std::ffi::OsStr::new("1")),
+        false
+    ));
+}
+
+/// Updates handed to the writer are written in the order they were
+/// submitted, each result comes once its version is on disk, and a read
+/// begun after the submits sees the last of them without waiting on a
+/// result itself. The committed version on disk is whole: manifest and
+/// blobs of the last update, nothing torn.
+#[cfg(test)]
+#[test]
+fn queued_updates_are_written_in_order_and_a_later_read_waits_for_them() {
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("clancy-async-save-{}-{unique}", std::process::id()));
+    // A provider's folder, as opening one makes it.
+    std::fs::create_dir_all(&root).unwrap();
+    let dir = container_dir(&root, "slot");
+    let update = |data: &[u8], blob: &str| Update {
+        dir: dir.clone(),
+        name: "slot".into(),
+        display: None,
+        changes: vec![(blob.into(), Some(data.to_vec()))],
+    };
+    let results: Vec<_> = (0..8u8)
+        .map(|i| queue_write(update(&[i; 64], "checkpoint")).expect("a writer thread"))
+        .chain(std::iter::once(queue_write(update(b"other", "extra")).unwrap()))
+        .collect();
+    let c = Container { dir: dir.clone(), name: "slot".into() };
+    let blobs = read(&c, None).unwrap();
+    assert_eq!(
+        blobs,
+        vec![
+            ("checkpoint".to_owned(), vec![7u8; 64]),
+            ("extra".to_owned(), b"other".to_vec())
+        ]
+    );
+    for result in results {
+        assert_eq!(result.recv().unwrap(), S_OK);
+    }
+    // One version each, the last of them committed whole.
+    assert!(dir.join("v9/manifest").is_file());
+    assert!(dir.join("v9/blobs").is_file());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// An update the writer cannot write gives its error as its result, the
+/// ones after it are still written, and the version committed before
+/// stays readable whole (a failed queued write never tears the save).
+#[cfg(test)]
+#[test]
+fn a_failed_queued_update_gives_its_error_and_the_next_is_written() {
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("clancy-async-fail-{}-{unique}", std::process::id()));
+    // A provider's folder, as opening one makes it.
+    std::fs::create_dir_all(&root).unwrap();
+    let dir = container_dir(&root, "slot");
+    let big = Update {
+        dir: dir.clone(),
+        name: "slot".into(),
+        display: None,
+        changes: vec![("a".into(), Some(vec![0; MAX_UPDATE + 1]))],
+    };
+    let small = Update { changes: vec![("a".into(), Some(b"ok".to_vec()))], ..big.clone() };
+    let failed = queue_write(big).unwrap();
+    let written = queue_write(small).unwrap();
+    assert_eq!(failed.recv().unwrap(), UPDATE_TOO_BIG);
+    assert_eq!(written.recv().unwrap(), S_OK);
+    let c = Container { dir: dir.clone(), name: "slot".into() };
+    assert_eq!(read(&c, None).unwrap()[0].1, b"ok");
+    let _ = std::fs::remove_dir_all(root);
+}
 
 /// A blob past `u32::MAX` has no honest size for the API's `u32` field:
 /// it must be refused, not reported as a wrapped value. Before the fix the

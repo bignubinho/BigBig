@@ -22,6 +22,15 @@ Hardware de medição: RX 9070 16 GB + Ryzen 5 5600 + 32 GB DDR4-3200,
   nunca envolvida, runtime-only no manifesto. Sem a flag, identico ao
   anterior. Nenhum ganho declarado sem A/B mesma rota sem FG.
 
+- **`CLANCY_ASYNC_SAVES=1` (opt-in, desligado; upstream 1.9.2
+  bc439701f8 liga por padrao):** updates de save escritos numa thread
+  nossa, um por vez na ordem de submissao, mesmo staging/flush/rename;
+  o resultado async so sai depois do commit, leitura/enumeracao/quota/
+  delete esperam os updates anteriores e o processo espera no fim.
+  Sem writer (ou sem a flag), submit sincrono como antes. Testes
+  offline de ordem/integridade/falha. Runtime-only no manifesto.
+  Nenhum ganho declarado sem A/B mesma rota sem FG.
+
 ## V3.11 - mineracao Zer0/larp-amd: equivalentes conferidos, probes opt-in
 - Conferido mecanismo a mecanismo: DRED, residency priorities, fed GPU
   upload (GPU_UPLOAD/ReBAR confirmado), texheap e perf_flags ja existiam

@@ -342,6 +342,10 @@ const RUNTIME_ONLY: &[&str] = &[
     "CLANCY_ANTILAG2",
     "CLANCY_AUDIO_LOCK",
     "CLANCY_AUDIO_PROBE",
+    // Whether the title's game saves are written on a thread of ours
+    // (`clancy_hle`'s `xgamesave`, upstream 1.9.2 bc439701f8, opt-in
+    // here): no pipeline.
+    "CLANCY_ASYNC_SAVES",
     "CLANCY_RESIDENCY_PROBE",
     "CLANCY_TEXHEAP_PROBE",
     "CLANCY_FIRST_PERSON",
