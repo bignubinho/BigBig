@@ -135,13 +135,7 @@ pub fn fallback_count() -> u64 {
 /// Whether `CLANCY_DLSS_RR=1` was set in the process environment.
 fn env_requested() -> bool {
     static REQ: OnceLock<bool> = OnceLock::new();
-    *REQ.get_or_init(|| parse_bool_env(std::env::var("CLANCY_DLSS_RR").ok().as_deref()))
-}
-
-fn parse_bool_env(value: Option<&str>) -> bool {
-    value.is_some_and(|v| {
-        matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
-    })
+    *REQ.get_or_init(|| clancy_core::switch::flag("CLANCY_DLSS_RR", false))
 }
 
 /// Whether the user currently wants DLSS Ray Reconstruction enabled.
@@ -785,11 +779,16 @@ mod tests {
 
     #[test]
     fn parse_bool_env_recognizes_opt_in_values() {
+        // The one parser (`switch::flag_in`, default off): a typo
+        // reads as the default, with a warning, never as on.
+        let flag = |v: Option<&str>| {
+            clancy_core::switch::flag_in("CLANCY_DLSS_RR", v.map(std::ffi::OsStr::new), false)
+        };
         for off in [None, Some(""), Some("0"), Some("off"), Some("false"), Some("no"), Some("random")] {
-            assert!(!parse_bool_env(off), "{off:?}");
+            assert!(!flag(off), "{off:?}");
         }
         for on in [Some("1"), Some(" 1 "), Some("on"), Some("ON"), Some("true"), Some("Yes")] {
-            assert!(parse_bool_env(on), "{on:?}");
+            assert!(flag(on), "{on:?}");
         }
     }
 

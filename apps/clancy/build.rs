@@ -62,6 +62,9 @@ fn source_commit() {
 
 #[path = "build_support/shader_sources.rs"]
 mod shader_sources;
+
+// The BIGBIG display version, shared with `crates/clancy-gpu/build.rs`.
+include!("../../build_support/display_version.rs");
 use shader_sources::source_files;
 
 fn main() {
@@ -86,23 +89,7 @@ fn main() {
     // new tag: cargo watches .git/HEAD, not the tags.
     println!("cargo:rerun-if-changed=../../.git/HEAD");
     println!("cargo:rerun-if-env-changed=CLANCY_RELEASE_VERSION");
-    println!("cargo:rerun-if-env-changed=BIGBIG_DISPLAY_VERSION");
-    println!("cargo:rerun-if-changed=../../BIGBIG_VERSION");
-    let display_version = {
-        let valid = |v: &str| {
-            let v = v.trim().split_whitespace().next().unwrap_or_default();
-            let rest = v.strip_prefix('V')?;
-            let mut parts = rest.split('.');
-            let major = parts.next().filter(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))?;
-            let minor = parts.next().filter(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))?;
-            parts.next().is_none().then(|| format!("V{major}.{minor}"))
-        };
-        std::env::var("BIGBIG_DISPLAY_VERSION").ok().and_then(|v| valid(&v))
-            .or_else(|| std::env::var("CLANCY_RELEASE_VERSION").ok().and_then(|v| valid(&v)))
-            .or_else(|| std::fs::read_to_string("../../BIGBIG_VERSION").ok().and_then(|v| valid(&v)))
-            .unwrap_or_else(|| "V2.1".to_owned())
-    };
-    println!("cargo:rustc-env=BIGBIG_DISPLAY_VERSION_BUILT={display_version}");
+    display_version();
     let version = std::env::var("CLANCY_RELEASE_VERSION")
         .ok()
         .map(|v| v.trim().to_owned())

@@ -136,6 +136,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "CLANCY_SUBMIT_AHEAD",
     "CLANCY_HITCH",
     "CLANCY_CULL_FIRST",
+    "CLANCY_CULL_FIRST_EXTRA",
     "CLANCY_POOL_ZEROS",
     // BIGBIG streaming/texture admission (the launcher's `extra`): they
     // change where bytes wait and which thread detiles them, never a

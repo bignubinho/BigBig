@@ -266,10 +266,7 @@ pub fn set_values(path: &Path, values: &[(&str, String)]) -> std::io::Result<()>
     if old.as_deref() == Some(text.as_str()) {
         return Ok(());
     }
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    std::fs::write(path, text)
+    write_atomically(path, &text)
 }
 
 /// `key`'s value in an ini text: its last `key = value` line, the value without its comment
@@ -347,7 +344,7 @@ pub fn write(files: &Files, values: &mut Values, opt: &Opt, value: &str) -> std:
 /// to a temporary beside it and renamed over, so a crash or a full
 /// disk mid-write never leaves the game's file cut in half. A failed
 /// rename leaves the old file as it was and no temporary behind.
-fn write_atomically(path: &Path, text: &str) -> std::io::Result<()> {
+pub(crate) fn write_atomically(path: &Path, text: &str) -> std::io::Result<()> {
     if let Some(dir) = path.parent() && !dir.as_os_str().is_empty() {
         std::fs::create_dir_all(dir)?;
     }

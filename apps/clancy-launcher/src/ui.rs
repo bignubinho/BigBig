@@ -409,7 +409,10 @@ enum Then {
     /// NVIDIA's shader heap: its file shown (true) or declined; then PLAY goes on.
     NvHeap(bool),
     /// The shader cache's folder emptied.
-    ClearCache(PathBuf),
+    /// The cache folder to clear, and the folders it must never be
+    /// (the install/home and the game folder): `services::clear_cache`
+    /// revalidates both at deletion time.
+    ClearCache(PathBuf, Vec<PathBuf>),
     /// The pipeline folders of other drivers or cards removed (the cache folder, and the
     /// folders the measurement named; `cachesize::remove_old` revalidates each path).
     RemoveOld(PathBuf, Vec<PathBuf>),
@@ -452,7 +455,9 @@ enum UpdMsg {
 /// shader cache): the window used to freeze until it finished.
 enum BgMsg {
     Zip(bool),
-    Cleared,
+    /// The cache clear finished: whether it ran (a refused folder
+    /// deleted nothing and is said, not silently "cleared").
+    Cleared(bool),
     /// A measurement preflight written and compared with its baseline (Suporte/Apoio).
     Preflight(Result<preflight::Report, String>),
 }
@@ -920,12 +925,12 @@ impl App {
                 }
                 self.play(ctx, 5);
             }
-            Then::ClearCache(dir) => {
+            Then::ClearCache(dir, protected) => {
                 if self.bg_rx.is_none() {
                     let (tx, rx) = channel();
                     std::thread::spawn(move || {
-                        services::clear_cache(&dir);
-                        let _ = tx.send(BgMsg::Cleared);
+                        let ran = services::clear_cache(&dir, &protected);
+                        let _ = tx.send(BgMsg::Cleared(ran));
                     });
                     self.bg_rx = Some(rx);
                 }
@@ -1771,9 +1776,12 @@ impl App {
             match msg {
                 BgMsg::Zip(true) => {}
                 BgMsg::Zip(false) => self.say(self.t("m_no_zip"), Kind::Warning),
-                BgMsg::Cleared => {
+                BgMsg::Cleared(ran) => {
                     self.cache_mb = None;
                     self.cache_sizes = None;
+                    if !ran {
+                        self.say(self.t("m_cache_in_use").to_owned(), Kind::Warning);
+                    }
                 }
                 BgMsg::Preflight(Ok(report)) => {
                     self.preflight_latest = true;
@@ -4629,8 +4637,20 @@ impl App {
                         self.say(format!("{} {}", self.t("m_close_game"), info.describe()), Kind::Warning);
                     } else {
                         let dir = paths::cache_dir(&l.home, self.s.get("cache_dir"));
-                        let ask = fmt(self.t("m_clear"), &[&paths::folder_mb(&dir).to_string()]);
-                        self.ask(ask, Kind::Question, Then::ClearCache(dir));
+                        // The exact folder is named in the question:
+                        // `cache_dir` is free text, and "delete the
+                        // cache" must never be a surprise folder.
+                        let ask = format!(
+                            "{}\n{}",
+                            fmt(self.t("m_clear"), &[&paths::folder_mb(&dir).to_string()]),
+                            dir.display()
+                        );
+                        let mut protected = vec![l.home.clone(), self.root.dir.clone()];
+                        let game_dir = self.s.get("game_dir").trim();
+                        if !game_dir.is_empty() {
+                            protected.push(PathBuf::from(game_dir));
+                        }
+                        self.ask(ask, Kind::Question, Then::ClearCache(dir, protected));
                     }
                 }
             }

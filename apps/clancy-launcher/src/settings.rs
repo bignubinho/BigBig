@@ -232,8 +232,10 @@ impl Settings {
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
         // Written beside and renamed over: a crash or a power cut mid-write
         // leaves the old choices whole, never a truncated ini.
+        // The pid in the temporary's name: two launchers open at once
+        // must not write the same `.tmp` under each other.
         let mut tmp = path.as_os_str().to_owned();
-        tmp.push(".tmp");
+        tmp.push(format!(".tmp-{}", std::process::id()));
         let tmp = std::path::PathBuf::from(tmp);
         std::fs::write(&tmp, self.text())?;
         std::fs::rename(&tmp, path)

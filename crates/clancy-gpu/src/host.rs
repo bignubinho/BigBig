@@ -305,6 +305,37 @@ fn copy_global_barriers_for(asked: Option<&str>, amd: bool) -> bool {
     }
 }
 
+/// The global barrier between overlapping copy runs. `AccessAfter`
+/// names both ways the next run can touch the previous run's bytes:
+/// writing them again (`COPY_DEST`) and reading them (`COPY_SOURCE`)
+/// -- overlapping runs exist precisely because a run may read what
+/// the one before wrote, and an undeclared access is not ordered by
+/// an enhanced barrier (stale bytes: an intermittent artifact).
+fn copy_global_barrier() -> D3D12_GLOBAL_BARRIER {
+    D3D12_GLOBAL_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC_COPY,
+        SyncAfter: D3D12_BARRIER_SYNC_COPY,
+        AccessBefore: D3D12_BARRIER_ACCESS_COPY_DEST,
+        AccessAfter: D3D12_BARRIER_ACCESS_COPY_DEST | D3D12_BARRIER_ACCESS_COPY_SOURCE,
+    }
+}
+
+#[test]
+fn the_copy_global_barrier_orders_reads_of_the_previous_run_too() {
+    let barrier = copy_global_barrier();
+    assert_eq!(barrier.AccessBefore, D3D12_BARRIER_ACCESS_COPY_DEST);
+    assert_ne!(
+        barrier.AccessAfter.0 & D3D12_BARRIER_ACCESS_COPY_DEST.0,
+        0,
+        "the next run writing again is not ordered"
+    );
+    assert_ne!(
+        barrier.AccessAfter.0 & D3D12_BARRIER_ACCESS_COPY_SOURCE.0,
+        0,
+        "the next run reading the previous run's bytes is not ordered"
+    );
+}
+
 #[test]
 fn the_copy_queue_barriers_are_off_on_amd_unless_asked() {
     assert!(copy_global_barriers_for(None, false));
@@ -8243,8 +8274,8 @@ fn copy_queue_decision(partitioned: bool, uploads: usize, bytes: u64) -> bool {
 /// them ([`Host::behind_copies`]); phase C (COMMON to the resting
 /// state) records on the graphics queue behind that wait, ahead of
 /// the submission's lists. Unit-tested below.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)]
 enum CopyQueuePhase {
     FlushPreSends,
     ToCommon,
@@ -8255,7 +8286,7 @@ enum CopyQueuePhase {
     ToRest,
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 const COPY_QUEUE_PHASES: [CopyQueuePhase; 7] = [
     CopyQueuePhase::ToCommon,
     CopyQueuePhase::FlushPreSends,
@@ -8982,12 +9013,7 @@ impl Host {
                 fail(format_args!("no list for the copy queue"));
             };
             if let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>() {
-                let global = D3D12_GLOBAL_BARRIER {
-                    SyncBefore: D3D12_BARRIER_SYNC_COPY,
-                    SyncAfter: D3D12_BARRIER_SYNC_COPY,
-                    AccessBefore: D3D12_BARRIER_ACCESS_COPY_DEST,
-                    AccessAfter: D3D12_BARRIER_ACCESS_COPY_DEST,
-                };
+                let global = copy_global_barrier();
                 let group = D3D12_BARRIER_GROUP {
                     Type: D3D12_BARRIER_TYPE_GLOBAL,
                     NumBarriers: 1,
@@ -8995,8 +9021,9 @@ impl Host {
                 };
                 let mut local = [0u64; 2 * COPY_CLASSES];
                 // SAFETY: `list` is open on this thread's copy allocator; buffers
-                // stay live until `number` finishes; global COPY_DEST->COPY_DEST
-                // enhanced barrier orders overlapping runs on a COPY queue.
+                // stay live until `number` finishes; the global enhanced
+                // barrier (`copy_global_barrier`) orders overlapping runs
+                // on a COPY queue.
                 let sent = unsafe {
                     crate::submitzones::host(|| -> windows::core::Result<()> {
                         for r_idx in 0..count {
@@ -9024,6 +9051,11 @@ impl Host {
                 COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
                 return;
             }
+            // The cast to the enhanced-barrier list failed: the runs
+            // go one submission each, as with the barrier off, and
+            // are counted with those (they were not, so the frame
+            // line under-reported the fallback).
+            COPY_BARRIER_COUNTS[1].fetch_add(count as u64, Ordering::Relaxed);
             // Reuse the already-open base list for the first fallback run.
             first_list = Some((lease, list));
         }

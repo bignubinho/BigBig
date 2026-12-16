@@ -11,6 +11,56 @@ Base: Clancy oficial v1.8.3, fork lado a lado, oficial intacto como rollback.
 Hardware de medição: RX 9070 16 GB + Ryzen 5 5600 + 32 GB DDR4-3200,
 2560×1440. Meta: tudo no full, 35 fps nativos, sem gráfico feio.
 
+## V3.18 - rodada de limpeza clean317 (robustez + codigo morto + docs; sem ganho declarado)
+
+Auditorias read-only A (textura), B (codigo/flags) e C (robustez) da
+V3.17, so o escopo seguro: nenhum default de gameplay muda sem prova,
+nenhum ganho de fps/textura declarado (impacto = NAO QUANTIFICAVEL
+SEM BENCHMARK A/B um fator por vez, mesma rota, sem Frame Generation,
+abertura pedida pelo Diego). O dirty de outra frente em
+`detile_gpu.rs` (A1/A9) nao foi tocado.
+
+- **C1 limpar cache com guarda**: `clear_cache` canonicaliza e recusa
+  raiz, pasta `data`, pasta do jogo/instalacao, ancestral delas e
+  link; link dentro do cache sai como link, sem seguir o alvo. O
+  dialogo mostra o caminho exato antes de apagar. Teste com junction.
+- **C3 perfil**: aplicar perfil vazio/ilegivel/sem chave conhecida e
+  recusado com erro nomeado, sem backup e sem resetar `extra` nem
+  escolhas. Perfil de deploy so com `PROFILE_KEYS` (sem caminhos).
+- **C2/C6 build/package fail-closed**: build e package recusam
+  arvore dirty (override explicito `-AllowDirty`), build com
+  `--locked`, `Test-Zip` recusa entrada duplicada/variante de caixa,
+  versao validada (`V<major>.<minor>[.<patch>]`), `VERSION` com
+  `--dirty` quando o override e usado. Selftests dos casos novos.
+- **C7 escrita atomica**: ini do jogo (`set_ini_values`/`set_values`)
+  via `write_atomically` (tmp com pid + rename); tmp com pid tambem
+  em `Settings::save` e nos perfis.
+- **C8 logs**: `play.log`/`play-out.log` rotacionam para
+  `*.previous.log` antes de truncar (o log do crash anterior nao
+  some se o spawn falhar); poda limitada e segura de metrics
+  (20 mais novos) e logs (20), so arquivo regular direto em `logs`.
+- **B limpeza provada**: fora `mfg_loaded` (morto), a linha de doc da
+  flag fantasma `CLANCY_KEEP_DRAWN` (a real e
+  `CLANCY_KEEP_DRAWN_PIPELINES`) e a citacao a `CLANCY_WHEEL_SENS` no
+  comentario; 31 flags de `perf_flags.rs` documentadas em
+  `docs/environment-variables.md`; `CopyQueuePhase` vira `cfg(test)`.
+- **Parser bool unico**: dlssd, latewarp e playstation leem pelo
+  `switch::flag`/`flag_in` preservando os defaults (subframe segue
+  default on); typo agora avisa e le o default, nunca liga sozinho.
+- **build.rs**: versao de exibicao compartilhada em
+  `build_support/display_version.rs` (um fallback so, atualizado
+  para V3.18; era V2.1 duplicado).
+- **A2 barreira de copia**: `AccessAfter` cobre
+  `COPY_DEST | COPY_SOURCE` (o run seguinte pode ler o que o
+  anterior escreveu); fallback do cast para a lista com barreira
+  agora e contado. Default AMD (barreira off) intacto.
+- **A4/A3 cullfirst**: programa com cara de cull fora da cadeia loga
+  uma vez por nome (buraco visivel); os dois culls que faltavam
+  (agua/ray-binning) entram so com `CLANCY_CULL_FIRST_EXTRA=1`
+  (opt-in OFF, runtime-only). A5 (teto da espera) e A6 (head do
+  drain furando o tier) ficaram fora: mexem em comportamento de
+  espera/drain e pedem desenho + A/B proprio, registrados aqui.
+
 ## V3.17 - instrumentacao gptuse F1-F5 + markers/dump sonda (tudo opt-in OFF, sem ganho declarado)
 
 Tudo opt-in OFF e runtime-only no manifesto (toggle de A/B nao esfria o

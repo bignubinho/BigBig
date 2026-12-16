@@ -20,7 +20,8 @@ param(
     [string]$OutDir = '',
     [string]$Note = '',
     [switch]$Force,
-    [switch]$SkipPackage
+    [switch]$SkipPackage,
+    [switch]$AllowDirty
 )
 $ErrorActionPreference = 'Stop'
 if (-not $RepoDir) {
@@ -29,12 +30,25 @@ if (-not $RepoDir) {
 if (-not $TargetDir) { $TargetDir = Join-Path $RepoDir 'target' }
 $version = (Get-Content (Join-Path $RepoDir 'BIGBIG_VERSION') -Raw).Trim().Split()[0]
 if (-not $version) { throw 'BIGBIG_VERSION is empty' }
+if ($version -notmatch '^V\d+\.\d+(\.\d+)?$') {
+    throw "BIGBIG_VERSION '$version' is not V<major>.<minor>[.<patch>]; refusing to build"
+}
+# A dirty tree builds code no commit names and the package would
+# label it as HEAD: refuse unless -AllowDirty says so out loud
+# (bigbig-package.ps1 enforces the same at packaging time).
+$dirty = @(git -C $RepoDir status --porcelain 2>$null)
+if ($LASTEXITCODE -ne 0) { throw "could not read git status in $RepoDir; refusing to build an unverified tree" }
+if ($dirty.Count -gt 0) {
+    $msg = "working tree is dirty in ${RepoDir}: $($dirty -join '; ')"
+    if ($AllowDirty) { Write-Warning "$msg (-AllowDirty given)" }
+    else { throw "$msg; commit or stash first, or pass -AllowDirty explicitly" }
+}
 Write-Output "building BIGBIG $version (target: $TargetDir)"
 
 $env:CARGO_TARGET_DIR = $TargetDir
 Push-Location $RepoDir
 try {
-    & cargo build --release -p clancy-launcher -p clancy
+    & cargo build --release --locked -p clancy-launcher -p clancy
     if ($LASTEXITCODE -ne 0) { throw "cargo build failed with exit code $LASTEXITCODE" }
 } finally {
     Pop-Location
@@ -56,5 +70,6 @@ $packageArgs = @{ ExeDir = $release; RepoDir = $RepoDir }
 if ($OutDir) { $packageArgs.OutDir = $OutDir }
 if ($Note) { $packageArgs.Note = $Note }
 if ($Force) { $packageArgs.Force = $true }
+if ($AllowDirty) { $packageArgs.AllowDirty = $true }
 & (Join-Path $RepoDir 'tools\bigbig-package.ps1') @packageArgs
 if ($LASTEXITCODE -ne 0) { throw "bigbig-package.ps1 failed with exit code $LASTEXITCODE" }

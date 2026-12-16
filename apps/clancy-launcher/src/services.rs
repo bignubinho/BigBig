@@ -204,14 +204,50 @@ pub fn robocopy(from: &Path, to: &Path, flags: &[&str]) -> i32 {
         .map_or(16, |s| s.code().unwrap_or(16))
 }
 
-/// Every file and folder in the shader cache's folder deleted.
-pub fn clear_cache(dir: &Path) {
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for e in entries.flatten() {
-            let p = e.path();
-            let _ = if p.is_dir() { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) };
+/// Every file and folder in the shader cache's folder deleted; `false`
+/// where the folder is refused and nothing is deleted. `cache_dir` is
+/// free text in `launcher.ini`, so the folder is revalidated here, at
+/// deletion time, the way `cachesize` revalidates its own removals: a
+/// link, a drive root, a `data` folder, a protected folder itself
+/// (`protected`: the install/home and the game folder) or anything
+/// inside a protected `data`, and any ancestor of a protected folder
+/// are all refused. A link *inside* the cache is removed as a link,
+/// never followed into its target.
+pub fn clear_cache(dir: &Path, protected: &[PathBuf]) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(dir) else { return false };
+    if !meta.is_dir() || meta.file_type().is_symlink() {
+        return false;
+    }
+    let Ok(canon) = std::fs::canonicalize(dir) else { return false };
+    if canon.parent().is_none() {
+        return false;
+    }
+    if canon.file_name().is_some_and(|n| n.eq_ignore_ascii_case("data")) {
+        return false;
+    }
+    for keep in protected {
+        let Ok(keep) = std::fs::canonicalize(keep) else { continue };
+        let data = keep.join("data");
+        if canon == keep || keep.starts_with(&canon) || canon == data || canon.starts_with(&data) {
+            return false;
         }
     }
+    if let Ok(entries) = std::fs::read_dir(&canon) {
+        for e in entries.flatten() {
+            let p = e.path();
+            let kind = e.file_type().ok();
+            let _ = if kind.is_some_and(|t| t.is_dir() && !t.is_symlink()) {
+                std::fs::remove_dir_all(&p)
+            } else if kind.is_some_and(|t| t.is_symlink()) {
+                // A junction refuses `remove_file`; `remove_dir`
+                // takes the link itself, never the target's contents.
+                std::fs::remove_dir(&p).or_else(|_| std::fs::remove_file(&p))
+            } else {
+                std::fs::remove_file(&p)
+            };
+        }
+    }
+    true
 }
 
 /// NVIDIA's shader heap for `clancy.exe` in MiB as `clancy.exe nv-profile` reads it (512, the
@@ -276,6 +312,52 @@ mod tests {
         assert_eq!(std::fs::read_to_string(dir.join("bin").join("BigBig.exe")).unwrap(), "game");
         assert!(!dir.join("bin").join("BigBig.exe.old").exists());
         assert!(!dir.join("VERSION.old").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clear_cache_refuses_root_data_and_protected_and_never_follows_a_link() {
+        let dir = std::env::temp_dir().join(format!("bigbig-clearcache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let home = dir.join("home");
+        let cache = home.join("cache");
+        let data = home.join("data");
+        let game = dir.join("game");
+        for d in [&cache, &data, &game] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(cache.join("blob"), "x").unwrap();
+        std::fs::write(data.join("save"), "keep").unwrap();
+        std::fs::write(game.join("game.exe"), "keep").unwrap();
+        let protected = vec![home.clone(), game.clone()];
+        // A drive root, the data folder, a protected folder and an
+        // ancestor of one are all refused, untouched.
+        let root = Path::new("C:\\");
+        assert!(!clear_cache(root, &protected));
+        assert!(!clear_cache(&data, &protected));
+        assert!(!clear_cache(&home, &protected));
+        assert!(!clear_cache(&game, &protected));
+        assert!(!clear_cache(&dir, &protected));
+        assert!(data.join("save").is_file() && game.join("game.exe").is_file());
+        // A junction inside the cache is removed as a link: its target
+        // (outside the cache) keeps its files. Junctions need no
+        // privilege; where even that fails, only this part is skipped.
+        let outside = dir.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("keep"), "keep").unwrap();
+        let link = cache.join("link");
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&outside)
+            .output()
+            .is_ok_and(|o| o.status.success());
+        assert!(clear_cache(&cache, &protected));
+        assert!(!cache.join("blob").exists());
+        assert!(outside.join("keep").is_file(), "the link target was followed");
+        if made {
+            assert!(!link.exists(), "the link itself stayed");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

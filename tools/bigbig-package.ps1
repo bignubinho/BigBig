@@ -36,7 +36,8 @@ param(
     [switch]$SelfTest,
     [switch]$Force,
     [switch]$AllowStaleExe,
-    [switch]$AllowUnpaired
+    [switch]$AllowUnpaired,
+    [switch]$AllowDirty
 )
 $ErrorActionPreference = 'Stop'
 if (-not $RepoDir) {
@@ -201,15 +202,49 @@ function Test-Staging([string]$stage) {
     Assert-ExeIdentity (Join-Path $stage 'BIGBIG.exe') (Join-Path $stage 'bin\BigBig.exe')
 }
 
-# A zip holds exactly the whitelist (folder entries aside), non-empty.
+# The version a package may be named for: V<major>.<minor>[.<patch>],
+# nothing else -- it becomes folder and zip names, so a stray token in
+# BIGBIG_VERSION must refuse here, not build a path out of it.
+function Assert-VersionFormat([string]$version) {
+    if ($version -notmatch '^V\d+\.\d+(\.\d+)?$') {
+        throw "BIGBIG_VERSION '$version' is not V<major>.<minor>[.<patch>]; refusing to package"
+    }
+}
+
+# A dirty tree packages code no commit names, and the VERSION then
+# lies about what is inside: refuse unless -AllowDirty says so out
+# loud (the same shape as -AllowStaleExe). Untracked files count:
+# they are exactly what a hand-assembled staging used to ship.
+function Assert-CleanTree([string]$repoDir, [bool]$allowDirty) {
+    $dirty = @(git -C $repoDir status --porcelain 2>$null)
+    if ($LASTEXITCODE -ne 0) {
+        throw "could not read git status in $repoDir; refusing to package an unverified tree"
+    }
+    if ($dirty.Count -gt 0) {
+        $msg = "working tree is dirty in ${repoDir}: $($dirty -join '; ')"
+        if ($allowDirty) { Write-Warning "$msg (-AllowDirty given)" }
+        else { throw "$msg; commit or stash first, or pass -AllowDirty explicitly" }
+    }
+}
+
+# A zip holds exactly the whitelist (folder entries aside), non-empty,
+# with no entry twice -- not even as a case variant: on NTFS
+# BIGBIG.exe and bigbig.exe are one file, and the second extracted
+# would silently replace the first.
 function Test-Zip([string]$zip) {
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $archive = [IO.Compression.ZipFile]::OpenRead((Resolve-Path $zip).Path)
     try {
         $found = @()
+        $seen = @{}
         foreach ($entry in $archive.Entries) {
             $rel = $entry.FullName -replace '\\', '/'
             if ($rel.EndsWith('/')) { continue }
+            $key = $rel.ToLowerInvariant()
+            if ($seen.ContainsKey($key)) {
+                throw "duplicate entry in zip (case-insensitive): $rel"
+            }
+            $seen[$key] = $true
             $found += $rel
             if (Test-Forbidden $rel) { throw "forbidden entry in zip: $rel" }
             if ($entry.Length -le 0) { throw "empty entry in zip: $rel" }
@@ -318,6 +353,50 @@ function Invoke-SelfTest {
         if (-not $refused) { throw 'selftest: mismatched sha256 was not refused' }
         Write-Output 'selftest: zip+sha256 pair enforced'
 
+        # A duplicate entry, and a case variant of one, refuse: the
+        # set comparison alone passed both before.
+        foreach ($dupeName in @('BIGBIG.exe', 'bigbig.exe')) {
+            $dupeZip = Join-Path $root ("dupe-" + $dupeName + '.zip')
+            $fs = [IO.File]::Create($dupeZip)
+            $zipOut = [IO.Compression.ZipArchive]::new($fs, [IO.Compression.ZipArchiveMode]::Create)
+            try {
+                foreach ($entry in $script:Whitelist) {
+                    $e = $zipOut.CreateEntry($entry)
+                    $w = [IO.StreamWriter]::new($e.Open()); $w.Write("fake $entry"); $w.Dispose()
+                }
+                $e = $zipOut.CreateEntry($dupeName)
+                $w = [IO.StreamWriter]::new($e.Open()); $w.Write('dupe'); $w.Dispose()
+            } finally { $zipOut.Dispose(); $fs.Dispose() }
+            $refused = $false
+            try { [void](Test-Zip $dupeZip) } catch { $refused = $true }
+            if (-not $refused) { throw "selftest: zip with duplicate $dupeName was not refused" }
+        }
+        Write-Output 'selftest: duplicate and case-variant zip entries refused'
+
+        # The version format: only V<major>.<minor>[.<patch>] packages.
+        Assert-VersionFormat 'V3.18'
+        Assert-VersionFormat 'V3.18.1'
+        foreach ($badVersion in @('', '3.18', 'V3', 'V3.18-x', '../V3.18', 'V3.18;rm')) {
+            $refused = $false
+            try { Assert-VersionFormat $badVersion } catch { $refused = $true }
+            if (-not $refused) { throw "selftest: version '$badVersion' was not refused" }
+        }
+        Write-Output 'selftest: version format enforced'
+
+        # A dirty tree refuses; -AllowDirty is explicit. A scratch repo
+        # of our own: the real tree is never dirtied for a test.
+        $scratchRepo = Join-Path $root 'repo'
+        New-Item -ItemType Directory -Force $scratchRepo | Out-Null
+        git -C $scratchRepo init -q
+        Set-Content -Encoding ascii (Join-Path $scratchRepo 'untracked.txt') 'x'
+        $refused = $false
+        try { Assert-CleanTree $scratchRepo $false } catch { $refused = $true }
+        if (-not $refused) { throw 'selftest: dirty tree was not refused' }
+        Assert-CleanTree $scratchRepo $true
+        Remove-Item (Join-Path $scratchRepo 'untracked.txt') -Force
+        Assert-CleanTree $scratchRepo $false
+        Write-Output 'selftest: dirty tree refused, explicit override allowed'
+
         Remove-Item (Join-Path $stage 'NOTICE') -Force
         $refused = $false
         try { Test-Staging $stage } catch { $refused = $true }
@@ -351,8 +430,10 @@ if (-not $OutDir) { $OutDir = Join-Path $RepoDir 'target' }
 
 $version = (Get-Content (Join-Path $RepoDir 'BIGBIG_VERSION') -Raw).Trim().Split()[0]
 if (-not $version) { throw 'BIGBIG_VERSION is empty' }
+Assert-VersionFormat $version
+Assert-CleanTree $RepoDir ([bool]$AllowDirty)
 $describe = ''
-try { $describe = (git -C $RepoDir describe --tags --long 2>$null).Trim() } catch { $describe = '' }
+try { $describe = (git -C $RepoDir describe --tags --long --dirty 2>$null).Trim() } catch { $describe = '' }
 
 $stage = Join-Path $OutDir ("release-" + $version)
 if (Test-Path $stage) {

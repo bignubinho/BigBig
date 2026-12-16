@@ -12,6 +12,59 @@ rollback. Measurement hardware: RX 9070 16 GB + Ryzen 5 5600 + 32 GB
 DDR4-3200, 2560×1440. Goal: everything on full, 35 native fps, no ugly
 picture.
 
+## V3.18 - clean317 cleanup round (robustness + dead code + docs; no gain claimed)
+
+Read-only audits A (texture), B (code/flags) and C (robustness) of
+V3.17, safe scope only: no gameplay default changes without proof,
+no fps/texture gain claimed (impact is NOT QUANTIFIABLE WITHOUT
+BENCHMARK, one factor at a time, same route, no Frame Generation,
+opening asked by Diego). Another front's dirty `detile_gpu.rs`
+(A1/A9) was not touched.
+
+- **C1 guarded cache clear**: `clear_cache` canonicalizes and
+  refuses a drive root, a `data` folder, the game/install folder,
+  an ancestor of either, and a link; a link inside the cache is
+  removed as a link, never followed. The dialog names the exact
+  folder before deleting. Junction test included.
+- **C3 profiles**: applying an empty/unreadable/unknown-keys-only
+  profile is refused with a named error, no backup, and no reset of
+  `extra` or the choices. Deploy profiles carry `PROFILE_KEYS` only
+  (no paths).
+- **C2/C6 fail-closed build/package**: build and package refuse a
+  dirty tree (explicit `-AllowDirty` override), the build uses
+  `--locked`, `Test-Zip` refuses duplicate/case-variant entries, the
+  version format is validated, and `VERSION` says `--dirty` when the
+  override is used. Self-tests cover the new cases.
+- **C7 atomic writes**: the game's ini files (`set_ini_values` /
+  `set_values`) go through `write_atomically` (pid tmp + rename);
+  pid tmps in `Settings::save` and profiles too.
+- **C8 logs**: `play.log`/`play-out.log` rotate to `*.previous.log`
+  before truncating (the previous crash's log survives a failed
+  spawn); bounded, safe pruning of metrics (newest 20) and logs
+  (20), regular files directly in `logs` only.
+- **B proven cleanup**: dead `mfg_loaded` removed, the ghost
+  `CLANCY_KEEP_DRAWN` doc row removed (the real flag is
+  `CLANCY_KEEP_DRAWN_PIPELINES`), the `CLANCY_WHEEL_SENS` comment
+  citation removed; 31 `perf_flags.rs` flags documented in
+  `docs/environment-variables.md`; `CopyQueuePhase` is `cfg(test)`.
+- **One bool parser**: dlssd, latewarp and playstation read through
+  `switch::flag`/`flag_in` with their defaults preserved (subframe
+  still defaults on); a typo now warns and reads the default, never
+  turns itself on.
+- **build.rs**: the display version is shared in
+  `build_support/display_version.rs` (one fallback, updated to
+  V3.18; it was a duplicated stale V2.1).
+- **A2 copy barrier**: `AccessAfter` covers
+  `COPY_DEST | COPY_SOURCE` (the next run may read what the previous
+  wrote); the barrier-list cast fallback is now counted. The AMD
+  default (barrier off) is untouched.
+- **A4/A3 cullfirst**: a cull-shaped program outside the chain logs
+  once per name (the hole is visible); the two missing culls
+  (water/ray-binning) join only with `CLANCY_CULL_FIRST_EXTRA=1`
+  (opt-in OFF, runtime-only). A5 (wait ceiling) and A6 (drain head
+  jumping the tier) stayed out: they change wait/drain behaviour
+  and need their own design + A/B, recorded here.
+
 ## V3.17 - gptuse F1-F5 instrumentation + markers/dump probe (all opt-in OFF, no gain claimed)
 
 All opt-in OFF and runtime-only in the manifest (an A/B toggle does

@@ -635,10 +635,7 @@ pub fn set_ini_values(path: &Path, values: &Values) -> std::io::Result<()> {
     if old.as_deref() == Some(text.as_str()) {
         return Ok(());
     }
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    std::fs::write(path, text)
+    crate::options::write_atomically(path, &text)
 }
 
 /// The environment `clancy.exe` starts with, in order (a later name replaces an earlier one, the
@@ -1008,6 +1005,12 @@ pub fn start(s: &Settings, layer: &Layer) -> anyhow::Result<Vec<String>> {
     }
     let env = environment(s, layer, id.is_some(), &crate::paths::stamp_now());
     let logs = layer.home.join("logs");
+    // The previous session's logs are the crash's evidence: rotate
+    // them aside before truncating, so a spawn that then fails (or a
+    // crash on this start) never erases the last word of the run
+    // before. Old metrics/logs are pruned, bounded, at the same time.
+    rotate_play_logs(&logs);
+    prune_logs(&logs);
     let err = std::fs::File::create(logs.join("play.log"))?;
     let out = std::fs::File::create(logs.join("play-out.log"))?;
     let mut cmd = std::process::Command::new(&layer.exe);
@@ -1023,6 +1026,65 @@ pub fn start(s: &Settings, layer: &Layer) -> anyhow::Result<Vec<String>> {
     }
     cmd.spawn()?;
     Ok(unwritten)
+}
+
+/// How many `metrics-<stamp>.csv` a start keeps (the newest, by the
+/// stamp in the name): one a session, so this is the last twenty
+/// sessions' numbers, not an ever-growing folder (460 MB in three
+/// days was measured before this prune existed).
+const METRICS_KEPT: usize = 20;
+/// How many other `*.log` files a start keeps (the newest by time),
+/// the play logs and their rotations aside.
+const LOGS_KEPT: usize = 20;
+
+/// `play.log`/`play-out.log` moved to `play.previous.log`/
+/// `play-out.previous.log` (replacing the rotation before), so the
+/// truncation for this start cannot erase the previous session.
+fn rotate_play_logs(logs: &Path) {
+    for (now, previous) in [("play.log", "play.previous.log"), ("play-out.log", "play-out.previous.log")] {
+        let from = logs.join(now);
+        if from.is_file() {
+            let _ = std::fs::rename(&from, logs.join(previous));
+        }
+    }
+}
+
+/// The bounded prune of `logs`: metrics CSVs beyond [`METRICS_KEPT`]
+/// and other logs beyond [`LOGS_KEPT`], oldest first. Only regular
+/// files directly in `logs` are ever removed -- never a folder, a
+/// link, the play logs or their rotations, and nothing outside the
+/// two name shapes. A file in use simply stays.
+fn prune_logs(logs: &Path) {
+    let Ok(entries) = std::fs::read_dir(logs) else { return };
+    let mut metrics: Vec<PathBuf> = Vec::new();
+    let mut others: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    for e in entries.flatten() {
+        let Ok(t) = e.file_type() else { continue };
+        if !t.is_file() || t.is_symlink() {
+            continue;
+        }
+        let name = e.file_name().to_string_lossy().into_owned();
+        let lower = name.to_ascii_lowercase();
+        if lower.starts_with("metrics-") && lower.ends_with(".csv") {
+            metrics.push(e.path());
+        } else if lower.ends_with(".log")
+            && !matches!(
+                lower.as_str(),
+                "play.log" | "play-out.log" | "play.previous.log" | "play-out.previous.log"
+            )
+        {
+            let when = e.metadata().and_then(|m| m.modified()).unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            others.push((when, e.path()));
+        }
+    }
+    metrics.sort();
+    while metrics.len() > METRICS_KEPT {
+        let _ = std::fs::remove_file(metrics.remove(0));
+    }
+    others.sort();
+    while others.len() > LOGS_KEPT {
+        let _ = std::fs::remove_file(others.remove(0).1);
+    }
 }
 
 /// `prepare_pipelines` was cancelled from the window: the answer the
@@ -1249,6 +1311,39 @@ pub fn prepare_pipelines(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn play_logs_rotate_and_the_prune_keeps_the_newest_bounded() {
+        let dir = std::env::temp_dir().join(format!("bigbig-prune-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let logs = dir.join("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::write(logs.join("play.log"), "last crash").unwrap();
+        std::fs::write(logs.join("play-out.log"), "out").unwrap();
+        rotate_play_logs(&logs);
+        assert_eq!(std::fs::read_to_string(logs.join("play.previous.log")).unwrap(), "last crash");
+        assert!(!logs.join("play.log").exists());
+        for i in 0..25 {
+            std::fs::write(logs.join(format!("metrics-202612{i:02}-120000.csv")), "x").unwrap();
+        }
+        for i in 0..25 {
+            std::fs::write(logs.join(format!("old-{i:02}.log")), "x").unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        std::fs::write(logs.join("keep.txt"), "x").unwrap();
+        std::fs::create_dir_all(logs.join("metrics-folder.csv")).unwrap();
+        prune_logs(&logs);
+        let names: Vec<String> = std::fs::read_dir(&logs).unwrap().flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(names.iter().filter(|n| n.starts_with("metrics-") && n.ends_with(".csv") && !n.contains("folder")).count(), METRICS_KEPT);
+        assert!(!logs.join("metrics-20261200-120000.csv").exists(), "oldest metric stayed");
+        assert!(logs.join("metrics-20261224-120000.csv").is_file(), "newest metric went");
+        assert_eq!(names.iter().filter(|n| n.starts_with("old-")).count(), LOGS_KEPT);
+        assert!(logs.join("play.previous.log").is_file());
+        assert!(logs.join("keep.txt").is_file());
+        assert!(logs.join("metrics-folder.csv").is_dir(), "a folder was pruned");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn prepare_progress_lines_are_read_and_others_passed_over() {
