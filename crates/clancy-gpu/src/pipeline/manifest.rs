@@ -164,6 +164,9 @@ const RUNTIME_ONLY: &[&str] = &[
     "CLANCY_RECORD_PRIORITY",
     "CLANCY_MMCSS",
     "CLANCY_PRIORITY",
+    // Clancy 1.9.2 title priority cap (clancy_hle placement): how high the
+    // title's own threads may run, never a pipeline's description.
+    "CLANCY_TITLE_PRIORITY_CAP",
     "CLANCY_CORES",
     "CLANCY_ECOQOS",
     "CLANCY_HELPER_PRIORITY",
