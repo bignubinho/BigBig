@@ -12,7 +12,13 @@
 //! dispatches read. One of them dropped leaves those draws with another
 //! frame's counts: trees and objects flicker in and out. So a pipeline with
 //! one of these programs is waited for however long it takes to make, and
-//! `CLANCY_SKIP_PIPELINES` does not skip it.
+//! `CLANCY_SKIP_PIPELINES` does not skip it. The lit-window emissives
+//! cull (`CS_DistanceWindowEmissivesCulling`) is in the chain too: its
+//! writes are what later passes read to light the windows, so a dropped
+//! or skipped dispatch leaves them flickering on stale counts (the
+//! larp-amd amd-4.7.4 window-flicker class). As a compute dispatch it
+//! already counted as lasting; the chain adds the full wait however
+//! long and the `CLANCY_SKIP_PIPELINES` exemption.
 
 use std::sync::OnceLock;
 
@@ -52,6 +58,7 @@ pub(crate) fn in_chain(name: &str) -> bool {
         || has("BatchCSCull")
         || has("BatchNoCull")
         || has("CullMaskPass")
+        || has("WindowEmissivesCulling")
         || n == "CS_Visibility"
 }
 
@@ -99,10 +106,11 @@ mod tests {
             "CS_Tree_BatchCull",
             "CS_Visibility",
             "CS_CullMaskPass",
+            "CS_DistanceWindowEmissivesCulling_0123abcd",
         ] {
             assert!(in_chain(n), "{n}");
         }
-        for n in ["CS_LodBlend", "CS_RaytracingResolve", "PS_Visibility2", "CS_Tonemap_0123abcd"] {
+        for n in ["CS_LodBlend", "CS_RaytracingResolve", "PS_Visibility2", "CS_Tonemap_0123abcd", "CS_WindowEmissives"] {
             assert!(!in_chain(n), "{n}");
         }
         assert!(of_container("compute", b"a:CS_Tree_BatchCull_0123abcd_Wrapped"));

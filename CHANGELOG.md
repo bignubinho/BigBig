@@ -106,6 +106,20 @@ mesma rota, sem Frame Generation.
 - Runtime-only no manifesto; nenhum tuning ligado, nenhum ganho de
   fps/textura declarado sem A/B na mesma rota sem Frame Generation.
 
+## Nao lancado - bringnew-larp: amd-4.7.4 seletivo conferido
+- Conferido mecanismo a mecanismo contra o codigo atual: mip do console
+  sem bias extra da camada (+ WARN de dupla contagem), `pipeline_wait`
+  com orcamento/repeat/contadores, shaders ray-walking substituidos por
+  host ray queries (sites + replacements), audio em threads dedicadas
+  (+ `CLANCY_AUDIO_PROBE`) e sombra `wave_lanes=32` (regras lane-pair/
+  wave-wide + `CLANCY_HOST_WAVE`) ja existiam; nada disso foi refeito.
+- Unica peca nova: `CS_DistanceWindowEmissivesCulling` entra na cadeia
+  `CLANCY_CULL_FIRST` (ja ligada, runtime-only): espera integral do
+  pipeline e isencao do `CLANCY_SKIP_PIPELINES`, contra janela acesa
+  piscando com contagem velha. Docs de `CLANCY_CULL_FIRST` e
+  `CLANCY_HOST_WAVE`/`CLANCY_HOST_MAX_WAVE` adicionadas.
+- Nenhum tuning ligado, nenhum ganho declarado sem benchmark mesma rota.
+
 ## V3.11 - mineracao Zer0/larp-amd: equivalentes conferidos, probes opt-in
 - Conferido mecanismo a mecanismo: DRED, residency priorities, fed GPU
   upload (GPU_UPLOAD/ReBAR confirmado), texheap e perf_flags ja existiam
