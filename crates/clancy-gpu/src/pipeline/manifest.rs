@@ -233,6 +233,9 @@ const RUNTIME_ONLY: &[&str] = &[
     "CLANCY_MIP_BIAS",
     "CLANCY_FAST_HEAP_TABLES",
     "CLANCY_OPT_COPY_BATCH",
+    // Clancy 1.9.2 copy-queue barrier (host.rs): how copy runs are ordered
+    // on the copy queue, never a pipeline's description.
+    "CLANCY_COPY_ENHANCED_BARRIER",
     "CLANCY_OPT_VIEW_MIRROR",
     "CLANCY_OPT_LIST_REUSE",
     "CLANCY_OPT_RELEASE_HELD",

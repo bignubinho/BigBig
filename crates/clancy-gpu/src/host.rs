@@ -287,6 +287,37 @@ static COPY_COUNTS: [std::sync::atomic::AtomicU64; 2 * COPY_CLASSES + 2] =
 const COPY_LIST_COUNT: usize = 2 * COPY_CLASSES;
 const COPY_SIGNAL_COUNT: usize = 2 * COPY_CLASSES + 1;
 
+/// Since the last frame line, with `CLANCY_OPT_COPY_BATCH` and more than one
+/// overlapping copy run: the global enhanced barriers emitted between runs
+/// in one list, and the runs sent as a submission each because the barrier
+/// is off ([`Host::copy_global_barriers`], Clancy 1.9.2 `23052886f7`).
+static COPY_BARRIER_COUNTS: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// [`Host::copy_global_barriers`] for the variable's value `asked` and an AMD card or not:
+/// `1` forces the barrier on, `0` forces it off, unset (or anything else) is off on AMD
+/// and on elsewhere.
+fn copy_global_barriers_for(asked: Option<&str>, amd: bool) -> bool {
+    match asked.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false" | "no") => false,
+        Some("1" | "on" | "true" | "yes") => true,
+        _ => !amd,
+    }
+}
+
+#[test]
+fn the_copy_queue_barriers_are_off_on_amd_unless_asked() {
+    assert!(copy_global_barriers_for(None, false));
+    assert!(!copy_global_barriers_for(None, true));
+    assert!(copy_global_barriers_for(Some(" 1 "), true));
+    assert!(!copy_global_barriers_for(Some("0"), false));
+    assert!(!copy_global_barriers_for(Some("off"), false));
+    assert!(copy_global_barriers_for(Some("on"), true));
+    assert!(!copy_global_barriers_for(Some(""), true));
+    assert!(copy_global_barriers_for(Some(""), false));
+    assert!(!copy_global_barriers_for(Some("x"), true));
+}
+
 /// What a copy on the copy queue carries (for the counts only).
 #[derive(Clone, Copy)]
 #[repr(usize)]
@@ -838,7 +869,8 @@ pub(crate) fn copy_line(frames: f64) {
     crate::record_stats::report(frames, &c[..2 * COPY_CLASSES]);
     let waits = COPY_WAITS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
     let mip_copy: [u64; 5] = std::array::from_fn(|i| MIPS_COPY_COUNTS[i].swap(0, Ordering::Relaxed));
-    if c.iter().all(|&v| v == 0) && waits == [0, 0] && mip_copy == [0, 0, 0, 0, 0] {
+    let barrier: [u64; 2] = std::array::from_fn(|i| COPY_BARRIER_COUNTS[i].swap(0, Ordering::Relaxed));
+    if c.iter().all(|&v| v == 0) && waits == [0, 0] && mip_copy == [0, 0, 0, 0, 0] && barrier == [0, 0] {
         return;
     }
     let n = |v: u64| v as f64 / frames;
@@ -856,7 +888,8 @@ pub(crate) fn copy_line(frames: f64) {
          ({:.2}), of taken buffers {:.1} ({:.2}), of pieces {:.1} ({:.2}); {:.1} lists, {:.1} fence \
          signals; host submissions put behind it {:.1}, of them {:.1} it had not reached; \
          mip uploads eligible for it (CLANCY_MIPS_COPY_QUEUE) {:.1} in {:.1} drains, {:.2} MB, \
-         routed {:.1}, {:.2} MB",
+         routed {:.1}, {:.2} MB; global copy barriers {:.1}, overlapping runs sent a submission each \
+         with the barrier off {:.1}",
         h.0,
         h.1,
         o.0,
@@ -874,6 +907,8 @@ pub(crate) fn copy_line(frames: f64) {
         mb(mip_copy[2]),
         n(mip_copy[3]),
         mb(mip_copy[4]),
+        n(barrier[0]),
+        n(barrier[1]),
     );
 }
 
@@ -8835,6 +8870,30 @@ impl Host {
         self.copy_send_refs(number, &refs);
     }
 
+    /// Whether overlapping copy runs go in one list on the copy queue, ordered by global
+    /// barriers between them (`CLANCY_COPY_ENHANCED_BARRIER`; by default on, off on AMD
+    /// cards, `1` forces it on and `0` off), rather than one submission a run on the same
+    /// queue, which orders them as well. AMD's copy engine has been seen to hang the device
+    /// (0x887A0006) on that barrier, RX 9070 and 9070 XT cards among them (Clancy 1.9.2
+    /// `23052886f7`); the per-run way costs a submission a run. Counted in
+    /// [`COPY_BARRIER_COUNTS`] and said in the copy queue's frame line.
+    fn copy_global_barriers(&self) -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            let on = copy_global_barriers_for(
+                std::env::var("CLANCY_COPY_ENHANCED_BARRIER").ok().as_deref(),
+                self.is_amd(),
+            );
+            tracing::info!(
+                on,
+                amd = self.is_amd(),
+                "copy queue: overlapping runs in one list ordered by global barriers \
+                 (CLANCY_COPY_ENHANCED_BARRIER; off by default on AMD cards: one submission a run)"
+            );
+            on
+        })
+    }
+
     pub(crate) fn copy_send_refs(&self, number: u64, copies: &[CopyRef<'_>]) {
         let _zone = clancy_tracy::zone!("copy_send");
         if copies.is_empty() {
@@ -8865,7 +8924,11 @@ impl Host {
             });
         };
         let mut first_list: Option<Small> = None;
-        if opt && count > 1 {
+        let barriers = opt && count > 1 && self.copy_global_barriers();
+        if opt && count > 1 && !barriers {
+            COPY_BARRIER_COUNTS[1].fetch_add(count as u64, Ordering::Relaxed);
+        }
+        if barriers {
             let Some((lease, list)) = self.copy_list() else {
                 fail(format_args!("no list for the copy queue"));
             };
@@ -8907,6 +8970,7 @@ impl Host {
                         COPY_COUNTS[idx].fetch_add(val, Ordering::Relaxed);
                     }
                 }
+                COPY_BARRIER_COUNTS[0].fetch_add((count - 1) as u64, Ordering::Relaxed);
                 COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
                 COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
                 return;
