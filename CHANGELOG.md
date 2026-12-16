@@ -11,6 +11,17 @@ Base: Clancy oficial v1.8.3, fork lado a lado, oficial intacto como rollback.
 Hardware de medição: RX 9070 16 GB + Ryzen 5 5600 + 32 GB DDR4-3200,
 2560×1440. Meta: tudo no full, 35 fps nativos, sem gráfico feio.
 
+## Nao lancado (proximo deploy) - pecas Clancy 1.9.2 B, tudo opt-in OFF
+- **`CLANCY_MESH_WARM=1` (opt-in, desligado; upstream 1.9.2 f3a455a053
+  liga por padrao):** pipeline de malha criado em jogo por worker e
+  mantido e gravado uma vez nesse worker, antes de publicar, numa lista
+  propria fechada e nunca executada (heaps de 1 descriptor, root
+  signature, PSO, `DispatchMesh` de 1 grupo), para o driver terminar a
+  compilacao ali e nao no primeiro draw da thread do titulo (upstream
+  viu frames de 0,8 s e 2,9 s). Vertex/pixel intocados, thread do titulo
+  nunca envolvida, runtime-only no manifesto. Sem a flag, identico ao
+  anterior. Nenhum ganho declarado sem A/B mesma rota sem FG.
+
 ## V3.11 - mineracao Zer0/larp-amd: equivalentes conferidos, probes opt-in
 - Conferido mecanismo a mecanismo: DRED, residency priorities, fed GPU
   upload (GPU_UPLOAD/ReBAR confirmado), texheap e perf_flags ja existiam

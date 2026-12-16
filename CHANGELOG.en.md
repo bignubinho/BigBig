@@ -12,6 +12,17 @@ rollback. Measurement hardware: RX 9070 16 GB + Ryzen 5 5600 + 32 GB
 DDR4-3200, 2560×1440. Goal: everything on full, 35 native fps, no ugly
 picture.
 
+## Unreleased (next deploy) - Clancy 1.9.2 pieces B, all opt-in OFF
+- **`CLANCY_MESH_WARM=1` (opt-in, off; upstream 1.9.2 f3a455a053
+  defaults it on):** a mesh pipeline a worker makes in play and keeps
+  is recorded once on that worker, before publishing, into a list of
+  its own that is closed and never executed (one-descriptor heaps, root
+  signature, PSO, one-group `DispatchMesh`), so the driver finishes
+  the compile there and not in the title thread's first draw (upstream
+  saw 0.8 s and 2.9 s frames). Vertex/pixel untouched, title threads
+  never involved, runtime-only in the manifest. Without the flag,
+  identical to before. No gain claimed without a same-route A/B, no FG.
+
 ## V3.11 - Zer0/larp-amd mining: equivalents checked, opt-in probes
 - Checked mechanism by mechanism: DRED, residency priorities, fed GPU
   upload (GPU_UPLOAD/ReBAR confirmed), texheap and perf_flags already

@@ -66,6 +66,8 @@ pub(crate) const FLAGS: &[&str] = &[
     "CLANCY_HEAP_PROBE",
     "CLANCY_HEAP_KERNEL",
     "CLANCY_HEAP_KERNEL_EMIT",
+    // Clancy 1.9.2 piece (upstream f3a455a053), opt-in here.
+    "CLANCY_MESH_WARM",
     "CLANCY_TEX_AGE",
     "CLANCY_DRAIN_DEADLINE",
     "CLANCY_DETILE_CACHE",
@@ -1007,6 +1009,21 @@ pub(crate) fn heap_kernel() -> bool {
 pub(crate) fn heap_kernel_emit() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_flag(&ON, "CLANCY_HEAP_KERNEL_EMIT", "perf: heap-buffer kernel emission (CLANCY_HEAP_KERNEL_EMIT)", false)
+}
+
+/// Mesh pipeline warm-up (`CLANCY_MESH_WARM=1`, opt-in, default off;
+/// upstream Clancy 1.9.2 f3a455a053 has it on by default, here it stays
+/// off until measured): a mesh pipeline a compilation worker makes in
+/// play and keeps is recorded once on that worker, before it is
+/// published, into a command list of its own that is closed and never
+/// executed (`pipeline::make::warm_mesh`), so the driver finishes the
+/// part of the compile it leaves to a pipeline's first use there and
+/// not inside the title's first `DispatchMesh` with it. Runtime-only
+/// in the warm manifest. Off: no list is opened and nothing changes.
+#[inline]
+pub(crate) fn mesh_warm() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_flag(&ON, "CLANCY_MESH_WARM", "perf: mesh pipeline used once on its worker (CLANCY_MESH_WARM)", false)
 }
 
 /// GPU detile refusal counters (`CLANCY_DETILE_STATS=1`, opt-in):

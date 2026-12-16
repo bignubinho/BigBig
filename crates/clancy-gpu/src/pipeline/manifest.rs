@@ -66,6 +66,10 @@ const RUNTIME_ONLY: &[&str] = &[
     "CLANCY_PIPELINE_WAIT_MS",
     "CLANCY_PIPELINE_WAIT_REPEAT",
     "CLANCY_PIPELINE_HOLD_PRIORITY",
+    // Whether a kept mesh pipeline is used once on its worker before
+    // publishing (upstream 1.9.2 f3a455a053, opt-in here): when the
+    // driver finishes it, never a pipeline's description.
+    "CLANCY_MESH_WARM",
     "CLANCY_PIPELINE_BLOBS_MEMORY_MB",
     "CLANCY_WORKER_STACK_MB",
     "CLANCY_LOG",
