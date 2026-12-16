@@ -239,6 +239,7 @@ The F10 unit tests set `CLANCY_TEST_F10_CONTROLS_CHILD` to the parent test proce
 | `CLANCY_DETILE_BATCH_STATE` | `1`/`on` | off | Opt-in, needs `CLANCY_GPU_DETILE`: the detile dispatch state is set once a run instead of per dispatch. |
 | `CLANCY_DETILE_CACHE` | `1`/`on` | off | Opt-in, count only: detile-cache gate counters in the log; no behaviour change. |
 | `CLANCY_DETILE_JOBLIST` | `1`/`on` | off | Opt-in, needs `CLANCY_GPU_DETILE`: job-list GPU detile dispatch per run segment (HLSL detile). |
+| `CLANCY_DETILE_JOBLIST_GROUP` | `1`/`on` | off | Opt-in, needs `CLANCY_DETILE_JOBLIST`: merge non-consecutive run segments sharing one arena pair into one job-list dispatch; fallback to segments, then per piece. |
 | `CLANCY_DETILE_SMALL` | `1`/`on` | off | Opt-in, needs `CLANCY_GPU_DETILE` + `CLANCY_DETILE_WIDE`: lowers the GPU-detile floor to 4 KiB. |
 | `CLANCY_DETILE_STATS` | `1`/`on` | off | Opt-in: GPU detile refusal counters in the log (only counted while `CLANCY_GPU_DETILE` is on). |
 | `CLANCY_DETILE_TILE8` | `1`/`on` | off | Opt-in, needs `CLANCY_GPU_DETILE`: 8x8 GPU detile workgroups. |
