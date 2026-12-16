@@ -12,6 +12,47 @@ rollback. Measurement hardware: RX 9070 16 GB + Ryzen 5 5600 + 32 GB
 DDR4-3200, 2560×1440. Goal: everything on full, 35 native fps, no ugly
 picture.
 
+## V3.17 - gptuse F1-F5 instrumentation + markers/dump probe (all opt-in OFF, no gain claimed)
+
+All opt-in OFF and runtime-only in the manifest (an A/B toggle does
+not cool the warm manifest), with no default, shader, DXIL or texture
+change. No fps gain claimed: impact is NOT QUANTIFIABLE WITHOUT
+BENCHMARK, one factor at a time, same route, no Frame Generation,
+opening asked by Diego.
+
+- **F1 complete hitch (`CLANCY_HITCH=1`, existing flag)**: the
+  missing callers -- pipeline waits split compiled-here vs
+  waited-for-worker, texture/preparing cost, Present, dropped draws;
+  dominant cause by longest single-thread stay (not the sum) and a
+  >=50 ms frame histogram by cause (pipeline/texture/card/not-noted)
+  on the existing line.
+- **F2 mip gap (`CLANCY_MIP_GAP=1`, `CLANCY_MIP_GAP_TOP=<0..64>`)**:
+  wanted vs shown per texinfo as episodes with declared censoring
+  (wanted_down/up, slot freed, reuse), time-to-sharp buckets, deficit
+  level-ms/placeholder, size proxy labelled `proxy_*` (never a
+  guessed car/terrain/person) and top-N contents for the manual
+  checkpoint map.
+- **F3 bytes in flight (`CLANCY_BYTES_FLIGHT=1`)**: a photo by stage
+  (DirectStorage queued/running, landing, mip queue, texture-events
+  queue; store writer in a separate column outside the total), each
+  byte in one stage only, unfed stages `n/a`, plus the last drain
+  chunk (groups/bytes/largest group).
+- **F4 series V**: the visible subset of episodes via the
+  handle-to-content join at the drain, and layer time (group
+  recorded) apart from title time.
+- **F5 configurable chunk (`CLANCY_MIPS_BUDGET_CHUNK_GROUPS=<1..16>`,
+  default 16 = previous behaviour)**: the piece-size A/B factor;
+  invalid values warn and keep 16, effective value logged.
+- **Own PIX markers**: with forwarding on (`CLANCY_PIX_MARKERS=1`),
+  coarse layer `SetMarker`s (`BIGBIG: mip drain`,
+  `BIGBIG: texture drain`), no marker per draw and no
+  WinPixEventRuntime shim; retail markers for RGP/RGD/.dxdmp still
+  depend on the driver annotation mode.
+- **DirectX Dump probe (`CLANCY_DUMP_PROBE=1`)**: at device creation,
+  asks `D3D12_FEATURE_DUMP_FILE` and logs OS support, driver tier and
+  options mask. Probe only: no overhead configured, nothing retained,
+  no tool installed.
+
 ## V3.16 - selective Clancy 1.9.2+1.9.3, Vodka 0.7.6/RDNA pre.3/.4 and larp-amd 4.7.4 (all opt-in, no gain claimed)
 
 ### Selective Clancy 1.9.2 + 1.9.3

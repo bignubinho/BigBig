@@ -318,6 +318,16 @@ const RUNTIME_ONLY: &[&str] = &[
     // The minute line's streaming figures: logging only.
     "CLANCY_STREAM_LOG",
     "CLANCY_TEX_AGE",
+    // gptuse F2-F5 + dump probe + PIX markers: instrumentation, the
+    // drain chunk A/B knob and marker forwarding; none reaches a
+    // pipeline's description (CLANCY_PIX itself stays out: capturing
+    // keeps compiled pipelines apart).
+    "CLANCY_MIP_GAP",
+    "CLANCY_MIP_GAP_TOP",
+    "CLANCY_BYTES_FLIGHT",
+    "CLANCY_MIPS_BUDGET_CHUNK_GROUPS",
+    "CLANCY_DUMP_PROBE",
+    "CLANCY_PIX_MARKERS",
     "CLANCY_DRAIN_DEADLINE",
     "CLANCY_MIPS_TAKE_UNLOCKED",
     "CLANCY_DRAIN_CAP_ADAPTIVE_HYST",

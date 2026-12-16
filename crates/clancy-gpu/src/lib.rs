@@ -19,6 +19,7 @@ mod version;
 mod ab;
 mod metrics;
 mod hitch;
+pub mod mipgap;
 mod submitahead;
 mod submitzones;
 pub mod framewaits;

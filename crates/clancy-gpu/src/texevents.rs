@@ -153,6 +153,7 @@ pub(crate) fn prep_clock() -> Option<std::time::Instant> {
 /// makers are read beside them (`MADE_BY` counts in every build).
 pub(crate) fn prep_submission() {
     tex_age_submission();
+    crate::mipgap::window_tick();
     if !crate::perf_flags::prep_times() {
         return;
     }
@@ -5262,6 +5263,15 @@ pub(crate) fn take() -> Option<Drained> {
             prep(12, q.bytes);
             PREP_MAX[0].fetch_max(q.uploads.len() as u64, Relaxed);
             PREP_MAX[1].fetch_max(q.bytes, Relaxed);
+        });
+    }
+    if crate::mipgap::bytes_on() {
+        with_queue(|q| {
+            crate::mipgap::set_stage(
+                crate::mipgap::Stage::TexQueue,
+                q.bytes,
+                q.uploads.len() as u64,
+            )
         });
     }
     // Every upload that waits has its bytes before it leaves the queue,

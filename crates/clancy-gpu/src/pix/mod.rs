@@ -215,6 +215,33 @@ pub(crate) fn log_timing_marker(source: &str, opcode: u8) {
     }
 }
 
+/// A coarse marker of the layer's own on a host list (gptuse frente
+/// B): `SetMarker` only, so there is no begin/end balance to keep
+/// across early returns, and no marker per draw. Recorded only when
+/// forwarding is on (`CLANCY_PIX_MARKERS=1`/`all`, or PIX attached),
+/// through the same UTF-16 metadata the title's markers use -- no
+/// WinPixEventRuntime shim needed. Extended/retail markers for
+/// RGP/RGD/.dxdmp still need the driver annotation mode, which this
+/// does not claim.
+pub(crate) fn mark_list(
+    list: &windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList,
+    name: &str,
+) {
+    if !forward_enabled() {
+        return;
+    }
+    with_utf16_nul(name, |wide| {
+        // SAFETY: an open host list; a NUL-terminated UTF-16 name.
+        unsafe {
+            list.SetMarker(
+                METADATA_UNICODE,
+                Some(wide.as_ptr().cast()),
+                (2 * wide.len()) as u32,
+            )
+        }
+    });
+}
+
 /// Encodes `text` as a bounded, NUL-terminated UTF-16LE slice in thread-local scratch
 /// storage and passes it to `f` (zero allocations in steady state).
 pub(crate) fn with_utf16_nul<R>(text: &str, f: impl FnOnce(&[u16]) -> R) -> R {

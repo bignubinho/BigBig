@@ -969,6 +969,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
                         Ordering::Relaxed,
                         Ordering::Relaxed,
                     );
+                    crate::hitch::note_dropped();
                     note_budget_drop(repeated, drops, waited.elapsed());
                 }
             }
@@ -1334,6 +1335,8 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
     }
     let waited = started.elapsed();
     BLOCKED_US.fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
+    // gptuse F1: shader-vs-texture attribution, split by who compiled.
+    crate::hitch::note_pipeline(waited.as_micros() as u64, here);
     if long_in_play(waited, holding_input()) {
         // Said for the first 16 and then at each power of two: which pipeline
         // a frame of the world stood for, and whether this thread made it.
@@ -1682,14 +1685,17 @@ fn wait_lasting(p: &Arc<Pending>, frame: u64) {
         return;
     }
     let started = Instant::now();
-    if !p.computes() && claim(p) {
+    let made_here = if !p.computes() && claim(p) {
         make_here(p);
+        true
     } else {
         bump(p);
         until_made(p, left);
-    }
+        false
+    };
     let whole = started.elapsed();
     BLOCKED_US.fetch_add(whole.as_micros() as u64, Ordering::Relaxed);
+    crate::hitch::note_pipeline(whole.as_micros() as u64, made_here);
     let waited = whole.min(left);
     {
         let mut spent = SPENT.lock().unwrap_or_else(|e| e.into_inner());
@@ -2561,7 +2567,7 @@ fn run_with_frame_budget(
     spent_lock: &Mutex<(u64, Duration)>,
     budget: Duration,
     frame: u64,
-    f: impl FnOnce(Duration),
+    f: impl FnOnce(Duration) -> bool,
 ) {
     let (charged, left) = {
         let mut spent = spent_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -2577,9 +2583,10 @@ fn run_with_frame_budget(
         return;
     }
     let started = Instant::now();
-    f(left);
+    let made_here = f(left);
     let whole = started.elapsed();
     BLOCKED_US.fetch_add(whole.as_micros() as u64, Ordering::Relaxed);
+    crate::hitch::note_pipeline(whole.as_micros() as u64, made_here);
     let waited = whole.min(left);
     {
         let mut spent = spent_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -2602,8 +2609,10 @@ fn wait(p: &Pending, frame: u64) {
         // one made here can take longer, and the frame's budget is spent then.)
         if !p.computes() && claim(p) {
             make_here(p);
+            true
         } else {
             until_made(p, left);
+            false
         }
     });
 }
@@ -2615,6 +2624,7 @@ fn wait_budgeted(p: &Pending, frame: u64, budget: Duration) {
     static SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
     run_with_frame_budget(&SPENT, budget, frame, |left| {
         until_made(p, left);
+        false
     });
 }
 
@@ -4787,6 +4797,7 @@ mod tests {
         run_with_frame_budget(&SPENT, Duration::from_millis(2), 42, |left| {
             assert!(left <= Duration::from_millis(2));
             std::thread::sleep(Duration::from_millis(20));
+            false
         });
         let added = BLOCKED_US.load(Ordering::Relaxed).saturating_sub(before);
         assert!(added >= 10_000, "only {added} us of a >=20 ms wait counted");

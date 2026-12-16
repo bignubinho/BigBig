@@ -91,6 +91,13 @@ pub(crate) const FLAGS: &[&str] = &[
     "CLANCY_DRAIN_CARRY",
     "CLANCY_MIPS_TAKE_UNLOCKED",
     "CLANCY_DRAIN_CAP_ADAPTIVE_HYST",
+    // gptuse F2-F5 + dump probe: instrumentation and the drain chunk
+    // A/B knob; all opt-in/default-current, all runtime-only.
+    "CLANCY_MIP_GAP",
+    "CLANCY_MIP_GAP_TOP",
+    "CLANCY_BYTES_FLIGHT",
+    "CLANCY_MIPS_BUDGET_CHUNK_GROUPS",
+    "CLANCY_DUMP_PROBE",
 ];
 
 fn format_flag_log(var: &str, label: &str) -> String {
@@ -1055,6 +1062,115 @@ pub(crate) fn detile_stats() -> bool {
 pub(crate) fn tex_age() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_flag(&ON, "CLANCY_TEX_AGE", "perf: placeholder age counters (CLANCY_TEX_AGE)", false)
+}
+
+/// Mip wanted-vs-shown episodes (`CLANCY_MIP_GAP=1`, opt-in, gptuse
+/// F2/F4): `crate::mipgap` counts deficit episodes and time-to-sharp
+/// (series T, visible subset series V), said every 1,000 submissions.
+/// Counters only. Off: one OnceLock load per observation, no clock.
+/// Runtime-only in the warm manifest.
+#[inline]
+pub(crate) fn mip_gap() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_flag(&ON, "CLANCY_MIP_GAP", "perf: mip wanted-vs-shown episodes (CLANCY_MIP_GAP)", false)
+}
+
+/// Top-n contents by deficit-time in the mip-gap line
+/// (`CLANCY_MIP_GAP_TOP=<0..64>`, default 0 = no top; only with
+/// `CLANCY_MIP_GAP=1`): for the manual car/terrain/person map, since
+/// the code has no semantic class. An invalid value warns and is 0,
+/// never a surprise dump. Runtime-only.
+pub(crate) fn mip_gap_top() -> usize {
+    static TOP: OnceLock<usize> = OnceLock::new();
+    *TOP.get_or_init(|| {
+        let raw = std::env::var("CLANCY_MIP_GAP_TOP").ok();
+        let top = parse_mip_gap_top(raw.as_deref());
+        if raw.as_deref().is_some_and(|v| !v.trim().is_empty()) && top == 0 && raw.as_deref().map(str::trim) != Some("0") {
+            tracing::warn!(value = ?raw, "perf: CLANCY_MIP_GAP_TOP invalid, using 0");
+        }
+        tracing::info!(top, "perf: mip-gap top contents (CLANCY_MIP_GAP_TOP)");
+        top
+    })
+}
+
+fn parse_mip_gap_top(value: Option<&str>) -> usize {
+    match value.map(str::trim) {
+        None | Some("") => 0,
+        Some(v) => v.parse::<usize>().ok().filter(|&n| n <= 64).unwrap_or(0),
+    }
+}
+
+/// Bytes in flight by stage (`CLANCY_BYTES_FLIGHT=1`, opt-in, gptuse
+/// F3): `crate::mipgap`'s photo every 1,000 submissions. Counters
+/// only. Runtime-only in the warm manifest.
+#[inline]
+pub(crate) fn bytes_flight() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_flag(&ON, "CLANCY_BYTES_FLIGHT", "perf: bytes in flight by stage (CLANCY_BYTES_FLIGHT)", false)
+}
+
+/// Handle groups recorded between two drain-budget checks
+/// (`CLANCY_MIPS_BUDGET_CHUNK_GROUPS=<1..16>`, default 16 = the
+/// behaviour there was, gptuse F5): an A/B factor, not
+/// instrumentation. An invalid value warns and keeps 16, and the
+/// effective value is logged (a cell whose flag never took is not a
+/// cell). Runtime-only in the warm manifest.
+pub(crate) fn mips_budget_chunk_groups() -> usize {
+    static CHUNK: OnceLock<usize> = OnceLock::new();
+    *CHUNK.get_or_init(|| {
+        let raw = std::env::var("CLANCY_MIPS_BUDGET_CHUNK_GROUPS").ok();
+        let chunk = parse_chunk_groups(raw.as_deref());
+        if raw.as_deref().is_some_and(|v| !v.trim().is_empty()) && parse_chunk_groups_strict(raw.as_deref()).is_none() {
+            tracing::warn!(value = ?raw, "perf: CLANCY_MIPS_BUDGET_CHUNK_GROUPS invalid, using 16");
+        }
+        tracing::info!(chunk, "perf: mip drain budget chunk groups (CLANCY_MIPS_BUDGET_CHUNK_GROUPS)");
+        chunk
+    })
+}
+
+fn parse_chunk_groups_strict(value: Option<&str>) -> Option<usize> {
+    value?.trim().parse::<usize>().ok().filter(|&n| (1..=16).contains(&n))
+}
+
+fn parse_chunk_groups(value: Option<&str>) -> usize {
+    parse_chunk_groups_strict(value).unwrap_or(16)
+}
+
+/// DirectX Dump Files probe (`CLANCY_DUMP_PROBE=1`, opt-in, gptuse
+/// frente B): at device creation, `CheckFeatureSupport` for
+/// `D3D12_FEATURE_DUMP_FILE` (71) is asked and the answer logged
+/// (OS support, driver tier, options mask). Probe only: no overhead
+/// is configured, nothing retained, no tool installed. Runtime-only.
+#[inline]
+pub(crate) fn dump_probe() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_flag(&ON, "CLANCY_DUMP_PROBE", "perf: DirectX dump feature probe (CLANCY_DUMP_PROBE)", false)
+}
+
+#[cfg(test)]
+mod gptuse_flag_tests {
+    use super::*;
+
+    #[test]
+    fn chunk_groups_default_16_and_invalid_keeps_16() {
+        assert_eq!(parse_chunk_groups(None), 16);
+        assert_eq!(parse_chunk_groups(Some("")), 16);
+        assert_eq!(parse_chunk_groups(Some("1")), 1);
+        assert_eq!(parse_chunk_groups(Some(" 4 ")), 4);
+        assert_eq!(parse_chunk_groups(Some("16")), 16);
+        assert_eq!(parse_chunk_groups(Some("0")), 16);
+        assert_eq!(parse_chunk_groups(Some("17")), 16);
+        assert_eq!(parse_chunk_groups(Some("garbage")), 16);
+    }
+
+    #[test]
+    fn mip_gap_top_defaults_off_and_caps_at_64() {
+        assert_eq!(parse_mip_gap_top(None), 0);
+        assert_eq!(parse_mip_gap_top(Some("8")), 8);
+        assert_eq!(parse_mip_gap_top(Some("64")), 64);
+        assert_eq!(parse_mip_gap_top(Some("65")), 0);
+        assert_eq!(parse_mip_gap_top(Some("x")), 0);
+    }
 }
 
 /// Detile-cache gate, count only (`CLANCY_DETILE_CACHE=1`, opt-in):

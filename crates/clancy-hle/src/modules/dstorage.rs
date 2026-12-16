@@ -994,6 +994,36 @@ fn depth_now() -> (usize, usize, usize, usize, [u64; PRIORITY_CLASSES], Census) 
         }
     }
     let landing_workers = scheduler.landing_started.load(Ordering::Acquire);
+    if clancy_gpu::mipgap::bytes_on() {
+        // gptuse F3 photo, fed where the census already walks the
+        // lanes (the DS_STATS report cadence): queued destination
+        // bytes by class summed, running as items (their bytes are
+        // not summed here, so the stage says 0 MiB with its items --
+        // read it as a count, not a byte size).
+        let queued_bytes: u64 = census.waiting_bytes_by_class.iter().sum();
+        clancy_gpu::mipgap::set_stage(
+            clancy_gpu::mipgap::Stage::DsQueued,
+            queued_bytes,
+            waiting as u64,
+        );
+        clancy_gpu::mipgap::set_stage(
+            clancy_gpu::mipgap::Stage::DsRunning,
+            0,
+            running as u64,
+        );
+        if let Ok(landing) = scheduler.landing.try_lock() {
+            clancy_gpu::mipgap::set_stage(
+                clancy_gpu::mipgap::Stage::Landing,
+                landing.total_bytes(),
+                landing.len() as u64,
+            );
+        }
+        clancy_gpu::mipgap::set_stage(
+            clancy_gpu::mipgap::Stage::StoreWriter,
+            store::pending_bytes(),
+            0,
+        );
+    }
     (waiting, running, workers, landing_workers, oldest_ms, census)
 }
 
@@ -1140,6 +1170,11 @@ fn work(scheduler: &'static Scheduler) {
                         order: 0,
                     });
                     stats::landing_queued_bytes(landing.total_bytes());
+                    clancy_gpu::mipgap::set_stage(
+                        clancy_gpu::mipgap::Stage::Landing,
+                        landing.total_bytes(),
+                        landing.len() as u64,
+                    );
                     // Under the lock, after the push, before the wake:
                     // a landing pop must never decrement first.
                     stats::handed_to_landing();
@@ -1241,6 +1276,11 @@ fn land(scheduler: &'static Scheduler) {
         };
         stats::landing_started();
         stats::landing_wait(item.tier, item.bytes, item.queued_at);
+        clancy_gpu::mipgap::set_stage(
+            clancy_gpu::mipgap::Stage::Landing,
+            landing.total_bytes(),
+            landing.len() as u64,
+        );
         drop(landing);
         if let Some(into) = item.job.into.take() {
             let began = std::time::Instant::now();

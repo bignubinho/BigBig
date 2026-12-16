@@ -11,6 +11,47 @@ Base: Clancy oficial v1.8.3, fork lado a lado, oficial intacto como rollback.
 Hardware de medição: RX 9070 16 GB + Ryzen 5 5600 + 32 GB DDR4-3200,
 2560×1440. Meta: tudo no full, 35 fps nativos, sem gráfico feio.
 
+## V3.17 - instrumentacao gptuse F1-F5 + markers/dump sonda (tudo opt-in OFF, sem ganho declarado)
+
+Tudo opt-in OFF e runtime-only no manifesto (toggle de A/B nao esfria o
+manifesto quente), sem mudanca de default, shader, DXIL ou textura.
+Nenhum ganho de fps declarado: impacto = NAO QUANTIFICAVEL SEM
+BENCHMARK A/B um fator por vez, mesma rota, sem Frame Generation,
+abertura pedida pelo Diego.
+
+- **F1 hitch completo (`CLANCY_HITCH=1`, flag existente)**: chamadores
+  que faltavam -- espera de pipeline dividida compilou-aqui x esperou
+  worker, custo de textura/preparing, Present, draws derrubados;
+  causa dominante pelo maior tempo numa thread (nao pela soma) e
+  histograma de frames >=50 ms por causa (pipeline/textura/placa/
+  nao-notado) na linha existente.
+- **F2 mip gap (`CLANCY_MIP_GAP=1`, `CLANCY_MIP_GAP_TOP=<0..64>`)**:
+  desejado x mostrado por texinfo como episodios com censura
+  declarada (wanted_down/up, slot liberado, reuso), tempo-ate-afiar
+  em buckets, deficit nivel-ms/placeholder, proxy de tamanho
+  rotulado `proxy_*` (nunca carro/terreno/pessoa chutado) e top-N de
+  conteudos p/ mapa manual por checkpoint.
+- **F3 bytes em voo (`CLANCY_BYTES_FLIGHT=1`)**: foto por estagio
+  (DS enfileirado/executando, landing, fila de mips, fila de
+  texevents; store writer em coluna separada fora do total), cada
+  byte num estagio so, estagio sem fonte = `n/a`, mais o pedaco do
+  ultimo drain (grupos/bytes/maior grupo).
+- **F4 serie V**: subconjunto visivel dos episodios pela juncao
+  handle->conteudo no drain, e tempo da camada (grupo gravado)
+  separado do tempo do titulo.
+- **F5 chunk configuravel (`CLANCY_MIPS_BUDGET_CHUNK_GROUPS=<1..16>`,
+  default 16 = comportamento anterior)**: fator de A/B do tamanho do
+  pedaco; valor invalido avisa e mantem 16, efetivo logado.
+- **Markers PIX proprios**: com forwarding ligado
+  (`CLANCY_PIX_MARKERS=1`), `SetMarker` grossos da camada
+  (`BIGBIG: mip drain`, `BIGBIG: texture drain`), sem marker por
+  draw e sem shim WinPixEventRuntime; markers retail p/ RGP/RGD/
+  .dxdmp seguem dependendo do modo de anotacao do driver.
+- **Sonda DirectX Dump (`CLANCY_DUMP_PROBE=1`)**: na criacao do
+  device, pergunta `D3D12_FEATURE_DUMP_FILE` e loga suporte do SO,
+  tier e mascara de opcoes do driver. So sonda: nenhum overhead
+  configurado, nada retido, nenhuma ferramenta instalada.
+
 ## V3.16 - Clancy 1.9.2+1.9.3 seletivo, Vodka 0.7.6/RDNA pre.3/.4 e larp-amd 4.7.4 (tudo opt-in, sem ganho declarado)
 
 ### Clancy 1.9.2 + 1.9.3 seletivo

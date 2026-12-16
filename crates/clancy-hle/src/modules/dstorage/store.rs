@@ -98,6 +98,11 @@ static WRITING: AtomicBool = AtomicBool::new(true);
 static FULL: AtomicBool = AtomicBool::new(false);
 static PENDING: AtomicU64 = AtomicU64::new(0);
 
+/// Bytes queued for the store writer (gptuse F3, apart column).
+pub(crate) fn pending_bytes() -> u64 {
+    PENDING.load(Relaxed)
+}
+
 // Counts since the last report (the last two are the store's size).
 static HITS: AtomicU64 = AtomicU64::new(0);
 static HIT_BYTES: AtomicU64 = AtomicU64::new(0);

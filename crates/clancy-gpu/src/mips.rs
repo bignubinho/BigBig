@@ -888,7 +888,10 @@ static OPS: Mutex<Vec<QueuedOp>> = Mutex::new(Vec::new());
 /// Called before the queue's lock is taken, so the footprint
 /// queries a `Copy`'s bytes need never run under it.
 fn queued_ops(handle: u64, ops: Vec<Op>, refill: bool) -> Vec<QueuedOp> {
-    if !crate::perf_flags::mips_drain() {
+    // gptuse F3: bytes are also counted for the bytes-in-flight photo
+    // alone, so its mip_queue stage is not a false zero without the
+    // drain flag.
+    if !crate::perf_flags::mips_drain() && !crate::mipgap::bytes_on() {
         return ops
             .into_iter()
             .map(|op| QueuedOp { handle, frame: 0, bytes: 0, ready: false, sub: 0, op })
@@ -1103,11 +1106,15 @@ pub(crate) fn take() -> Vec<Vec<QueuedOp>> {
     }
     let visible_prio = crate::perf_flags::mips_visible_prio();
     let expected_boost = crate::perf_flags::mips_expected_boost();
+    // gptuse F4: the visible set is also asked for the mip-gap
+    // series V join alone (opt-in cost, ordering unchanged: the set
+    // only marks episodes unless a prio/boost flag also reads it).
+    let mip_gap = crate::mipgap::on();
     // The visible set is asked with no queue lock held (it takes the
     // descriptor registry's); the handles are snapshotted under the
     // lock, sorted and deduped in place. A handle queued meanwhile
     // is not in the set and counts invisible this drain, as before.
-    let visible_set = if visible_prio || expected_boost {
+    let visible_set = if visible_prio || expected_boost || mip_gap {
         let handles: Vec<u64> = {
             let queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
             if queued.is_empty() {
@@ -1132,6 +1139,10 @@ pub(crate) fn take() -> Vec<Vec<QueuedOp>> {
     } else {
         std::collections::BTreeMap::new()
     };
+    if mip_gap && !visible_set.is_empty() {
+        let handles: Vec<u64> = visible_set.keys().copied().collect();
+        crate::mipgap::mark_visible(&handles);
+    }
     if crate::perf_flags::mips_take_unlocked() {
         // Selection outside the queue lock (opt-in): swap the queue
         // out under a short lock, group/select/partition with no
@@ -1298,7 +1309,14 @@ fn take_from(
     // What waits keeps its relative queue order, ahead of whatever
     // arrives next (the caller puts it back, or merges it ahead of
     // arrivals under the unlocked take).
-    let remaining = slots.into_iter().flatten().collect();
+    let remaining: Vec<QueuedOp> = slots.into_iter().flatten().collect();
+    if crate::mipgap::bytes_on() {
+        // What waits after this take is the mip_queue stage; what was
+        // taken leaves it (recorded chunk bytes are said apart), so
+        // no byte counts in two stages of one photo.
+        let bytes: u64 = remaining.iter().map(|q| q.bytes).sum();
+        crate::mipgap::set_stage(crate::mipgap::Stage::MipQueue, bytes, remaining.len() as u64);
+    }
     (taken_groups, remaining)
 }
 
@@ -1322,6 +1340,11 @@ pub(crate) fn requeue_front(groups: Vec<Vec<QueuedOp>>) {
 /// when recorded, not when taken, so a group the budget gives back
 /// is counted once, at the drain that sends it.
 pub(crate) fn tex_age_group(group: &[QueuedOp], number: u64) {
+    // gptuse F2: a recorded group is the layer's sharp time for its
+    // handle's content, counted with the mip gap alone too.
+    if !group.is_empty() {
+        crate::mipgap::note_layer_recorded(group[0].handle);
+    }
     if group.is_empty()
         || !crate::perf_flags::mips_drain()
         || !crate::perf_flags::tex_age()
@@ -1474,10 +1497,14 @@ pub fn hand_out(range: &Range) -> u64 {
         loaded: None,
     };
     let mips = levels_of(&record);
-    with_mips(|m| {
+    let handle = with_mips(|m| {
         open_change(&mut m.store, &mut record, range.first, (range.first, mips.max(range.first)));
         insert(m, record)
-    })
+    });
+    if let Some(content) = range.content {
+        crate::mipgap::note_handle(handle, content.path, content.index);
+    }
+    handle
 }
 
 /// `record` under a handle of its own: [`HANDLE`] (no record's) when every

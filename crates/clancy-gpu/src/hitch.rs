@@ -54,6 +54,63 @@ const NAMES: [&str; KINDS] = [
 /// Times, microseconds, the longest of them; since the last present.
 static SPENT: [[AtomicU64; 3]; KINDS] = [const { [const { AtomicU64::new(0) }; 3] }; KINDS];
 
+/// Pipeline waits split by who compiled: made here on the title
+/// thread against waited for a worker (gptuse F1: different stutters,
+/// different remedies). Microseconds summed, and the longest.
+static PIPELINE_SPLIT: [[AtomicU64; 2]; 2] = [const { [const { AtomicU64::new(0) }; 2] }; 2];
+/// Draws/dispatches dropped in the frame (pipeline not made).
+static DROPPED: AtomicU64 = AtomicU64::new(0);
+/// Frames of 50 ms or more by dominant cause (gptuse F1): pipeline,
+/// texture/preparing, card/present, not noted. The detailed line
+/// keeps its 60 ms / twice-usual threshold; this histogram is the
+/// route's count, said with each detailed line.
+static LONG50: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+const LONG50_NAMES: [&str; 4] = ["pipeline", "texture", "card/present", "not-noted"];
+
+/// A pipeline wait of `us`: noted as [`What::Pipeline`] and split by
+/// `made_here` (this thread compiled it) against waiting for a worker.
+pub(crate) fn note_pipeline(us: u64, made_here: bool) {
+    if !on() {
+        return;
+    }
+    note(What::Pipeline, us);
+    let s = &PIPELINE_SPLIT[usize::from(made_here)];
+    s[0].fetch_add(us, Relaxed);
+    s[1].fetch_max(us, Relaxed);
+}
+
+/// A draw or dispatch was dropped (its pipeline was not made).
+pub(crate) fn note_dropped() {
+    if on() {
+        DROPPED.fetch_add(1, Relaxed);
+    }
+}
+
+/// The dominant cause of a long frame from its noted kinds, by the
+/// longest single stay (not the sum over threads, which can pass the
+/// frame): 0 pipeline, 1 texture/preparing, 2 card/present,
+/// 3 not noted. A dropped draw counts as pipeline.
+fn dominant(spent: &[[u64; 3]; KINDS], dropped: u64) -> usize {
+    let longest = |i: usize| spent[i][2];
+    let pipeline = longest(What::Pipeline as usize);
+    let texture = longest(What::Texture as usize)
+        .max(longest(What::Prepared as usize))
+        .max(longest(What::Uploaded as usize))
+        .max(longest(What::Copied as usize));
+    let card = longest(What::Card as usize).max(longest(What::Present as usize));
+    let best = pipeline.max(texture).max(card);
+    if best < 1000 {
+        return if dropped > 0 { 0 } else { 3 };
+    }
+    if pipeline == best {
+        0
+    } else if texture == best {
+        1
+    } else {
+        2
+    }
+}
+
 /// `us` microseconds went into `what`.
 pub(crate) fn note(what: What, us: u64) {
     if !on() {
@@ -147,12 +204,23 @@ pub(crate) fn frame(us: u64, idle: Option<u64>) {
     static SAID: AtomicU64 = AtomicU64::new(0);
     let spent = SPENT.each_ref().map(|s| s.each_ref().map(|n| n.swap(0, Relaxed)));
     let stages = STAGE_SPENT.each_ref().map(|s| s.each_ref().map(|n| n.swap(0, Relaxed)));
+    let split = PIPELINE_SPLIT.each_ref().map(|s| s.each_ref().map(|n| n.swap(0, Relaxed)));
+    let dropped = DROPPED.swap(0, Relaxed);
     let usual = USUAL.load(Relaxed);
     USUAL.store(follow(usual, us), Relaxed);
+    if us >= 50_000 {
+        LONG50[dominant(&spent, dropped)].fetch_add(1, Relaxed);
+    }
     if !long(us, usual) || SAID.fetch_add(1, Relaxed) >= MOST {
         return;
     }
-    tracing::info!("{}{}", line(us, usual, idle, &spent), stage_text(&stages));
+    let long50 = LONG50.each_ref().map(|n| n.load(Relaxed));
+    tracing::info!(
+        "{}{}{}",
+        line(us, usual, idle, &spent),
+        stage_text(&stages),
+        cause_text(&spent, &split, dropped, &long50)
+    );
 }
 
 fn line(us: u64, usual: u64, idle: Option<u64>, spent: &[[u64; 3]; KINDS]) -> String {
@@ -176,6 +244,38 @@ fn line(us: u64, usual: u64, idle: Option<u64>, spent: &[[u64; 3]; KINDS]) -> St
         let comma = if n == 0 { "" } else { "," };
         let _ = write!(text, "{comma} {} {:.0} ms ({times} times, longest {:.0})", NAMES[i], ms(all), ms(longest));
     }
+    text
+}
+
+/// The frame's dominant cause, the pipeline split, dropped draws and
+/// the route's >=50 ms histogram by cause (gptuse F1).
+fn cause_text(
+    spent: &[[u64; 3]; KINDS],
+    split: &[[u64; 2]; 2],
+    dropped: u64,
+    long50: &[u64; 4],
+) -> String {
+    use std::fmt::Write;
+    let ms = |us: u64| us as f64 / 1000.0;
+    let mut text = format!("; dominant cause {}", LONG50_NAMES[dominant(spent, dropped)]);
+    if split[0][0] >= 1000 || split[1][0] >= 1000 {
+        let _ = write!(
+            text,
+            "; pipelines waited-for-worker {:.0} ms (longest {:.0}), compiled-here {:.0} ms (longest {:.0})",
+            ms(split[0][0]),
+            ms(split[0][1]),
+            ms(split[1][0]),
+            ms(split[1][1])
+        );
+    }
+    if dropped > 0 {
+        let _ = write!(text, "; {dropped} draws dropped");
+    }
+    let _ = write!(
+        text,
+        "; frames >=50 ms so far pipeline {} texture {} card/present {} not-noted {}",
+        long50[0], long50[1], long50[2], long50[3]
+    );
     text
 }
 
@@ -253,5 +353,25 @@ mod tests {
         let text = line(100_000, 30_000, Some(80_000), &spent);
         assert!(text.find("making textures 70 ms (5 times, longest 20)") < text.find("waiting for pipelines 40 ms"));
         assert!(!text.contains("in Present"));
+    }
+
+    #[test]
+    fn dominant_cause_uses_longest_not_sum() {
+        let mut spent = [[0; 3]; KINDS];
+        // Texture sum is larger, but one pipeline wait held a thread
+        // longest: shader, not texture.
+        spent[What::Texture as usize] = [10, 200_000, 20_000];
+        spent[What::Pipeline as usize] = [1, 60_000, 60_000];
+        assert_eq!(dominant(&spent, 0), 0);
+        spent[What::Pipeline as usize] = [1, 5_000, 5_000];
+        assert_eq!(dominant(&spent, 0), 1);
+        let empty = [[0; 3]; KINDS];
+        assert_eq!(dominant(&empty, 0), 3);
+        assert_eq!(dominant(&empty, 2), 0);
+        let text = cause_text(&spent, &[[40_000, 30_000], [9_000, 9_000]], 3, &[1, 2, 3, 4]);
+        assert!(text.contains("dominant cause texture"), "{text}");
+        assert!(text.contains("compiled-here 9 ms"), "{text}");
+        assert!(text.contains("3 draws dropped"), "{text}");
+        assert!(text.contains("frames >=50 ms so far pipeline 1 texture 2"), "{text}");
     }
 }

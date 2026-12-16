@@ -3015,6 +3015,7 @@ fn create() -> windows::core::Result<Host> {
             crate::pix::mark_attached();
         }
         let device = create_host_device()?;
+        dump_probe(&device);
         clancy_shader::emit::omm::set_device_supports(crate::rt_hw::omm_device_ok(&device));
         crate::rt_hw::report(&device);
         // Before anything else has a static sampler.
@@ -4122,6 +4123,49 @@ fn record_twin_copy(
             list.CopyTextureRegion(&subresource(to, index), 0, 0, 0, &placed(row), None);
         }
         list.ResourceBarrier(&[transition(through, source, common)]);
+    }
+}
+
+/// DirectX Dump Files probe (`CLANCY_DUMP_PROBE=1`, opt-in, gptuse
+/// frente B): asks `CheckFeatureSupport(D3D12_FEATURE_DUMP_FILE)`
+/// (feature 71, spec D3D12GpuDumps v0.03; the windows crate does not
+/// carry it yet, so the struct is spelled here: BOOL, tier, options
+/// mask) and logs the answer. Probe only: no overhead configured,
+/// nothing retained, no callback, no tool installed. A failure is
+/// logged as the answer it is (old runtime/driver), never retried.
+fn dump_probe(device: &ID3D12Device) {
+    if !crate::perf_flags::dump_probe() {
+        return;
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    struct FeatureDataDumpFile {
+        supported_by_os: i32,
+        driver_tier: i32,
+        driver_options_mask: u32,
+    }
+    let mut data = FeatureDataDumpFile::default();
+    // SAFETY: a plain feature query on the live device, with the
+    // spec's struct size.
+    let result = unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE(71),
+            (&raw mut data).cast(),
+            size_of_val(&data) as u32,
+        )
+    };
+    match result {
+        Ok(()) => tracing::info!(
+            supported_by_os = data.supported_by_os != 0,
+            driver_tier = crate::mipgap::dump_tier_text(data.driver_tier),
+            driver_options = %crate::mipgap::dump_options_text(data.driver_options_mask),
+            options_mask = format_args!("{:#x}", data.driver_options_mask),
+            "dump probe (CLANCY_DUMP_PROBE): D3D12_FEATURE_DUMP_FILE answered; nothing configured or retained"
+        ),
+        Err(e) => tracing::warn!(
+            error = %e,
+            "dump probe (CLANCY_DUMP_PROBE): D3D12_FEATURE_DUMP_FILE not answered by this runtime/driver"
+        ),
     }
 }
 
@@ -7944,12 +7988,17 @@ fn mip_steps<'a, T>(
 /// read once a chunk, not once a group, so the groups of a chunk
 /// record as one flattened batch and a GPU-upload run crosses
 /// handle boundaries inside it. Without a budget every selected
-/// group is the one chunk.
-const MIPS_BUDGET_CHUNK_GROUPS: usize = 16;
-
+/// group is the one chunk. The chunk size is the gptuse F5 A/B knob
+/// `CLANCY_MIPS_BUDGET_CHUNK_GROUPS=<1..16>`, default 16 (the
+/// behaviour there was); the effective value is logged by
+/// `crate::perf_flags`.
 fn mip_chunk_len(remaining: usize, budgeted: bool) -> usize {
+    mip_chunk_len_of(remaining, budgeted, crate::perf_flags::mips_budget_chunk_groups())
+}
+
+fn mip_chunk_len_of(remaining: usize, budgeted: bool, chunk: usize) -> usize {
     if budgeted {
-        remaining.min(MIPS_BUDGET_CHUNK_GROUPS)
+        remaining.min(chunk.max(1))
     } else {
         remaining
     }
@@ -9103,6 +9152,8 @@ impl Host {
     /// left the registry.
     fn texture_send(&self, number: u64) {
         let _zone = clancy_tracy::zone!("texture_send");
+        // gptuse F1: texture/preparing attribution for the hitch line.
+        let hitch_began = crate::hitch::on().then(std::time::Instant::now);
         // V3.8 drain carry: refill the shared per-frame allowance
         // before either drain spends from it.
         crate::perf_flags::carry_begin(crate::frame::current());
@@ -9146,6 +9197,9 @@ impl Host {
             }
         }
         crate::texevents::prep_us(crate::texevents::PREP_LINGERED_US, part);
+        if let Some(began) = hitch_began {
+            crate::hitch::since(crate::hitch::What::Texture, began);
+        }
         crate::texevents::prep_submission();
     }
 
@@ -9165,6 +9219,7 @@ impl Host {
                 fail(format_args!("no host list for the texture events' uploads"));
             };
             crate::cardzones::layer(&list, true, "layer: texture uploads");
+            crate::pix::mark_list(&list, "BIGBIG: texture drain");
             // Each texture moves once to the copy state and once out of it,
             // however many uploads of it the drain has.
             let mut seen = std::collections::BTreeSet::new();
@@ -9448,6 +9503,7 @@ impl Host {
             fail(format_args!("no host list for the mip handles' copies"));
         };
         crate::cardzones::layer(&list, true, "layer: mip handles' copies");
+        crate::pix::mark_list(&list, "BIGBIG: mip drain");
         let mut seen: Vec<Seen> = Vec::new();
         let mut shows = Vec::new();
         let mut buffers = Vec::new();
@@ -9524,6 +9580,18 @@ impl Host {
                     for group in &chunk {
                         crate::mips::tex_age_group(group, number);
                         recorded_bytes += group.iter().map(|q| q.bytes).sum::<u64>();
+                    }
+                    if crate::mipgap::bytes_on() {
+                        let chunk_bytes: u64 = chunk
+                            .iter()
+                            .flat_map(|g| g.iter().map(|q| q.bytes))
+                            .sum();
+                        let largest = chunk
+                            .iter()
+                            .map(|g| g.iter().map(|q| q.bytes).sum::<u64>())
+                            .max()
+                            .unwrap_or(0);
+                        crate::mipgap::note_chunk(chunk.len() as u64, chunk_bytes, largest);
                     }
                     recorded += chunk.len();
                     let ops: Vec<Op> =
@@ -18083,6 +18151,9 @@ impl Host {
                 }
                 crate::xefg::before_present();
                 presented(p.swap_chain.Present(present_interval(), present_flags()));
+                if crate::hitch::on() {
+                    crate::hitch::since(crate::hitch::What::Present, called);
+                }
                 crate::xefg::after_present();
                 if streamline {
                     crate::slfg::after_present();

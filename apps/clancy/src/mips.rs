@@ -606,6 +606,44 @@ fn set_levels(handle: u64, first: u32) {
     }
 }
 
+/// gptuse F2: one mip-gap observation of a texinfo (wanted against
+/// shown = min(requested, resident) levels), with the deficit's
+/// bytes from the class pages and the full size as the proxy bucket.
+/// No-op with `CLANCY_MIP_GAP` off (one flag load, no clock, and the
+/// content/page reads below are skipped by the early return).
+fn mipgap_observe(t: &At, texinfo: usize, wanted: u32, born_drop: bool) {
+    if !clancy_gpu::mipgap::on() {
+        return;
+    }
+    let class = t.class(texinfo);
+    let slot = t.slot(texinfo);
+    let shown = u32::from(slot.requested().min(slot.resident()));
+    let deficit_bytes = if wanted > shown && class.n() >= wanted {
+        let want_pages = u64::from(class.pages(class.first(wanted)));
+        let shown_pages = if shown > 0 {
+            u64::from(class.pages(class.first(shown)))
+        } else {
+            0
+        };
+        want_pages.saturating_sub(shown_pages) << 12
+    } else {
+        0
+    };
+    let (path, index) = t
+        .content(texinfo)
+        .map_or((0, 0), |c| (c.path, c.index));
+    clancy_gpu::mipgap::observe(
+        texinfo as u64,
+        path,
+        index,
+        wanted,
+        shown,
+        deficit_bytes,
+        u64::from(class.size()),
+        born_drop,
+    );
+}
+
 /// In place of `tex_mip_residency_update_q(job) -> issued seq` 0x140122CE0,
 /// with `tex_mip_drop_levels_q`, `tex_mip_commit_levels_q` and
 /// `tex_mip_create_texture_fresh_range_q`, which only it calls: the job's
@@ -631,6 +669,7 @@ extern "system" fn residency_update(job: u64) -> u64 {
                     let texinfo = entry.texinfo();
                     if levels < 1 << 61 || u64::from(t.class(texinfo).n()) < levels >> 61 {
                         drop_levels(t, texinfo, entry, &mut counter);
+                        mipgap_observe(t, texinfo, entry.wanted(), true);
                     }
                 }
                 i += 1;
@@ -657,6 +696,7 @@ extern "system" fn residency_update(job: u64) -> u64 {
                 let texinfo = entry.texinfo();
                 let class = t.class(texinfo);
                 let (cur, w, n) = (entry.cur(), entry.wanted(), class.n());
+                mipgap_observe(t, texinfo, w, false);
                 if cur >= w {
                     // 0x140122E98: a drop to a coarser whole set (or the
                     // same): one read of the set into a new whole range.
@@ -978,6 +1018,7 @@ extern "system" fn release_levels(texinfo: u64, entry: u64) -> u64 {
         // 0x140121E73
         t.pool_release(u64::from(bytes));
     }
+    mipgap_observe(t, texinfo, w, false);
     0
 }
 
@@ -1095,6 +1136,7 @@ fn swap_levels(t: &At, texinfo: usize, entry: Entry) {
         // 0x1443C4D8B
         t.set_min_mip(slot.texture(), slot.shown(class));
     }
+    mipgap_observe(t, texinfo, w, false);
 }
 
 /// In place of `tex_mip_slot_free_memory_q(texinfo, &slot.texture) ->
@@ -1104,6 +1146,7 @@ fn swap_levels(t: &At, texinfo: usize, entry: Entry) {
 extern "system" fn slot_free_memory(texinfo: u64, at_texture: u64) -> u64 {
     let t = at();
     let texinfo = texinfo as usize;
+    clancy_gpu::mipgap::slot_freed(texinfo as u64);
     // SAFETY: the title's slot field.
     let texture = unsafe { get::<u64>(at_texture as usize) };
     if memory(texture) != 0 {
