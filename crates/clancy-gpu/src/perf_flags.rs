@@ -38,6 +38,7 @@ pub(crate) const FLAGS: &[&str] = &[
     "CLANCY_DETILE_BATCH_STATE",
     "CLANCY_DETILE_TILE8",
     "CLANCY_DETILE_JOBLIST",
+    "CLANCY_DETILE_JOBLIST_GROUP",
     "CLANCY_UPLOAD_HEAP_RETAIN",
     "CLANCY_HEAP_GROW_ONE",
     "CLANCY_FILLED_LEVELS",
@@ -709,6 +710,27 @@ pub(crate) fn detile_tile8() -> bool {
 pub(crate) fn detile_joblist() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_flag(&ON, "CLANCY_DETILE_JOBLIST", "perf: GPU detile job-list dispatch per run segment (CLANCY_DETILE_JOBLIST)", false)
+}
+
+/// Grouped job-list detile (`CLANCY_DETILE_JOBLIST_GROUP=1`, opt-in;
+/// inert without [`detile_joblist`]): segments of one run that share
+/// the same source/scratch arena pair but are separated by another
+/// arena pair record as one job list instead of one per segment
+/// (`crate::detile_gpu::record_dispatches`), so an arena rolling
+/// A-B-A costs two dispatches, not three, and two too-small A
+/// segments can together reach the job-list floor. The caller's
+/// contract already allows every dispatch of a run to precede the
+/// first copy (footprints never overlap, copy order is kept), so
+/// only the dispatch order inside the run changes; each job record
+/// is the per-piece addressing unchanged. A group that cannot form
+/// a job list falls back to its own segments, then per piece,
+/// exactly as without grouping. Off: maximal consecutive segments,
+/// as before. Runtime-only in the warm manifest, like
+/// `CLANCY_DETILE_JOBLIST`.
+#[inline]
+pub(crate) fn detile_joblist_group() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_flag(&ON, "CLANCY_DETILE_JOBLIST_GROUP", "perf: GPU detile job-list grouping across arena rolls (CLANCY_DETILE_JOBLIST_GROUP)", false)
 }
 
 /// Bounded upload heap reserve (`crate::heaps`), opt-in

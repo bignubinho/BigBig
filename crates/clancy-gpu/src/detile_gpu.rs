@@ -576,7 +576,13 @@ pub(crate) unsafe fn record_dispatch(list: &ID3D12GraphicsCommandList, prepared:
 /// as one job-list dispatch ([`JOBLIST_SHADER`]) where it has at
 /// least [`JOBLIST_MIN_JOBS`] pieces and every piece plans; the
 /// job tables are returned for the caller to hold through the
-/// submission, like the raw uploads. A segment that cannot form a
+/// submission, like the raw uploads. With
+/// `CLANCY_DETILE_JOBLIST_GROUP`, segments sharing one arena pair
+/// but separated by another pair form one job list first (the
+/// caller's contract lets every dispatch precede the first copy:
+/// footprints never overlap and copy order is kept); a group that
+/// cannot form one falls back to its own segments. A segment that
+/// cannot form a
 /// job list records per piece exactly as above, so the fallback is
 /// the current path, piece by piece. The copies after the run read
 /// the same scratch segments either way: the kernel writes each
@@ -622,76 +628,132 @@ pub(crate) unsafe fn record_dispatches<'a>(
             .iter()
             .map(|p| (p.raw.as_raw() as usize, p.output.as_raw() as usize))
             .collect();
+        let units = joblist_units(&keys, crate::perf_flags::detile_joblist_group());
         let mut holds = Vec::new();
-        for (start, end) in segment_bounds(&keys) {
-            let segment = &run[start..end];
-            // The same attempts in the same order as the old
-            // short-circuit chain, each decline named for the
-            // fallback counters: too_small is expected and
-            // harmless, no_pass is grave, plan_declined is arena
-            // addressing, no_table is upload memory.
-            let recorded = if segment.len() < JOBLIST_MIN_JOBS {
-                Err(JoblistFallback::TooSmall)
-            } else if let Some(job_pass) = joblist_pass() {
-                match plan_jobs(segment.iter().copied(), job_pass.tile8) {
-                    None => Err(JoblistFallback::PlanDeclined),
-                    Some((plans, total_groups)) => {
-                        let bytes = (plans.len() * JOB_WORDS * 4) as u64;
-                        match crate::texevents::upload_memory(bytes) {
-                            None => Err(JoblistFallback::NoTable),
-                            Some((table, table_at, data)) => {
-                                // SAFETY: upload_memory maps at least
-                                // `bytes` writable bytes at `data`, and
-                                // the plans' words are exactly `bytes`
-                                // of job records.
-                                unsafe {
-                                    for (i, plan) in plans.iter().enumerate() {
-                                        std::ptr::copy_nonoverlapping(
-                                            plan.words.as_ptr().cast::<u8>(),
-                                            data.add(i * JOB_WORDS * 4),
-                                            JOB_WORDS * 4,
-                                        );
-                                    }
-                                    record_joblist(
-                                        list,
-                                        job_pass,
-                                        &segment[0].raw,
-                                        &segment[0].output,
-                                        &table,
-                                        table_at,
-                                        plans.len(),
-                                        total_groups,
-                                    );
-                                }
-                                Ok((table, plans.len(), joblist_chunks(total_groups).len()))
-                            }
-                        }
+        for unit in &units {
+            let segments = unit_segments(unit);
+            if segments.len() > 1 {
+                // Grouped unit (`CLANCY_DETILE_JOBLIST_GROUP`): one
+                // job list over every piece sharing this arena
+                // pair, wherever it sat in the run. A decline is
+                // counted by reason and falls through to the
+                // unit's own segments below, so grouping never
+                // captures less than the ungrouped path -- at worst
+                // it paid one extra plan (and one failed table
+                // allocation) before the same segment attempts.
+                let pieces: Vec<&Prepared> = unit.iter().map(|&i| run[i]).collect();
+                // SAFETY: the caller's contract above; every piece
+                // of a unit shares one arena pair by construction.
+                match try_joblist(list, &pieces) {
+                    Ok((table, jobs, dispatches)) => {
+                        note_joblist_group(segments.len(), pieces.len(), Ok(()));
+                        note_joblist_segment(pieces.len(), Ok((jobs, dispatches)));
+                        holds.push(table);
+                        continue;
+                    }
+                    Err(reason) => {
+                        note_joblist_group(segments.len(), pieces.len(), Err(reason));
                     }
                 }
-            } else {
-                Err(JoblistFallback::NoPass)
-            };
-            match recorded {
-                Ok((table, jobs, dispatches)) => {
-                    note_joblist_segment(segment.len(), Ok((jobs, dispatches)));
-                    holds.push(table);
-                }
-                Err(reason) => {
-                    note_joblist_segment(segment.len(), Err(reason));
-                    if crate::perf_flags::detile_batch_state() {
-                        set_state(pass, list);
-                        for prepared in segment {
-                            dispatch_bound(list, prepared, pass.tile8);
-                        }
-                    } else {
-                        for prepared in segment {
-                            dispatch_with(pass, list, prepared);
-                        }
+            }
+            for segment in segments {
+                let pieces: Vec<&Prepared> = segment.iter().map(|&i| run[i]).collect();
+                // SAFETY: the caller's contract above.
+                record_unit(list, pass, &pieces, &mut holds);
+            }
+        }
+        holds
+    }
+}
+
+/// One job-list attempt over pieces sharing one arena pair: the
+/// same attempts in the same order as the old short-circuit chain,
+/// each decline named for the fallback counters -- too_small is
+/// expected and harmless, no_pass is grave, plan_declined is arena
+/// addressing, no_table is upload memory. On `Ok` the dispatch is
+/// recorded and the job table is returned for the caller to hold
+/// through the submission; on `Err` nothing was recorded.
+///
+/// # Safety
+/// As [`record_dispatch`], for every piece, and every piece shares
+/// `pieces[0]`'s source and scratch arenas (the units
+/// [`joblist_units`] builds guarantee it; a wrong arena would bind
+/// one piece's offsets into another piece's buffers).
+unsafe fn try_joblist(
+    list: &ID3D12GraphicsCommandList,
+    pieces: &[&Prepared],
+) -> Result<(ID3D12Resource, usize, usize), JoblistFallback> {
+    if pieces.len() < JOBLIST_MIN_JOBS {
+        return Err(JoblistFallback::TooSmall);
+    }
+    let Some(job_pass) = joblist_pass() else {
+        return Err(JoblistFallback::NoPass);
+    };
+    let Some((plans, total_groups)) = plan_jobs(pieces.iter().copied(), job_pass.tile8) else {
+        return Err(JoblistFallback::PlanDeclined);
+    };
+    let bytes = (plans.len() * JOB_WORDS * 4) as u64;
+    let Some((table, table_at, data)) = crate::texevents::upload_memory(bytes) else {
+        return Err(JoblistFallback::NoTable);
+    };
+    // SAFETY: upload_memory maps at least `bytes` writable bytes at
+    // `data`, and the plans' words are exactly `bytes` of job
+    // records; the caller's contract covers the dispatch.
+    unsafe {
+        for (i, plan) in plans.iter().enumerate() {
+            std::ptr::copy_nonoverlapping(
+                plan.words.as_ptr().cast::<u8>(),
+                data.add(i * JOB_WORDS * 4),
+                JOB_WORDS * 4,
+            );
+        }
+        record_joblist(
+            list,
+            job_pass,
+            &pieces[0].raw,
+            &pieces[0].output,
+            &table,
+            table_at,
+            plans.len(),
+            total_groups,
+        );
+    }
+    Ok((table, plans.len(), joblist_chunks(total_groups).len()))
+}
+
+/// One maximal segment: its job list, or per piece exactly as the
+/// ungrouped path records it, counted either way.
+///
+/// # Safety
+/// As [`try_joblist`], with `pass` the per-piece pass.
+unsafe fn record_unit(
+    list: &ID3D12GraphicsCommandList,
+    pass: &Pass,
+    pieces: &[&Prepared],
+    holds: &mut Vec<ID3D12Resource>,
+) {
+    // SAFETY: the caller's contract above.
+    match unsafe { try_joblist(list, pieces) } {
+        Ok((table, jobs, dispatches)) => {
+            note_joblist_segment(pieces.len(), Ok((jobs, dispatches)));
+            holds.push(table);
+        }
+        Err(reason) => {
+            note_joblist_segment(pieces.len(), Err(reason));
+            // SAFETY: the caller's contract above.
+            unsafe {
+                if crate::perf_flags::detile_batch_state() {
+                    set_state(pass, list);
+                    for prepared in pieces {
+                        dispatch_bound(list, prepared, pass.tile8);
+                    }
+                } else {
+                    for prepared in pieces {
+                        dispatch_with(pass, list, prepared);
                     }
                 }
             }
         }
-        holds
     }
 }
 
@@ -843,6 +905,21 @@ static JOBLIST_FALLBACK_BY_REASON: [AtomicU64; 4] = [const { AtomicU64::new(0) }
 static JOBLIST_FALLBACK_PIECES_BY_REASON: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static JOBLIST_NO_PERPIECE_RUNS: AtomicU64 = AtomicU64::new(0);
 static JOBLIST_NO_PERPIECE_PIECES: AtomicU64 = AtomicU64::new(0);
+/// Grouping accounting (`CLANCY_DETILE_JOBLIST_GROUP`): attempts are
+/// units spanning more than one maximal segment; a success says how
+/// many source segments it merged (merged = source - 1 dispatches
+/// and tables saved, before chunking) and how many pieces it
+/// captured -- including pieces of too-small segments that only
+/// reach the floor grouped. A decline is counted by the same
+/// reasons and then falls back to the unit's own segments, whose
+/// outcomes the segment counters above still record, so the two
+/// readings never double-count a piece.
+static JOBLIST_GROUP_ATTEMPTS: AtomicU64 = AtomicU64::new(0);
+static JOBLIST_GROUP_SUCCESS: AtomicU64 = AtomicU64::new(0);
+static JOBLIST_GROUP_SOURCE_SEGMENTS: AtomicU64 = AtomicU64::new(0);
+static JOBLIST_GROUP_MERGED_SEGMENTS: AtomicU64 = AtomicU64::new(0);
+static JOBLIST_GROUP_PIECES: AtomicU64 = AtomicU64::new(0);
+static JOBLIST_GROUP_FALLBACK_BY_REASON: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// Why a segment recorded per piece instead of as a job list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -880,7 +957,7 @@ fn joblist_log_line() {
         ]
     };
     tracing::info!(
-        "gpu detile job list (CLANCY_DETILE_JOBLIST): {} segments ({} pieces),          {} job-list segments, {} dispatches for {} jobs,          {} fallback segments ({} pieces) by reason too_small/no_pass/plan_declined/no_table          segments {:?} pieces {:?}, no per-piece pass {} runs ({} pieces)",
+        "gpu detile job list (CLANCY_DETILE_JOBLIST): {} segments ({} pieces),          {} job-list segments, {} dispatches for {} jobs,          {} fallback segments ({} pieces) by reason too_small/no_pass/plan_declined/no_table          segments {:?} pieces {:?}, no per-piece pass {} runs ({} pieces),          group (CLANCY_DETILE_JOBLIST_GROUP): {} attempts, {} grouped          ({} source segments, {} merged, {} pieces),          group fallback by reason {:?}",
         JOBLIST_SEGMENTS.load(Ordering::Relaxed),
         JOBLIST_PIECES.load(Ordering::Relaxed),
         JOBLIST_SUCCESS_SEGMENTS.load(Ordering::Relaxed),
@@ -892,6 +969,12 @@ fn joblist_log_line() {
         by_reason(&JOBLIST_FALLBACK_PIECES_BY_REASON),
         JOBLIST_NO_PERPIECE_RUNS.load(Ordering::Relaxed),
         JOBLIST_NO_PERPIECE_PIECES.load(Ordering::Relaxed),
+        JOBLIST_GROUP_ATTEMPTS.load(Ordering::Relaxed),
+        JOBLIST_GROUP_SUCCESS.load(Ordering::Relaxed),
+        JOBLIST_GROUP_SOURCE_SEGMENTS.load(Ordering::Relaxed),
+        JOBLIST_GROUP_MERGED_SEGMENTS.load(Ordering::Relaxed),
+        JOBLIST_GROUP_PIECES.load(Ordering::Relaxed),
+        by_reason(&JOBLIST_GROUP_FALLBACK_BY_REASON),
     );
 }
 
@@ -927,6 +1010,30 @@ fn note_joblist_no_perpiece_pass(pieces: usize) {
     JOBLIST_NO_PERPIECE_PIECES.fetch_add(pieces as u64, Ordering::Relaxed);
     if runs == 1 || runs.is_multiple_of(1000) {
         joblist_log_line();
+    }
+}
+
+/// One grouped unit attempted (`CLANCY_DETILE_JOBLIST_GROUP`):
+/// `Ok` recorded as one job list over `source_segments` maximal
+/// segments, `Err(reason)` declined and fell back to those
+/// segments (counted there, not here, beyond the reason).
+fn note_joblist_group(
+    source_segments: usize,
+    pieces: usize,
+    outcome: Result<(), JoblistFallback>,
+) {
+    JOBLIST_GROUP_ATTEMPTS.fetch_add(1, Ordering::Relaxed);
+    match outcome {
+        Ok(()) => {
+            JOBLIST_GROUP_SUCCESS.fetch_add(1, Ordering::Relaxed);
+            JOBLIST_GROUP_SOURCE_SEGMENTS.fetch_add(source_segments as u64, Ordering::Relaxed);
+            JOBLIST_GROUP_MERGED_SEGMENTS
+                .fetch_add(source_segments.saturating_sub(1) as u64, Ordering::Relaxed);
+            JOBLIST_GROUP_PIECES.fetch_add(pieces as u64, Ordering::Relaxed);
+        }
+        Err(reason) => {
+            JOBLIST_GROUP_FALLBACK_BY_REASON[reason.index()].fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -1096,6 +1203,51 @@ fn segment_bounds(keys: &[(usize, usize)]) -> Vec<(usize, usize)> {
         }
     }
     bounds
+}
+
+/// The units a run records as, as piece indices: ungrouped, the
+/// maximal consecutive segments ([`segment_bounds`]); grouped
+/// (`CLANCY_DETILE_JOBLIST_GROUP`), every piece sharing one
+/// (source, scratch) arena pair in one unit however the pairs
+/// interleave (A-B-A is one A unit and one B unit), units in
+/// first-occurrence order and indices increasing inside a unit, so
+/// each piece is in exactly one unit and a unit's pieces keep run
+/// order. Arena pairs in a run are few, so the linear search is
+/// cheaper than hashing the pair.
+fn joblist_units(keys: &[(usize, usize)], group: bool) -> Vec<Vec<usize>> {
+    if !group {
+        return segment_bounds(keys)
+            .into_iter()
+            .map(|(start, end)| (start..end).collect())
+            .collect();
+    }
+    let mut units: Vec<((usize, usize), Vec<usize>)> = Vec::new();
+    for (at, &key) in keys.iter().enumerate() {
+        match units.iter_mut().find(|(held, _)| *held == key) {
+            Some((_, indices)) => indices.push(at),
+            None => units.push((key, vec![at])),
+        }
+    }
+    units.into_iter().map(|(_, indices)| indices).collect()
+}
+
+/// A unit's own maximal segments, as index slices: the runs of
+/// consecutive indices inside it (inside one unit the arena pair
+/// is constant, so index-consecutive is segment-consecutive). One
+/// slice is an ordinary segment; more is a grouped unit, and these
+/// are its fallback attempts, in run order.
+fn unit_segments(unit: &[usize]) -> Vec<&[usize]> {
+    let mut segments = Vec::new();
+    let mut start = 0;
+    for at in 1..=unit.len() {
+        if at == unit.len() || unit[at] != unit[at - 1] + 1 {
+            if start < at {
+                segments.push(&unit[start..at]);
+            }
+            start = at;
+        }
+    }
+    segments
 }
 
 /// The dispatch chunks of `total_groups` workgroups under
@@ -2119,6 +2271,106 @@ mod tests {
         assert!(!joblist_log_due(1001));
         assert!(joblist_log_due(2000));
         assert!(!joblist_log_due(0));
+    }
+
+    #[test]
+    fn joblist_group_units_merge_nonconsecutive_same_arena() {
+        // A-B-A-C-B-A: ungrouped, six maximal segments (the old
+        // units, index for index); grouped, one unit per arena
+        // pair in first-occurrence order, indices increasing, each
+        // piece in exactly one unit.
+        let keys = [(1, 9), (2, 9), (1, 9), (3, 9), (2, 9), (1, 9)];
+        assert_eq!(
+            joblist_units(&keys, false),
+            vec![vec![0], vec![1], vec![2], vec![3], vec![4], vec![5]]
+        );
+        let units = joblist_units(&keys, true);
+        assert_eq!(units, vec![vec![0, 2, 5], vec![1, 4], vec![3]]);
+        let mut seen: Vec<usize> = units.iter().flatten().copied().collect();
+        seen.sort_unstable();
+        assert_eq!(seen, (0..keys.len()).collect::<Vec<_>>());
+        // Same source, different scratch (or the reverse) is a
+        // different pair and never merges: the job list binds one
+        // of each.
+        assert_eq!(
+            joblist_units(&[(1, 9), (1, 8), (1, 9), (2, 9)], true),
+            vec![vec![0, 2], vec![1], vec![3]]
+        );
+        assert!(joblist_units(&[], true).is_empty());
+        assert!(joblist_units(&[], false).is_empty());
+        // A unit's fallback segments are its consecutive runs, in
+        // run order; a plain segment is its own only fallback.
+        assert_eq!(
+            unit_segments(&[0, 1, 4, 5, 6, 9]),
+            vec![&[0, 1][..], &[4, 5, 6][..], &[9][..]]
+        );
+        assert_eq!(unit_segments(&[3, 4, 5]), vec![&[3, 4, 5][..]]);
+        assert!(unit_segments(&[]).is_empty());
+        // Two too-small A segments around a B segment reach the
+        // floor only grouped -- the capture grouping exists for.
+        let keys = [(1, 9), (1, 9), (2, 9), (2, 9), (2, 9), (2, 9), (1, 9), (1, 9)];
+        let units = joblist_units(&keys, true);
+        assert_eq!(units, vec![vec![0, 1, 6, 7], vec![2, 3, 4, 5]]);
+        assert!(units.iter().all(|unit| unit.len() >= JOBLIST_MIN_JOBS));
+        assert!(
+            segment_bounds(&keys)
+                .iter()
+                .filter(|(start, end)| end - start < JOBLIST_MIN_JOBS)
+                .count()
+                == 2
+        );
+    }
+
+    #[test]
+    fn joblist_grouped_order_keeps_every_job_record() {
+        // Grouping only reorders jobs in the table: each piece's
+        // record is identical grouped or segmented except its
+        // group prefix, and the prefixes still partition the total
+        // workgroups, so the kernel's search finds the same piece
+        // for every workgroup and writes the same bytes (the
+        // addressing itself is proven per element above).
+        let layout = layout_with(Swizzle::SW_64KB_S, Dimension::Tex2d, 512, 512, 1, 16, 1);
+        let row_pitch = (512 * 16u32).next_multiple_of(256);
+        // Pieces 0,2,4 share arena A and 1,3 arena B in run order;
+        // grouped A records as [0, 2, 4] in one table.
+        let offsets = [
+            (4096u64, 512u64),
+            (8192, 1024),
+            (65_536, 131_072),
+            (4096, 512),
+            (131_072, 262_144),
+        ];
+        let mut segmented = Vec::new();
+        let mut total = 0;
+        for &(raw_at, output_at) in &offsets {
+            let plan = planned_job(&layout, 0, row_pitch, raw_at, output_at, false, total);
+            total += plan.groups;
+            segmented.push(plan);
+        }
+        let grouped_order = [0usize, 2, 4];
+        let mut grouped = Vec::new();
+        let mut grouped_total = 0;
+        for &piece in &grouped_order {
+            let (raw_at, output_at) = offsets[piece];
+            let plan = planned_job(&layout, 0, row_pitch, raw_at, output_at, false, grouped_total);
+            grouped_total += plan.groups;
+            grouped.push(plan);
+        }
+        for (plan, &piece) in grouped.iter().zip(&grouped_order) {
+            assert_eq!(plan.groups, segmented[piece].groups);
+            assert_eq!(plan.words[..28], segmented[piece].words[..28]);
+            assert_eq!(plan.words[29..], segmented[piece].words[29..]);
+        }
+        assert_eq!(
+            grouped_total,
+            grouped_order.iter().map(|&piece| segmented[piece].groups).sum::<u32>()
+        );
+        for group in 0..grouped_total {
+            let job = job_for_group(&grouped, group).expect("job for group");
+            let prefix = grouped[job].words[28];
+            assert!(prefix <= group && group < prefix + grouped[job].groups);
+        }
+        assert_eq!(job_for_group(&grouped, grouped_total), None);
     }
 
     #[test]
