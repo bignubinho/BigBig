@@ -60,6 +60,7 @@ const RUNTIME_ONLY: &[&str] = &[
     // never a pipeline's description.
     "CLANCY_DRAWN_CAP",
     "CLANCY_DRAWN_UNCAPPED_AUTO",
+    "CLANCY_WARM_VRAM_CAP",
     // The D16 depth-bias scaling (pipeline/host.rs): the blob name carries
     // it (host_changes), the warm manifest does not.
     "CLANCY_D16_BIAS",
@@ -111,6 +112,11 @@ const RUNTIME_ONLY: &[&str] = &[
     "CLANCY_THIN_WAIT_STATS",
     "CLANCY_THIN_PRIORITY",
     "CLANCY_VIEW_LOG",
+    // vodkafps-b: yields, burst counters and the sparse check change
+    // where/when work runs or only count it, never a description.
+    "CLANCY_THIN_STREAM_YIELD",
+    "CLANCY_HEAP_BURST_STATS",
+    "CLANCY_SPARSE_CHECK",
     // V2.24 thin knobs: who translates and in what hand-over size, never
     // a pipeline's description. The legacy `LARP_THIN_*` names never
     // entered the identity (only `CLANCY_`/`VKD3D_` are hashed); listed
@@ -201,6 +207,7 @@ const RUNTIME_ONLY: &[&str] = &[
     // land; never a pipeline description.
     "CLANCY_DS_TEX_PRIO",
     "CLANCY_LANDING_PRIO",
+    "CLANCY_DS_YIELD",
     "CLANCY_TEXEVENTS_PRIO",
     "CLANCY_HOSTED_RETRY",
     "CLANCY_DRAIN_CARRY",

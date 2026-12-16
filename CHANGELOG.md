@@ -11,6 +11,31 @@ Base: Clancy oficial v1.8.3, fork lado a lado, oficial intacto como rollback.
 Hardware de medição: RX 9070 16 GB + Ryzen 5 5600 + 32 GB DDR4-3200,
 2560×1440. Meta: tudo no full, 35 fps nativos, sem gráfico feio.
 
+## Nao lancado - vodkafps-b (pecas restantes Vodka 0.7.6/RDNA pre.4; opt-in OFF)
+
+- CLANCY_THIN_STREAM_YIELD=1: tradutor em lista de fundo que ninguem
+  espera cede o nucleo a cada 4 chunks (nunca com submissao drenando,
+  lista requerida, waiter ou inline); yields contados na linha do
+  CLANCY_THIN_WAIT_STATS.
+- CLANCY_DS_YIELD=1: worker de I/O do DirectStorage cede o nucleo a
+  cada 4 jobs terminados, antes da proxima leitura; landing nao cede
+  (publica a conclusao da textura).
+- Heap-pass paralelo (pre.4) NAO portado: picks mutavel sob um lock so,
+  acoplado a kernel/device-removed/spans; no lugar,
+  CLANCY_HEAP_BURST_STATS=1 conta slots/pass em buckets 64/1024/8192
+  com ms medio, linha a cada 256 passes, para julgar se burst paga o
+  redesenho.
+- CLANCY_WARM_VRAM_CAP=1: cap de pipelines drawn residentes escalado
+  por VRAM (1/32 da placa a ~70 KiB/pipeline, clamp 1500..12000;
+  16 GiB = 7489) em vez do fixo 6000; CLANCY_DRAWN_CAP explicito e o
+  lift uncapped continuam vencendo.
+- CLANCY_SPARSE_CHECK=1: diagnostico que valida cada batch de
+  UpdateTileMappings e invariantes do registro sparse, conta e avisa
+  sem alterar nenhum mapeamento.
+- Tudo opt-in OFF e runtime-only; nenhum default muda, nenhum ganho
+  de fps declarado: NAO QUANTIFICAVEL SEM BENCHMARK. A/B um fator por
+  vez, mesma rota, sem Frame Generation, abertura pedida pelo Diego.
+
 ## V3.20 - fpsports (heap K2 shadow + detile joblist group; opt-in OFF)
 
 - Rust: CLANCY_HEAP_K2_SHADOW=1 (OFF, runtime-only) classifica cada

@@ -12,6 +12,31 @@ rollback. Measurement hardware: RX 9070 16 GB + Ryzen 5 5600 + 32 GB
 DDR4-3200, 2560×1440. Goal: everything on full, 35 native fps, no ugly
 picture.
 
+## Unreleased - vodkafps-b (remaining Vodka 0.7.6/RDNA pre.4 pieces; opt-in OFF)
+
+- CLANCY_THIN_STREAM_YIELD=1: a translator on a background list
+  nobody waits on yields its core every 4 chunks (never while a
+  submission drains, on a required list, with a waiter, or inline);
+  yields counted on the CLANCY_THIN_WAIT_STATS line.
+- CLANCY_DS_YIELD=1: a DirectStorage I/O worker yields its core
+  after every 4 finished jobs, before the next read; landing never
+  yields (it publishes texture completion).
+- The parallel heap pass (pre.4) is NOT ported: one mutable picks
+  map under one lock, coupled to the kernel, device-removed check
+  and spans; instead CLANCY_HEAP_BURST_STATS=1 counts slots/pass in
+  64/1024/8192 buckets with mean ms, a line every 256 passes, to
+  judge whether bursts pay for that redesign.
+- CLANCY_WARM_VRAM_CAP=1: the resident drawn-pipeline cap scaled by
+  VRAM (1/32 of the card at ~70 KiB/pipeline, clamped 1500..12000;
+  16 GiB = 7489) instead of the fixed 6000; an explicit
+  CLANCY_DRAWN_CAP and the uncapped lift still win.
+- CLANCY_SPARSE_CHECK=1: a diagnostic validating each
+  UpdateTileMappings batch and the sparse registry invariants,
+  counting and warning without altering any mapping.
+- All opt-in OFF and runtime-only; no default changes, no fps gain
+  claimed: NOT QUANTIFIABLE WITHOUT BENCHMARK. One-factor A/B, same
+  route, no Frame Generation, opening requested by Diego.
+
 ## V3.20 - fpsports (heap K2 shadow + detile joblist group; opt-in OFF)
 
 - Rust: CLANCY_HEAP_K2_SHADOW=1 (OFF, runtime-only) classifies every

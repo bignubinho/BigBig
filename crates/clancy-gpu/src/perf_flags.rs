@@ -103,6 +103,13 @@ pub(crate) const FLAGS: &[&str] = &[
     "CLANCY_DUMP_PROBE",
     // vodkafps frente A: wait/miss/bind/owned counters, opt-in.
     "CLANCY_VODKA_STATS",
+    // vodkafps-b: the Vodka v0.7.6/RDNA pre.4 pieces left over, all
+    // opt-in OFF, all runtime-only (an A/B never cools the manifest).
+    "CLANCY_THIN_STREAM_YIELD",
+    "CLANCY_DS_YIELD",
+    "CLANCY_HEAP_BURST_STATS",
+    "CLANCY_WARM_VRAM_CAP",
+    "CLANCY_SPARSE_CHECK",
 ];
 
 fn format_flag_log(var: &str, label: &str) -> String {
@@ -1304,6 +1311,69 @@ pub(crate) fn thin_demand() -> bool {
 pub(crate) fn thin_wait_stats() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_flag(&ON, "CLANCY_THIN_WAIT_STATS", "perf: thin-list wait counters (CLANCY_THIN_WAIT_STATS)", false)
+}
+
+/// Translator stream yield (`CLANCY_THIN_STREAM_YIELD=1`, opt-in;
+/// Vodka v0.7.6's `THIN_STREAM_YIELD`): a translator working a
+/// background recording nobody waits on yields its core every
+/// `WORKER_QUANTUM` chunks, so the title's streaming threads and the
+/// DirectStorage workers are not queued behind next-frame lists on a
+/// 6c/12t part. Never while a submission is draining, never on a
+/// required recording, never with a waiter on it, and never on the
+/// submitting thread translating inline (`crate::list::thin`). Off:
+/// no yield, exactly as before. Inert without `CLANCY_DEFER_LISTS`.
+/// Runtime-only in the warm manifest.
+#[inline]
+pub(crate) fn thin_stream_yield() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_flag(&ON, "CLANCY_THIN_STREAM_YIELD", "perf: translator stream yield (CLANCY_THIN_STREAM_YIELD)", false)
+}
+
+/// Heap-pass burst counters (`CLANCY_HEAP_BURST_STATS=1`, opt-in,
+/// counters only; the measurement half of Vodka RDNA pre.4's parallel
+/// heap-pass view remaking): how many slots a pass looks at, bucketed
+/// at the 64-view line pre.4 starts helpers at (and at 1,024/8,192),
+/// with the pass time, said every 256 passes (`crate::draw`). The
+/// parallel pass itself is NOT ported: `Picks` is one mutable map
+/// under one lock for the whole pass, coupled to the heap kernel and
+/// the device-removed check, so helpers would race it; this counter
+/// is the judge of whether a burst ever pays for that redesign. Off:
+/// nothing counted. Runtime-only in the warm manifest.
+#[inline]
+pub(crate) fn heap_burst_stats() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_flag(&ON, "CLANCY_HEAP_BURST_STATS", "perf: heap-pass burst counters (CLANCY_HEAP_BURST_STATS)", false)
+}
+
+/// Warm preload cap scaled by VRAM (`CLANCY_WARM_VRAM_CAP=1`,
+/// opt-in; Vodka RDNA main's warm preload cap by VRAM): the drawn
+/// pipelines kept resident are capped by a VRAM budget (a 32nd of the
+/// card at the measured ~70 KiB a pipeline) instead of the fixed
+/// 6,000, clamped 1,500..=12,000 (`crate::pipeline::created`). An
+/// explicit `CLANCY_DRAWN_CAP` and the roomy-PC uncapped lift still
+/// win; an unknown card keeps 6,000. Off: the fixed cap, exactly as
+/// before. Runtime-only in the warm manifest.
+#[inline]
+pub(crate) fn warm_vram_cap() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_flag(&ON, "CLANCY_WARM_VRAM_CAP", "perf: warm preload cap by VRAM (CLANCY_WARM_VRAM_CAP)", false)
+}
+
+/// Sparse tile-mapping check (`CLANCY_SPARSE_CHECK=1`, opt-in,
+/// diagnostic only; Vodka RDNA pre.3's sparse check for an RX 9070 XT
+/// hang): every `UpdateTileMappings` batch is validated before it is
+/// sent (no zero-tile op, no overlapping tile range on one resource,
+/// no range past `u32`) and the registry's invariants are counted
+/// (a chunk past its buffer, a live mapped chunk with no user and no
+/// idle stamp, a to-map entry gone or already mapped). Violations
+/// are warned and counted; nothing is altered, dropped or reordered,
+/// so a clean run says the mappings were well-formed and a dirty one
+/// names the send. Off: no check, no cost per submit. Runtime-only
+/// in the warm manifest.
+#[inline]
+pub(crate) fn sparse_check() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_flag(&ON, "CLANCY_SPARSE_CHECK", "perf: sparse tile-mapping check (CLANCY_SPARSE_CHECK)", false)
 }
 
 /// Host-copy change log kept for the heap pass (`CLANCY_VIEW_LOG=<n>`,

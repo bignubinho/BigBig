@@ -940,7 +940,19 @@ pub(crate) fn drawn() -> HashSet<String> {
             let asked = std::env::var("CLANCY_DRAWN_CAP").ok();
             let auto = drawn_uncapped_auto(std::env::var("CLANCY_DRAWN_UNCAPPED_AUTO").ok().as_deref());
             let (ram_gib, card_bytes) = (super::total_ram_gib(), card_memory());
-            let cap = drawn_cap(asked.as_deref(), auto, ram_gib, card_bytes);
+            let vram = crate::perf_flags::warm_vram_cap();
+            let cap = drawn_cap_vram(asked.as_deref(), auto, ram_gib, card_bytes, vram);
+            if vram
+                && asked.as_deref().map(str::trim).and_then(|v| v.parse::<usize>().ok()).is_none()
+                && cap != usize::MAX
+            {
+                tracing::info!(
+                    cap,
+                    card_mb = ?card_bytes.map(|b| b >> 20),
+                    "pipelines: the drawn list is capped by VRAM (CLANCY_WARM_VRAM_CAP=1; \
+                     CLANCY_DRAWN_CAP overrides)"
+                );
+            }
             if auto
                 && cap == usize::MAX
                 && asked.as_deref().map(str::trim).and_then(|v| v.parse::<usize>().ok()).is_none()
@@ -970,6 +982,21 @@ pub(crate) fn drawn() -> HashSet<String> {
 /// more and `card_bytes` of [`CARD_UNCAPPED_FROM`] or more, and
 /// [`DRAWN_CAP`] otherwise (less of either, either unknown, or `auto` off).
 fn drawn_cap(value: Option<&str>, auto: bool, ram_gib: Option<u64>, card_bytes: Option<u64>) -> usize {
+    drawn_cap_vram(value, auto, ram_gib, card_bytes, false)
+}
+
+/// [`drawn_cap`] with the VRAM-scaled cap (`CLANCY_WARM_VRAM_CAP`):
+/// an explicit `CLANCY_DRAWN_CAP` still wins either way and the
+/// roomy-PC lift still uncaps; only the fixed [`DRAWN_CAP`] default
+/// becomes [`warm_vram_cap`]'s figure for the card (the fixed cap
+/// where the card is unknown). Pure.
+fn drawn_cap_vram(
+    value: Option<&str>,
+    auto: bool,
+    ram_gib: Option<u64>,
+    card_bytes: Option<u64>,
+    vram: bool,
+) -> usize {
     let roomy = auto
         && ram_gib.is_some_and(|gib| gib >= UNCAPPED_FROM_GIB)
         && card_bytes.is_some_and(|bytes| bytes >= CARD_UNCAPPED_FROM);
@@ -977,8 +1004,20 @@ fn drawn_cap(value: Option<&str>, auto: bool, ram_gib: Option<u64>, card_bytes: 
         Some(0) => usize::MAX,
         Some(n) => n,
         None if roomy => usize::MAX,
+        None if vram => card_bytes.map_or(DRAWN_CAP, warm_vram_cap),
         None => DRAWN_CAP,
     }
+}
+
+/// The VRAM-scaled drawn cap (`CLANCY_WARM_VRAM_CAP`): a 32nd of the
+/// card's memory at the measured ~70 KiB of VRAM a kept pipeline
+/// holds (the [`DRAWN_CAP`] comment), clamped 1,500..=12,000 so a
+/// small card still warms a useful list and a large one does not
+/// keep the whole history. 8 GiB: 3,744; 12 GiB: 5,617; 16 GiB
+/// (the RX 9070): 7,489; 24 GiB: 11,234. Pure.
+fn warm_vram_cap(card_bytes: u64) -> usize {
+    const PER_PIPELINE: u64 = 70 << 10;
+    ((card_bytes / 32) / PER_PIPELINE).clamp(1_500, 12_000) as usize
 }
 
 /// The last `cap` distinct keys of the drawn list's `bytes` (its whole lines,
@@ -1487,6 +1526,27 @@ mod tests {
         assert_eq!(drawn_cap(Some(" 300 "), false, None, None), 300);
         assert_eq!(drawn_cap(Some("0"), false, None, None), usize::MAX);
         assert_eq!(drawn_cap(Some("lots"), false, None, None), DRAWN_CAP);
+    }
+
+    #[test]
+    fn the_warm_vram_cap_scales_with_the_card_and_loses_to_explicit() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(warm_vram_cap(8 * GIB), 3_744);
+        assert_eq!(warm_vram_cap(12 * GIB), 5_617);
+        assert_eq!(warm_vram_cap(16 * GIB), 7_489);
+        assert_eq!(warm_vram_cap(24 * GIB), 11_234);
+        // The clamps: a tiny card still warms, a huge one is bounded.
+        assert_eq!(warm_vram_cap(2 * GIB), 1_500);
+        assert_eq!(warm_vram_cap(64 * GIB), 12_000);
+        // Off: the fixed cap, exactly as before, whatever the card.
+        assert_eq!(drawn_cap_vram(None, false, None, Some(16 * GIB), false), DRAWN_CAP);
+        // On: scaled; an unknown card keeps the fixed cap.
+        assert_eq!(drawn_cap_vram(None, false, None, Some(16 * GIB), true), 7_489);
+        assert_eq!(drawn_cap_vram(None, false, None, None, true), DRAWN_CAP);
+        // An explicit cap and the roomy lift both win over the scale.
+        assert_eq!(drawn_cap_vram(Some("300"), false, None, Some(16 * GIB), true), 300);
+        assert_eq!(drawn_cap_vram(Some("0"), false, None, Some(8 * GIB), true), usize::MAX);
+        assert_eq!(drawn_cap_vram(None, true, Some(31), Some(16 * GIB), true), usize::MAX);
     }
 
     #[test]

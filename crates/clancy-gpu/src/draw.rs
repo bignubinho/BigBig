@@ -1677,6 +1677,72 @@ pub(crate) static HEAP_PASS_VIEWS: [AtomicU64; 2] = [const { AtomicU64::new(0) }
 /// their logs keep); in a diagnostics build, the sweep's share
 /// (`SWEEP_PASSES`).
 pub(crate) static HEAP_PASS_WHY: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// Heap-pass burst counters (`CLANCY_HEAP_BURST_STATS`, opt-in,
+/// counters only): passes, of them looking at 64/1,024/8,192 slots
+/// or more (64 is where Vodka RDNA pre.4 starts its parallel
+/// helpers), the most slots a pass looked at, and the slots and
+/// microseconds summed, since the last line. The parallel pass is
+/// deliberately not ported: the pass holds `HEAP_PICKS`' one mutable
+/// `Picks` (slots/by_entry/by_watch/spans/kernel) under one lock for
+/// its whole run, resolves through the descriptor stripes, checks
+/// device-removed every 64 views and publishes spans/holds at the
+/// end, so helpers would need the picks split by slot range with a
+/// merge of spans, kernel candidates and holds -- a redesign whose
+/// payoff this counter judges first. If bursts at 64+ are rare or
+/// the pass is already under ~0.5 ms at them, there is nothing to
+/// parallelise; if they dominate preparing, the split is designed
+/// against these numbers, not guessed.
+pub(crate) static HEAP_BURST: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+
+/// Which burst bucket `slots` falls in: 0 under 64, 1 from 64,
+/// 2 from 1,024, 3 from 8,192. Pure.
+fn heap_burst_bucket(slots: usize) -> usize {
+    match slots {
+        0..64 => 0,
+        64..1_024 => 1,
+        1_024..8_192 => 2,
+        _ => 3,
+    }
+}
+
+/// One pass for [`HEAP_BURST`]; every 256 passes the window is said
+/// at info level and reset (the pass is once a frame, so the line
+/// is a few seconds of route).
+fn record_heap_burst(slots: usize, micros: u64) {
+    let passes = HEAP_BURST[0].fetch_add(1, Ordering::Relaxed) + 1;
+    match heap_burst_bucket(slots) {
+        1 => {
+            HEAP_BURST[1].fetch_add(1, Ordering::Relaxed);
+        }
+        2 => {
+            HEAP_BURST[1].fetch_add(1, Ordering::Relaxed);
+            HEAP_BURST[2].fetch_add(1, Ordering::Relaxed);
+        }
+        3 => {
+            HEAP_BURST[1].fetch_add(1, Ordering::Relaxed);
+            HEAP_BURST[2].fetch_add(1, Ordering::Relaxed);
+            HEAP_BURST[3].fetch_add(1, Ordering::Relaxed);
+        }
+        _ => {}
+    }
+    HEAP_BURST[4].fetch_max(slots as u64, Ordering::Relaxed);
+    HEAP_BURST[5].fetch_add(slots as u64, Ordering::Relaxed);
+    HEAP_BURST[6].fetch_add(micros, Ordering::Relaxed);
+    if passes.is_multiple_of(256) {
+        let take = |i: usize| HEAP_BURST[i].swap(0, Ordering::Relaxed);
+        let (window, ge64, ge1024, ge8192, most, total_slots, total_us) =
+            (take(0), take(1), take(2), take(3), take(4), take(5), take(6));
+        if window > 0 {
+            tracing::info!(
+                "heap pass burst (CLANCY_HEAP_BURST_STATS, last {window} passes): \
+                 {ge64} looked at 64+ slots, {ge1024} at 1024+, {ge8192} at 8192+; \
+                 most {most} slots, mean {:.0} slots and {:.2} ms a pass",
+                total_slots as f64 / window as f64,
+                total_us as f64 / window as f64 / 1e3,
+            );
+        }
+    }
+}
 /// What the sweep's looks found that none of the events had named
 /// ([`Picks::unheard`]): a view that had ended; a view whose memory has no
 /// copy any more; a copy where there was none; another copy; another range
@@ -4664,6 +4730,9 @@ impl State {
         HEAP_PASS_VIEWS[1].fetch_add(spans.len() as u64, Ordering::Relaxed);
         HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
         HEAP_BUFFER_MICROS.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        if crate::perf_flags::heap_burst_stats() {
+            record_heap_burst(slots_len, started.elapsed().as_micros() as u64);
+        }
         static LOGGED: AtomicU64 = AtomicU64::new(0);
         // The first pass and every growth of the set by half.
         let seen = LOGGED.load(Ordering::Relaxed);
@@ -9048,6 +9117,18 @@ mod picks_tests {
         assert_eq!(*reader[0].0, 1);
         drop(reader);
         assert_eq!(weak.strong_count(), 0, "the invalidated cache still owns the removed copy");
+    }
+
+    #[test]
+    fn heap_burst_buckets_at_the_parallel_thresholds() {
+        assert_eq!(super::heap_burst_bucket(0), 0);
+        assert_eq!(super::heap_burst_bucket(63), 0);
+        assert_eq!(super::heap_burst_bucket(64), 1);
+        assert_eq!(super::heap_burst_bucket(1_023), 1);
+        assert_eq!(super::heap_burst_bucket(1_024), 2);
+        assert_eq!(super::heap_burst_bucket(8_191), 2);
+        assert_eq!(super::heap_burst_bucket(8_192), 3);
+        assert_eq!(super::heap_burst_bucket(83_000), 3);
     }
 
     #[test]
