@@ -154,6 +154,7 @@ pub(crate) fn prep_clock() -> Option<std::time::Instant> {
 pub(crate) fn prep_submission() {
     tex_age_submission();
     crate::mipgap::window_tick();
+    crate::drain_stats::window_tick();
     if !crate::perf_flags::prep_times() {
         return;
     }
@@ -5302,11 +5303,15 @@ pub(crate) fn take() -> Option<Drained> {
         crate::perf_flags::drain_budget()
     };
     let tex_age = crate::perf_flags::tex_age();
+    let drain_stats = crate::perf_flags::drain_stats();
+    crate::drain_stats::note_tex_take(cap_opt, snap.0);
     let age_now = crate::frame::current();
     let drain_began = std::time::Instant::now();
     let mut read_bytes = 0u64;
     let mut read_any = false;
     let mut counted_deferral = false;
+    let mut deferred_cap_events = 0u64;
+    let mut deferred_budget_events = 0u64;
     let (pending, mut mirrors, unbind, mut remakes) = loop {
         let unread: Vec<(u64, Arc<Late>)> = with_queue(|q| {
             let unread = |p: &&Pending| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading);
@@ -5420,6 +5425,9 @@ pub(crate) fn take() -> Option<Drained> {
                     continue;
                 }
                 if !drain_cap_allows_opt(cap_opt, read_bytes) {
+                    if drain_stats && !counted_deferral {
+                        deferred_cap_events += 1;
+                    }
                     if tex_age && !counted_deferral {
                         TEX_DEFERRED_CAP[late.ready_at_creation as usize]
                             .fetch_add(1, Relaxed);
@@ -5431,6 +5439,9 @@ pub(crate) fn take() -> Option<Drained> {
                 // extending this one's hitch. The first waiting upload
                 // always goes, so the queue moves every drain.
                 if read_any && !budget.is_zero() && drain_began.elapsed() >= budget {
+                    if drain_stats && !counted_deferral {
+                        deferred_budget_events += 1;
+                    }
                     if tex_age && !counted_deferral {
                         TEX_DEFERRED_BUDGET[late.ready_at_creation as usize]
                             .fetch_add(1, Relaxed);
@@ -5550,6 +5561,13 @@ pub(crate) fn take() -> Option<Drained> {
                 match taken {
                     Some(taken) => break taken,
                     None => {
+                        crate::drain_stats::note_tex_done(
+                            read_bytes,
+                            drain_began.elapsed(),
+                            0,
+                            deferred_cap_events,
+                            deferred_budget_events,
+                        );
                         crate::perf_flags::carry_debit(read_bytes, drain_began.elapsed());
                         return None;
                     }
@@ -5624,6 +5642,13 @@ pub(crate) fn take() -> Option<Drained> {
     prep_us(10, began);
     // The adaptive drain cap's sample (`CLANCY_DRAIN_CAP_ADAPTIVE`):
     // how long this drain spent reading, for the next one's cap.
+    crate::drain_stats::note_tex_done(
+        read_bytes,
+        drain_began.elapsed(),
+        uploads.len(),
+        deferred_cap_events,
+        deferred_budget_events,
+    );
     crate::perf_flags::note_drain_sample(drain_began.elapsed(), read_bytes);
     crate::perf_flags::carry_debit(read_bytes, drain_began.elapsed());
     Some(Drained { unbind, uploads, mirrors, remakes })

@@ -20,6 +20,7 @@ mod ab;
 mod metrics;
 mod hitch;
 pub mod mipgap;
+mod drain_stats;
 mod submitahead;
 mod submitzones;
 pub mod framewaits;

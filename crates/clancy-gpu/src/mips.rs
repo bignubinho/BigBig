@@ -1100,6 +1100,7 @@ pub(crate) fn take() -> Vec<Vec<QueuedOp>> {
         let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
         if queued.is_empty() {
             crate::texevents::tex_age_drain_empty(0);
+            crate::drain_stats::note_mips_empty();
             return Vec::new();
         }
         return vec![std::mem::take(&mut *queued)];
@@ -1119,6 +1120,7 @@ pub(crate) fn take() -> Vec<Vec<QueuedOp>> {
             let queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
             if queued.is_empty() {
                 crate::texevents::tex_age_drain_empty(0);
+            crate::drain_stats::note_mips_empty();
                 return Vec::new();
             }
             let mut handles: Vec<u64> = queued.iter().map(|q| q.handle).collect();
@@ -1161,6 +1163,7 @@ pub(crate) fn take() -> Vec<Vec<QueuedOp>> {
         let queued = std::mem::take(&mut *OPS.lock().unwrap_or_else(|e| e.into_inner()));
         if queued.is_empty() {
             crate::texevents::tex_age_drain_empty(0);
+            crate::drain_stats::note_mips_empty();
             return Vec::new();
         }
         let (taken_groups, remaining) =
@@ -1175,6 +1178,7 @@ pub(crate) fn take() -> Vec<Vec<QueuedOp>> {
     let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
     if queued.is_empty() {
         crate::texevents::tex_age_drain_empty(0);
+            crate::drain_stats::note_mips_empty();
         return Vec::new();
     }
     // The guard is held across the body, so the queue another
@@ -1201,6 +1205,8 @@ fn take_from(
     visible_prio: bool,
     expected_boost: bool,
 ) -> (Vec<Vec<QueuedOp>>, Vec<QueuedOp>) {
+    let drain_stats = crate::perf_flags::drain_stats();
+    let select_began = drain_stats.then(std::time::Instant::now);
     let mut groups = group_by(queued.len(), |at| {
         let q = &queued[at];
         OpMeta {
@@ -1249,7 +1255,7 @@ fn take_from(
             crate::frame::current(),
         )
     };
-    if crate::perf_flags::tex_age() {
+    if crate::perf_flags::tex_age() || drain_stats {
         let now = crate::frame::current();
         let mut is_taken = vec![false; groups.len()];
         for &at in &taken {
@@ -1291,9 +1297,24 @@ fn take_from(
         let head_oversize = cap.is_some_and(|cap| {
             taken.first().is_some_and(|&at| groups[at].bytes > cap)
         });
-        crate::texevents::tex_age_mips_drain(
-            taken_n, taken_b, def_n, def_b, def_vis, overshoot, head_oversize, open_def,
-        );
+        if crate::perf_flags::tex_age() {
+            crate::texevents::tex_age_mips_drain(
+                taken_n, taken_b, def_n, def_b, def_vis, overshoot, head_oversize, open_def,
+            );
+        }
+        if drain_stats {
+            crate::drain_stats::note_mips_drain(
+                cap,
+                groups.len(),
+                taken.len(),
+                taken_bytes,
+                def_n.iter().sum::<u64>() as usize,
+                def_b.iter().sum(),
+                overshoot,
+                head_oversize,
+                select_began.map_or(0, |began| began.elapsed().as_micros() as u64),
+            );
+        }
     }
     let mut slots: Vec<Option<QueuedOp>> = queued.into_iter().map(Some).collect();
     let taken_groups: Vec<Vec<QueuedOp>> = taken
@@ -1378,7 +1399,7 @@ pub(crate) fn group_make_failed(group: &[QueuedOp]) -> bool {
 pub(crate) fn tex_age_deferred_groups(groups: &[Vec<QueuedOp>]) {
     if groups.is_empty()
         || !crate::perf_flags::mips_drain()
-        || !crate::perf_flags::tex_age()
+        || (!crate::perf_flags::tex_age() && !crate::perf_flags::drain_stats())
     {
         return;
     }
@@ -1398,7 +1419,10 @@ pub(crate) fn tex_age_deferred_groups(groups: &[Vec<QueuedOp>]) {
             bytes[class] += group.iter().map(|q| q.bytes).sum::<u64>();
         }
     }
-    crate::texevents::tex_age_mips_budget_deferred(n, bytes);
+    if crate::perf_flags::tex_age() {
+        crate::texevents::tex_age_mips_budget_deferred(n, bytes);
+    }
+    crate::drain_stats::note_mips_budget_deferred(n.iter().sum(), bytes.iter().sum());
 }
 
 /// The record of `handle`, or the premise its use breaks: not of a
