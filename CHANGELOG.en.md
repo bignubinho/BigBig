@@ -12,7 +12,39 @@ rollback. Measurement hardware: RX 9070 16 GB + Ryzen 5 5600 + 32 GB
 DDR4-3200, 2560×1440. Goal: everything on full, 35 native fps, no ugly
 picture.
 
-## Unreleased (next deploy) - Clancy 1.9.2 pieces B, all opt-in OFF
+## Unreleased (next deploy) - selective Clancy 1.9.2 + 1.9.3
+
+All opt-in OFF and runtime-only in the manifest, except: the copy-queue
+global barrier off on AMD by default (RX 9070 stability, rollback
+`CLANCY_COPY_ENHANCED_BARRIER=1`) and two flagless 1.9.3 fixes (allocator
+mutex built at run time for an old VC++ runtime; crash log written in one
+piece). No fps gain declared: promotion only by one-factor A/B, same
+route, no Frame Generation.
+
+- **Copy queue without the global barrier on AMD** (1.9.2 23052886f7):
+  `CLANCY_COPY_ENHANCED_BARRIER` unset = off on AMD/on elsewhere, `1`
+  forces on, `0` off; barrier/run counters in the log.
+- **`CLANCY_TITLE_PRIORITY_CAP=1`** (1.9.2 a5988698e6): title priorities
+  held at above normal, time-critical passes. (In 1.9.3 upstream
+  defaults it on for <=12-thread or hybrid CPUs; here it stays opt-in,
+  and the measurement PC has 12 threads.)
+- **`CLANCY_PAGER_YIELD=1`** (1.9.2 920c68effd): yield after a >16
+  pager refusal streak, counter in the admission line.
+- **`CLANCY_DRAWN_UNCAPPED_AUTO=1`** (1.9.2 e9ac983+6f42b2): lifts the
+  drawn-pipeline cap only with RAM >=23 GiB and card >=11 GiB; an
+  explicit `CLANCY_DRAWN_CAP` wins both ways.
+- **`CLANCY_D16_BIAS=1`** (1.9.3 87084ed, upstream defaults it on):
+  D16 constant depth bias x256 for the D24 host (shadow acne); new blob
+  name, kept-list key unchanged. The same piece's secondary sampler bias
+  already existed here (`CLANCY_SECONDARY_BIAS`, on).
+- **`CLANCY_CARD_WAIT_WATCHDOG=1`** (1.9.3 a317932+52d92aa, upstream
+  unconditional): feeds the title watchdog from 5 s to 60 s into a long
+  card wait.
+- Left out this round, reasons in the report: retire hold (measured
+  slower upstream, OFF, 8 GB page faults; our retire differs), AMD heap
+  slot and skinning fold (shader translation/epoch, mass retranslation),
+  FSR 3 for RX 5000/6000 (not the RX 9070), PS5 Pro profile and launcher
+  hints (custom launcher).
 - **`CLANCY_MESH_WARM=1` (opt-in, off; upstream 1.9.2 f3a455a053
   defaults it on):** a mesh pipeline a worker makes in play and keeps
   is recorded once on that worker, before publishing, into a list of
@@ -31,7 +63,6 @@ picture.
   writer (or the flag), the submit writes inline as before. Offline
   order/integrity/failure tests. Runtime-only in the manifest. No
   gain claimed without a same-route A/B, no FG.
-## Unreleased (next deploy) - selective Clancy 1.9.2 (C pieces, opt-in)
 - `CLANCY_INFLATE=libdeflate` (opt-in, default unchanged `zlib` streaming):
   whole-buffer zlib inflate via libdeflate in the DirectStorage workers,
   adapted from Clancy 1.9.2 (73a4017), falling back to the streaming

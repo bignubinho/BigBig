@@ -11,7 +11,39 @@ Base: Clancy oficial v1.8.3, fork lado a lado, oficial intacto como rollback.
 Hardware de medição: RX 9070 16 GB + Ryzen 5 5600 + 32 GB DDR4-3200,
 2560×1440. Meta: tudo no full, 35 fps nativos, sem gráfico feio.
 
-## Nao lancado (proximo deploy) - pecas Clancy 1.9.2 B, tudo opt-in OFF
+## Nao lancado (proximo deploy) - Clancy 1.9.2 + 1.9.3 seletivo
+
+Tudo opt-in OFF e runtime-only no manifesto, exceto: a barreira da fila
+de copias desligada em AMD por padrao (estabilidade RX 9070, rollback
+`CLANCY_COPY_ENHANCED_BARRIER=1`) e dois fixes sem flag da 1.9.3 (mutex
+do allocator em runtime p/ runtime VC++ antigo; crash log em uma escrita
+so). Nenhum ganho de fps declarado: promocao so por A/B um fator por vez,
+mesma rota, sem Frame Generation.
+
+- **Copy queue sem barreira global em AMD** (1.9.2 23052886f7):
+  `CLANCY_COPY_ENHANCED_BARRIER` unset = off em AMD/on nos outros,
+  `1` forca on, `0` off; contadores de barreiras/runs no log.
+- **`CLANCY_TITLE_PRIORITY_CAP=1`** (1.9.2 a5988698e6): prioridades do
+  titulo seguradas em above normal, time-critical passa. (Na 1.9.3 o
+  upstream liga por padrao em CPU <=12 threads ou hibrida; aqui segue
+  opt-in, e o PC de medicao tem 12 threads.)
+- **`CLANCY_PAGER_YIELD=1`** (1.9.2 920c68effd): yield apos streak >16
+  de recusas do pager, contador na linha de admissao.
+- **`CLANCY_DRAWN_UNCAPPED_AUTO=1`** (1.9.2 e9ac983+6f42b2): levanta o
+  teto de pipelines desenhados so com RAM >=23 GiB e placa >=11 GiB;
+  `CLANCY_DRAWN_CAP` explicito vence nos dois sentidos.
+- **`CLANCY_D16_BIAS=1`** (1.9.3 87084ed, upstream liga por padrao):
+  bias constante de profundidade D16 x256 p/ host D24 (acne de sombra);
+  blob com nome novo, chave da lista mantida. O bias secundario de
+  sampler da mesma peca ja existia (`CLANCY_SECONDARY_BIAS`, ligado).
+- **`CLANCY_CARD_WAIT_WATCHDOG=1`** (1.9.3 a317932+52d92aa, upstream
+  incondicional): alimenta o watchdog do titulo de 5 s a 60 s numa
+  espera longa pela placa.
+- Fora desta rodada, com motivo no relatorio: retire hold (medido mais
+  lento upstream, OFF, page fault de placa 8 GB; nosso retire difere),
+  heap slot AMD e skinning fold (traducao de shader/epoch, retraducao
+  em massa), FSR 3 p/ RX 5000/6000 (RX 9070 nao usa), perfil PS5 Pro e
+  hints do launcher (launcher proprio).
 - **`CLANCY_MESH_WARM=1` (opt-in, desligado; upstream 1.9.2 f3a455a053
   liga por padrao):** pipeline de malha criado em jogo por worker e
   mantido e gravado uma vez nesse worker, antes de publicar, numa lista
@@ -30,7 +62,6 @@ Hardware de medição: RX 9070 16 GB + Ryzen 5 5600 + 32 GB DDR4-3200,
   Sem writer (ou sem a flag), submit sincrono como antes. Testes
   offline de ordem/integridade/falha. Runtime-only no manifesto.
   Nenhum ganho declarado sem A/B mesma rota sem FG.
-## Nao lancado (proximo deploy) - Clancy 1.9.2 seletivo (pecas C, opt-in)
 - `CLANCY_INFLATE=libdeflate` (opt-in, padrao inalterado `zlib` streaming):
   inflate zlib whole-buffer via libdeflate nos workers do DirectStorage,
   adaptado do Clancy 1.9.2 (73a4017), com fallback para o streaming quando
