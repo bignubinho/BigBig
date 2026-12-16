@@ -343,6 +343,10 @@ pub(crate) struct Prepared {
     _scratch: Arc<Scratch<ID3D12Resource>>,
     pub footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
     params: [u32; 26],
+    /// The source and footprint extents, for the job-list
+    /// planner's arena-offset bounds check (`CLANCY_DETILE_JOBLIST`).
+    source_bytes: u64,
+    output_bytes: u64,
 }
 
 impl Prepared {
@@ -461,6 +465,8 @@ fn prepare_on(
         _scratch: scratch,
         footprint,
         params,
+        source_bytes: source.len() as u64,
+        output_bytes,
     })
 }
 
@@ -565,29 +571,105 @@ pub(crate) unsafe fn record_dispatch(list: &ID3D12GraphicsCommandList, prepared:
 /// empty run records and sets nothing. Off, each dispatch records
 /// exactly as [`record_dispatch`] did.
 ///
+/// With `CLANCY_DETILE_JOBLIST`, each maximal segment of the run
+/// sharing one source upload arena and one scratch arena records
+/// as one job-list dispatch ([`JOBLIST_SHADER`]) where it has at
+/// least [`JOBLIST_MIN_JOBS`] pieces and every piece plans; the
+/// job tables are returned for the caller to hold through the
+/// submission, like the raw uploads. A segment that cannot form a
+/// job list records per piece exactly as above, so the fallback is
+/// the current path, piece by piece. The copies after the run read
+/// the same scratch segments either way: the kernel writes each
+/// piece's footprint at its own offset with the per-piece
+/// addressing.
+///
 /// # Safety
 /// As [`record_dispatch`], for every prepared mip in the run.
 pub(crate) unsafe fn record_dispatches<'a>(
     list: &ID3D12GraphicsCommandList,
     run: impl IntoIterator<Item = &'a Prepared>,
-) {
-    let mut run = run.into_iter().peekable();
-    if run.peek().is_none() {
-        return;
+) -> Vec<ID3D12Resource> {
+    let run: Vec<&Prepared> = run.into_iter().collect();
+    if run.is_empty() {
+        return Vec::new();
     }
-    let Some(pass) = pass() else { return };
+    let Some(pass) = pass() else { return Vec::new() };
     // SAFETY: the caller's contract above.
     unsafe {
-        if crate::perf_flags::detile_batch_state() {
-            set_state(pass, list);
-            for prepared in run {
-                dispatch_bound(list, prepared, pass.tile8);
+        if !crate::perf_flags::detile_joblist() {
+            if crate::perf_flags::detile_batch_state() {
+                set_state(pass, list);
+                for prepared in run {
+                    dispatch_bound(list, prepared, pass.tile8);
+                }
+            } else {
+                for prepared in run {
+                    dispatch_with(pass, list, prepared);
+                }
             }
-        } else {
-            for prepared in run {
-                dispatch_with(pass, list, prepared);
+            return Vec::new();
+        }
+        use windows::core::Interface;
+        let keys: Vec<(usize, usize)> = run
+            .iter()
+            .map(|p| (p.raw.as_raw() as usize, p.output.as_raw() as usize))
+            .collect();
+        let mut holds = Vec::new();
+        for (start, end) in segment_bounds(&keys) {
+            let segment = &run[start..end];
+            let planned = (segment.len() >= JOBLIST_MIN_JOBS)
+                .then(|| joblist_pass())
+                .flatten()
+                .and_then(|job_pass| {
+                    plan_jobs(segment.iter().copied(), job_pass.tile8)
+                        .map(|plan| (job_pass, plan))
+                });
+            let recorded = planned.and_then(|(job_pass, (plans, total_groups))| {
+                let bytes = (plans.len() * JOB_WORDS * 4) as u64;
+                let (table, table_at, data) = crate::texevents::upload_memory(bytes)?;
+                // SAFETY: upload_memory maps at least `bytes`
+                // writable bytes at `data`, and the plans' words
+                // are exactly `bytes` of job records.
+                unsafe {
+                    for (i, plan) in plans.iter().enumerate() {
+                        std::ptr::copy_nonoverlapping(
+                            plan.words.as_ptr().cast::<u8>(),
+                            data.add(i * JOB_WORDS * 4),
+                            JOB_WORDS * 4,
+                        );
+                    }
+                    record_joblist(
+                        list,
+                        job_pass,
+                        &segment[0].raw,
+                        &segment[0].output,
+                        &table,
+                        table_at,
+                        plans.len(),
+                        total_groups,
+                    );
+                }
+                note_joblist(plans.len(), joblist_chunks(total_groups).len());
+                Some(table)
+            });
+            match recorded {
+                Some(table) => holds.push(table),
+                None => {
+                    JOBLIST_FALLBACK_SEGMENTS.fetch_add(1, Ordering::Relaxed);
+                    if crate::perf_flags::detile_batch_state() {
+                        set_state(pass, list);
+                        for prepared in segment {
+                            dispatch_bound(list, prepared, pass.tile8);
+                        }
+                    } else {
+                        for prepared in segment {
+                            dispatch_with(pass, list, prepared);
+                        }
+                    }
+                }
             }
         }
+        holds
     }
 }
 
@@ -634,6 +716,324 @@ unsafe fn dispatch_bound(list: &ID3D12GraphicsCommandList, prepared: &Prepared, 
         let (groups_x, groups_y) =
             dispatch_groups(prepared.params[0], prepared.params[1], tile8);
         list.Dispatch(groups_x, groups_y, 1);
+    }
+}
+
+
+/// Job-list detile (`CLANCY_DETILE_JOBLIST`): one dispatch for a
+/// segment of a `Host::mips_send` run whose pieces share one source
+/// upload arena and one scratch arena, instead of one dispatch per
+/// piece. Each job record is the piece's 26 per-piece parameters
+/// plus its source and destination offsets inside the shared
+/// arenas and its workgroup range, so the kernel below computes
+/// exactly the addresses [`SHADER`] computes per piece and writes
+/// the same bytes; only the recording changes (one dispatch, one
+/// set of root views and a job table, against 26 root constants,
+/// two root views and a dispatch per piece). A segment that cannot
+/// form a job list records per piece, as before.
+const JOBLIST_SHADER: &str = r#"
+cbuffer JobParams : register(b0) {
+    uint job_count, group_offset, tile8_flag, pad;
+};
+ByteAddressBuffer tiled : register(t0);
+ByteAddressBuffer jobs : register(t1);
+RWByteAddressBuffer out_bytes : register(u0);
+// One job record is 32 words: the 26 per-piece parameters of the
+// single-mip shader, then src_off, dst_off, group_prefix,
+// groups_x, groups_y and a pad word.
+[numthreads(64, 1, 1)]
+void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
+    uint group = group_offset + gid.x;
+    // The job whose group range holds `group`: the largest job
+    // with group_prefix <= group (prefixes are increasing and the
+    // first is 0).
+    uint lo = 0, hi = job_count;
+    while (lo + 1 < hi) {
+        uint mid = (lo + hi) / 2;
+        if (jobs.Load(mid * 128 + 112) <= group) lo = mid;
+        else hi = mid;
+    }
+    uint base = lo * 128;
+    uint width = jobs.Load(base);
+    uint height = jobs.Load(base + 4);
+    uint row_pitch = jobs.Load(base + 8);
+    uint bpe = jobs.Load(base + 12);
+    uint local = group - jobs.Load(base + 112);
+    uint groups_x = jobs.Load(base + 116);
+    uint gx = local % groups_x, gy = local / groups_x;
+    uint x = gx * (tile8_flag != 0 ? 8 : 64) + tid.x;
+    uint y = gy * (tile8_flag != 0 ? 8 : 1) + tid.y;
+    if (x >= width || y >= height) return;
+    uint sx = x + jobs.Load(base + 96), sy = y + jobs.Load(base + 100);
+    // The arena offset is added after the OR patterns below: it is
+    // not block-aligned in general, so OR-ing patterns onto it
+    // would corrupt the address where their bits overlap.
+    uint src = (((sy >> jobs.Load(base + 20)) * jobs.Load(base + 24))
+        + (sx >> jobs.Load(base + 16))) * jobs.Load(base + 28);
+    src |= ((sx & 1) != 0 ? jobs.Load(base + 32) : 0)
+        | ((sx & 2) != 0 ? jobs.Load(base + 36) : 0);
+    src |= ((sx & 4) != 0 ? jobs.Load(base + 40) : 0)
+        | ((sx & 8) != 0 ? jobs.Load(base + 44) : 0);
+    src |= ((sx & 16) != 0 ? jobs.Load(base + 48) : 0)
+        | ((sx & 32) != 0 ? jobs.Load(base + 52) : 0);
+    src |= ((sx & 64) != 0 ? jobs.Load(base + 56) : 0)
+        | ((sx & 128) != 0 ? jobs.Load(base + 60) : 0);
+    src |= ((sy & 1) != 0 ? jobs.Load(base + 64) : 0)
+        | ((sy & 2) != 0 ? jobs.Load(base + 68) : 0);
+    src |= ((sy & 4) != 0 ? jobs.Load(base + 72) : 0)
+        | ((sy & 8) != 0 ? jobs.Load(base + 76) : 0);
+    src |= ((sy & 16) != 0 ? jobs.Load(base + 80) : 0)
+        | ((sy & 32) != 0 ? jobs.Load(base + 84) : 0);
+    src |= ((sy & 64) != 0 ? jobs.Load(base + 88) : 0)
+        | ((sy & 128) != 0 ? jobs.Load(base + 92) : 0);
+    src += jobs.Load(base + 104);
+    uint dst = jobs.Load(base + 108) + y * row_pitch + x * bpe;
+    if (bpe == 8) out_bytes.Store2(dst, tiled.Load2(src));
+    else out_bytes.Store4(dst, tiled.Load4(src));
+}
+"#;
+
+/// Words in one job record (128 bytes).
+const JOB_WORDS: usize = 32;
+/// The smallest segment recorded as a job list: below this the job
+/// table's allocation and copy are not worth one dispatch saved,
+/// and the segment records per piece as before.
+const JOBLIST_MIN_JOBS: usize = 4;
+/// D3D12's dispatch limit on one axis: a job list with more
+/// workgroups records as consecutive dispatches over group ranges.
+const JOBLIST_MAX_GROUPS_X: u32 = 65_535;
+
+static JOBLIST_PASS: OnceLock<Option<Pass>> = OnceLock::new();
+static JOBLIST_DISPATCHES: AtomicU64 = AtomicU64::new(0);
+static JOBLIST_JOBS: AtomicU64 = AtomicU64::new(0);
+static JOBLIST_FALLBACK_SEGMENTS: AtomicU64 = AtomicU64::new(0);
+
+/// The job-list shader in the pass's workgroup shape, as
+/// [`detile_shader`] does for the per-piece shader.
+fn joblist_shader(tile8: bool) -> std::borrow::Cow<'static, str> {
+    if tile8 {
+        std::borrow::Cow::Owned(
+            JOBLIST_SHADER.replace("[numthreads(64, 1, 1)]", "[numthreads(8, 8, 1)]"),
+        )
+    } else {
+        std::borrow::Cow::Borrowed(JOBLIST_SHADER)
+    }
+}
+
+fn joblist_pass() -> Option<&'static Pass> {
+    JOBLIST_PASS
+        .get_or_init(|| {
+            let made = crate::host::host()
+                .ok_or_else(windows::core::Error::empty)
+                .and_then(|host| make_joblist_pass_for(&host.device));
+            if let Err(e) = &made {
+                tracing::warn!(
+                    error = %e,
+                    "GPU mip detile job list unavailable; recording per piece"
+                );
+            }
+            made.ok()
+        })
+        .as_ref()
+}
+
+fn make_joblist_pass_for(device: &ID3D12Device) -> windows::core::Result<Pass> {
+    let params = [
+        crate::host::root_param_constants(0, 4),
+        crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 0),
+        crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 1),
+        crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
+    ];
+    let root = crate::host::root_signature_from_params(device, &params)?;
+    let tile8 = crate::perf_flags::detile_tile8();
+    let shader = joblist_shader(tile8);
+    if tile8 && !shader.contains("[numthreads(8, 8, 1)]") {
+        return Err(windows::core::Error::empty());
+    }
+    // SAFETY: as `make_pass_for`: the descriptions and compiled
+    // bytes live through their calls, and the root signature clone
+    // in the desc is dropped by hand to balance its AddRef.
+    unsafe {
+        let code = crate::host::compile(&*shader, s!("main"), s!("cs_5_1"))?;
+        let mut desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())),
+            CS: D3D12_SHADER_BYTECODE {
+                pShaderBytecode: code.as_ptr().cast(),
+                BytecodeLength: code.len(),
+            },
+            ..Default::default()
+        };
+        let pipeline = device.CreateComputePipelineState(&desc);
+        std::mem::ManuallyDrop::drop(&mut desc.pRootSignature);
+        let pipeline = pipeline?;
+        Ok(Pass { root, pipeline, tile8 })
+    }
+}
+
+/// One planned job: its record and its workgroup count.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct JobPlan {
+    words: [u32; JOB_WORDS],
+    groups: u32,
+}
+
+/// Plans one job at workgroup prefix `group_prefix`, or declines
+/// where a shader `uint` address could overflow: the kernel adds
+/// the arena offsets to the per-piece addresses, so the whole
+/// source and footprint must fit below 2^32 inside their arenas
+/// (the per-piece path binds the arena at the piece's offset and
+/// needs no such bound). Declining records per piece.
+fn plan_job(
+    params: [u32; 26],
+    raw_at: u64,
+    source_bytes: u64,
+    output_at: u64,
+    output_bytes: u64,
+    tile8: bool,
+    group_prefix: u32,
+) -> Option<JobPlan> {
+    if raw_at.checked_add(source_bytes)? > u64::from(u32::MAX)
+        || output_at.checked_add(output_bytes)? > u64::from(u32::MAX)
+    {
+        return None;
+    }
+    let (groups_x, groups_y) = dispatch_groups(params[0], params[1], tile8);
+    let groups = groups_x.checked_mul(groups_y)?;
+    group_prefix.checked_add(groups)?;
+    let mut words = [0u32; JOB_WORDS];
+    words[..26].copy_from_slice(&params);
+    words[26] = u32::try_from(raw_at).ok()?;
+    words[27] = u32::try_from(output_at).ok()?;
+    words[28] = group_prefix;
+    words[29] = groups_x;
+    words[30] = groups_y;
+    Some(JobPlan { words, groups })
+}
+
+/// Plans a whole segment: every piece's job in order and the total
+/// workgroups. Any piece declining declines the segment, which
+/// then records per piece exactly as before.
+fn plan_jobs<'a>(
+    pieces: impl IntoIterator<Item = &'a Prepared>,
+    tile8: bool,
+) -> Option<(Vec<JobPlan>, u32)> {
+    let mut plans = Vec::new();
+    let mut total = 0u32;
+    for piece in pieces {
+        let plan = plan_job(
+            piece.params,
+            piece.raw_at,
+            piece.source_bytes,
+            piece.output_at,
+            piece.output_bytes,
+            tile8,
+            total,
+        )?;
+        total = total.checked_add(plan.groups)?;
+        plans.push(plan);
+    }
+    if plans.is_empty() || total == 0 {
+        return None;
+    }
+    Some((plans, total))
+}
+
+/// The job holding workgroup `group`, by the kernel's binary
+/// search over group prefixes. The CPU mirror the tests check the
+/// mapping with; the kernel does the same search on the GPU.
+#[cfg(test)]
+fn job_for_group(plans: &[JobPlan], group: u32) -> Option<usize> {
+    if plans.is_empty() || group >= plans.last()?.words[28] + plans.last()?.groups {
+        return None;
+    }
+    let (mut lo, mut hi) = (0usize, plans.len());
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2;
+        if plans[mid].words[28] <= group {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    Some(lo)
+}
+
+/// The consecutive segments of a run sharing one (source, scratch)
+/// arena pair, as index ranges: a job list binds one source and
+/// one scratch buffer, so an arena rolling over mid-run starts a
+/// new segment (and a new dispatch), never a wrong binding.
+fn segment_bounds(keys: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let mut bounds = Vec::new();
+    let mut start = 0;
+    for at in 1..=keys.len() {
+        if at == keys.len() || keys[at] != keys[start] {
+            if start < at {
+                bounds.push((start, at));
+            }
+            start = at;
+        }
+    }
+    bounds
+}
+
+/// The dispatch chunks of `total_groups` workgroups under
+/// D3D12's per-axis limit, as (group offset, groups) pairs.
+fn joblist_chunks(total_groups: u32) -> Vec<(u32, u32)> {
+    let mut chunks = Vec::new();
+    let mut offset = 0;
+    while offset < total_groups {
+        let count = (total_groups - offset).min(JOBLIST_MAX_GROUPS_X);
+        chunks.push((offset, count));
+        offset += count;
+    }
+    chunks
+}
+
+fn note_joblist(jobs: usize, dispatches: usize) {
+    let total = JOBLIST_DISPATCHES.fetch_add(dispatches as u64, Ordering::Relaxed)
+        + dispatches as u64;
+    let all_jobs =
+        JOBLIST_JOBS.fetch_add(jobs as u64, Ordering::Relaxed) + jobs as u64;
+    if total <= dispatches as u64 || total / 1000 != (total - dispatches as u64) / 1000 {
+        tracing::info!(
+            "gpu detile job list (CLANCY_DETILE_JOBLIST): {total} dispatches for {all_jobs} jobs, {} fallback segments",
+            JOBLIST_FALLBACK_SEGMENTS.load(Ordering::Relaxed)
+        );
+    }
+}
+
+/// Records one job-list segment: the job table is already written
+/// in upload memory at `table_at`, the segment's pieces share
+/// `raw` and `output`, and their offsets inside both are in the
+/// job records, so both bind at their base.
+///
+/// # Safety
+/// As [`record_dispatch`], for every piece of the segment, with
+/// the table and both arenas live until the GPU finishes.
+unsafe fn record_joblist(
+    list: &ID3D12GraphicsCommandList,
+    pass: &Pass,
+    raw: &ID3D12Resource,
+    output: &ID3D12Resource,
+    table: &ID3D12Resource,
+    table_at: u64,
+    jobs: usize,
+    total_groups: u32,
+) {
+    // SAFETY: the caller's contract above.
+    unsafe {
+        set_state(pass, list);
+        list.SetComputeRootShaderResourceView(1, raw.GetGPUVirtualAddress());
+        list.SetComputeRootShaderResourceView(
+            2,
+            table.GetGPUVirtualAddress() + table_at,
+        );
+        list.SetComputeRootUnorderedAccessView(3, output.GetGPUVirtualAddress());
+        for (offset, count) in joblist_chunks(total_groups) {
+            let constants = [jobs as u32, offset, u32::from(pass.tile8), 0];
+            list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+            list.Dispatch(count, 1, 1);
+        }
     }
 }
 
@@ -1423,6 +1823,301 @@ mod tests {
         }
     }
 
+
+    /// A job plan built the way `record_dispatches` builds one,
+    /// from a layout's parameters at nonzero arena offsets.
+    fn planned_job(
+        layout: &Layout,
+        mip: u32,
+        row_pitch: u32,
+        raw_at: u64,
+        output_at: u64,
+        tile8: bool,
+        group_prefix: u32,
+    ) -> JobPlan {
+        let params = parameters(layout, mip, row_pitch).expect("parameters");
+        plan_job(
+            params,
+            raw_at,
+            layout.size,
+            output_at,
+            u64::from(row_pitch) * u64::from(layout.mips[mip as usize].height),
+            tile8,
+            group_prefix,
+        )
+        .expect("job plans")
+    }
+
+    #[test]
+    fn joblist_addressing_matches_layout_for_every_element_and_format() {
+        // bpe 8 is BC1/BC4, bpe 16 is BC3/BC5/BC6H/BC7: the detile
+        // is a permutation of elements, so the element size is the
+        // whole format dependence, in the job list as per piece.
+        for tile8 in [false, true] {
+            for swizzle in [
+                Swizzle::SW_256B_S,
+                Swizzle::SW_256B_D,
+                Swizzle::SW_4KB_S,
+                Swizzle::SW_4KB_D,
+                Swizzle::SW_64KB_S,
+                Swizzle::SW_64KB_D,
+            ] {
+                for bpe in [8, 16] {
+                    let layout =
+                        layout_with(swizzle, Dimension::Tex2d, 512, 512, 1, bpe, 10);
+                    // One job list mixing this layout's eligible
+                    // mip chain, tail included, at staggered
+                    // offsets. A mip refused for a structural
+                    // reason (not the size floor) never reaches
+                    // the shader, per piece or job list, so it is
+                    // not planned here either.
+                    let mut plans = Vec::new();
+                    let mut planned_mips = Vec::new();
+                    let mut total = 0;
+                    for mip in 0..layout.desc.mips {
+                        if refusal_floor(&layout, mip, true, 0).is_some() {
+                            continue;
+                        }
+                        planned_mips.push(mip);
+                        let m = &layout.mips[mip as usize];
+                        let row_pitch =
+                            (m.width * bpe).next_multiple_of(256);
+                        let plan = planned_job(
+                            &layout,
+                            mip,
+                            row_pitch,
+                            4096 + u64::from(mip) * 65_536,
+                            512 + u64::from(mip) * 131_072,
+                            tile8,
+                            total,
+                        );
+                        total += plan.groups;
+                        plans.push(plan);
+                    }
+                    assert!(!plans.is_empty(), "an eligible mip: {:?} {bpe}B", swizzle);
+                    for (&mip, plan) in planned_mips.iter().zip(&plans) {
+                        let m = &layout.mips[mip as usize];
+                        let w = &plan.words;
+                        let base = if m.tail.is_some() {
+                            0
+                        } else {
+                            layout.offset(mip, 0, 0, 0).expect("base")
+                        };
+                        for y in 0..m.height {
+                            for x in 0..m.width {
+                                // The workgroup and thread the
+                                // kernel assigns this element to,
+                                // and the job its search finds.
+                                let (gx, gy) = if tile8 {
+                                    (x / 8, y / 8)
+                                } else {
+                                    (x / 64, y)
+                                };
+                                let group = w[28] + gy * w[29] + gx;
+                                assert_eq!(
+                                    job_for_group(&plans, group).map(|j| planned_mips[j]),
+                                    Some(mip),
+                                    "group {group} job, mip {mip} tile8 {tile8}"
+                                );
+                                let local = group - w[28];
+                                let (lgx, lgy) = (local % w[29], local / w[29]);
+                                let (kx, ky) = if tile8 {
+                                    (lgx * 8 + x % 8, lgy * 8 + y % 8)
+                                } else {
+                                    (lgx * 64 + x % 64, lgy)
+                                };
+                                assert_eq!((kx, ky), (x, y));
+                                // The kernel's source address from
+                                // the job record alone.
+                                let (sx, sy) = (x + w[24], y + w[25]);
+                                let mut src =
+                                    (((sy >> w[5]) * w[6]) + (sx >> w[4])) * w[7];
+                                for bit in 0..8 {
+                                    if sx & (1 << bit) != 0 {
+                                        src |= w[8 + bit];
+                                    }
+                                    if sy & (1 << bit) != 0 {
+                                        src |= w[16 + bit];
+                                    }
+                                }
+                                src += w[26];
+                                assert_eq!(
+                                    u64::from(src),
+                                    u64::from(w[26])
+                                        + layout.offset(mip, x, y, 0).unwrap()
+                                        - base,
+                                    "swizzle {:?} {bpe}B mip {mip} ({x},{y}) tile8 {tile8}",
+                                    swizzle
+                                );
+                                assert_eq!(
+                                    w[27] + y * w[2] + x * w[3],
+                                    w[27] + y * w[2] + x * bpe,
+                                    "destination, mip {mip} ({x},{y})"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn joblist_segments_chunks_and_overflow_decline_to_per_piece() {
+        // Arena rolls split segments; equal neighbours merge.
+        assert_eq!(
+            segment_bounds(&[(1, 9), (1, 9), (2, 9), (2, 8), (2, 8), (1, 9)]),
+            vec![(0, 2), (2, 3), (3, 5), (5, 6)]
+        );
+        assert!(segment_bounds(&[]).is_empty());
+        // Dispatch chunks respect the per-axis limit and cover all.
+        assert_eq!(joblist_chunks(0), Vec::new());
+        assert_eq!(joblist_chunks(1), vec![(0, 1)]);
+        assert_eq!(
+            joblist_chunks(65_535 + 65_535 + 7),
+            vec![(0, 65_535), (65_535, 65_535), (131_070, 7)]
+        );
+        // A job whose arena offsets would overflow a shader uint
+        // declines, so its segment records per piece.
+        let layout = layout_with(Swizzle::SW_64KB_S, Dimension::Tex2d, 512, 512, 1, 16, 1);
+        let params = parameters(&layout, 0, 8192).expect("parameters");
+        assert!(plan_job(params, u64::from(u32::MAX) - 8, 16, 0, 16, false, 0).is_none());
+        assert!(plan_job(params, 0, 16, u64::from(u32::MAX) - 8, 16, false, 0).is_none());
+        assert!(plan_job(params, 4096, 16, 512, 16, false, 0).is_some());
+        // The shader is the same source in both workgroup shapes.
+        assert!(joblist_shader(false).contains("[numthreads(64, 1, 1)]"));
+        assert!(joblist_shader(true).contains("[numthreads(8, 8, 1)]"));
+    }
+
+    #[test]
+    fn joblist_cpu_model_writes_the_cpu_detile_bytes() {
+        // The kernel mirrored on the CPU over one shared source and
+        // scratch arena: four jobs mixing element sizes and
+        // swizzles, guard bytes between segments untouched, each
+        // footprint byte-identical to the CPU detile.
+        let specs = [
+            (Swizzle::SW_64KB_S, 2048, 2048, 8),  // BC1/BC4 element
+            (Swizzle::SW_64KB_D, 1024, 2048, 16), // BC3/BC5/BC6H/BC7
+            (Swizzle::SW_4KB_S, 512, 512, 16),
+            (Swizzle::SW_256B_S, 2048, 512, 8),
+        ];
+        let mut source_arena = vec![0xABu8; 16 << 20];
+        let mut output_arena = vec![0xCDu8; 16 << 20];
+        let mut plans = Vec::new();
+        let mut expected = Vec::new();
+        let (mut raw_at, mut output_at, mut total) = (16u64, 512u64, 0u32);
+        for (i, (swizzle, width, height, bpe)) in specs.into_iter().enumerate() {
+            let layout = layout_with(swizzle, Dimension::Tex2d, width, height, 1, bpe, 1);
+            assert_eq!(
+                refusal_floor(&layout, 0, true, 0),
+                None,
+                "spec {i} is GPU-eligible modulo the floor"
+            );
+            let m = &layout.mips[0];
+            let row_pitch = (m.width * bpe).next_multiple_of(256);
+            let mut tiled = vec![0u8; layout.size as usize];
+            let mut seed = 0x1234_5678u32 ^ (i as u32).wrapping_mul(0x9e37_79b9);
+            for byte in &mut tiled {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                *byte = seed as u8;
+            }
+            source_arena[raw_at as usize..raw_at as usize + tiled.len()]
+                .copy_from_slice(&tiled);
+            let row_bytes = (m.width * bpe) as usize;
+            let mut want = vec![0u8; row_bytes * m.height as usize];
+            layout
+                .detile(&tiled, 0, 0, &mut want, row_bytes, 0)
+                .expect("CPU detile");
+            expected.push((output_at, row_pitch, row_bytes, m.height, want));
+            let plan = planned_job(&layout, 0, row_pitch, raw_at, output_at, false, total);
+            total += plan.groups;
+            plans.push(plan);
+            raw_at += (tiled.len() as u64).next_multiple_of(16) + 16;
+            output_at += (u64::from(row_pitch) * u64::from(m.height))
+                .next_multiple_of(512)
+                + 512;
+        }
+        // Every workgroup and thread, as the kernel runs them.
+        for group in 0..total {
+            let job = job_for_group(&plans, group).expect("job for group");
+            let w = &plans[job].words;
+            let local = group - w[28];
+            let (gx, gy) = (local % w[29], local / w[29]);
+            for tid in 0..64u32 {
+                let (x, y) = (gx * 64 + tid, gy);
+                if x >= w[0] || y >= w[1] {
+                    continue;
+                }
+                let (sx, sy) = (x + w[24], y + w[25]);
+                let mut src = (((sy >> w[5]) * w[6]) + (sx >> w[4])) * w[7];
+                for bit in 0..8 {
+                    if sx & (1 << bit) != 0 {
+                        src |= w[8 + bit];
+                    }
+                    if sy & (1 << bit) != 0 {
+                        src |= w[16 + bit];
+                    }
+                }
+                let dst = (w[27] + y * w[2] + x * w[3]) as usize;
+                let src = (src + w[26]) as usize;
+                output_arena[dst..dst + w[3] as usize]
+                    .copy_from_slice(&source_arena[src..src + w[3] as usize]);
+            }
+        }
+        for (at, row_pitch, row_bytes, rows, want) in expected {
+            for row in 0..rows as usize {
+                let start = at as usize + row * row_pitch as usize;
+                assert_eq!(
+                    &output_arena[start..start + row_bytes],
+                    &want[row * row_bytes..(row + 1) * row_bytes],
+                    "footprint row {row} at {at}"
+                );
+            }
+        }
+        assert_eq!(output_arena[0], 0xCD, "guard before first segment");
+        assert_eq!(source_arena[0], 0xAB, "source arena untouched");
+    }
+
+    #[test]
+    #[ignore = "synthetic CPU bench; run explicitly with --ignored --nocapture"]
+    fn joblist_plan_bench() {
+        // Recording-side cost the job list adds (planning and the
+        // table copy) against the per-piece recording it replaces
+        // (26 constants and two views a piece, not measurable
+        // without a command list): plan cost per job at segment
+        // sizes a drain run makes.
+        let layout = layout_with(Swizzle::SW_64KB_S, Dimension::Tex2d, 256, 256, 1, 16, 1);
+        let params = parameters(&layout, 0, 4096).expect("parameters");
+        for jobs in [1usize, 4, 16, 64, 256] {
+            let rounds = 20_000 / jobs.max(1);
+            let began = std::time::Instant::now();
+            let mut sink = 0u32;
+            for _ in 0..rounds {
+                let mut total = 0u32;
+                let mut table = Vec::with_capacity(jobs);
+                for i in 0..jobs {
+                    let plan = plan_job(
+                        params,
+                        4096 + (i as u64) * 65_536,
+                        65_536,
+                        512 + (i as u64) * 131_072,
+                        131_072,
+                        false,
+                        total,
+                    )
+                    .expect("plan");
+                    total += plan.groups;
+                    table.push(plan);
+                }
+                sink = sink.wrapping_add(total + table.len() as u32);
+            }
+            let ns = began.elapsed().as_nanos() as f64 / (rounds * jobs) as f64;
+            println!("joblist plan: {jobs} jobs/segment, {ns:.1} ns/job (sink {sink})");
+        }
+    }
+
     #[test]
     #[ignore = "requires a D3D12 device"]
     fn gpu_matches_cpu_detile_byte_for_byte() {
@@ -1634,6 +2329,8 @@ mod tests {
                         ..footprint
                     },
                     params: parameters(&layout, mip, row_pitch as u32).expect("parameters"),
+                    source_bytes: tiled.len() as u64,
+                    output_bytes: output_bytes as u64,
                 };
                 let alloc: ID3D12CommandAllocator = device
                     .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)

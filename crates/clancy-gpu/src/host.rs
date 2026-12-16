@@ -9319,7 +9319,10 @@ impl Host {
                 if !barriers.is_empty() {
                     list.ResourceBarrier(&std::mem::take(barriers));
                 }
-                crate::detile_gpu::record_dispatches(
+                // The job tables a job-list dispatch reads
+                // (`CLANCY_DETILE_JOBLIST`) are held in `buffers`
+                // through the submission, like the raw uploads.
+                buffers.extend(crate::detile_gpu::record_dispatches(
                     list,
                     run.iter().zip(dests.iter()).filter_map(|(op, dest)| {
                         dest.as_ref()?;
@@ -9328,7 +9331,7 @@ impl Host {
                         };
                         Some(prepared)
                     }),
-                );
+                ));
                 if !arenas.is_empty() {
                     let to_copy: Vec<_> = arenas
                         .iter()

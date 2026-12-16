@@ -37,6 +37,7 @@ pub(crate) const FLAGS: &[&str] = &[
     "CLANCY_DETILE_SMALL",
     "CLANCY_DETILE_BATCH_STATE",
     "CLANCY_DETILE_TILE8",
+    "CLANCY_DETILE_JOBLIST",
     "CLANCY_UPLOAD_HEAP_RETAIN",
     "CLANCY_HEAP_GROW_ONE",
     "CLANCY_FILLED_LEVELS",
@@ -675,6 +676,24 @@ pub(crate) fn detile_batch_state() -> bool {
 pub(crate) fn detile_tile8() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_flag(&ON, "CLANCY_DETILE_TILE8", "perf: GPU detile 8x8 workgroups (CLANCY_DETILE_TILE8)", false)
+}
+
+/// Job-list GPU detile (`CLANCY_DETILE_JOBLIST=1`, opt-in; inert
+/// without [`gpu_detile`]): a run of GPU detile dispatches in
+/// `Host::mips_send` whose pieces share one source upload arena and
+/// one scratch arena records as one compute dispatch over a job
+/// table instead of one dispatch (26 root constants and two root
+/// views) per piece (`crate::detile_gpu::record_dispatches`). The
+/// addressing inside each job is the per-piece shader's, so the
+/// bytes written are the same; a segment that cannot form a job
+/// list (too few pieces, split arenas, no table room) records per
+/// piece exactly as before. Off: per piece, as before.
+/// Runtime-only in the warm manifest, like `CLANCY_GPU_DETILE`:
+/// toggling it does not cool the manifest.
+#[inline]
+pub(crate) fn detile_joblist() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_flag(&ON, "CLANCY_DETILE_JOBLIST", "perf: GPU detile job-list dispatch per run segment (CLANCY_DETILE_JOBLIST)", false)
 }
 
 /// Bounded upload heap reserve (`crate::heaps`), opt-in
