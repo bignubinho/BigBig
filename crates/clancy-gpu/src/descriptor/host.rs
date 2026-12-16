@@ -1310,7 +1310,9 @@ impl HostHeap {
     /// the frame moves, so an exhausted ring cannot turn into tens of
     /// thousands of ring walks under the lock (V3.4: 70,656 refusals in
     /// 0.84 s on the interior-to-world return, then device-removed).
+    #[track_caller]
     pub(crate) fn dynamic(&self, n: u32) -> Option<u32> {
+        let caller = std::panic::Location::caller();
         let _zone = clancy_tracy::zone_fine!("tables: take dynamic slots");
         if self.sampler || n == 0 || n > self.dynamic {
             return None;
@@ -1342,7 +1344,7 @@ impl HostHeap {
         let Some(first) = found else {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::DynamicNs, started.elapsed().as_nanos() as u64);
-            return self.refuse_dynamic(n, frame);
+            return self.refuse_dynamic(n, frame, caller);
         };
         #[cfg(feature = "diagnostics")]
         {
@@ -1439,7 +1441,7 @@ impl HostHeap {
     /// A refused take, counted: the first refusal and every 1024th warn
     /// with the ring's state, the breaker opening is said at info once
     /// a frame. Always None (fail-closed, [`HostHeap::dynamic`]).
-    fn refuse_dynamic(&self, n: u32, frame: u64) -> Option<u32> {
+    fn refuse_dynamic(&self, n: u32, frame: u64, caller: &'static std::panic::Location<'static>) -> Option<u32> {
         use std::sync::atomic::Ordering::Relaxed;
         static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let failures = REFUSED.fetch_add(1, Relaxed) + 1;
@@ -1457,6 +1459,7 @@ impl HostHeap {
             tracing::info!(
                 n,
                 failures,
+                caller = %caller,
                 refused_frame,
                 used,
                 free,
@@ -1474,6 +1477,7 @@ impl HostHeap {
             tracing::warn!(
                 n,
                 failures,
+                caller = %caller,
                 refused_frame,
                 used,
                 free,

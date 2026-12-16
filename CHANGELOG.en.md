@@ -1,3 +1,7 @@
+## V3.21 - descriptor exhaustion diagnostics
+
+- Dynamic descriptor allocation refusal logs now identify the exact Rust call site that requested the slots, including the reclaim-and-retry diagnostic.
+- This is diagnostic instrumentation only. It does not yet fix descriptor-ring saturation, texture quality/streaming, or native gameplay FPS.
 # BIGBIG — changelog
 
 [Português (Brasil)](CHANGELOG.md) · **English**
