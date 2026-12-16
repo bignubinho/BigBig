@@ -12,6 +12,21 @@ rollback. Measurement hardware: RX 9070 16 GB + Ryzen 5 5600 + 32 GB
 DDR4-3200, 2560×1440. Goal: everything on full, 35 native fps, no ugly
 picture.
 
+## Unreleased - bringnew-larp: selective amd-4.7.4 check
+- Checked mechanism by mechanism against the current code: console mip
+  sampling with no extra layer bias (+ double-count WARN), budgeted
+  `pipeline_wait` with repeat/counters, ray-walking shaders replaced
+  by host ray queries (sites + replacements), audio on dedicated
+  threads (+ `CLANCY_AUDIO_PROBE`) and `wave_lanes=32` shadows
+  (lane-pair/wave-wide rules + `CLANCY_HOST_WAVE`) already existed;
+  none of it was redone.
+- The one new piece: `CS_DistanceWindowEmissivesCulling` joins the
+  `CLANCY_CULL_FIRST` chain (already on, runtime-only): full pipeline
+  wait and exemption from `CLANCY_SKIP_PIPELINES`, against lit windows
+  flickering on stale counts. Docs for `CLANCY_CULL_FIRST` and
+  `CLANCY_HOST_WAVE`/`CLANCY_HOST_MAX_WAVE` added.
+- No tuning turned on, no gain claimed without a same-route benchmark.
+
 ## V3.11 - Zer0/larp-amd mining: equivalents checked, opt-in probes
 - Checked mechanism by mechanism: DRED, residency priorities, fed GPU
   upload (GPU_UPLOAD/ReBAR confirmed), texheap and perf_flags already
