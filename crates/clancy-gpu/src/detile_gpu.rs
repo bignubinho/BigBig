@@ -593,7 +593,15 @@ pub(crate) unsafe fn record_dispatches<'a>(
     if run.is_empty() {
         return Vec::new();
     }
-    let Some(pass) = pass() else { return Vec::new() };
+    let Some(pass) = pass() else {
+        // The per-piece pass itself is unavailable: nothing records
+        // (as before), but with the job list on that must not be
+        // silent -- it would mask the gate entirely.
+        if crate::perf_flags::detile_joblist() {
+            note_joblist_no_perpiece_pass(run.len());
+        }
+        return Vec::new();
+    };
     // SAFETY: the caller's contract above.
     unsafe {
         if !crate::perf_flags::detile_joblist() {
@@ -617,45 +625,59 @@ pub(crate) unsafe fn record_dispatches<'a>(
         let mut holds = Vec::new();
         for (start, end) in segment_bounds(&keys) {
             let segment = &run[start..end];
-            let planned = (segment.len() >= JOBLIST_MIN_JOBS)
-                .then(|| joblist_pass())
-                .flatten()
-                .and_then(|job_pass| {
-                    plan_jobs(segment.iter().copied(), job_pass.tile8)
-                        .map(|plan| (job_pass, plan))
-                });
-            let recorded = planned.and_then(|(job_pass, (plans, total_groups))| {
-                let bytes = (plans.len() * JOB_WORDS * 4) as u64;
-                let (table, table_at, data) = crate::texevents::upload_memory(bytes)?;
-                // SAFETY: upload_memory maps at least `bytes`
-                // writable bytes at `data`, and the plans' words
-                // are exactly `bytes` of job records.
-                unsafe {
-                    for (i, plan) in plans.iter().enumerate() {
-                        std::ptr::copy_nonoverlapping(
-                            plan.words.as_ptr().cast::<u8>(),
-                            data.add(i * JOB_WORDS * 4),
-                            JOB_WORDS * 4,
-                        );
+            // The same attempts in the same order as the old
+            // short-circuit chain, each decline named for the
+            // fallback counters: too_small is expected and
+            // harmless, no_pass is grave, plan_declined is arena
+            // addressing, no_table is upload memory.
+            let recorded = if segment.len() < JOBLIST_MIN_JOBS {
+                Err(JoblistFallback::TooSmall)
+            } else if let Some(job_pass) = joblist_pass() {
+                match plan_jobs(segment.iter().copied(), job_pass.tile8) {
+                    None => Err(JoblistFallback::PlanDeclined),
+                    Some((plans, total_groups)) => {
+                        let bytes = (plans.len() * JOB_WORDS * 4) as u64;
+                        match crate::texevents::upload_memory(bytes) {
+                            None => Err(JoblistFallback::NoTable),
+                            Some((table, table_at, data)) => {
+                                // SAFETY: upload_memory maps at least
+                                // `bytes` writable bytes at `data`, and
+                                // the plans' words are exactly `bytes`
+                                // of job records.
+                                unsafe {
+                                    for (i, plan) in plans.iter().enumerate() {
+                                        std::ptr::copy_nonoverlapping(
+                                            plan.words.as_ptr().cast::<u8>(),
+                                            data.add(i * JOB_WORDS * 4),
+                                            JOB_WORDS * 4,
+                                        );
+                                    }
+                                    record_joblist(
+                                        list,
+                                        job_pass,
+                                        &segment[0].raw,
+                                        &segment[0].output,
+                                        &table,
+                                        table_at,
+                                        plans.len(),
+                                        total_groups,
+                                    );
+                                }
+                                Ok((table, plans.len(), joblist_chunks(total_groups).len()))
+                            }
+                        }
                     }
-                    record_joblist(
-                        list,
-                        job_pass,
-                        &segment[0].raw,
-                        &segment[0].output,
-                        &table,
-                        table_at,
-                        plans.len(),
-                        total_groups,
-                    );
                 }
-                note_joblist(plans.len(), joblist_chunks(total_groups).len());
-                Some(table)
-            });
+            } else {
+                Err(JoblistFallback::NoPass)
+            };
             match recorded {
-                Some(table) => holds.push(table),
-                None => {
-                    JOBLIST_FALLBACK_SEGMENTS.fetch_add(1, Ordering::Relaxed);
+                Ok((table, jobs, dispatches)) => {
+                    note_joblist_segment(segment.len(), Ok((jobs, dispatches)));
+                    holds.push(table);
+                }
+                Err(reason) => {
+                    note_joblist_segment(segment.len(), Err(reason));
                     if crate::perf_flags::detile_batch_state() {
                         set_state(pass, list);
                         for prepared in segment {
@@ -807,6 +829,106 @@ static JOBLIST_PASS: OnceLock<Option<Pass>> = OnceLock::new();
 static JOBLIST_DISPATCHES: AtomicU64 = AtomicU64::new(0);
 static JOBLIST_JOBS: AtomicU64 = AtomicU64::new(0);
 static JOBLIST_FALLBACK_SEGMENTS: AtomicU64 = AtomicU64::new(0);
+/// Fallback accounting (cppnext frente B): totals are the
+/// denominator the fallback count was missing, and the reason
+/// split separates the expected (too_small) from the grave
+/// (no_pass). Said on the first segment and every 1,000 segments
+/// processed, success or not -- a run where everything falls back
+/// is exactly the run that must log.
+static JOBLIST_SEGMENTS: AtomicU64 = AtomicU64::new(0);
+static JOBLIST_PIECES: AtomicU64 = AtomicU64::new(0);
+static JOBLIST_SUCCESS_SEGMENTS: AtomicU64 = AtomicU64::new(0);
+static JOBLIST_FALLBACK_PIECES: AtomicU64 = AtomicU64::new(0);
+static JOBLIST_FALLBACK_BY_REASON: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static JOBLIST_FALLBACK_PIECES_BY_REASON: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static JOBLIST_NO_PERPIECE_RUNS: AtomicU64 = AtomicU64::new(0);
+static JOBLIST_NO_PERPIECE_PIECES: AtomicU64 = AtomicU64::new(0);
+
+/// Why a segment recorded per piece instead of as a job list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum JoblistFallback {
+    TooSmall,
+    NoPass,
+    PlanDeclined,
+    NoTable,
+}
+
+impl JoblistFallback {
+    fn index(self) -> usize {
+        match self {
+            Self::TooSmall => 0,
+            Self::NoPass => 1,
+            Self::PlanDeclined => 2,
+            Self::NoTable => 3,
+        }
+    }
+}
+
+/// Whether the segment total just reached is a reporting point:
+/// the first segment, then every 1,000 processed.
+fn joblist_log_due(total_segments: u64) -> bool {
+    total_segments == 1 || (total_segments > 0 && total_segments.is_multiple_of(1000))
+}
+
+fn joblist_log_line() {
+    let by_reason = |counts: &[AtomicU64; 4]| {
+        [
+            counts[0].load(Ordering::Relaxed),
+            counts[1].load(Ordering::Relaxed),
+            counts[2].load(Ordering::Relaxed),
+            counts[3].load(Ordering::Relaxed),
+        ]
+    };
+    tracing::info!(
+        "gpu detile job list (CLANCY_DETILE_JOBLIST): {} segments ({} pieces),          {} job-list segments, {} dispatches for {} jobs,          {} fallback segments ({} pieces) by reason too_small/no_pass/plan_declined/no_table          segments {:?} pieces {:?}, no per-piece pass {} runs ({} pieces)",
+        JOBLIST_SEGMENTS.load(Ordering::Relaxed),
+        JOBLIST_PIECES.load(Ordering::Relaxed),
+        JOBLIST_SUCCESS_SEGMENTS.load(Ordering::Relaxed),
+        JOBLIST_DISPATCHES.load(Ordering::Relaxed),
+        JOBLIST_JOBS.load(Ordering::Relaxed),
+        JOBLIST_FALLBACK_SEGMENTS.load(Ordering::Relaxed),
+        JOBLIST_FALLBACK_PIECES.load(Ordering::Relaxed),
+        by_reason(&JOBLIST_FALLBACK_BY_REASON),
+        by_reason(&JOBLIST_FALLBACK_PIECES_BY_REASON),
+        JOBLIST_NO_PERPIECE_RUNS.load(Ordering::Relaxed),
+        JOBLIST_NO_PERPIECE_PIECES.load(Ordering::Relaxed),
+    );
+}
+
+/// One segment processed: `Ok((jobs, dispatches))` recorded as a
+/// job list, `Err(reason)` recorded per piece.
+fn note_joblist_segment(pieces: usize, outcome: Result<(usize, usize), JoblistFallback>) {
+    JOBLIST_PIECES.fetch_add(pieces as u64, Ordering::Relaxed);
+    match outcome {
+        Ok((jobs, dispatches)) => {
+            JOBLIST_SUCCESS_SEGMENTS.fetch_add(1, Ordering::Relaxed);
+            JOBLIST_JOBS.fetch_add(jobs as u64, Ordering::Relaxed);
+            JOBLIST_DISPATCHES.fetch_add(dispatches as u64, Ordering::Relaxed);
+        }
+        Err(reason) => {
+            JOBLIST_FALLBACK_SEGMENTS.fetch_add(1, Ordering::Relaxed);
+            JOBLIST_FALLBACK_PIECES.fetch_add(pieces as u64, Ordering::Relaxed);
+            JOBLIST_FALLBACK_BY_REASON[reason.index()].fetch_add(1, Ordering::Relaxed);
+            JOBLIST_FALLBACK_PIECES_BY_REASON[reason.index()]
+                .fetch_add(pieces as u64, Ordering::Relaxed);
+        }
+    }
+    let total = JOBLIST_SEGMENTS.fetch_add(1, Ordering::Relaxed) + 1;
+    if joblist_log_due(total) {
+        joblist_log_line();
+    }
+}
+
+/// A whole run recorded nothing because the per-piece pass is
+/// unavailable, with the job list on: counted and said at once,
+/// then on the segment cadence.
+fn note_joblist_no_perpiece_pass(pieces: usize) {
+    let runs = JOBLIST_NO_PERPIECE_RUNS.fetch_add(1, Ordering::Relaxed) + 1;
+    JOBLIST_NO_PERPIECE_PIECES.fetch_add(pieces as u64, Ordering::Relaxed);
+    if runs == 1 || runs.is_multiple_of(1000) {
+        joblist_log_line();
+    }
+}
 
 /// The job-list shader in the pass's workgroup shape, as
 /// [`detile_shader`] does for the per-piece shader.
@@ -987,19 +1109,6 @@ fn joblist_chunks(total_groups: u32) -> Vec<(u32, u32)> {
         offset += count;
     }
     chunks
-}
-
-fn note_joblist(jobs: usize, dispatches: usize) {
-    let total = JOBLIST_DISPATCHES.fetch_add(dispatches as u64, Ordering::Relaxed)
-        + dispatches as u64;
-    let all_jobs =
-        JOBLIST_JOBS.fetch_add(jobs as u64, Ordering::Relaxed) + jobs as u64;
-    if total <= dispatches as u64 || total / 1000 != (total - dispatches as u64) / 1000 {
-        tracing::info!(
-            "gpu detile job list (CLANCY_DETILE_JOBLIST): {total} dispatches for {all_jobs} jobs, {} fallback segments",
-            JOBLIST_FALLBACK_SEGMENTS.load(Ordering::Relaxed)
-        );
-    }
 }
 
 /// Records one job-list segment: the job table is already written
@@ -1990,6 +2099,29 @@ mod tests {
     }
 
     #[test]
+    fn joblist_fallback_reasons_and_log_cadence() {
+        // Every reason has its own counter slot, in log order.
+        let reasons = [
+            JoblistFallback::TooSmall,
+            JoblistFallback::NoPass,
+            JoblistFallback::PlanDeclined,
+            JoblistFallback::NoTable,
+        ];
+        for (i, reason) in reasons.iter().enumerate() {
+            assert_eq!(reason.index(), i);
+        }
+        // The first segment logs (a fully-falling-back run is not
+        // silent), then every 1,000 processed, success or not.
+        assert!(joblist_log_due(1));
+        assert!(!joblist_log_due(2));
+        assert!(!joblist_log_due(999));
+        assert!(joblist_log_due(1000));
+        assert!(!joblist_log_due(1001));
+        assert!(joblist_log_due(2000));
+        assert!(!joblist_log_due(0));
+    }
+
+    #[test]
     fn joblist_cpu_model_writes_the_cpu_detile_bytes() {
         // The kernel mirrored on the CPU over one shared source and
         // scratch arena: four jobs mixing element sizes and
@@ -2405,6 +2537,276 @@ mod tests {
                 );
                 messages.ClearStoredMessages();
             }
+        }
+    }
+
+    /// The job-list gate (cppnext frente B): the kernel that has
+    /// never run on a device, byte for byte against the CPU detile,
+    /// over shared arenas. Two segments: a realistic one (>=
+    /// JOBLIST_MIN_JOBS jobs mixing element sizes and swizzles, a
+    /// tail mip included, arena offsets nonzero and not
+    /// block-aligned -- the OR-then-offset regression), and a chunk
+    /// segment whose workgroups pass the 65,535 dispatch limit, so
+    /// the second dispatch's group offset is exercised too. Guard
+    /// bytes between footprints must survive untouched.
+    ///
+    /// Run explicitly, game/launcher closed, twice in separate
+    /// processes (the pass shape is an env OnceLock):
+    ///   CLANCY_DETILE_TILE8=0 cargo test -p clancy-gpu --lib gpu_joblist -- --ignored --nocapture
+    ///   CLANCY_DETILE_TILE8=1 cargo test -p clancy-gpu --lib gpu_joblist -- --ignored --nocapture
+    /// The shape the A/B will use is the shape that must pass.
+    #[test]
+    #[ignore = "requires a D3D12 device"]
+    fn gpu_joblist_matches_cpu_detile_byte_for_byte() {
+        use windows::core::Interface;
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+        use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject, INFINITE};
+
+        struct Spec {
+            layout: Layout,
+            mip: u32,
+            row_pitch: u32,
+            row_bytes: usize,
+            rows: u32,
+            tiled: Vec<u8>,
+            expected: Vec<u8>,
+        }
+        fn spec(swizzle: Swizzle, width: u32, height: u32, bpe: u32, mip: u32, mips: u32, seed: u32) -> Spec {
+            let layout = layout_with(swizzle, Dimension::Tex2d, width, height, 1, bpe, mips);
+            assert_eq!(refusal_floor(&layout, mip, true, 0), None, "spec is GPU-eligible modulo the floor");
+            let m = &layout.mips[mip as usize];
+            let row_bytes = m.width as usize * bpe as usize;
+            let row_pitch = row_bytes.next_multiple_of(256) as u32;
+            let mut tiled = vec![0u8; layout.size as usize];
+            let mut seed = seed;
+            for byte in &mut tiled {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                *byte = seed as u8;
+            }
+            let mut expected = vec![0u8; row_bytes * m.height as usize];
+            layout.detile(&tiled, mip, 0, &mut expected, row_bytes, 0).expect("CPU detile");
+            let rows = m.height;
+            Spec { layout, mip, row_pitch, row_bytes, rows, tiled, expected }
+        }
+
+        // SAFETY: the device, queue, buffers and list live until the fence completes.
+        unsafe {
+            let mut debug = None;
+            D3D12GetDebugInterface(&mut debug).expect("D3D12 debug layer");
+            let debug: ID3D12Debug = debug.expect("D3D12 debug layer");
+            debug.EnableDebugLayer();
+            let mut device = None;
+            D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).expect("D3D12 device");
+            let device: ID3D12Device = device.expect("D3D12 device");
+            let messages: ID3D12InfoQueue = device.cast().expect("debug messages");
+            messages.ClearStoredMessages();
+            // Direct, not via the flag/host: the gate tests the
+            // kernel, not the flag plumbing. tile8 follows the env
+            // the process was started with (see the doc above).
+            let pass = make_joblist_pass_for(&device).expect("job-list shader");
+            let queue: ID3D12CommandQueue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    ..Default::default()
+                })
+                .expect("queue");
+
+            fn buffer(
+                device: &ID3D12Device,
+                heap_type: D3D12_HEAP_TYPE,
+                size: u64,
+                flags: D3D12_RESOURCE_FLAGS,
+                state: D3D12_RESOURCE_STATES,
+            ) -> ID3D12Resource {
+                let heap = D3D12_HEAP_PROPERTIES { Type: heap_type, ..Default::default() };
+                let desc = D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                    Width: size,
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                    Flags: flags,
+                    ..Default::default()
+                };
+                let mut out = None;
+                // SAFETY: heap and resource descriptions are valid and out holds the returned COM pointer.
+                unsafe {
+                    device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut out)
+                }
+                .expect("resource");
+                out.expect("created resource")
+            }
+            fn fill(resource: &ID3D12Resource, bytes: &[u8], at: usize) {
+                let mut ptr = std::ptr::null_mut();
+                // SAFETY: upload/readback buffers, mapped whole; the
+                // caller keeps the resource alive and unmaps after.
+                unsafe {
+                    resource.Map(0, None, Some(&mut ptr)).expect("map");
+                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.cast::<u8>().add(at), bytes.len());
+                    resource.Unmap(0, None);
+                }
+            }
+
+            // One segment over one shared source arena and one
+            // shared scratch arena, exactly as record_dispatches
+            // records it, then the whole scratch read back: every
+            // footprint byte-identical to the CPU detile, guard
+            // bytes between footprints intact.
+            let run_segment = |specs: &[Spec], label: &str| {
+                assert!(specs.len() >= JOBLIST_MIN_JOBS, "{label}: a real segment");
+                // Nonzero, non-block-aligned starts: an offset that
+                // is a multiple of the block would not catch the
+                // OR-then-offset bug this gate exists for.
+                let (mut raw_at, mut output_at) = (4096u64 + 16, 4096u64 + 512);
+                let mut places = Vec::new();
+                for s in specs {
+                    places.push((raw_at, output_at));
+                    raw_at += (s.tiled.len() as u64).next_multiple_of(16) + 16;
+                    output_at += (u64::from(s.row_pitch) * u64::from(s.rows)).next_multiple_of(512) + 512;
+                }
+                let (raw_bytes, output_bytes) = (raw_at + 4096, output_at + 4096);
+                let raw = buffer(&device, D3D12_HEAP_TYPE_UPLOAD, raw_bytes, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+                let output = buffer(&device, D3D12_HEAP_TYPE_DEFAULT, output_bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+                // Guard sentinel in the source arena; the scratch
+                // guard is proven by pre-filling through a copy
+                // below (a DEFAULT heap cannot be mapped).
+                fill(&raw, &vec![0xABu8; raw_bytes as usize], 0);
+                for (s, &(at, _)) in specs.iter().zip(&places) {
+                    fill(&raw, &s.tiled, at as usize);
+                }
+                let scratch_hold = Arc::new(Scratch {
+                    buffer: output.clone(),
+                    bytes: output_bytes,
+                    used: AtomicU64::new(output_bytes),
+                });
+                let prepared: Vec<Prepared> = specs
+                    .iter()
+                    .zip(&places)
+                    .map(|(s, &(raw_at, output_at))| Prepared {
+                        raw: raw.clone(),
+                        raw_at,
+                        output: output.clone(),
+                        output_at,
+                        _scratch: scratch_hold.clone(),
+                        footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(),
+                        params: parameters(&s.layout, s.mip, s.row_pitch).expect("parameters"),
+                        source_bytes: s.tiled.len() as u64,
+                        output_bytes: u64::from(s.row_pitch) * u64::from(s.rows),
+                    })
+                    .collect();
+                let (plans, total_groups) =
+                    plan_jobs(prepared.iter(), pass.tile8).expect("segment plans");
+                assert_eq!(plans.len(), specs.len(), "{label}: every piece planned");
+                // Job table in an upload buffer at a nonzero offset,
+                // held until the fence, as production holds it.
+                let table_at = 272u64;
+                let table = buffer(
+                    &device,
+                    D3D12_HEAP_TYPE_UPLOAD,
+                    table_at + (plans.len() * JOB_WORDS * 4) as u64,
+                    D3D12_RESOURCE_FLAG_NONE,
+                    D3D12_RESOURCE_STATE_GENERIC_READ,
+                );
+                let mut table_bytes = Vec::with_capacity(plans.len() * JOB_WORDS * 4);
+                for plan in &plans {
+                    for word in plan.words {
+                        table_bytes.extend_from_slice(&word.to_le_bytes());
+                    }
+                }
+                fill(&table, &table_bytes, table_at as usize);
+                // Scratch guard: an upload buffer of sentinel copied
+                // over the whole scratch before the dispatch, so any
+                // byte the kernel writes outside a footprint shows.
+                let guard = buffer(&device, D3D12_HEAP_TYPE_UPLOAD, output_bytes, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+                fill(&guard, &vec![0xCDu8; output_bytes as usize], 0);
+                let readback = buffer(&device, D3D12_HEAP_TYPE_READBACK, output_bytes, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+                let alloc: ID3D12CommandAllocator = device
+                    .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+                    .expect("allocator");
+                let list: ID3D12GraphicsCommandList = device
+                    .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
+                    .expect("list");
+                list.ResourceBarrier(&[crate::host::transition(&output, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                list.CopyBufferRegion(&output, 0, &guard, 0, output_bytes);
+                list.ResourceBarrier(&[crate::host::transition(&output, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+                record_joblist(&list, &pass, &raw, &output, &table, table_at, plans.len(), total_groups);
+                list.ResourceBarrier(&[crate::host::transition(&output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                list.CopyBufferRegion(&readback, 0, &output, 0, output_bytes);
+                list.Close().expect("close");
+                queue.ExecuteCommandLists(&[Some(list.cast().expect("command list"))]);
+                let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("fence");
+                let event = CreateEventW(None, false, false, None).expect("event");
+                queue.Signal(&fence, 1).expect("signal");
+                fence.SetEventOnCompletion(1, event).expect("fence event");
+                WaitForSingleObject(event, INFINITE);
+                let _ = CloseHandle(event);
+                let mut ptr = std::ptr::null_mut();
+                readback.Map(0, None, Some(&mut ptr)).expect("map readback");
+                let bytes = std::slice::from_raw_parts(ptr.cast::<u8>(), output_bytes as usize);
+                let mut in_footprint = vec![false; output_bytes as usize];
+                for (i, (s, &(_, at))) in specs.iter().zip(&places).enumerate() {
+                    for y in 0..s.rows as usize {
+                        let start = at as usize + y * s.row_pitch as usize;
+                        assert_eq!(
+                            &bytes[start..start + s.row_bytes],
+                            &s.expected[y * s.row_bytes..(y + 1) * s.row_bytes],
+                            "{label} job {i} row {y} tile8 {}",
+                            pass.tile8
+                        );
+                        in_footprint[start..start + s.row_pitch as usize].fill(true);
+                    }
+                }
+                for (at, &byte) in bytes.iter().enumerate() {
+                    if !in_footprint[at] {
+                        assert_eq!(byte, 0xCD, "{label}: guard byte at {at} overwritten");
+                    }
+                }
+                readback.Unmap(0, None);
+                let mut errors = Vec::new();
+                for i in 0..messages.GetNumStoredMessages() {
+                    let mut size = 0;
+                    if messages.GetMessage(i, None, &mut size).is_err() || size == 0 {
+                        continue;
+                    }
+                    let mut storage = vec![0u64; size.div_ceil(8)];
+                    let message = storage.as_mut_ptr().cast::<D3D12_MESSAGE>();
+                    if messages.GetMessage(i, Some(message), &mut size).is_ok()
+                        && (*message).Severity.0 <= D3D12_MESSAGE_SEVERITY_ERROR.0
+                    {
+                        let text = std::slice::from_raw_parts(
+                            (*message).pDescription,
+                            (*message).DescriptionByteLength,
+                        );
+                        errors.push(String::from_utf8_lossy(text).into_owned());
+                    }
+                }
+                assert!(errors.is_empty(), "{label}: D3D12 debug errors: {errors:?}");
+                messages.ClearStoredMessages();
+                println!("{label}: {} jobs, {total_groups} groups, tile8 {} byte-for-byte", specs.len(), pass.tile8);
+            };
+
+            // Realistic segment: mixed bpe/swizzles and a tail mip.
+            let specs = vec![
+                spec(Swizzle::SW_64KB_S, 2048, 2048, 8, 0, 1, 0x1111_2222),
+                spec(Swizzle::SW_64KB_D, 1024, 2048, 16, 0, 1, 0x3333_4444),
+                spec(Swizzle::SW_4KB_S, 512, 512, 16, 0, 1, 0x5555_6666),
+                spec(Swizzle::SW_256B_S, 2048, 512, 8, 0, 1, 0x7777_8888),
+                spec(Swizzle::SW_64KB_S, 512, 512, 16, 2, 10, 0x9999_aaaa),
+            ];
+            run_segment(&specs, "joblist segment");
+            // Chunk segment: 17 x 512x512 is 4,096 groups a job in
+            // either shape, past the 65,535 dispatch limit, so the
+            // jobs on both sides of the chunk boundary are checked.
+            let chunk: Vec<Spec> = (0..17)
+                .map(|i| spec(Swizzle::SW_64KB_S, 512, 512, 16, 0, 1, 0xabcd_0000 + i))
+                .collect();
+            run_segment(&chunk, "joblist chunk");
         }
     }
 }

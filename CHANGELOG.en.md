@@ -12,6 +12,23 @@ rollback. Measurement hardware: RX 9070 16 GB + Ryzen 5 5600 + 32 GB
 DDR4-3200, 2560×1440. Goal: everything on full, 35 native fps, no ugly
 picture.
 
+## V3.19 - C++/HLSL/Rust cppnext (detile job-list gate + drain stats; opt-in OFF)
+
+- HLSL detile job-list: fallback counted by reason (too small, no pass,
+  plan declined, no table), totals as denominator, and logging even when
+  everything falls back. Real-device gate on RX 9070: job-list and base
+  byte-for-byte harnesses green with TILE8 off and on, separate
+  processes, game closed. Flag stays OFF; one-factor A/B, same route,
+  no Frame Generation.
+- Rust: CLANCY_DRAIN_STATS=1 (OFF, runtime-only) with EMA, cap level,
+  transitions/dwell, bytes, cap-vs-budget deferrals and selection time,
+  so drain hysteresis can be judged with counters.
+- C++ heap kernel K2 in its original form did not ship: the probe showed
+  owned copies with no journal to skip by version; next safe piece is a
+  shadow measuring savable cost without skipping anything.
+- No default changes, no fps gain claimed: impact NOT QUANTIFIABLE
+  WITHOUT BENCHMARK.
+
 ## V3.18 - clean317 cleanup round (robustness + dead code + docs; no gain claimed)
 
 Read-only audits A (texture), B (code/flags) and C (robustness) of

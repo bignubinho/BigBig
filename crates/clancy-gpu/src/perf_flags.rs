@@ -96,6 +96,7 @@ pub(crate) const FLAGS: &[&str] = &[
     "CLANCY_MIP_GAP",
     "CLANCY_MIP_GAP_TOP",
     "CLANCY_BYTES_FLIGHT",
+    "CLANCY_DRAIN_STATS",
     "CLANCY_MIPS_BUDGET_CHUNK_GROUPS",
     "CLANCY_DUMP_PROBE",
 ];
@@ -1109,6 +1110,20 @@ pub(crate) fn bytes_flight() -> bool {
     env_flag(&ON, "CLANCY_BYTES_FLIGHT", "perf: bytes in flight by stage (CLANCY_BYTES_FLIGHT)", false)
 }
 
+/// Drain controller counters (`CLANCY_DRAIN_STATS=1`, opt-in,
+/// cppnext R0): `crate::drain_stats` aggregates the adaptive cap's
+/// EMA samples and cap levels (transitions, direct jumps, dwell)
+/// and both drains under their caps, said every 1,000 submissions.
+/// Counters only, so it rides on both sides of a drain A/B as
+/// constant instrumentation; it is what makes the hysteresis and
+/// EMA-sample cells decidable instead of opinable. Off: one
+/// OnceLock load per drain/sample. Runtime-only in the manifest.
+#[inline]
+pub(crate) fn drain_stats() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_flag(&ON, "CLANCY_DRAIN_STATS", "perf: drain cap/EMA counters (CLANCY_DRAIN_STATS)", false)
+}
+
 /// Handle groups recorded between two drain-budget checks
 /// (`CLANCY_MIPS_BUDGET_CHUNK_GROUPS=<1..16>`, default 16 = the
 /// behaviour there was, gptuse F5): an A/B factor, not
@@ -1308,7 +1323,15 @@ static DRAIN_EMA_MS_X1000: std::sync::atomic::AtomicU64 = std::sync::atomic::Ato
 /// One events-drain sample for the adaptive cap: only drains that
 /// read something count, and only with the flag on.
 pub(crate) fn note_drain_sample(elapsed: std::time::Duration, read_bytes: u64) {
-    if read_bytes == 0 || !drain_cap_adaptive() {
+    if read_bytes == 0 {
+        return;
+    }
+    if !drain_cap_adaptive() {
+        // The sample still counts for CLANCY_DRAIN_STATS (said
+        // apart, with no EMA); the controller itself is untouched.
+        if drain_stats() {
+            crate::drain_stats::note_sample(elapsed, None, drain_cap_bytes(), drain_cap_bytes());
+        }
         return;
     }
     if drain_cap_adaptive_hyst() {
@@ -1328,6 +1351,14 @@ pub(crate) fn note_drain_sample(elapsed: std::time::Duration, read_bytes: u64) {
         std::sync::atomic::Ordering::Relaxed,
         |ema| Some(if ema == 0 { sample } else { ema - ema / 4 + sample / 4 }),
     );
+    if drain_stats() {
+        crate::drain_stats::note_sample(
+            elapsed,
+            Some(DRAIN_EMA_MS_X1000.load(std::sync::atomic::Ordering::Relaxed)),
+            drain_cap_effective(),
+            drain_cap_bytes(),
+        );
+    }
 }
 
 /// The adaptive cap for a base cap and a drain EMA: fast drains
