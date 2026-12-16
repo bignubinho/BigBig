@@ -56,6 +56,10 @@ const RUNTIME_ONLY: &[&str] = &[
     "CLANCY_PRELOAD",
     "CLANCY_KEEP_GRAPHICS_PIPELINES",
     "CLANCY_KEEP_DRAWN_PIPELINES",
+    // Clancy 1.9.2 drawn list: how many drawn pipelines are kept resident,
+    // never a pipeline's description.
+    "CLANCY_DRAWN_CAP",
+    "CLANCY_DRAWN_UNCAPPED_AUTO",
     "CLANCY_KEEP_WORLD_LOAD",
     "CLANCY_QUAD_PREWARM",
     "CLANCY_QUAD_VARIANT_WAIT",

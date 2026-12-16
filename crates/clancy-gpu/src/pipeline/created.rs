@@ -885,9 +885,50 @@ pub(crate) fn quads() -> HashSet<String> {
 /// The most drawn pipelines kept resident (`make::drawn_before`): each holds
 /// its driver code in memory for the run (some 150 to 200 KB of the host's and
 /// 70 KB of the card's each, measured on an RX 7800 XT), so a list that grows
-/// over many sessions would grow the memory with it. `CLANCY_DRAWN_CAP`
-/// changes it (0: no cap).
+/// over many sessions would grow the memory with it: 6,000 of them hold some
+/// 1 GB of the host's and 400 MB of the card's. That is the cap, unless
+/// `CLANCY_DRAWN_UNCAPPED_AUTO=1` (opt-in, off by default in BIGBIG; Clancy
+/// 1.9.2 `e9ac983064`+`6f42b2f966` lifts it by default) and the PC has
+/// [`UNCAPPED_FROM_GIB`] of memory or more and the card [`CARD_UNCAPPED_FROM`]
+/// or more: with both there is none, as there a pipeline dropped from the
+/// list was made again at its first draw (a hitch mid-drive) to save memory
+/// there is to spare. The commit guard still stops keeping them when
+/// Windows' commit headroom runs low (`make::refresh_drawn_commit_guard`).
+/// `CLANCY_DRAWN_CAP` changes it either way (0: no cap) and wins over the
+/// automatic lift.
 const DRAWN_CAP: usize = 6000;
+
+/// The installed memory, in whole GiB as `super::total_ram_gib` reports it
+/// (rounded down: a PC sold with 24 GB reports 23), from which the drawn list
+/// may be kept whole with `CLANCY_DRAWN_UNCAPPED_AUTO=1`.
+const UNCAPPED_FROM_GIB: u64 = 23;
+
+/// The card's own memory (or a lower `--card-budget`), in bytes, from which
+/// the drawn list may be kept whole with `CLANCY_DRAWN_UNCAPPED_AUTO=1` and
+/// [`UNCAPPED_FROM_GIB`]. A card sold with 12 GB reports a little under it.
+const CARD_UNCAPPED_FROM: u64 = 11 << 30;
+
+/// The card's own memory as the layer goes by it, in bytes: the adapter's
+/// dedicated memory, or the launch's `--card-budget` where that is lower
+/// (as `crate::cardmem::small_card` takes it); `None` before the host is
+/// made or where it is not known.
+fn card_memory() -> Option<u64> {
+    let mut memory = crate::host::host_if_initialized()?.adapter_memory();
+    let named = crate::cardmem::asked();
+    if named != 0 && (memory == 0 || named < memory) {
+        memory = named;
+    }
+    (memory != 0).then_some(memory)
+}
+
+/// `CLANCY_DRAWN_UNCAPPED_AUTO`: on only for `1` / `on` (or another on
+/// word): opt-in, off by default.
+fn drawn_uncapped_auto(asked: Option<&str>) -> bool {
+    matches!(
+        asked.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "on" | "true" | "yes")
+    )
+}
 
 /// The keys of the graphics pipelines draws of earlier runs asked for: the
 /// last [`DRAWN_CAP`] of the list, the ones first drawn most recently (the
@@ -896,7 +937,21 @@ pub(crate) fn drawn() -> HashSet<String> {
     super::blobs::dir()
         .and_then(|dir| std::fs::read(dir.join(DRAWN_FILE)).ok())
         .map_or_else(HashSet::new, |bytes| {
-            let cap = drawn_cap(std::env::var("CLANCY_DRAWN_CAP").ok().as_deref());
+            let asked = std::env::var("CLANCY_DRAWN_CAP").ok();
+            let auto = drawn_uncapped_auto(std::env::var("CLANCY_DRAWN_UNCAPPED_AUTO").ok().as_deref());
+            let (ram_gib, card_bytes) = (super::total_ram_gib(), card_memory());
+            let cap = drawn_cap(asked.as_deref(), auto, ram_gib, card_bytes);
+            if auto
+                && cap == usize::MAX
+                && asked.as_deref().map(str::trim).and_then(|v| v.parse::<usize>().ok()).is_none()
+            {
+                tracing::info!(
+                    ram_gib = ?ram_gib,
+                    card_mb = ?card_bytes.map(|b| b >> 20),
+                    "pipelines: the drawn list is kept whole (CLANCY_DRAWN_UNCAPPED_AUTO=1, RAM >= 23 GiB \
+                     and card >= 11 GiB; CLANCY_DRAWN_CAP overrides)"
+                );
+            }
             let latest = latest_drawn(&bytes, cap);
             if latest.len() < drawn_index(&bytes).0.len() {
                 tracing::info!(
@@ -909,11 +964,19 @@ pub(crate) fn drawn() -> HashSet<String> {
         })
 }
 
-/// `CLANCY_DRAWN_CAP`: unset or not a number [`DRAWN_CAP`]; 0 no cap.
-fn drawn_cap(value: Option<&str>) -> usize {
+/// `CLANCY_DRAWN_CAP`: 0 no cap, a number that cap, either way over `auto`;
+/// unset or not a number, no cap only with `auto`
+/// (`CLANCY_DRAWN_UNCAPPED_AUTO=1`), `ram_gib` of [`UNCAPPED_FROM_GIB`] or
+/// more and `card_bytes` of [`CARD_UNCAPPED_FROM`] or more, and
+/// [`DRAWN_CAP`] otherwise (less of either, either unknown, or `auto` off).
+fn drawn_cap(value: Option<&str>, auto: bool, ram_gib: Option<u64>, card_bytes: Option<u64>) -> usize {
+    let roomy = auto
+        && ram_gib.is_some_and(|gib| gib >= UNCAPPED_FROM_GIB)
+        && card_bytes.is_some_and(|bytes| bytes >= CARD_UNCAPPED_FROM);
     match value.map(str::trim).and_then(|v| v.parse::<usize>().ok()) {
         Some(0) => usize::MAX,
         Some(n) => n,
+        None if roomy => usize::MAX,
         None => DRAWN_CAP,
     }
 }
@@ -1420,10 +1483,44 @@ mod tests {
         assert!(latest_drawn(b"", 10).is_empty());
         // A torn last key is not one of them.
         assert_eq!(latest_drawn(b"aaa\nbb", 10), HashSet::from(["aaa".to_owned()]));
-        assert_eq!(drawn_cap(None), DRAWN_CAP);
-        assert_eq!(drawn_cap(Some(" 300 ")), 300);
-        assert_eq!(drawn_cap(Some("0")), usize::MAX);
-        assert_eq!(drawn_cap(Some("lots")), DRAWN_CAP);
+        assert_eq!(drawn_cap(None, false, None, None), DRAWN_CAP);
+        assert_eq!(drawn_cap(Some(" 300 "), false, None, None), 300);
+        assert_eq!(drawn_cap(Some("0"), false, None, None), usize::MAX);
+        assert_eq!(drawn_cap(Some("lots"), false, None, None), DRAWN_CAP);
+    }
+
+    #[test]
+    fn the_drawn_cap_is_lifted_only_with_the_auto_switch_and_room() {
+        const GIB: u64 = 1 << 30;
+        let (card8, card12, card16) = (Some(8 * GIB - (256 << 20)), Some(12 * GIB - (256 << 20)), Some(16 * GIB));
+        // The switch is opt-in: off, room changes nothing.
+        assert!(!drawn_uncapped_auto(None));
+        assert!(!drawn_uncapped_auto(Some("0")));
+        assert!(!drawn_uncapped_auto(Some("x")));
+        assert!(drawn_uncapped_auto(Some(" 1 ")));
+        assert_eq!(drawn_cap(None, false, Some(31), card16), DRAWN_CAP);
+        // Unknown memory, or less than a 24 GB PC reports: capped.
+        assert_eq!(drawn_cap(None, true, None, card16), DRAWN_CAP);
+        assert_eq!(drawn_cap(None, true, Some(15), card16), DRAWN_CAP);
+        assert_eq!(drawn_cap(None, true, Some(22), card16), DRAWN_CAP);
+        // A 24 GB PC reports 23, 32 GB reports 31; a 12 GB card a little under 12.
+        assert_eq!(drawn_cap(None, true, Some(23), card12), usize::MAX);
+        assert_eq!(drawn_cap(None, true, Some(31), card16), usize::MAX);
+        assert_eq!(drawn_cap(None, true, Some(23), Some(11 * GIB)), usize::MAX);
+        // An 8 GB card (or an integrated one, or one not known yet) keeps the
+        // cap however much memory the PC has.
+        assert_eq!(drawn_cap(None, true, Some(31), card8), DRAWN_CAP);
+        assert_eq!(drawn_cap(None, true, Some(64), card8), DRAWN_CAP);
+        assert_eq!(drawn_cap(None, true, Some(64), Some(512 << 20)), DRAWN_CAP);
+        assert_eq!(drawn_cap(None, true, Some(64), Some(11 * GIB - 1)), DRAWN_CAP);
+        assert_eq!(drawn_cap(None, true, Some(64), None), DRAWN_CAP);
+        assert_eq!(drawn_cap(Some("lots"), true, Some(15), card16), DRAWN_CAP);
+        assert_eq!(drawn_cap(Some("lots"), true, Some(64), card16), usize::MAX);
+        // The explicit variable wins either way, over the automatic lift too.
+        assert_eq!(drawn_cap(Some(" 300 "), true, Some(64), card16), 300);
+        assert_eq!(drawn_cap(Some("6000"), true, Some(31), card16), 6000);
+        assert_eq!(drawn_cap(Some("0"), true, Some(8), card8), usize::MAX);
+        assert_eq!(drawn_cap(Some("0"), false, None, None), usize::MAX);
     }
 
     #[test]
