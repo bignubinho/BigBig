@@ -651,11 +651,26 @@ fn loop_report_enabled(value: Option<&std::ffi::OsStr>) -> bool {
 ///   arm); 4096 contiguous raw SRV loads coalesced into wide loads and
 ///   unused trailing components trimmed (default off; no interval-scan
 ///   rewrite); 8192 raw SRV load reuse across write-free dominated
-///   blocks.
-///   A/B, one bit at a time against the default 10495: 11519 adds
-///   IDIOMS, 14591 adds WIDE, 15615 adds both; second run of each side,
-///   first run of each is a cold prewarm (the mask is in the cache key
-///   and the manifest identity, so alternating sides re-describes).
+///   blocks; 16384 redundant back-to-back barriers collapsed (default
+///   off); 32768 wave-cooperative interval-scan rewrite (default off);
+///   65536 loop-invariant candidate probe, counts only, DXIL identical
+///   (default off).
+///   The DXIL ladder, ONE factor at a time against the default 10495
+///   (each mask below differs from 10495 by exactly one bit; a test
+///   pins that): 11519 = +IDIOMS, 14591 = +WIDE, 26879 =
+///   +DEDUP_BARRIERS, 43263 = +SCAN, 76031 = +LICM probe. Run order:
+///   LICM probe first (it changes no DXIL, so its count is free
+///   evidence), then the exact passes in that order; promote a bit
+///   into the default only on its own A/B, then re-baseline. Masks
+///   like 15615 (IDIOMS+WIDE), 31999 (+DEDUP) and 64767 (+SCAN) are
+///   bundles, not ladder steps: never A/B a bundle against 10495 and
+///   call the difference one factor. Second run of each side counts;
+///   the first run of each is a cold prewarm (the mask is in the
+///   cache key and the manifest identity, so alternating sides
+///   re-describes). Every pass is exact, so a visual difference on a
+///   ladder step is a translator fault, not a trade-off to accept;
+///   FAST_FP/HOST_FLOAT/F16/PROMOTE are separate switches with their
+///   own visual acceptance, not rungs of this ladder.
 ///
 /// Part of the translation: the shader cache keys on it (`clancy-gpu`'s
 /// does).
@@ -2813,6 +2828,28 @@ mod tests {
         assert_eq!(parse_shader_opt(Some("0")), 0);
         // Bits that name no pass are masked out.
         assert_eq!(parse_shader_opt(Some("262144")), 0);
+    }
+
+    #[test]
+    fn dxil_ladder_masks_differ_from_default_by_one_bit() {
+        use crate::emit::bitcode::opt::{ALL, DEDUP_BARRIERS, IDIOMS, LICM, SCAN, WIDE};
+        // The documented ladder: one factor at a time against 10495.
+        for (mask, bit) in [
+            ("11519", IDIOMS),
+            ("14591", WIDE),
+            ("26879", DEDUP_BARRIERS),
+            ("43263", SCAN),
+            ("76031", LICM),
+        ] {
+            let parsed = parse_shader_opt(Some(mask));
+            assert_eq!(parsed, ALL | bit, "{mask}");
+            assert_eq!((parsed ^ ALL).count_ones(), 1, "{mask} is not one factor");
+        }
+        // The named bundles are not ladder steps.
+        for mask in ["15615", "31999", "64767"] {
+            let parsed = parse_shader_opt(Some(mask));
+            assert!((parsed ^ ALL).count_ones() > 1, "{mask} is a bundle");
+        }
     }
     use std::ffi::OsStr;
 

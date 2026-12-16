@@ -81,6 +81,8 @@ pub(crate) const FLAGS: &[&str] = &[
     "CLANCY_TEXEVENTS_PRIO",
     "CLANCY_HOSTED_RETRY",
     "CLANCY_DRAIN_CARRY",
+    "CLANCY_MIPS_TAKE_UNLOCKED",
+    "CLANCY_DRAIN_CAP_ADAPTIVE_HYST",
 ];
 
 fn format_flag_log(var: &str, label: &str) -> String {
@@ -1074,6 +1076,17 @@ pub(crate) fn note_drain_sample(elapsed: std::time::Duration, read_bytes: u64) {
     if read_bytes == 0 || !drain_cap_adaptive() {
         return;
     }
+    if drain_cap_adaptive_hyst() {
+        // One level per sample toward the EMA's target (see
+        // [`drain_cap_adaptive_hyst`]): the level the next drains
+        // take under, moved here where samples arrive.
+        let ema = DRAIN_EMA_MS_X1000.load(std::sync::atomic::Ordering::Relaxed);
+        let _ = DRAIN_CAP_LEVEL.try_update(
+            std::sync::atomic::Ordering::Relaxed,
+            std::sync::atomic::Ordering::Relaxed,
+            |level| Some(adaptive_level_step(level, ema)),
+        );
+    }
     let sample = (elapsed.as_secs_f64() * 1_000_000.0) as u64;
     let _ = DRAIN_EMA_MS_X1000.try_update(
         std::sync::atomic::Ordering::Relaxed,
@@ -1107,7 +1120,85 @@ pub(crate) fn drain_cap_effective() -> u64 {
     if base == 0 || !drain_cap_adaptive() {
         return base;
     }
+    if drain_cap_adaptive_hyst() {
+        return adaptive_cap_level(base, DRAIN_CAP_LEVEL.load(std::sync::atomic::Ordering::Relaxed));
+    }
     adaptive_cap(base, DRAIN_EMA_MS_X1000.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Mip drain selection outside the queue lock
+/// (`CLANCY_MIPS_TAKE_UNLOCKED=1`, opt-in, default off): `mips::take`
+/// swaps the queued ops out under a short lock, groups/selects/
+/// partitions them with no lock held, and merges what waits ahead of
+/// whatever arrived meanwhile -- the same taken groups, the same
+/// deferred order, the same frames as the locked drain, but a
+/// producer queueing meanwhile (a landing, an exchange) no longer
+/// waits behind the whole selection. Off: the selection runs under
+/// the queue lock exactly as before. Runtime-only in the manifest.
+/// The gain is NOT QUANTIFIABLE WITHOUT BENCHMARK: A/B it one factor
+/// at a time on the same route, reading preparing p95 and TEX_AGE.
+#[inline]
+pub(crate) fn mips_take_unlocked() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_flag(&ON, "CLANCY_MIPS_TAKE_UNLOCKED", "perf: mip drain selection outside the queue lock (CLANCY_MIPS_TAKE_UNLOCKED)", false)
+}
+
+/// Adaptive drain cap hysteresis (`CLANCY_DRAIN_CAP_ADAPTIVE_HYST=1`,
+/// opt-in, default off; needs `CLANCY_DRAIN_CAP_ADAPTIVE`): the
+/// adaptive cap has three levels (half / base / double, clamped as
+/// [`adaptive_cap`]) and moves at most one level per drain sample
+/// toward the EMA's target, instead of jumping half<->double the
+/// sample the EMA crosses a threshold. The fixed thresholds
+/// (1 ms / 4 ms) with a 4 ms budget put the EMA near the slow edge,
+/// so the un-hysteresised cap can alternate 6<->16 MiB (base 12)
+/// between submissions and the preparing time with it. Off: the cap
+/// follows the EMA at once, exactly as before. Runtime-only in the
+/// manifest. NOT QUANTIFIABLE WITHOUT BENCHMARK: A/B against plain
+/// adaptive on the same route (preparing p95, TEX_AGE first-copy).
+#[inline]
+pub(crate) fn drain_cap_adaptive_hyst() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_flag(&ON, "CLANCY_DRAIN_CAP_ADAPTIVE_HYST", "perf: adaptive drain cap hysteresis, one level per sample (CLANCY_DRAIN_CAP_ADAPTIVE_HYST)", false)
+}
+
+/// The hysteresis level (0 half, 1 base, 2 double) the adaptive cap
+/// stands at; starts at the base.
+static DRAIN_CAP_LEVEL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(1);
+
+/// The level an EMA asks for: fast drains double, slow ones halve,
+/// no sample or a middle EMA keeps the base -- [`adaptive_cap`]'s
+/// thresholds, as a level.
+fn adaptive_level_target(ema_ms_x1000: u64) -> u8 {
+    if ema_ms_x1000 == 0 {
+        1
+    } else if ema_ms_x1000 < 1_000 {
+        2
+    } else if ema_ms_x1000 > 4_000 {
+        0
+    } else {
+        1
+    }
+}
+
+/// One hysteresis step: at most one level toward the EMA's target.
+fn adaptive_level_step(level: u8, ema_ms_x1000: u64) -> u8 {
+    let level = level.min(2);
+    match adaptive_level_target(ema_ms_x1000).cmp(&level) {
+        std::cmp::Ordering::Greater => level + 1,
+        std::cmp::Ordering::Less => level - 1,
+        std::cmp::Ordering::Equal => level,
+    }
+}
+
+/// The cap at a hysteresis level: [`adaptive_cap`]'s clamps, by level
+/// instead of by EMA. Level 1 is the base itself.
+fn adaptive_cap_level(base: u64, level: u8) -> u64 {
+    const MIB: u64 = 1 << 20;
+    match level {
+        0 => (base / 2).max(MIB).min(base),
+        2 => base.saturating_mul(2).min(16 * MIB).max(base),
+        _ => base,
+    }
 }
 
 /// Dynamic descriptor slot reclaim (`CLANCY_DYNAMIC_RECLAIM`, on by
@@ -1327,6 +1418,49 @@ mod tests {
         assert_eq!(super::adaptive_cap(MIB, 9_000), MIB);
         // Middle EMA: the base stands.
         assert_eq!(super::adaptive_cap(4 * MIB, 2_000), 4 * MIB);
+    }
+
+    #[test]
+    fn adaptive_hysteresis_moves_one_level_per_sample() {
+        const MIB: u64 = 1 << 20;
+        // Targets are adaptive_cap's thresholds, as levels.
+        assert_eq!(super::adaptive_level_target(0), 1);
+        assert_eq!(super::adaptive_level_target(500), 2);
+        assert_eq!(super::adaptive_level_target(2_000), 1);
+        assert_eq!(super::adaptive_level_target(9_000), 0);
+        // Half -> double takes two samples, through the base; a
+        // sample at the standing level's target holds it.
+        assert_eq!(super::adaptive_level_step(0, 500), 1);
+        assert_eq!(super::adaptive_level_step(1, 500), 2);
+        assert_eq!(super::adaptive_level_step(2, 500), 2);
+        assert_eq!(super::adaptive_level_step(2, 9_000), 1);
+        assert_eq!(super::adaptive_level_step(1, 9_000), 0);
+        assert_eq!(super::adaptive_level_step(0, 9_000), 0);
+        assert_eq!(super::adaptive_level_step(0, 2_000), 1);
+        assert_eq!(super::adaptive_level_step(2, 0), 1);
+        // Alternating fast/slow samples walk around the base, never
+        // jump half<->double in one step.
+        let mut level = 1u8;
+        for ema in [500, 9_000, 500, 9_000, 500, 9_000] {
+            let next = super::adaptive_level_step(level, ema);
+            assert!(next.abs_diff(level) <= 1);
+            level = next;
+        }
+        // Levels price out with adaptive_cap's clamps (base 12 MiB,
+        // the live config: 6 / 12 / 16).
+        assert_eq!(super::adaptive_cap_level(12 * MIB, 0), 6 * MIB);
+        assert_eq!(super::adaptive_cap_level(12 * MIB, 1), 12 * MIB);
+        assert_eq!(super::adaptive_cap_level(12 * MIB, 2), 16 * MIB);
+        assert_eq!(super::adaptive_cap_level(32 * MIB, 2), 32 * MIB);
+        assert_eq!(super::adaptive_cap_level(MIB, 0), MIB);
+        // A level the EMA holds steady prices the same as the plain
+        // adaptive cap at that EMA: hysteresis only bounds the rate.
+        for (ema, level) in [(500, 2), (2_000, 1), (9_000, 0)] {
+            assert_eq!(
+                super::adaptive_cap_level(12 * MIB, level),
+                super::adaptive_cap(12 * MIB, ema)
+            );
+        }
     }
 
     #[test]

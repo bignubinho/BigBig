@@ -1132,11 +1132,64 @@ pub(crate) fn take() -> Vec<Vec<QueuedOp>> {
     } else {
         std::collections::BTreeMap::new()
     };
+    if crate::perf_flags::mips_take_unlocked() {
+        // Selection outside the queue lock (opt-in): swap the queue
+        // out under a short lock, group/select/partition with no
+        // lock held, then merge what waits ahead of whatever arrived
+        // meanwhile (`front_first`, as `requeue_front` does). The
+        // taken groups, the deferred order and their frames are the
+        // locked drain's; what changes is only that a producer
+        // queueing meanwhile -- a landing, an exchange (whose
+        // registry entry and ops still land together under the lock,
+        // and whose texture then waits behind the entry until the
+        // drain that takes its ops, exactly as when an exchange
+        // lands just after a locked take) -- no longer waits behind
+        // the whole selection. `requeue_front` cannot interleave:
+        // its only caller is the same `mips_send`, after this take,
+        // under the submission lock.
+        let queued = std::mem::take(&mut *OPS.lock().unwrap_or_else(|e| e.into_inner()));
+        if queued.is_empty() {
+            crate::texevents::tex_age_drain_empty(0);
+            return Vec::new();
+        }
+        let (taken_groups, remaining) =
+            take_from(queued, &visible_set, visible_prio, expected_boost);
+        if !remaining.is_empty() {
+            let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
+            let arrivals = std::mem::take(&mut *queued);
+            *queued = front_first(remaining, arrivals);
+        }
+        return taken_groups;
+    }
     let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
     if queued.is_empty() {
         crate::texevents::tex_age_drain_empty(0);
         return Vec::new();
     }
+    // The guard is held across the body, so the queue another
+    // thread could observe is the one assigned back below: the
+    // drain as it always was, selection under the lock.
+    let (taken_groups, remaining) = take_from(
+        std::mem::take(&mut *queued),
+        &visible_set,
+        visible_prio,
+        expected_boost,
+    );
+    *queued = remaining;
+    taken_groups
+}
+
+/// One bounded drain over an owned queue snapshot: the groups taken
+/// (recording order) and what waits, in queue order with its frames.
+/// Shared by the locked and unlocked ([`crate::perf_flags::
+/// mips_take_unlocked`]) takes, so both select identically by
+/// construction; only who waits on the queue lock meanwhile differs.
+fn take_from(
+    queued: Vec<QueuedOp>,
+    visible_set: &std::collections::BTreeMap<u64, u32>,
+    visible_prio: bool,
+    expected_boost: bool,
+) -> (Vec<Vec<QueuedOp>>, Vec<QueuedOp>) {
     let mut groups = group_by(queued.len(), |at| {
         let q = &queued[at];
         OpMeta {
@@ -1231,8 +1284,7 @@ pub(crate) fn take() -> Vec<Vec<QueuedOp>> {
             taken_n, taken_b, def_n, def_b, def_vis, overshoot, head_oversize, open_def,
         );
     }
-    let mut slots: Vec<Option<QueuedOp>> =
-        std::mem::take(&mut *queued).into_iter().map(Some).collect();
+    let mut slots: Vec<Option<QueuedOp>> = queued.into_iter().map(Some).collect();
     let taken_groups: Vec<Vec<QueuedOp>> = taken
         .iter()
         .map(|&at| {
@@ -1244,9 +1296,10 @@ pub(crate) fn take() -> Vec<Vec<QueuedOp>> {
         })
         .collect();
     // What waits keeps its relative queue order, ahead of whatever
-    // arrives next.
-    *queued = slots.into_iter().flatten().collect();
-    taken_groups
+    // arrives next (the caller puts it back, or merges it ahead of
+    // arrivals under the unlocked take).
+    let remaining = slots.into_iter().flatten().collect();
+    (taken_groups, remaining)
 }
 
 /// Gives groups a drain took but did not record (its time budget
@@ -4860,6 +4913,83 @@ mod mips_drain_tests {
         assert_eq!(front_first(vec![2, 3], vec![4, 5]), [2, 3, 4, 5]);
         assert_eq!(front_first(Vec::<u32>::new(), vec![4]), [4]);
         assert_eq!(front_first(vec![2], Vec::<u32>::new()), [2]);
+    }
+
+    /// Offline lock-hold bench (ignored; run with `--ignored
+    /// --nocapture`): a producer pushing to a queue mutex while the
+    /// drain groups+selects 20k groups, selection under the lock
+    /// (today) against swapped out (CLANCY_MIPS_TAKE_UNLOCKED's
+    /// shape). Synthetic: it prices the lock hold, not the game.
+    #[test]
+    #[ignore]
+    fn bench_take_lock_hold_vs_unlocked() {
+        use std::sync::{Arc, Mutex};
+        use std::time::Instant;
+        let metas: Vec<OpMeta> = (0..20_000u64)
+            .map(|i| group(i % 5_000, i % 64, 1_024 + (i % 97) * 512, i % 3 == 0))
+            .collect();
+        for unlocked in [false, true] {
+            let queue = Arc::new(Mutex::new(Vec::<u64>::new()));
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let producer = {
+                let (queue, stop) = (queue.clone(), stop.clone());
+                std::thread::spawn(move || {
+                    let mut waits = Vec::new();
+                    let mut n = 0u64;
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        let began = Instant::now();
+                        queue.lock().unwrap().push(n);
+                        waits.push(began.elapsed().as_nanos() as u64);
+                        n += 1;
+                        std::hint::spin_loop();
+                    }
+                    waits
+                })
+            };
+            let began = Instant::now();
+            let mut taken_total = 0usize;
+            for _ in 0..50 {
+                if unlocked {
+                    let groups = group_ops(&metas);
+                    taken_total += select_groups_boost(
+                        &groups,
+                        Some(12 << 20),
+                        true,
+                        false,
+                        true,
+                        true,
+                        64,
+                    )
+                    .len();
+                } else {
+                    let _guard = queue.lock().unwrap();
+                    let groups = group_ops(&metas);
+                    taken_total += select_groups_boost(
+                        &groups,
+                        Some(12 << 20),
+                        true,
+                        false,
+                        true,
+                        true,
+                        64,
+                    )
+                    .len();
+                }
+            }
+            let wall = began.elapsed();
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            let mut waits = producer.join().unwrap();
+            waits.sort_unstable();
+            let pct = |q: f64| waits[((waits.len() as f64 * q) as usize).min(waits.len() - 1)];
+            println!(
+                "bench_take_lock_hold unlocked={unlocked} rounds=50 groups=20000 taken={taken_total} wall_ms={:.1} producer_pushes={} push_p50_ns={} push_p95_ns={} push_max_ns={}",
+                wall.as_secs_f64() * 1000.0,
+                waits.len(),
+                pct(0.50),
+                pct(0.95),
+                waits.last().copied().unwrap_or(0),
+            );
+        }
     }
 
     #[test]
