@@ -340,6 +340,15 @@ const RUNTIME_ONLY: &[&str] = &[
     "CLANCY_DRAIN_STATS",
     // vodkafps frente A counters: logging only.
     "CLANCY_VODKA_STATS",
+    // impl322-motor V3.22 cells: residence/trim/defer and counters,
+    // never a pipeline description.
+    "CLANCY_VRAM_SAVING",
+    "CLANCY_VRAM_SAVING_TARGET_PCT",
+    "CLANCY_PIPELINE_DEFER",
+    "CLANCY_HEAP_TRIM_EMPTY",
+    "CLANCY_QUAD_MASK_STATS",
+    "CLANCY_INDIRECT_STATS",
+    "CLANCY_DESCRIPTOR_CENSUS",
     "CLANCY_MIPS_BUDGET_CHUNK_GROUPS",
     "CLANCY_DUMP_PROBE",
     "CLANCY_PIX_MARKERS",

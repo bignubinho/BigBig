@@ -11,6 +11,32 @@ Base: Clancy oficial v1.8.3, fork lado a lado, oficial intacto como rollback.
 Hardware de medição: RX 9070 16 GB + Ryzen 5 5600 + 32 GB DDR4-3200,
 2560×1440. Meta: tudo no full, 35 fps nativos, sem gráfico feio.
 
+
+## Nao lancado - impl322-motor (V3.22 motor: 8GB/descritores/contadores; opt-in OFF)
+
+- Integradas seletivo as branches vodkafps-a (contadores
+  espera/miss/bind/owned), vodkafps-b (yield/warm/sparse) e
+  vodkafps-c (upload/prefetch), todas OFF e runtime-only.
+- CLANCY_VRAM_SAVING=1 (OFF): forma 8 GB so sob pressao - placa
+  com budget ate 10 GiB e uso >= CLANCY_VRAM_SAVING_TARGET_PCT
+  (88) do budget: teto de kept mips cai para 1024 MiB e peca de
+  heap de buffer vira best-fit de verdade. Placa maior (16 GB
+  incluida) ou sem pressao: inativo, logado por motivo, nada muda.
+- CLANCY_PIPELINE_DEFER=1 (OFF): primeiro ask de pipeline nao
+  feita, nao-lasting, nao-cull, nao-quad adia em vez de esperar
+  (draw cai naquele frame); o proximo ask espera inteiro.
+- CLANCY_HEAP_TRIM_EMPTY=1 (OFF): sob pressao de VRAM, spare de
+  heap de placa vazio sai no sweep de 1 s sem esperar 5 s idle.
+- Contadores OFF: CLANCY_QUAD_MASK_STATS (variantes
+  pedidas/feitas/mantidas/puladas), CLANCY_INDIRECT_STATS
+  (ExecuteIndirect por motivo, stride 12 separado) e
+  CLANCY_DESCRIPTOR_CENSUS (donos do anel dinamico, unknown=0).
+- Detile job-list GROUP conferido: ja existe OFF
+  (CLANCY_DETILE_JOBLIST_GROUP, inerte sem CLANCY_DETILE_JOBLIST).
+- Nenhum default muda, nenhum ganho declarado: NAO QUANTIFICAVEL
+  SEM BENCHMARK. A/B um fator por vez, mesma rota, sem Frame
+  Generation, abertura pedida pelo Diego.
+
 ## Nao lancado - vodkafps-b (pecas restantes Vodka 0.7.6/RDNA pre.4; opt-in OFF)
 
 - CLANCY_THIN_STREAM_YIELD=1: tradutor em lista de fundo que ninguem

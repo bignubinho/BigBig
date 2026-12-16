@@ -12,6 +12,35 @@ rollback. Measurement hardware: RX 9070 16 GB + Ryzen 5 5600 + 32 GB
 DDR4-3200, 2560×1440. Goal: everything on full, 35 native fps, no ugly
 picture.
 
+
+## Unreleased - impl322-motor (V3.22 motor: 8GB/descriptors/counters; opt-in OFF)
+
+- Selectively integrated the vodkafps-a (wait/miss/bind/owned
+  counters), vodkafps-b (yield/warm/sparse) and vodkafps-c
+  (upload/prefetch) branches, all OFF and runtime-only.
+- CLANCY_VRAM_SAVING=1 (OFF): the 8 GB form under pressure only -
+  budget at most 10 GiB and use at or past
+  CLANCY_VRAM_SAVING_TARGET_PCT (88) percent: kept-mip ceiling
+  falls to 1024 MiB and placed-buffer heap pieces are chosen true
+  best-fit. Bigger cards (16 GB included) or no pressure:
+  inactive, logged by reason, nothing changes.
+- CLANCY_PIPELINE_DEFER=1 (OFF): the first ask for an unmade
+  non-lasting, non-cull, non-quad pipeline defers instead of
+  waiting (that frame's draw drops); the next ask waits in full.
+- CLANCY_HEAP_TRIM_EMPTY=1 (OFF): under VRAM pressure an empty
+  card heap's spare is released at the once-a-second sweep
+  without the 5 s idle wait.
+- Counters OFF: CLANCY_QUAD_MASK_STATS (variants
+  asked/made/kept/skipped), CLANCY_INDIRECT_STATS
+  (ExecuteIndirect by reason, stride 12 apart) and
+  CLANCY_DESCRIPTOR_CENSUS (dynamic ring owners, unknown=0).
+- Detile job-list GROUP checked: it already exists OFF
+  (CLANCY_DETILE_JOBLIST_GROUP, inert without
+  CLANCY_DETILE_JOBLIST).
+- No default changes, no gain claimed: NOT QUANTIFIABLE WITHOUT
+  BENCHMARK. A/B one factor at a time, same route, no Frame
+  Generation, each opening asked by Diego.
+
 ## Unreleased - vodkafps-b (remaining Vodka 0.7.6/RDNA pre.4 pieces; opt-in OFF)
 
 - CLANCY_THIN_STREAM_YIELD=1: a translator on a background list

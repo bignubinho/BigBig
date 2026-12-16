@@ -314,6 +314,9 @@ fn take_or_grow<T>(
 #[track_caller]
 fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
     let one = crate::perf_flags::heap_grow_one();
+    // Asked before the pools lock: the card figures may query the
+    // system, and put_back must not wait behind that.
+    let best_fit = crate::motor322::vram_saving_pressure();
     // Some(None) is a refusal, not a request for more space.
     let available = || {
         let mut pools = pools();
@@ -328,7 +331,28 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
                 Some((h.free_bytes, i, at, n))
             })
             .min_by_key(|&(free, ..)| free);
-        if let Some((_, i, at, n)) = fullest
+        // impl322-motor: under VRAM-saving pressure the tightest
+        // fitting piece anywhere wins (true best-fit); otherwise
+        // the fullest heap's first fitting piece, as before.
+        let chosen = if best_fit {
+            let pieces: Vec<(usize, u64, u64)> = pool
+                .heaps
+                .iter()
+                .enumerate()
+                .flat_map(|(i, h)| {
+                    h.as_ref()
+                        .into_iter()
+                        .flat_map(move |h| h.free.iter().map(move |(&at, &n)| (i, at, n)))
+                })
+                .collect();
+            crate::motor322::best_fit_piece(pieces.into_iter(), len)
+        } else {
+            fullest.map(|(_, i, at, n)| (i, at, n))
+        };
+        if best_fit && chosen.is_some() {
+            crate::motor322::note_best_fit_take();
+        }
+        if let Some((i, at, n)) = chosen
             && let Some(h) = pool.heaps[i].as_mut()
         {
             h.free.remove(&at);
@@ -631,11 +655,21 @@ pub(crate) fn trim_idle_card_spare() {
             pools[kind]
                 .heaps
                 .iter_mut()
-                .find(|h| h.as_ref().is_some_and(|h| h.empty() && spare_idle(h.empty_since, now)))
+                .find(|h| {
+                    h.as_ref().is_some_and(|h| {
+                        h.empty()
+                            && crate::motor322::trim_empty_due(
+                                crate::perf_flags::heap_trim_empty(),
+                                true,
+                                spare_idle(h.empty_since, now),
+                            )
+                    })
+                })
                 .and_then(Option::take)
         };
         if released.is_some() {
             let n = SPARES_TRIMMED.fetch_add(1, Ordering::Relaxed) + 1;
+            crate::motor322::note_heap_trim();
             tracing::debug!(kind, trimmed = n, "placed buffers: an idle spare card heap released (CLANCY_SPARE_TRIM)");
         }
         release(kind, released);

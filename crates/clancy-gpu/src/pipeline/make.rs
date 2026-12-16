@@ -208,6 +208,7 @@ impl Pending {
                     tracing::debug!(shaders = ?self.shaders, pixel_stage_added = p.quad_stage, "quad mask variant: made");
                     #[cfg(feature = "diagnostics")]
                     crate::draw::quad_variant_made(p.quad_stage);
+                    crate::motor322::note_quad_made(p.quad_stage);
                 }
                 made
             }
@@ -240,6 +241,9 @@ impl Pending {
         // drawn whole with its base pipeline until then ([`ready`]), which
         // shows (dithered clouds flickering).
         let keep_quad = !compute && keeps_quad_variant(self.base.is_some(), commit_low);
+        if self.base.is_some() {
+            crate::motor322::note_quad_kept(keep_quad);
+        }
         // One the title created during its world's load (`CLANCY_KEEP_WORLD_LOAD`)
         // is made and kept too, as if a draw had asked for it, under the same
         // commit guard as the drawn ones and the quad mask variants.
@@ -929,6 +933,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         if let Some(base) = &p.base {
             // The next start makes the variant with its pipeline ([`listed`]).
             super::created::note_quad(&base.key);
+            crate::motor322::note_quad_asked();
         }
         // The next start keeps it resident once made ([`drawn_before`]); a
         // `drawn` hold makes it first ([`Pending::first_lane`]).
@@ -949,16 +954,37 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             // draws with another frame's counts.
             wait_for(p, frame);
         }
-        match budgeted_wait(
+        let defer = crate::motor322::pipeline_defer_due(
+            crate::perf_flags::pipeline_defer(),
             p.lasting(),
+            p.shaders.iter().any(|shader| shader.cull),
             p.base.is_some(),
             p.dropped_once.load(Ordering::Relaxed),
-            pipeline_wait_budget(),
-            quad_variant_waits(),
-            repeat_state(p, frame),
-        ) {
+        );
+        match if defer {
+            BudgetedWait::SkipDeferred
+        } else {
+            budgeted_wait(
+                p.lasting(),
+                p.base.is_some(),
+                p.dropped_once.load(Ordering::Relaxed),
+                pipeline_wait_budget(),
+                quad_variant_waits(),
+                repeat_state(p, frame),
+            )
+        } {
+            BudgetedWait::SkipDeferred => {
+                // The workers keep making it; the next ask waits in
+                // full (`dropped_once`), so this costs one frame.
+                vodka_async_skip = true;
+                p.dropped_once.store(true, Ordering::Relaxed);
+                p.budget_drops.fetch_add(1, Ordering::Relaxed);
+                crate::motor322::note_pipeline_deferred();
+                crate::hitch::note_dropped();
+            }
             BudgetedWait::SkipQuadVariant => {
                 vodka_async_skip = true;
+                crate::motor322::note_quad_skipped();
                 // `quad_mask` variant: `draw::State::quad_pipeline` seamlessly falls
                 // back to the already-compiled `base` pipeline while workers compile
                 // this variant in the background. Spend 0 ms of the frame's wait
@@ -1018,6 +1044,8 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BudgetedWait {
     SkipQuadVariant,
+    /// impl322-motor `CLANCY_PIPELINE_DEFER`: first ask defers.
+    SkipDeferred,
     Wait(Duration),
     DefaultPath,
 }

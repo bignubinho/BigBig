@@ -442,7 +442,7 @@ pub(crate) struct State {
     heap_tables: [(u64, [usize; 2], u64); 2],
     /// The dynamic slots the list holds: title heap, first, count; given
     /// back when the list has run, is reset or released.
-    dynamic: Vec<(usize, u32, u32)>,
+    dynamic: Vec<(usize, u32, u32, crate::motor322::DescOwner)>,
     /// The host resources of the views made at single slots of the list's
     /// own that its tables' lists name (views not staged, unsigned twins):
     /// held until the list has run.
@@ -819,8 +819,9 @@ static UPLOAD_VIEWS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 impl Drop for State {
     fn drop(&mut self) {
-        for &(heap, first, n) in &self.dynamic {
+        for &(heap, first, n, owner) in &self.dynamic {
             crate::descriptor::release_dynamic(heap, first, n);
+            crate::motor322::note_desc_released(owner, n);
         }
     }
 }
@@ -845,8 +846,9 @@ impl State {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!("descriptor tables: a list ran again after they were given back"));
         }
-        for (heap, first, n) in self.dynamic.drain(..) {
+        for (heap, first, n, owner) in self.dynamic.drain(..) {
             crate::descriptor::release_dynamic(heap, first, n);
+            crate::motor322::note_desc_released(owner, n);
         }
         self.held.clear();
         self.root_uav_slots.clear();
@@ -2653,8 +2655,9 @@ impl State {
             input_index,
             input_copies,
         } = self;
-        for &(heap, first, n) in dynamic.iter() {
+        for &(heap, first, n, owner) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
+            crate::motor322::note_desc_released(owner, n);
         }
         *hud_radar_group = 0;
         *pipeline = 0;
@@ -4019,11 +4022,13 @@ impl State {
             None => {
                 let shadow = address.and_then(|a| find(a).map(|s| (a, s)));
                 let Some(index) = host.dynamic(1) else {
+                    crate::motor322::note_desc_refused(crate::motor322::DescOwner::RootUav, 1);
                     return false;
                 };
                 #[cfg(feature = "diagnostics")]
                 crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::SLOTS_ROOT_UAVS, 1);
-                self.dynamic.push((key.0, index, 1));
+                self.dynamic.push((key.0, index, 1, crate::motor322::DescOwner::RootUav));
+                crate::motor322::note_desc_taken(crate::motor322::DescOwner::RootUav, 1);
                 if let Some((a, s)) = &shadow {
                     // SAFETY: a live buffer.
                     let base = unsafe { s.buffer.GetGPUVirtualAddress() };
@@ -7118,9 +7123,16 @@ impl State {
         }
         let (first, n) = match host.dynamic(SINGLES_AT_ONCE) {
             Some(first) => (first, SINGLES_AT_ONCE),
-            None => (host.dynamic(1)?, 1),
+            None => match host.dynamic(1) {
+                Some(first) => (first, 1),
+                None => {
+                    crate::motor322::note_desc_refused(crate::motor322::DescOwner::ListSingles, 1);
+                    return None;
+                }
+            },
         };
-        self.dynamic.push((heap_key, first, n));
+        self.dynamic.push((heap_key, first, n, crate::motor322::DescOwner::ListSingles));
+        crate::motor322::note_desc_taken(crate::motor322::DescOwner::ListSingles, n);
         #[cfg(feature = "diagnostics")]
         crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::LIST_SINGLES, u64::from(n));
         self.singles.1.extend((first + 1..first + n).rev());
@@ -7619,6 +7631,7 @@ impl State {
     ) -> bool {
         // Skip before the argument clamp can mutate the indirect buffer.
         if crate::pipeline::is_skipped(self.pipeline as This) {
+            crate::motor322::note_indirect(crate::motor322::Indirect::SkippedPipeline);
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_drop(self.pipeline as This);
@@ -7629,6 +7642,7 @@ impl State {
             return false;
         }
         if crate::pipeline::is_builder(self.pipeline as This) {
+            crate::motor322::note_indirect(crate::motor322::Indirect::BuilderPipeline);
             return false;
         }
         const DRAW: u32 = 0;
@@ -7637,6 +7651,7 @@ impl State {
         const MESH: u32 = 10;
         // (done: nothing of it exists)
         if kind != DISPATCH && self.masked_out() {
+            crate::motor322::note_indirect(crate::motor322::Indirect::MaskedOut);
             return true;
         }
         #[cfg(feature = "diagnostics")]
@@ -7644,6 +7659,7 @@ impl State {
         #[cfg(not(feature = "diagnostics"))]
         let why = |_: &str| {};
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            crate::motor322::note_indirect(crate::motor322::Indirect::NoHostPipeline);
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_drop(self.pipeline as This);
@@ -7677,6 +7693,7 @@ impl State {
             _ => false,
         };
         if !matches_kind {
+            crate::motor322::note_indirect(crate::motor322::Indirect::KindMismatch);
             why(&format!(
                 "pipeline mismatch (compute {}, mesh {}, topology {})",
                 p.compute, p.mesh, self.topology
@@ -7685,6 +7702,7 @@ impl State {
         }
         let len = u64::from(stride) * u64::from(max.max(1));
         let Some(args) = self.memo.find(arguments, len, Asker::Indirect) else {
+            crate::motor322::note_indirect(crate::motor322::Indirect::ArgsOutside);
             why("arguments outside title buffers");
             return false;
         };
@@ -7692,6 +7710,7 @@ impl State {
             Some(at) => match self.memo.find(at, 4, Asker::Indirect) {
                 Some(s) => Some((s, at)),
                 None => {
+                    crate::motor322::note_indirect(crate::motor322::Indirect::CountOutside);
                     why("count outside title buffers");
                     return false;
                 }
@@ -7702,6 +7721,7 @@ impl State {
             .then(|| host_signature(kind, stride))
             .flatten()
         else {
+            crate::motor322::note_indirect(crate::motor322::Indirect::NoHostSignature);
             why("no host signature");
             return false;
         };
@@ -7745,6 +7765,7 @@ impl State {
                 Some((args.buffer.clone(), offset))
             };
             let Some((bounded, at)) = bounded else {
+                crate::motor322::note_indirect(crate::motor322::Indirect::NotBounded);
                 why("not bounded (no clamp, or arguments not 4-byte aligned)");
                 return false;
             };
@@ -7775,6 +7796,7 @@ impl State {
             _ => false,
         };
         if !ran {
+            crate::motor322::note_indirect(crate::motor322::Indirect::PrepareFailed);
             why("prepare failed");
             return false;
         }
@@ -7840,6 +7862,13 @@ impl State {
             DISPATCHED.fetch_add(1, Ordering::Relaxed);
         } else {
             DRAWN.fetch_add(1, Ordering::Relaxed);
+        }
+        crate::motor322::note_indirect(crate::motor322::Indirect::Ran);
+        if stride == 12 && kind == DISPATCH {
+            crate::motor322::note_indirect(crate::motor322::Indirect::Stride12Dispatch);
+        }
+        if stride == 12 && kind == MESH {
+            crate::motor322::note_indirect(crate::motor322::Indirect::Stride12Mesh);
         }
         true
     }

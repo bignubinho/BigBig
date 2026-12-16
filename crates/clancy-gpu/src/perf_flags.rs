@@ -112,6 +112,14 @@ pub(crate) const FLAGS: &[&str] = &[
     "CLANCY_HEAP_BURST_STATS",
     "CLANCY_WARM_VRAM_CAP",
     "CLANCY_SPARSE_CHECK",
+    // impl322-motor V3.22 cells, all opt-in OFF, all runtime-only.
+    "CLANCY_VRAM_SAVING",
+    "CLANCY_VRAM_SAVING_TARGET_PCT",
+    "CLANCY_PIPELINE_DEFER",
+    "CLANCY_HEAP_TRIM_EMPTY",
+    "CLANCY_QUAD_MASK_STATS",
+    "CLANCY_INDIRECT_STATS",
+    "CLANCY_DESCRIPTOR_CENSUS",
 ];
 
 fn format_flag_log(var: &str, label: &str) -> String {
@@ -1782,6 +1790,97 @@ fn parse_waitable_latency(text: Option<&str>) -> u32 {
         .and_then(|v| v.parse::<u32>().ok())
         .filter(|n| (1..=4).contains(n))
         .unwrap_or(1)
+}
+
+
+/// 8 GB-class VRAM saving form (`CLANCY_VRAM_SAVING=1`, opt-in,
+/// impl322-motor): on a card whose budget is at most 10 GiB and
+/// only while use is at or past the target percent of the budget
+/// (`CLANCY_VRAM_SAVING_TARGET_PCT`, 88 by default), the kept-mip
+/// ceiling falls to 1024 MiB and placed-buffer heap pieces are
+/// chosen true best-fit (`crate::motor322`). No pressure or a
+/// bigger card (the RX 9070 16 GB included): inactive, logged by
+/// reason, nothing changes. Off: exactly as before. Runtime-only.
+#[inline]
+pub(crate) fn vram_saving() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_flag(&ON, "CLANCY_VRAM_SAVING", "perf: 8GB-class VRAM saving under pressure (CLANCY_VRAM_SAVING)", false)
+}
+
+/// `CLANCY_VRAM_SAVING_TARGET_PCT=<50..95>`: the budget percent at
+/// which the saving form engages; 88 by default, junk reads as 88.
+pub(crate) fn vram_saving_target_pct() -> u64 {
+    static PCT: OnceLock<u64> = OnceLock::new();
+    *PCT.get_or_init(|| {
+        let pct = parse_vram_saving_target_pct(
+            std::env::var("CLANCY_VRAM_SAVING_TARGET_PCT").ok().as_deref(),
+        );
+        tracing::info!(pct, "perf: VRAM saving target percent (CLANCY_VRAM_SAVING_TARGET_PCT)");
+        pct
+    })
+}
+
+fn parse_vram_saving_target_pct(raw: Option<&str>) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .map_or(88, |n| n.clamp(50, 95))
+}
+
+/// Deferred-pipeline cell (`CLANCY_PIPELINE_DEFER=1`, opt-in,
+/// impl322-motor): the first ask for a not-yet-made, non-lasting,
+/// non-cull, non-quad pipeline defers instead of waiting (the draw
+/// is dropped that frame, the workers keep making it); the next
+/// ask waits in full, so a pipeline costs at most one frame.
+/// Lasting and culling pipelines never defer. Off: the standing
+/// wait. Runtime-only.
+#[inline]
+pub(crate) fn pipeline_defer() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_flag(&ON, "CLANCY_PIPELINE_DEFER", "perf: defer first ask for an unmade pipeline (CLANCY_PIPELINE_DEFER)", false)
+}
+
+/// Empty-heap trim cell (`CLANCY_HEAP_TRIM_EMPTY=1`, opt-in,
+/// impl322-motor): under card pressure (use at the layer target)
+/// an empty card heap's spare is released at the once-a-second
+/// sweep without the standing 5 s idle wait (`crate::heaps`
+/// `trim_idle_card_spare`). Without pressure nothing is trimmed;
+/// `CLANCY_SPARE_TRIM=0` still disables the sweep entirely.
+/// Runtime-only.
+#[inline]
+pub(crate) fn heap_trim_empty() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_flag(&ON, "CLANCY_HEAP_TRIM_EMPTY", "perf: trim empty card heap spare under pressure (CLANCY_HEAP_TRIM_EMPTY)", false)
+}
+
+/// Quad-mask variant counters (`CLANCY_QUAD_MASK_STATS=1`, opt-in,
+/// impl322-motor): variants asked/made/kept/not-kept and asks that
+/// skipped to the base pipeline, in every build (the diagnostics
+/// quad report needs the diagnostics feature). Counters only.
+/// Runtime-only.
+#[inline]
+pub(crate) fn quad_mask_stats() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_flag(&ON, "CLANCY_QUAD_MASK_STATS", "perf: quad-mask variant counters (CLANCY_QUAD_MASK_STATS)", false)
+}
+
+/// ExecuteIndirect reason counters (`CLANCY_INDIRECT_STATS=1`,
+/// opt-in, impl322-motor): ran/masked-out and every fail-closed
+/// drop by reason, stride-12 dispatch/mesh apart. Counters only:
+/// nothing runs or drops differently. Runtime-only.
+#[inline]
+pub(crate) fn indirect_stats() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_flag(&ON, "CLANCY_INDIRECT_STATS", "perf: ExecuteIndirect reason counters (CLANCY_INDIRECT_STATS)", false)
+}
+
+/// Dynamic-descriptor owner census (`CLANCY_DESCRIPTOR_CENSUS=1`,
+/// opt-in, impl322-motor): live slots by owner (root UAV, list
+/// singles, memory directory) against the ring snapshot (fixed,
+/// chunk remainder, unknown must be 0). Counters only; the ring
+/// is neither widened nor pruned. Runtime-only.
+#[inline]
+pub(crate) fn descriptor_census() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_flag(&ON, "CLANCY_DESCRIPTOR_CENSUS", "perf: dynamic descriptor owner census (CLANCY_DESCRIPTOR_CENSUS)", false)
 }
 
 #[cfg(test)]

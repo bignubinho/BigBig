@@ -1436,6 +1436,42 @@ impl HostHeap {
         (self.dynamic.saturating_sub(free), free, largest)
     }
 
+    /// The dynamic ring's snapshot for the owner census
+    /// (`CLANCY_DESCRIPTOR_CENSUS`, `crate::motor322`): used/free,
+    /// the longest free run, the fixed slot(s) never handed out and
+    /// what the per-thread chunks still hold back. Chunk remainders
+    /// are read before the ring lock (the take path locks chunk
+    /// then ring; the census must not invert that order), so the
+    /// figures are a moment apart and `unknown` may flicker by a
+    /// chunk hand-out in flight; a standing nonzero is the leak.
+    pub(crate) fn dynamic_census(&self) -> crate::motor322::DescCensus {
+        let chunk_remainder: u32 = self
+            .chunks
+            .iter()
+            .map(|chunk| {
+                let (next, end) = *chunk.lock().unwrap_or_else(|e| e.into_inner());
+                end.saturating_sub(next)
+            })
+            .sum();
+        let free = self.free.load(std::sync::atomic::Ordering::Relaxed);
+        let largest_run = {
+            let guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+            largest_free_run(&guard.1)
+        };
+        crate::motor322::DescCensus {
+            dynamic: self.dynamic,
+            used: self.dynamic.saturating_sub(free),
+            free,
+            largest_run,
+            fixed: if cfg!(feature = "diagnostics") && clancy_shader::emit::loop_report() {
+                2
+            } else {
+                1
+            },
+            chunk_remainder,
+        }
+    }
+
     /// A refused take, counted: the first refusal and every 1024th warn
     /// with the ring's state, the breaker opening is said at info once
     /// a frame. Always None (fail-closed, [`HostHeap::dynamic`]).

@@ -23,6 +23,7 @@ pub mod mipgap;
 mod drain_stats;
 mod vodka_stats;
 mod uploadqueue;
+mod motor322;
 mod submitahead;
 mod submitzones;
 pub mod framewaits;

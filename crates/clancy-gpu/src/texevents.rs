@@ -156,6 +156,7 @@ pub(crate) fn prep_submission() {
     crate::mipgap::window_tick();
     crate::drain_stats::window_tick();
     crate::vodka_stats::window_tick();
+    crate::motor322::window_tick();
     if !crate::perf_flags::prep_times() {
         return;
     }
