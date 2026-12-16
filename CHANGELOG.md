@@ -11,7 +11,7 @@ Base: Clancy oficial v1.8.3, fork lado a lado, oficial intacto como rollback.
 Hardware de medição: RX 9070 16 GB + Ryzen 5 5600 + 32 GB DDR4-3200,
 2560×1440. Meta: tudo no full, 35 fps nativos, sem gráfico feio.
 
-## V3.22 - launcher que reflete o jogo + motor opt-in OFF (integracao impl322)
+## V4.00 - grande virada: launcher que reflete o jogo + motor opt-in OFF (integracao impl322, renomeada de V3.22 pelo Diego)
 
 - Integracao das frentes A-E: diagnostico V3.21 do GPT, launcher
   (frente B), motor (frente C), config/perfil restaurado da base
@@ -20,14 +20,14 @@ Hardware de medição: RX 9070 16 GB + Ryzen 5 5600 + 32 GB DDR4-3200,
   motor muda. Nenhum ganho de FPS/textura declarado: NAO
   QUANTIFICAVEL SEM BENCHMARK (A/B um fator por vez, mesma rota,
   sem Frame Generation, abertura pedida pelo Diego). F10 fica
-  para a V3.23.
+  para depois da V4.01.
 - Detile: pool scratch envenenado por panic agora e descartado
   inteiro E o poison e limpo (`clear_poison`), com teste de
   panic injetado provando descarte, poison limpo e retencao
   depois da recuperacao (antes o pool novo era descartado de
   novo a cada lock). `Prepared` documenta o invariante de
   lifetime via `gpu_holds`, sem fence wait no Drop.
-- Perfil V322 capturado da base boa V319 (textura full, FSR
+- Perfil V400 capturado da base boa V319 (textura full, FSR
   native, vsync off, FG da base boa), nao da config degradada
   (FSR Quality/FG FSR/vsync on) que estava instalada.
 

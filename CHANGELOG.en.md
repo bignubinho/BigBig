@@ -12,7 +12,7 @@ rollback. Measurement hardware: RX 9070 16 GB + Ryzen 5 5600 + 32 GB
 DDR4-3200, 2560×1440. Goal: everything on full, 35 native fps, no ugly
 picture.
 
-## V3.22 - a launcher that reflects the game + opt-in OFF engine (impl322 integration)
+## V4.00 - the big turn: a launcher that reflects the game + opt-in OFF engine (impl322 integration, renamed from V3.22 by Diego)
 
 - Integration of fronts A-E: the GPT V3.21 diagnostics, the
   launcher (front B), the engine (front C), config/profile
@@ -21,14 +21,14 @@ picture.
   runtime-only; no engine default changes. No FPS/texture gain
   claimed: NOT QUANTIFIABLE WITHOUT BENCHMARK (A/B one factor
   at a time, same route, no Frame Generation, each opening
-  asked by Diego). F10 is V3.23's.
+  asked by Diego). F10 comes after V4.01.
 - Detile: a panic-poisoned scratch pool is now discarded whole
   AND the poison is cleared (`clear_poison`), with an
   injected-panic test proving the discard, the cleared poison
   and retention after recovery (before, the fresh pool was
   discarded again on every lock). `Prepared` documents its
   lifetime invariant via `gpu_holds`, no fence wait in Drop.
-- V322 profile captured from the good V319 base (texture full,
+- V400 profile captured from the good V319 base (texture full,
   FSR native, vsync off, the good base's FG), not from the
   degraded config (FSR Quality/FSR FG/vsync on) that was
   installed.
@@ -58,7 +58,7 @@ picture.
   warns and a stale `menu_style.ini` is forced back to `ngx`. A test
   of the option -> profile -> env chain.
 - Victory Bogdy launcher ideas reimplemented in our own code, credit
-  in NOTICE. No FPS gain claimed; F10 is V3.23's.
+  in NOTICE. No FPS gain claimed; F10 comes after V4.01.
 
 ### Engine: 8 GB, descriptors and counters (front C; opt-in OFF)
 
