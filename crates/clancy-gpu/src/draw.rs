@@ -2510,6 +2510,9 @@ impl State {
             set();
             self.host_roots[usize::from(compute)] = root;
             self.sent.begin(compute);
+            crate::vodka_stats::note_bind(crate::vodka_stats::BindPart::Root, true);
+        } else {
+            crate::vodka_stats::note_bind(crate::vodka_stats::BindPart::Root, false);
         }
     }
 
@@ -3553,6 +3556,7 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        crate::vodka_stats::note_bind_call();
         let _zone = clancy_tracy::zone_fine!("draw: bind (pipeline, roots, tables)");
         // Scope thread-local weak shadow lookups (`descriptor::host::find_in_list`)
         // to this list while binding this draw/dispatch (zero TLS traffic when off).
@@ -3592,6 +3596,9 @@ impl State {
             unsafe { l.SetDescriptorHeaps(&heaps[..n]) };
             self.host_heaps = self.heaps;
             self.host_roots = [0; 2];
+            crate::vodka_stats::note_bind(crate::vodka_stats::BindPart::Heaps, true);
+        } else {
+            crate::vodka_stats::note_bind(crate::vodka_stats::BindPart::Heaps, false);
         }
         let root = p.root.as_raw() as usize;
         self.bind_root_if_changed(compute, root, || {
@@ -3614,6 +3621,9 @@ impl State {
             // The title may release the pipeline before it submits the list.
             list.keep(&p.pso);
             list.keep(&p.root);
+            crate::vodka_stats::note_bind(crate::vodka_stats::BindPart::Pso, true);
+        } else {
+            crate::vodka_stats::note_bind(crate::vodka_stats::BindPart::Pso, false);
         }
         for stage in &p.stages {
             let t = stage.translated();

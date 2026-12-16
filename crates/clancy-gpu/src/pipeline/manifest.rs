@@ -329,6 +329,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "CLANCY_MIP_GAP_TOP",
     "CLANCY_BYTES_FLIGHT",
     "CLANCY_DRAIN_STATS",
+    // vodkafps frente A counters: logging only.
+    "CLANCY_VODKA_STATS",
     "CLANCY_MIPS_BUDGET_CHUNK_GROUPS",
     "CLANCY_DUMP_PROBE",
     "CLANCY_PIX_MARKERS",

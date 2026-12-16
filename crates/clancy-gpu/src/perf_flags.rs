@@ -101,6 +101,8 @@ pub(crate) const FLAGS: &[&str] = &[
     "CLANCY_DRAIN_STATS",
     "CLANCY_MIPS_BUDGET_CHUNK_GROUPS",
     "CLANCY_DUMP_PROBE",
+    // vodkafps frente A: wait/miss/bind/owned counters, opt-in.
+    "CLANCY_VODKA_STATS",
 ];
 
 fn format_flag_log(var: &str, label: &str) -> String {
@@ -1156,6 +1158,21 @@ pub(crate) fn bytes_flight() -> bool {
 pub(crate) fn drain_stats() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_flag(&ON, "CLANCY_DRAIN_STATS", "perf: drain cap/EMA counters (CLANCY_DRAIN_STATS)", false)
+}
+
+/// Wait / pipeline-miss / redundant-bind / owned-copy counters
+/// (`CLANCY_VODKA_STATS=1`, opt-in, vodkafps frente A):
+/// `crate::vodka_stats` aggregates blocking fence/readback waits
+/// per frame, synchronous against asynchronous pipeline misses,
+/// binds that sent a `Set*` call against the same bind repeated,
+/// and owned copies read against unread, said every 1,000
+/// submissions. Counters only, so it rides on both sides of an A/B
+/// as constant instrumentation. Off: one OnceLock load per hook.
+/// Runtime-only in the manifest.
+#[inline]
+pub(crate) fn vodka_stats() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_flag(&ON, "CLANCY_VODKA_STATS", "perf: wait/miss/bind/owned counters (CLANCY_VODKA_STATS)", false)
 }
 
 /// Handle groups recorded between two drain-budget checks

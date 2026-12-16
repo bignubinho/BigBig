@@ -908,6 +908,17 @@ pub(crate) fn waiting() -> u64 {
 /// The host pipeline if it is made (or is made within the frame's budget);
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
+    // vodkafps frente A counters: what the ask found at entry, and
+    // the miss clock, only with the flag on.
+    let vodka_entry = match p.made.get() {
+        Some(Some(_)) => crate::vodka_stats::PipeEntry::Ready,
+        Some(None) => crate::vodka_stats::PipeEntry::Refused,
+        None => crate::vodka_stats::PipeEntry::Miss,
+    };
+    let vodka_miss = (crate::vodka_stats::on()
+        && vodka_entry == crate::vodka_stats::PipeEntry::Miss)
+        .then(Instant::now);
+    let mut vodka_async_skip = false;
     let frame = crate::frame::current();
     if p.used.load(Ordering::Relaxed) != frame {
         p.used.store(frame, Ordering::Relaxed);
@@ -947,6 +958,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             repeat_state(p, frame),
         ) {
             BudgetedWait::SkipQuadVariant => {
+                vodka_async_skip = true;
                 // `quad_mask` variant: `draw::State::quad_pipeline` seamlessly falls
                 // back to the already-compiled `base` pipeline while workers compile
                 // this variant in the background. Spend 0 ms of the frame's wait
@@ -984,6 +996,21 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
                 }
             }
         }
+    }
+    if crate::vodka_stats::on() {
+        // A cull pipeline waited in full above whatever the budget
+        // said, so its skip is not the asynchronous path.
+        let async_skip = vodka_async_skip && !p.shaders.iter().any(|shader| shader.cull);
+        let outcome = crate::vodka_stats::classify_pipe(
+            vodka_entry,
+            async_skip,
+            matches!(p.made.get(), Some(Some(_))),
+            matches!(p.made.get(), Some(None)),
+        );
+        crate::vodka_stats::note_pipe(
+            outcome,
+            vodka_miss.map(|t| t.elapsed().as_micros() as u64),
+        );
     }
     p.made.get()?.as_ref()
 }

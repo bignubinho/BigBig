@@ -12850,6 +12850,10 @@ impl Host {
                             }
                         }
                         stood(started);
+                        crate::vodka_stats::note_wait(
+                            crate::vodka_stats::WaitKind::SyncSubmission,
+                            started.elapsed().as_micros() as u64,
+                        );
                         working(true);
                     }
                     // Not sent, or sent and not waited for: what follows
@@ -14788,6 +14792,12 @@ impl HostList {
             drawstat::add(drawstat::COPIES_HELD, first as u64);
             drawstat::add(drawstat::COPIES_HELD_AGAIN, (shadows.len() - first) as u64);
         }
+        if crate::vodka_stats::on() {
+            for shadow in shadows {
+                shadow.vodka_mark_read();
+            }
+            crate::vodka_stats::note_owned_bulk(shadows.len() as u64, first as u64);
+        }
         first
     }
 
@@ -15951,6 +15961,7 @@ fn wait_card(event: HANDLE, what: &'static str) {
                 if warned {
                     tracing::warn!(what, ms = started.elapsed().as_millis() as u64, "card wait: ended after all");
                 }
+                crate::vodka_stats::note_wait_label(what, started.elapsed().as_micros() as u64);
                 return;
             }
             CardWaitOutcome::DeviceRemoved => {

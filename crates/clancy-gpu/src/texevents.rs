@@ -155,6 +155,7 @@ pub(crate) fn prep_submission() {
     tex_age_submission();
     crate::mipgap::window_tick();
     crate::drain_stats::window_tick();
+    crate::vodka_stats::window_tick();
     if !crate::perf_flags::prep_times() {
         return;
     }
