@@ -1479,6 +1479,7 @@ fn feeder() {
                     && (queue_feeds()
                         || IN_WAIT.load(Ordering::Relaxed) != 0
                         || AT_PHASES.load(Ordering::Relaxed)
+                        || CARD_WAITS.load(Ordering::Relaxed) != 0
                         || feeds_always())
                 {
                     // SAFETY: the heartbeat of this build of the title
@@ -1508,6 +1509,34 @@ fn feeder() {
 
 /// Times the watchdog was fed ([`feeder`]).
 static FEEDS: AtomicU64 = AtomicU64::new(0);
+
+/// Waits for the card ([`card_wait_feeds`]) that feed the watchdog now ([`feeder`]).
+static CARD_WAITS: AtomicU64 = AtomicU64::new(0);
+
+/// The watchdog is fed while this lives ([`card_wait_feeds`]).
+pub(crate) struct CardWaitFeed(());
+
+impl Drop for CardWaitFeed {
+    fn drop(&mut self) {
+        CARD_WAITS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Feeds the title's watchdog while a wait for the card lasts
+/// (`host::wait_card`, only with `CLANCY_CARD_WAIT_WATCHDOG=1`); `None`
+/// where its heartbeat is not known for this build. Adapted from Clancy
+/// 1.9.3 a317932: the title's thread waits for a fence the relay signals
+/// once the card ends a submission, and one 33 s submission on an 8 GB
+/// card at its memory budget let the 30 s watchdog end a run that would
+/// have gone on (#1008 upstream). The caller bounds the feeding time.
+pub(crate) fn card_wait_feeds() -> Option<CardWaitFeed> {
+    if HEARTBEAT.load(Ordering::Relaxed) == 0 {
+        return None;
+    }
+    CARD_WAITS.fetch_add(1, Ordering::Relaxed);
+    feeder();
+    Some(CardWaitFeed(()))
+}
 
 /// Whether the queue feeds the watchdog ([`feeder`]): while anything is
 /// queued or being made; after a `drawn` hold ([`hold_drawn`]) while the

@@ -60,6 +60,12 @@ const RUNTIME_ONLY: &[&str] = &[
     // never a pipeline's description.
     "CLANCY_DRAWN_CAP",
     "CLANCY_DRAWN_UNCAPPED_AUTO",
+    // The D16 depth-bias scaling (pipeline/host.rs): the blob name carries
+    // it (host_changes), the warm manifest does not.
+    "CLANCY_D16_BIAS",
+    // Feeding the title watchdog during a long card wait (host.rs):
+    // runtime only, no pipeline.
+    "CLANCY_CARD_WAIT_WATCHDOG",
     "CLANCY_KEEP_WORLD_LOAD",
     "CLANCY_QUAD_PREWARM",
     "CLANCY_QUAD_VARIANT_WAIT",

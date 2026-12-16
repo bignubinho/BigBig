@@ -15668,6 +15668,41 @@ fn wait_long(event: HANDLE, what: &str) {
     }
 }
 
+/// `CLANCY_CARD_WAIT_WATCHDOG=1`: feed the title's watchdog during a long
+/// card wait ([`wait_card`]). Opt-in, off by default (Clancy 1.9.3
+/// a317932 feeds unconditionally); only `1`/`on`/`true`/`yes` turn it on.
+fn card_wait_watchdog() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        clancy_core::switch::word_in(
+            "CLANCY_CARD_WAIT_WATCHDOG",
+            std::env::var_os("CLANCY_CARD_WAIT_WATCHDOG").as_deref(),
+            &["0", "off", "false", "no", "1", "on", "true", "yes"],
+        )
+        .is_some_and(|w| ["1", "on", "true", "yes"].contains(&w))
+    })
+}
+
+/// How long a wait for the card lasts before the title's watchdog is fed
+/// for it ([`wait_card`]): past the frame times of a card that is merely busy.
+const CARD_WAIT_FEED_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How long into a wait for the card the title's watchdog is fed at most
+/// ([`wait_card`]): a card that has not ended by then is not coming back,
+/// and the watchdog's 30 s then end a run whose GPU timeout was raised
+/// far (or turned off). Checked every 1 s slice (1.9.3 52d92aa), not only
+/// at each minute's end.
+const CARD_WAIT_FEED_MOST: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Whether the watchdog feed for a card wait should start/stop now:
+/// start once past [`CARD_WAIT_FEED_AFTER`] with the switch on, stop at
+/// [`CARD_WAIT_FEED_MOST`]. Pure, for the test.
+fn card_wait_feed_step(on: bool, fed_once: bool, feeding: bool, elapsed: std::time::Duration) -> (bool, bool) {
+    let start = on && !fed_once && elapsed >= CARD_WAIT_FEED_AFTER;
+    let stop = feeding && elapsed >= CARD_WAIT_FEED_MOST;
+    (start, stop)
+}
+
 /// Waits for `event`, which the card sets at a fence value. Polls in 1-second
 /// slices so both release and diagnostics builds detect GPU device removal
 /// promptly and never hang indefinitely on `INFINITE`. A wait longer than 10 s
@@ -15678,12 +15713,37 @@ fn wait_card(event: HANDLE, what: &'static str) {
     let _noted = crate::stall::doing(crate::stall::Doing::CardWait, 0);
     let started = std::time::Instant::now();
     let mut warned = false;
+    let mut feed: Option<crate::pipeline::CardWaitFeed> = None;
+    let mut fed_once = false;
     loop {
         let outcome = wait_card_bounded(
             60,
             |slice| {
                 // SAFETY: an event of ours.
                 let res = WaitSlice::from_win32(unsafe { WaitForSingleObject(event, 1_000) });
+                if res == WaitSlice::TimedOut {
+                    let (start, stop) = card_wait_feed_step(
+                        card_wait_watchdog(),
+                        fed_once,
+                        feed.is_some(),
+                        started.elapsed(),
+                    );
+                    if start {
+                        fed_once = true;
+                        feed = crate::pipeline::card_wait_feeds();
+                        if feed.is_some() {
+                            tracing::warn!(
+                                what,
+                                most_s = CARD_WAIT_FEED_MOST.as_secs(),
+                                "card wait: not ended after 5 s; the title's watchdog is fed while it lasts (CLANCY_CARD_WAIT_WATCHDOG=1)"
+                            );
+                        }
+                    }
+                    if stop {
+                        feed = None;
+                        tracing::warn!(what, "card wait: the title's watchdog is no longer fed for it");
+                    }
+                }
                 if res == WaitSlice::TimedOut && slice == 9 && !warned {
                     warned = true;
                     // Where the card stands: what each queue finished and what was sent to it.
@@ -15741,7 +15801,20 @@ fn wait_card(event: HANDLE, what: &'static str) {
 
 #[cfg(test)]
 mod card_wait_tests {
-    use super::{CardWaitOutcome, WaitSlice, wait_card_bounded};
+    use super::{CardWaitOutcome, WaitSlice, card_wait_feed_step, wait_card_bounded};
+
+    #[test]
+    fn the_card_wait_watchdog_feed_is_bounded_and_opt_in() {
+        use std::time::Duration;
+        // Off: never starts.
+        assert_eq!(card_wait_feed_step(false, false, false, Duration::from_secs(30)), (false, false));
+        // On: starts at 5 s, once.
+        assert_eq!(card_wait_feed_step(true, false, false, Duration::from_secs(4)), (false, false));
+        assert_eq!(card_wait_feed_step(true, false, false, Duration::from_secs(5)), (true, false));
+        assert_eq!(card_wait_feed_step(true, true, true, Duration::from_secs(30)), (false, false));
+        // Stops at 60 s, checked per slice.
+        assert_eq!(card_wait_feed_step(true, true, true, Duration::from_secs(60)), (false, true));
+    }
 
     #[test]
     fn signals_without_checking_device_removal() {
