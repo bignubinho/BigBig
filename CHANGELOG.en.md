@@ -12,7 +12,9 @@ rollback. Measurement hardware: RX 9070 16 GB + Ryzen 5 5600 + 32 GB
 DDR4-3200, 2560×1440. Goal: everything on full, 35 native fps, no ugly
 picture.
 
-## Unreleased (next deploy) - selective Clancy 1.9.2 + 1.9.3
+## V3.16 - selective Clancy 1.9.2+1.9.3, Vodka 0.7.6/RDNA pre.3/.4 and larp-amd 4.7.4 (all opt-in, no gain claimed)
+
+### Selective Clancy 1.9.2 + 1.9.3
 
 All opt-in OFF and runtime-only in the manifest, except: the copy-queue
 global barrier off on AMD by default (RX 9070 stability, rollback
@@ -77,7 +79,7 @@ route, no Frame Generation.
   local counters. One line a minute, no new line; off, nothing counted.
 
 
-## Unreleased - Vodka v0.7.6 + Vodka RDNA v1.4.1-pre.3/.4 mining: asynchronous logger, thin_wait, demand priority and view log (opt-in)
+### Vodka v0.7.6 + Vodka RDNA v1.4.1-pre.3/.4: asynchronous logger, thin_wait, demand priority and view log (opt-in)
 - Equivalents checked mechanism by mechanism: pipeline::make epoch
   priority, DirectStorage boost/retry/reclaim, batch/job-list detile,
   coalesced copy queue, query chunks, heap upload and audio on fast
@@ -110,7 +112,7 @@ route, no Frame Generation.
   texture gain claimed without an A/B on the same route, no Frame
   Generation.
 
-## Unreleased - bringnew-larp: selective amd-4.7.4 check
+### Selective larp-amd amd-4.7.4 check
 - Checked mechanism by mechanism against the current code: console mip
   sampling with no extra layer bias (+ double-count WARN), budgeted
   `pipeline_wait` with repeat/counters, ray-walking shaders replaced

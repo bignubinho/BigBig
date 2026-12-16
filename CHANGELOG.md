@@ -11,7 +11,9 @@ Base: Clancy oficial v1.8.3, fork lado a lado, oficial intacto como rollback.
 Hardware de medição: RX 9070 16 GB + Ryzen 5 5600 + 32 GB DDR4-3200,
 2560×1440. Meta: tudo no full, 35 fps nativos, sem gráfico feio.
 
-## Nao lancado (proximo deploy) - Clancy 1.9.2 + 1.9.3 seletivo
+## V3.16 - Clancy 1.9.2+1.9.3 seletivo, Vodka 0.7.6/RDNA pre.3/.4 e larp-amd 4.7.4 (tudo opt-in, sem ganho declarado)
+
+### Clancy 1.9.2 + 1.9.3 seletivo
 
 Tudo opt-in OFF e runtime-only no manifesto, exceto: a barreira da fila
 de copias desligada em AMD por padrao (estabilidade RX 9070, rollback
@@ -75,7 +77,7 @@ mesma rota, sem Frame Generation.
   upgrades/frame), adaptado do Clancy 1.9.2 (784fefa) aos contadores
   locais. Uma linha por minuto, sem linha nova; desligado nao conta nada.
 
-## Nao lancado - mineracao Vodka v0.7.6 + Vodka RDNA v1.4.1-pre.3/.4: logger assincrono, thin_wait, prioridade demand e view log (opt-in)
+### Vodka v0.7.6 + Vodka RDNA v1.4.1-pre.3/.4: logger assincrono, thin_wait, prioridade demand e view log (opt-in)
 - Equivalentes conferidos mecanismo a mecanismo: prioridade por epoca
   do pipeline::make, boost/retry/reclaim do DirectStorage, detile em
   batch/job-list, copy queue coalescida, query chunks, heap upload e
@@ -106,7 +108,7 @@ mesma rota, sem Frame Generation.
 - Runtime-only no manifesto; nenhum tuning ligado, nenhum ganho de
   fps/textura declarado sem A/B na mesma rota sem Frame Generation.
 
-## Nao lancado - bringnew-larp: amd-4.7.4 seletivo conferido
+### larp-amd amd-4.7.4 seletivo conferido
 - Conferido mecanismo a mecanismo contra o codigo atual: mip do console
   sem bias extra da camada (+ WARN de dupla contagem), `pipeline_wait`
   com orcamento/repeat/contadores, shaders ray-walking substituidos por
