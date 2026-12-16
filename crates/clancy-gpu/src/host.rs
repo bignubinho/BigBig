@@ -12333,6 +12333,7 @@ impl Host {
         }
         let mut batch = BATCH_POOL.with(|b| std::mem::take(&mut *b.borrow_mut()));
         batch.probe = crate::perf_flags::heap_probe();
+        batch.k2 = crate::perf_flags::heap_k2_shadow();
         batch.probe_steps = [0; 7];
         batch.probe_flushes = [0; 4];
         // The time a settle of flights takes inside this preparing: the
@@ -15170,6 +15171,10 @@ struct Batch {
     /// the counters below are plain fields, summed into the probe's
     /// globals once per submission.
     probe: bool,
+    /// K2 shadow (`CLANCY_HEAP_K2_SHADOW`): cached likewise; plain
+    /// and exact updates are classified before they run and oracled
+    /// after, skipping nothing.
+    k2: bool,
     probe_steps: [u64; 7],
     /// Flushes, wide flushes, wide jobs, wide wall us.
     probe_flushes: [u64; 4],
@@ -15194,6 +15199,9 @@ struct Gathered {
     /// everywhere else (the copy's origin class at the flush).
     heap_members: u32,
     other_members: u32,
+    /// K2 shadow: the exact ranges' origin, likewise.
+    exact_heap_members: u32,
+    exact_other_members: u32,
     /// With `CLANCY_ASK_WHY=1`: the plain refreshes (address, bytes, who
     /// asked) and the exact ones (`crate::askwhy`), in order.
     #[cfg(feature = "diagnostics")]
@@ -15217,6 +15225,8 @@ impl Batch {
                     exact: Vec::new(),
                     heap_members: 0,
                     other_members: 0,
+                    exact_heap_members: 0,
+                    exact_other_members: 0,
                     #[cfg(feature = "diagnostics")]
                     members: Vec::new(),
                     #[cfg(feature = "diagnostics")]
@@ -15230,7 +15240,7 @@ impl Batch {
 
     fn add(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize, ask: Ask) {
         let end = address + len;
-        let probe = self.probe;
+        let probe = self.probe || self.k2;
         let r = self.entry(shadow);
         (r.from, r.to) = (r.from.min(address), r.to.max(end));
         if probe {
@@ -15251,8 +15261,16 @@ impl Batch {
     /// A range of `shadow`'s copy to bring up to date exactly
     /// (`Step::Exact`).
     fn add_exact(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize, ask: Ask) {
+        let count = self.probe || self.k2;
         let r = self.entry(shadow);
         r.exact.push((address, address + len));
+        if count {
+            if ask.heap() {
+                r.exact_heap_members += 1;
+            } else {
+                r.exact_other_members += 1;
+            }
+        }
         #[cfg(feature = "diagnostics")]
         if crate::askwhy::on() {
             r.exact_members.push((address, len, ask));
@@ -15277,7 +15295,7 @@ impl Batch {
         if let Some(moved) = self.refreshes.get(at) {
             self.index.insert(std::sync::Arc::as_ptr(&moved.shadow) as usize, at);
         }
-        PREPARING[0].fetch_add(Self::update(gathered, self.probe, 0), Ordering::Relaxed);
+        PREPARING[0].fetch_add(Self::update(gathered, self.probe, self.k2, 0), Ordering::Relaxed);
     }
 
     /// Brings what was gathered for a copy up to date, timed. Returns the
@@ -15285,7 +15303,7 @@ impl Batch {
     /// them, a wide flush discards them and counts its wall time instead
     /// (see [`count_wide_wall`]), so this never writes `PREPARING[0]`
     /// itself. The bytes copied still go in `PREPARING[1]`.
-    fn update(gathered: Gathered, probe: bool, shard: usize) -> u64 {
+    fn update(gathered: Gathered, probe: bool, k2: bool, shard: usize) -> u64 {
         let Gathered { shadow, from, to, .. } = &gathered;
         let mut took_ns = 0u64;
         // (Plain refreshes there were: `from` is their lowest address.)
@@ -15297,9 +15315,34 @@ impl Batch {
             if why {
                 crate::askwhy::begin();
             }
+            // K2 shadow: classify before the update runs (journal
+            // and stamps as they stand), oracle after it. Nothing is
+            // skipped; the decide clock is the shadow's own cost.
+            let k2_class = k2.then(|| {
+                let decide = std::time::Instant::now();
+                let facts = shadow.k2shadow_facts(*from, *to, false, !gathered.exact.is_empty());
+                (
+                    crate::heap_k2shadow::classify(&facts),
+                    decide.elapsed().as_micros() as u64,
+                )
+            });
             let started = std::time::Instant::now();
             let copied = shadow.update(*from, to - from);
             let took = started.elapsed();
+            if let Some((class, decide_us)) = k2_class {
+                crate::heap_k2shadow::record_update(
+                    shard,
+                    crate::heap_k2shadow::origin(gathered.heap_members, gathered.other_members),
+                    class,
+                    (to - from) as u64,
+                    copied as u64,
+                    took.as_micros() as u64,
+                    decide_us,
+                    shadow.id(),
+                    *from,
+                    *to,
+                );
+            }
             #[cfg(feature = "diagnostics")]
             let us = took.as_micros() as u64;
             #[cfg(feature = "diagnostics")]
@@ -15323,9 +15366,38 @@ impl Batch {
             }
         }
         if !gathered.exact.is_empty() {
+            let (low, high) = (
+                gathered.exact.iter().map(|r| r.0).min().unwrap_or(0),
+                gathered.exact.iter().map(|r| r.1).max().unwrap_or(0),
+            );
+            let k2_class = k2.then(|| {
+                let decide = std::time::Instant::now();
+                let facts = shadow.k2shadow_facts(low, high, true, from <= to);
+                (
+                    crate::heap_k2shadow::classify(&facts),
+                    decide.elapsed().as_micros() as u64,
+                )
+            });
             let started = std::time::Instant::now();
             let (ranges, copied, busy) = shadow.take_exact(&gathered.exact);
             let took = started.elapsed();
+            if let Some((class, decide_us)) = k2_class {
+                crate::heap_k2shadow::record_update(
+                    shard,
+                    crate::heap_k2shadow::origin(
+                        gathered.exact_heap_members,
+                        gathered.exact_other_members,
+                    ),
+                    class,
+                    gathered.exact.iter().map(|r| (r.1 - r.0) as u64).sum(),
+                    copied as u64,
+                    took.as_micros() as u64,
+                    decide_us,
+                    shadow.id(),
+                    low,
+                    high,
+                );
+            }
             #[cfg(feature = "diagnostics")]
             crate::rootsize::taken_exact(ranges, copied as u64, busy as u64, took.as_micros() as u64);
             #[cfg(not(feature = "diagnostics"))]
@@ -15398,6 +15470,7 @@ impl Batch {
             let times = std::sync::Arc::new([const { std::sync::atomic::AtomicU64::new(0) }; 3]);
             let n = self.refreshes.len() as u64;
             let probe = self.probe;
+            let k2 = self.k2;
             let jobs: Vec<Box<dyn FnOnce() + Send>> = self
                 .refreshes
                 .drain(..)
@@ -15406,7 +15479,7 @@ impl Batch {
                     let times = times.clone();
                     Box::new(move || {
                         let at = std::time::Instant::now();
-                        let _ = Self::update(gathered, probe, job);
+                        let _ = Self::update(gathered, probe, k2, job);
                         let us = at.elapsed().as_micros() as u64;
                         times[0].fetch_add(us, Ordering::Relaxed);
                         times[1].fetch_max(us, Ordering::Relaxed);
@@ -15432,7 +15505,7 @@ impl Batch {
             count_wide_wall(&PREPARING[0], started.elapsed().as_nanos() as u64);
         } else {
             for gathered in self.refreshes.drain(..) {
-                PREPARING[0].fetch_add(Self::update(gathered, self.probe, 0), Ordering::Relaxed);
+                PREPARING[0].fetch_add(Self::update(gathered, self.probe, self.k2, 0), Ordering::Relaxed);
             }
         }
         if ahead {
