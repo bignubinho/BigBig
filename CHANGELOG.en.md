@@ -38,6 +38,12 @@ picture.
   inflate when the decoder refuses, with `=check` comparing both (the
   streaming result is used). Runtime-only, byte-for-byte equality and
   refusal tests. No gain declared without an A/B on the same route.
+- `CLANCY_STREAM_LOG=1` (opt-in, off by default): the session watch's
+  minute line ends with the streaming figures (pool use/budget and its
+  origin, the minute's refusals budget/room, pressure zone 0-3,
+  DirectStorage requests of the minute with mean time from Submit,
+  texture upgrades a frame), adapted from Clancy 1.9.2 (784fefa) to the
+  local counters. One line a minute, no new line; off, nothing counted.
 
 ## V3.11 - Zer0/larp-amd mining: equivalents checked, opt-in probes
 - Checked mechanism by mechanism: DRED, residency priorities, fed GPU

@@ -1796,6 +1796,39 @@ fn title_use() -> (u64, u64) {
     }
 }
 
+/// The streamed pool for the minute's streaming figures
+/// (`crate::cardmem::stream_minute`, `CLANCY_STREAM_LOG=1`): adapted from
+/// Clancy 1.9.2 (784fefa) to the counters this tree already keeps --
+/// refusals split by reason, and no elastic range (this pool's budget
+/// does not move on its own).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PoolMinute {
+    /// The title's pool use and budget, bytes.
+    pub(crate) used: u64,
+    pub(crate) budget: u64,
+    /// Where the budget came from ([`budget_from`]).
+    pub(crate) from: &'static str,
+    /// Hand-outs refused since the start, for the budget and for room.
+    pub(crate) refused_budget: u64,
+    pub(crate) refused_room: u64,
+}
+
+/// [`PoolMinute`] now; `None` before the arena is open or the title's
+/// counters are installed (the title's words are not read before then).
+pub(crate) fn pool_minute() -> Option<PoolMinute> {
+    if ARENA[1].load(Relaxed) == 0 || TITLE.get().is_none() {
+        return None;
+    }
+    let (used, budget) = title_use();
+    Some(PoolMinute {
+        used,
+        budget,
+        from: budget_from(BUDGET_FROM.load(Relaxed)),
+        refused_budget: REFUSED_TOTAL_BUDGET.load(Relaxed),
+        refused_room: REFUSED_TOTAL_ROOM.load(Relaxed),
+    })
+}
+
 /// The shortest time between two INFO lines of content given up.
 /// The shortest time between two lines of content given up once the session's
 /// first has gone out at INFO.

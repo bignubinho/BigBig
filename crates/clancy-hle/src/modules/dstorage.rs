@@ -1184,6 +1184,14 @@ fn finish_job(
         spent,
         from_landing,
     );
+    // The minute's streaming figures (CLANCY_STREAM_LOG=1): counted with
+    // its time from Submit, on whichever worker publishes completion.
+    if clancy_gpu::cardmem::stream_log() {
+        clancy_gpu::cardmem::storage_request_done(
+            job.queued.age_us().map(std::time::Duration::from_micros),
+            result.is_ok(),
+        );
+    }
     // Release the file handle before taking the scheduler lock and before
     // `Lanes::finish` publishes status completion.
     job.request.release_file();
@@ -1440,7 +1448,11 @@ impl Lanes {
         if lane.reads.is_empty() {
             lane.clock = lane.clock.max(self.lane_now[class]);
         }
-        let now = Stamp::now_if(ds_age_boost_ms() > 0 || stats::ds_stats());
+        // The Submit stamp is also kept for the minute's streaming
+        // figures (CLANCY_STREAM_LOG=1); off, as before.
+        let now = Stamp::now_if(
+            ds_age_boost_ms() > 0 || stats::ds_stats() || clancy_gpu::cardmem::stream_log(),
+        );
         for command in lane.unsubmitted.drain(..) {
             let seq = self.next_seq;
             self.next_seq += 1;

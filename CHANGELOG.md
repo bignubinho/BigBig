@@ -37,6 +37,12 @@ Hardware de medição: RX 9070 16 GB + Ryzen 5 5600 + 32 GB DDR4-3200,
   o decoder recusa e `=check` comparando os dois (usa o streaming).
   Runtime-only, testes de igualdade byte a byte e recusas. Sem ganho
   declarado sem A/B na mesma rota.
+- `CLANCY_STREAM_LOG=1` (opt-in, padrao desligado): a linha de minuto do
+  session watch termina com as figuras de streaming (pool uso/orcamento e
+  origem, recusas do minuto budget/room, zona de pressao 0-3, requests
+  DirectStorage do minuto com tempo medio desde o Submit, texture
+  upgrades/frame), adaptado do Clancy 1.9.2 (784fefa) aos contadores
+  locais. Uma linha por minuto, sem linha nova; desligado nao conta nada.
 
 ## V3.11 - mineracao Zer0/larp-amd: equivalentes conferidos, probes opt-in
 - Conferido mecanismo a mecanismo: DRED, residency priorities, fed GPU

@@ -1286,6 +1286,14 @@ pub unsafe fn applying(block: *mut u8) {
             // 240 need a faster clock than the 60 Hz the title asks for).
             clancy_gpu::frame::setting_rate(effective.unwrap_or(was) as u32);
         }
+        if o.def.key == "texture_upgrades_a_frame" && clancy_gpu::cardmem::stream_log() {
+            // What the block takes, for the minute's streaming figures
+            // (CLANCY_STREAM_LOG=1).
+            clancy_gpu::cardmem::texture_upgrades_setting(
+                effective.unwrap_or(was) as u32,
+                effective.is_some(),
+            );
+        }
         match effective {
             None => o.title = Some(was),
             Some(v) => {

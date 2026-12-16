@@ -40,7 +40,7 @@
 //! What was given up is counted in every build and said with the account's
 //! line ([`line`]).
 
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
@@ -144,6 +144,151 @@ pub(crate) fn pressure_zone(used: u64, budget: u64, shared: u64) -> u8 {
         92..=96 => 2,
         _ => 3,
     }
+}
+
+// ---------------------------------------------------------------------------
+// The minute's streaming figures (`CLANCY_STREAM_LOG=1`, opt-in, off by
+// default): the session watch's minute line (`crate::sessionwatch`) ends
+// with them, so one line tells whether textures wait for the pool's
+// budget, for card-memory pressure or for storage. Adapted from Clancy
+// 1.9.2 (784fefa) to this tree's counters: refusals split budget/room
+// (`crate::pager`), pressure as this tree's zone ([`pressure_zone`],
+// 0..=3, not upstream's level), no elastic budget range. Off, nothing
+// here is counted and no clock is kept for it: the callers gate on
+// [`stream_log`] first, so the default log and cost are unchanged. The
+// refusals' own INFO line and the admission line stay as they are; this
+// adds no line of its own, only the end of the minute's.
+
+/// Whether the minute's streaming figures are on (`CLANCY_STREAM_LOG=1`),
+/// read once. A typo reads as off (the switch parser's flag rule).
+pub fn stream_log() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| clancy_core::switch::flag("CLANCY_STREAM_LOG", false))
+}
+
+/// DirectStorage requests done since the start, of them failed, the
+/// nanoseconds from Submit to done of the timed ones, and how many were
+/// timed ([`storage_request_done`]).
+static STORAGE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// The title's texture upgrades a frame as its settings block holds it,
+/// and whether it is the player's choice (bit 32); [`UPGRADES_UNREAD`]
+/// before the first apply the gate let through.
+static UPGRADES: AtomicU64 = AtomicU64::new(UPGRADES_UNREAD);
+const UPGRADES_UNREAD: u64 = u64::MAX;
+/// The totals at the last minute's line: refused for budget, for room,
+/// storage done, failed, ns, timed.
+static MINUTE_SEEN: Mutex<[u64; 6]> = Mutex::new([0; 6]);
+
+/// A DirectStorage request ended, `ok` or not, `latency` after its
+/// Submit where a stamp was kept (`clancy_hle` dstorage, on the worker
+/// that publishes its completion; only called with [`stream_log`] on).
+pub fn storage_request_done(latency: Option<Duration>, ok: bool) {
+    STORAGE[0].fetch_add(1, Relaxed);
+    if !ok {
+        STORAGE[1].fetch_add(1, Relaxed);
+    }
+    if let Some(latency) = latency {
+        STORAGE[2].fetch_add(
+            u64::try_from(latency.as_nanos()).unwrap_or(u64::MAX),
+            Relaxed,
+        );
+        STORAGE[3].fetch_add(1, Relaxed);
+    }
+}
+
+/// The title's texture upgrades a frame as its settings apply puts it in
+/// the block (`clancy_hle` settings; only called with [`stream_log`]
+/// on): `value`, the player's choice where `asked`, else the title's own.
+pub fn texture_upgrades_setting(value: u32, asked: bool) {
+    UPGRADES.store(u64::from(value) | (u64::from(asked) << 32), Relaxed);
+}
+
+/// One minute of streaming, for its line ([`StreamMinute::text`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct StreamMinute {
+    pub(crate) pool: Option<crate::pager::PoolMinute>,
+    /// Hand-outs refused in the minute, for the budget and for room.
+    pub(crate) refused: [u64; 2],
+    /// This tree's card-memory pressure zone ([`pressure_zone`], 0..=3);
+    /// `None` where the system reports no figures.
+    pub(crate) zone: Option<u8>,
+    /// DirectStorage requests done in the minute, failed of them, and
+    /// their mean time from Submit to done in ms (timed ones).
+    pub(crate) storage: [u64; 2],
+    pub(crate) storage_ms: f64,
+    /// The texture upgrades a frame, and whether the player chose it.
+    pub(crate) upgrades: Option<(u32, bool)>,
+}
+
+impl StreamMinute {
+    pub(crate) fn text(&self) -> String {
+        let mb = |b: u64| b >> 20;
+        let pool = self.pool.map_or_else(
+            || "pool not open".to_owned(),
+            |p| format!("pool {} of {} MB ({})", mb(p.used), mb(p.budget), p.from),
+        );
+        let zone = self
+            .zone
+            .map_or_else(|| "n/a (no card figures)".to_owned(), |z| format!("{z} of 3"));
+        let failed = if self.storage[1] > 0 {
+            format!(" ({} failed)", self.storage[1])
+        } else {
+            String::new()
+        };
+        let upgrades = match self.upgrades {
+            None => "not read".to_owned(),
+            Some((v, true)) => format!("{v} (asked)"),
+            Some((v, false)) => format!("{v} (the title's)"),
+        };
+        format!(
+            "streaming: {pool}, {} refused this minute ({} for the budget, {} for room), \
+             pressure zone {zone}, DirectStorage {} requests done{failed} at {:.1} ms mean \
+             from submit, texture upgrades a frame {upgrades}",
+            self.refused[0].saturating_add(self.refused[1]),
+            self.refused[0],
+            self.refused[1],
+            self.storage[0],
+            self.storage_ms
+        )
+    }
+}
+
+/// The minute since the last call, for the session watch's minute line.
+/// Only called with [`stream_log`] on; the first call counts from the
+/// start of the run.
+pub(crate) fn stream_minute() -> String {
+    let pool = crate::pager::pool_minute();
+    let now = [
+        pool.map_or(0, |p| p.refused_budget),
+        pool.map_or(0, |p| p.refused_room),
+        STORAGE[0].load(Relaxed),
+        STORAGE[1].load(Relaxed),
+        STORAGE[2].load(Relaxed),
+        STORAGE[3].load(Relaxed),
+    ];
+    let mut seen = MINUTE_SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let d: Vec<u64> = now
+        .iter()
+        .zip(seen.iter())
+        .map(|(n, s)| n.saturating_sub(*s))
+        .collect();
+    *seen = now;
+    drop(seen);
+    let upgrades = UPGRADES.load(Relaxed);
+    StreamMinute {
+        pool,
+        refused: [d[0], d[1]],
+        zone: figures().map(|f| pressure_zone(f.used, f.budget, f.shared)),
+        storage: [d[2], d[3]],
+        storage_ms: if d[5] == 0 {
+            0.0
+        } else {
+            d[4] as f64 / d[5] as f64 / 1e6
+        },
+        upgrades: (upgrades != UPGRADES_UNREAD)
+            .then_some((upgrades as u32, upgrades >> 32 != 0)),
+    }
+    .text()
 }
 
 impl Figures {
@@ -665,5 +810,54 @@ mod placement_budget_tests {
         assert!(!reserve_placement(&placed, 25, 24, 0));
         assert!(!reserve_placement(&placed, 0, u64::MAX, u64::MAX));
         assert_eq!(placed.load(Relaxed), 8);
+    }
+}
+
+#[cfg(test)]
+mod stream_minute_tests {
+    use super::*;
+
+    #[test]
+    fn the_minutes_streaming_figures_are_one_line() {
+        let pool = crate::pager::PoolMinute {
+            used: 2999 << 20,
+            budget: 3064 << 20,
+            from: "automatic for this card's memory",
+            refused_budget: 0,
+            refused_room: 0,
+        };
+        let m = StreamMinute {
+            pool: Some(pool),
+            refused: [13_072_300, 5],
+            zone: Some(2),
+            storage: [51_234, 0],
+            storage_ms: 3.42,
+            upgrades: Some((5, false)),
+        };
+        let line = m.text();
+        assert_eq!(
+            line,
+            "streaming: pool 2999 of 3064 MB (automatic for this card's memory), \
+             13072305 refused this minute (13072300 for the budget, 5 for room), \
+             pressure zone 2 of 3, DirectStorage 51234 requests done at 3.4 ms mean \
+             from submit, texture upgrades a frame 5 (the title's)"
+        );
+        assert!(!line.contains('\n'));
+        let m = StreamMinute {
+            pool: None,
+            refused: [0, 0],
+            zone: None,
+            storage: [10, 2],
+            upgrades: None,
+            ..m
+        };
+        let line = m.text();
+        assert!(line.starts_with("streaming: pool not open, "), "{line}");
+        assert!(line.contains("0 refused this minute"), "{line}");
+        assert!(line.contains("pressure zone n/a (no card figures)"), "{line}");
+        assert!(line.contains("10 requests done (2 failed)"), "{line}");
+        assert!(line.ends_with("texture upgrades a frame not read"), "{line}");
+        let m = StreamMinute { upgrades: Some((20, true)), ..m };
+        assert!(m.text().ends_with("texture upgrades a frame 20 (asked)"));
     }
 }
