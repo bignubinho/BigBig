@@ -19,11 +19,26 @@ pub(crate) fn slab_alloc(len: u64, enabled: bool) -> u64 {
 }
 static SLAB_HITS: AtomicU64 = AtomicU64::new(0);
 static SLAB_WASTE: AtomicU64 = AtomicU64::new(0);
+static SLAB_ROLLS: AtomicU64 = AtomicU64::new(0);
+static SLAB_NEW_CHUNKS: AtomicU64 = AtomicU64::new(0);
+/// Waste of one slab reservation, pure: the class bytes actually
+/// reserved minus the bytes asked for. V4.06 fix: the caller used
+/// to pass the already-rounded length as both, so waste read 0
+/// for ever and the cell could not be judged.
+pub(crate) fn slab_waste(len: u64, alloc: u64) -> u64 { alloc.saturating_sub(len) }
 pub(crate) fn note_slab(len: u64, alloc: u64) {
-    if alloc > len { SLAB_WASTE.fetch_add(alloc - len, Relaxed); }
+    SLAB_WASTE.fetch_add(slab_waste(len, alloc), Relaxed);
     let n = SLAB_HITS.fetch_add(1, Relaxed) + 1;
-    if n % 10000 == 0 { tracing::info!(hits=n, waste=SLAB_WASTE.load(Relaxed), "impl401 direct slab (CLANCY_DIRECT_SLAB)"); }
+    if n % 10000 == 0 { tracing::info!(hits=n, waste=SLAB_WASTE.load(Relaxed), rolls=SLAB_ROLLS.load(Relaxed), new_chunks=SLAB_NEW_CHUNKS.load(Relaxed), "impl401 direct slab (CLANCY_DIRECT_SLAB)"); }
 }
+/// One scratch chunk roll (the reservation did not fit what was
+/// left of the chunk in use and moved to the next chunk), counted
+/// only while the slab cell is on: counters only, the chunk walk
+/// itself is unchanged. Padding that does not cut rolls is not
+/// paying for its waste; judge waste against rolls in an A/B.
+pub(crate) fn note_slab_roll() { SLAB_ROLLS.fetch_add(1, Relaxed); }
+/// One fresh scratch chunk taken because no held chunk fit.
+pub(crate) fn note_slab_new_chunk() { SLAB_NEW_CHUNKS.fetch_add(1, Relaxed); }
 static FED_DIRECT: AtomicU64 = AtomicU64::new(0);
 static FED_STAGING: AtomicU64 = AtomicU64::new(0);
 pub(crate) fn note_fed(direct: bool) {
@@ -92,6 +107,16 @@ mod tests {
         assert_eq!(slab_alloc(300, false), 512);
         assert_eq!(slab_alloc(300, true), 512);
         assert_eq!(slab_alloc(70000, true), 70144);
+    }
+    #[test] fn slab_waste_is_real_not_zero() {
+        // The V4.06 counter fix, locked: waste is class minus
+        // asked, so a padded reservation reports its padding.
+        assert_eq!(slab_waste(600, slab_alloc(600, true)), 424);
+        assert_eq!(slab_waste(257, slab_alloc(257, true)), 255);
+        assert_eq!(slab_waste(512, slab_alloc(512, true)), 0);
+        assert_eq!(slab_waste(70000, slab_alloc(70000, true)), 144);
+        // Never negative, whatever a caller passes.
+        assert_eq!(slab_waste(1024, 512), 0);
     }
     #[test] fn sendprep_vetoes() {
         assert!(sendprep_may_split(true, SendGroup::PoolInit, true, true, false));

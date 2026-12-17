@@ -234,6 +234,8 @@ const SEARCH_INDEX: &[(&str, usize)] = &[
     ("triggers", 3), ("sdl", 3), ("tab_options", 4),
     ("perf", 5), ("metrics", 5), ("audio_lock", 5), ("weather", 5),
     ("rt_omm", 5), ("wait", 5), ("prio", 5), ("mmcss", 5), ("extra_title", 5),
+    ("cell_drain_extra", 5), ("cell_diag", 5), ("cell_detile_joblist", 5),
+    ("cell_detile_group", 5), ("cell_heap_kernel", 5),
     ("mods_load", 6), ("store_ultimate", 6), ("store_vice_city", 6),
     ("spotify_title", 6), ("os_title", 6),
     ("t_ab", 7), ("t_zip", 7), ("t_logs", 7), ("t_cache", 7),
@@ -4094,6 +4096,11 @@ impl App {
                 "weather_fix" => "weather",
                 "anisotropy_16x" => "aniso16",
                 "amd_texture_distance" => "amd_texdist",
+                "drain_visible_extra" => "cell_drain_extra",
+                "diag_counters" => "cell_diag",
+                "detile_joblist" => "cell_detile_joblist",
+                "detile_joblist_group" => "cell_detile_group",
+                "heap_kernel_shadow" => "cell_heap_kernel",
                 "pipeline_wait" => "wait",
                 "priority" => "prio",
                 "mods" => "mods_load",
@@ -5047,6 +5054,20 @@ impl App {
         head(ui, self.t("grp_cpu"), false);
         self.toggle_card(ui, "priority", "prio", "prio_note", true);
         self.toggle_card(ui, "mmcss", "mmcss", "mmcss_note", true);
+        // V4.06 A/B cells: opt-in, off by default, cost in each
+        // note, one factor at a time. Where `extra` sets the same
+        // flag to another value the banner under the extra field
+        // lists it (extra_overrides), so a switch is never
+        // silently not the truth. The group switch is disabled
+        // until the job-list switch is on: alone it would be a
+        // dead button (the engine flag is inert without it).
+        head(ui, self.t("grp_cells"), false);
+        self.toggle_card(ui, "drain_visible_extra", "cell_drain_extra", "cell_drain_extra_note", true);
+        self.toggle_card(ui, "diag_counters", "cell_diag", "cell_diag_note", true);
+        self.toggle_card(ui, "detile_joblist", "cell_detile_joblist", "cell_detile_joblist_note", true);
+        let joblist_on = self.s.on("detile_joblist");
+        self.toggle_card(ui, "detile_joblist_group", "cell_detile_group", "cell_detile_group_note", joblist_on);
+        self.toggle_card(ui, "heap_kernel_shadow", "cell_heap_kernel", "cell_heap_kernel_note", true);
         head(ui, self.t("grp_extra"), false);
         let mut extra = self.s.get("extra").to_owned();
         let mut extra_focused = false;

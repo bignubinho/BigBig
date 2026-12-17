@@ -12,6 +12,37 @@ rollback. Measurement hardware: RX 9070 16 GB + Ryzen 5 5600 + 32 GB
 DDR4-3200, 2560×1440. Goal: everything on full, 35 native fps, no ugly
 picture.
 
+## V4.06 - A/B cells in the launcher (opt-in OFF) + honest DirectSlab counter
+
+- Advanced gains an "A/B cells (opt-in, off by default)"
+  section with five switches, the cost visible in each note
+  and none on by default: visible texture does not wait for
+  the queue (`CLANCY_DRAIN_VISIBLE_EXTRA_MB=12`, the V4.04 fix
+  that was stalled for lack of a switch), diagnostic counters
+  (`CLANCY_MIP_GAP` + `CLANCY_DESCRIPTOR_CENSUS` +
+  `CLANCY_DRAIN_STATS`, counters only), detile job list
+  (`CLANCY_DETILE_JOBLIST`) and grouping across arena rolls
+  (`CLANCY_DETILE_JOBLIST_GROUP`, disabled until the job list
+  is on, so it is never a dead button), and the C++ heap
+  kernel K0 shadow (`CLANCY_HEAP_KERNEL`, compare only;
+  emission stays Rust). Off, no flag reaches the environment;
+  `extra` still has the last word and the override is listed
+  on the page. No engine or image preset touches these
+  switches/flags, so applying a preset never reapplies over a
+  choice made here; the switches ride a configuration profile
+  and persist in `launcher.ini` like every other choice.
+  Texts in Portuguese and English (the other languages fall
+  back to English, as the project pattern has it).
+- DirectSlab counter fixed: waste always read zero because
+  the caller passed the already-rounded length as both asked
+  and allocated. The real waste (allocated class minus asked)
+  is now counted, with scratch chunk rolls and new chunks,
+  only while the cell is on and with no behaviour change. A
+  unit test locks the waste.
+- No FPS or texture gain is claimed: each cell is judged in
+  Diego's A/B, same route, no frame generation, one factor at
+  a time (counters on both sides).
+
 ## V4.05 - launcher rebuilt: big hero, Quality in one row, no dock on Home
 
 - Bigger default window (1280x800, 760x540 responsive minimum) and

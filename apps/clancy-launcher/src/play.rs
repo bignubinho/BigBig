@@ -994,6 +994,45 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
     if s.on("amd_texture_distance") {
         set(&mut e, "CLANCY_AMD_TEXTURE_DISTANCE", "1".into());
     }
+    // V4.06 A/B cells, off by default: absent while off, so an A/B
+    // toggle writes no `=0` anywhere. `extra` below still wins and
+    // the Advanced page lists the override instead of letting the
+    // switch look like the truth. No preset sets these switches or
+    // flags, so applying a preset never reapplies over a choice
+    // made here (a manual flag in `extra` is preserved by the
+    // preset merge, as every unmanaged flag is).
+    if s.on("drain_visible_extra") {
+        // Visible mip groups may pass the drain cap on a 12 MiB
+        // extra allowance a drain (V4.04); invisible groups stay
+        // cap-bound. Cost: upload peaks, possible submit hitch.
+        set(&mut e, "CLANCY_DRAIN_VISIBLE_EXTRA_MB", "12".into());
+    }
+    if s.on("diag_counters") {
+        // Counters only, no behaviour change: mip wanted-vs-shown,
+        // descriptor census and drain cap/EMA, said in the log
+        // every 1,000 submissions. Cost: log volume, tiny CPU.
+        set(&mut e, "CLANCY_MIP_GAP", "1".into());
+        set(&mut e, "CLANCY_DESCRIPTOR_CENSUS", "1".into());
+        set(&mut e, "CLANCY_DRAIN_STATS", "1".into());
+    }
+    if s.on("detile_joblist") {
+        // One GPU detile dispatch per run segment (job list)
+        // instead of one per piece; inert without GPU detile,
+        // which the presets ship. Fallback stays per piece.
+        set(&mut e, "CLANCY_DETILE_JOBLIST", "1".into());
+    }
+    if s.on("detile_joblist_group") {
+        // Group job-list segments across arena rolls; inert
+        // without the job-list switch above (the page says so
+        // and disables this switch until that one is on).
+        set(&mut e, "CLANCY_DETILE_JOBLIST_GROUP", "1".into());
+    }
+    if s.on("heap_kernel_shadow") {
+        // C++ heap-buffer kernel K0: shadow-compare only,
+        // emission stays Rust. Cost: extra CPU per heap pass;
+        // it proves divergence zero, it is not a speedup switch.
+        set(&mut e, "CLANCY_HEAP_KERNEL", "1".into());
+    }
     // The extra variables last, so they replace earlier ones; a piece
     // that is not CLANCY_NAME=value is said, not silently dropped (the
     // V2.0 bug: space-separated extras parsed as one garbage variable
@@ -2150,6 +2189,97 @@ mod tests {
         assert!(amd_texture_distance_visible(Some(("AMD Radeon RX 9070", 16.0))));
         assert!(!amd_texture_distance_visible(Some(("AMD Radeon RX 7600", 8.0))));
         assert!(!amd_texture_distance_visible(Some(("NVIDIA GeForce RTX 4070", 12.0))));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn ab_cells_are_off_by_default_and_extra_still_wins() {
+        // V4.06: the five A/B cell switches. Off: no flag reaches
+        // the environment at all. On: exactly the real engine
+        // flags. `extra` keeps the last word and the override is
+        // listed. No engine/image preset sets a cell switch or
+        // flag, so a preset never reapplies over a cell choice.
+        let d = scratch("ab-cells");
+        let layer = layer_in(&d, false, false);
+        let keys = [
+            "drain_visible_extra",
+            "diag_counters",
+            "detile_joblist",
+            "detile_joblist_group",
+            "heap_kernel_shadow",
+        ];
+        let flags = [
+            "CLANCY_DRAIN_VISIBLE_EXTRA_MB",
+            "CLANCY_MIP_GAP",
+            "CLANCY_DESCRIPTOR_CENSUS",
+            "CLANCY_DRAIN_STATS",
+            "CLANCY_DETILE_JOBLIST",
+            "CLANCY_DETILE_JOBLIST_GROUP",
+            "CLANCY_HEAP_KERNEL",
+        ];
+        let mut s = Settings::default();
+        for key in keys {
+            assert!(!s.on(key), "{key} must be off by default");
+        }
+        let env = environment(&s, &layer, true, "0");
+        for flag in flags {
+            assert!(!env.iter().any(|(n, _)| n == flag), "{flag} leaked while off");
+        }
+        for key in keys {
+            s.set(key, "on");
+        }
+        let env = environment(&s, &layer, true, "0");
+        let get = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("CLANCY_DRAIN_VISIBLE_EXTRA_MB"), Some("12"));
+        assert_eq!(get("CLANCY_MIP_GAP"), Some("1"));
+        assert_eq!(get("CLANCY_DESCRIPTOR_CENSUS"), Some("1"));
+        assert_eq!(get("CLANCY_DRAIN_STATS"), Some("1"));
+        assert_eq!(get("CLANCY_DETILE_JOBLIST"), Some("1"));
+        assert_eq!(get("CLANCY_DETILE_JOBLIST_GROUP"), Some("1"));
+        assert_eq!(get("CLANCY_HEAP_KERNEL"), Some("1"));
+        // Emission is a different cell and is never set here.
+        assert_eq!(get("CLANCY_HEAP_KERNEL_EMIT"), None);
+        // extra keeps the last word, and the override is listed.
+        s.set("extra", "CLANCY_DRAIN_VISIBLE_EXTRA_MB=0;CLANCY_MIP_GAP=0");
+        let env = environment(&s, &layer, true, "0");
+        let get = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("CLANCY_DRAIN_VISIBLE_EXTRA_MB"), Some("0"));
+        assert_eq!(get("CLANCY_MIP_GAP"), Some("0"));
+        let overrides = extra_overrides(&s, &layer);
+        assert!(overrides.iter().any(|(n, was, now)| {
+            n == "CLANCY_DRAIN_VISIBLE_EXTRA_MB" && was == "12" && now == "0"
+        }));
+        assert!(overrides
+            .iter()
+            .any(|(n, was, now)| n == "CLANCY_MIP_GAP" && was == "1" && now == "0"));
+        // Presets never touch the cells: no switch in an image
+        // preset, no flag in an engine preset's extra (so the
+        // merge preserves a manual flag and a switch choice).
+        for preset in crate::profiles::IMAGE_PRESETS {
+            for (key, _) in preset.settings {
+                assert!(!keys.contains(key), "{} sets cell {key}", preset.id);
+            }
+        }
+        for preset in crate::profiles::ENGINE_PRESETS {
+            for flag in flags {
+                assert!(!preset.extra.contains(flag), "{} ships {flag}", preset.id);
+            }
+        }
+        // Option -> profile -> environment: the switches ride a
+        // saved profile and land in the environment PLAY builds.
+        let ini = d.join("launcher.ini");
+        s.set("extra", "");
+        crate::profiles::save(&ini, &s, "CELLS").unwrap();
+        let mut now = Settings::default();
+        crate::profiles::apply(&ini, &mut now, "CELLS", "20261217-010000").unwrap();
+        for key in keys {
+            assert!(now.on(key), "{key} did not ride the profile");
+        }
+        let env = environment(&now, &layer, true, "20261217-010000");
+        assert!(env
+            .iter()
+            .any(|(n, v)| n == "CLANCY_DRAIN_VISIBLE_EXTRA_MB" && v == "12"));
+        assert!(env.iter().any(|(n, v)| n == "CLANCY_HEAP_KERNEL" && v == "1"));
         let _ = std::fs::remove_dir_all(&d);
     }
 

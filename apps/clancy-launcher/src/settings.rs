@@ -82,6 +82,15 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     // opt-in, off until asked for (`services::set_minidump`).
     ("check_updates", "on"),
     ("crash_minidump", "off"),
+    // V4.06 A/B cells (opt-in, off by default, cost said on the
+    // Advanced page): each switch sets exactly the engine flag(s)
+    // named in `play::environment`; absent while off, so turning
+    // one off writes no `=0` anywhere and `extra` still wins.
+    ("drain_visible_extra", "off"),
+    ("diag_counters", "off"),
+    ("detile_joblist", "off"),
+    ("detile_joblist_group", "off"),
+    ("heap_kernel_shadow", "off"),
 ];
 
 /// The keys a Reset puts back to their defaults: every choice of the pages (the game folder is
@@ -124,7 +133,8 @@ pub const PROFILE_KEYS: &[&str] = &[
     "prompts", "ds_triggers", "sdl_pads", "first_person", "perf_panel", "audio_lock",
     "weather_fix", "rt_omm", "quality_ultra", "metrics", "pipeline_wait", "priority", "mmcss",
     "mods", "store_ultimate", "store_vice_city", "extra", "save_backup", "memory_check",
-    "close_on_play",
+    "close_on_play", "drain_visible_extra", "diag_counters", "detile_joblist",
+    "detile_joblist_group", "heap_kernel_shadow",
 ];
 
 /// The keys a profile never carries: folders, the launcher's language,
@@ -150,7 +160,8 @@ const CHOICE_KEYS: &[&str] = &[
     "first_person", "perf_panel", "audio_lock", "weather_fix", "rt_omm", "quality_ultra",
     "metrics", "pipeline_wait", "priority", "mmcss", "mods", "store_ultimate", "store_vice_city",
     "save_backup", "memory_check", "close_on_play", "last_tab", "nv_heap", "saves_import",
-    "check_updates", "crash_minidump",
+    "check_updates", "crash_minidump", "drain_visible_extra", "diag_counters",
+    "detile_joblist", "detile_joblist_group", "heap_kernel_shadow",
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]

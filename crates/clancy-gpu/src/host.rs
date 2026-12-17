@@ -14510,8 +14510,12 @@ impl HostList {
         };
         let host = host()?;
         let mut s = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
-        let len = crate::impl401::slab_alloc(len, crate::perf_flags::direct_slab());
-        if crate::perf_flags::direct_slab() { crate::impl401::note_slab(len, len); }
+        // V4.06: keep the asked length for the waste counter --
+        // passing the rounded length as both made waste read 0.
+        let asked = len;
+        let slab = crate::perf_flags::direct_slab();
+        let len = crate::impl401::slab_alloc(len, slab);
+        if slab { crate::impl401::note_slab(asked, len); }
         if len > SCRATCH_CHUNK {
             let (buffer, data, _) = scratch_buffer(host, len)?;
             name(&buffer, || format!("list scratch {len:#x}"));
@@ -14525,8 +14529,10 @@ impl HostList {
         // next one (a list's first chunk may be a small one).
         while s.current < s.chunks.len() && s.used + len > s.chunks[s.current].1 {
             (s.current, s.used) = (s.current + 1, 0);
+            if slab { crate::impl401::note_slab_roll(); }
         }
         if s.current == s.chunks.len() {
+            if slab { crate::impl401::note_slab_new_chunk(); }
             let size = if s.chunks.is_empty() && len <= SCRATCH_FIRST {
                 SCRATCH_FIRST
             } else {

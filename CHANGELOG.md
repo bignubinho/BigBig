@@ -11,6 +11,37 @@ Base: Clancy oficial v1.8.3, fork lado a lado, oficial intacto como rollback.
 Hardware de medição: RX 9070 16 GB + Ryzen 5 5600 + 32 GB DDR4-3200,
 2560×1440. Meta: tudo no full, 35 fps nativos, sem gráfico feio.
 
+## V4.06 - c?lulas A/B no launcher (opt-in OFF) + contador DirectSlab honesto
+
+- Avan?ado ganha a se??o "C?lulas A/B (opt-in, desligadas por
+  padr?o)" com cinco interruptores, custo vis?vel em cada nota e
+  nenhum ligado por padr?o: textura vis?vel n?o espera a fila
+  (`CLANCY_DRAIN_VISIBLE_EXTRA_MB=12`, a corre??o da V4.04 que
+  estava parada por falta de interruptor), contadores de
+  diagn?stico (`CLANCY_MIP_GAP` + `CLANCY_DESCRIPTOR_CENSUS` +
+  `CLANCY_DRAIN_STATS`, s? contadores), detile job list
+  (`CLANCY_DETILE_JOBLIST`) e o agrupamento entre trocas de
+  arena (`CLANCY_DETILE_JOBLIST_GROUP`, desabilitado at? o job
+  list ligar, para n?o ser bot?o morto), e o kernel heap C++
+  sombra K0 (`CLANCY_HEAP_KERNEL`, s? compara; emiss?o continua
+  Rust). Desligado, nenhuma flag chega ao ambiente; o `extra`
+  continua com a ?ltima palavra e a diverg?ncia ? listada na
+  p?gina. Nenhum preset de motor ou imagem mexe nesses
+  interruptores/flags, ent?o aplicar preset n?o reaplica sobre
+  a escolha feita aqui; os interruptores viajam em perfil de
+  configura??o e persistem no `launcher.ini` como as outras
+  escolhas. Textos em portugu?s e ingl?s (os outros idiomas
+  caem para o ingl?s, como no padr?o do projeto).
+- Contador do DirectSlab consertado: o desperd?cio era sempre
+  zero porque o chamador passava o tamanho j? arredondado como
+  pedido e alocado. Agora o waste real (classe alocada menos o
+  pedido) ? contado, junto com chunk rolls e chunks novos do
+  scratch, s? com a c?lula ligada e sem mudar comportamento.
+  Teste unit?rio trava o waste.
+- Nenhum ganho de FPS ou textura ? declarado: cada c?lula se
+  julga em A/B do Diego, mesma rota, sem frame generation, um
+  fator por vez (contadores ligados nos dois lados).
+
 ## V4.05 - launcher reformulado: hero grande, Quality em uma linha, sem doca no Inicio
 
 - Janela padrao maior (1280x800, minimo 760x540 responsivo) e barra
