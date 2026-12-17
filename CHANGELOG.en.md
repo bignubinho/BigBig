@@ -12,6 +12,28 @@ rollback. Measurement hardware: RX 9070 16 GB + Ryzen 5 5600 + 32 GB
 DDR4-3200, 2560×1440. Goal: everything on full, 35 native fps, no ugly
 picture.
 
+## V4.11 - roadmap: detile floor of 2 + K2 shadow + warm compute + native TAA
+
+- Advanced > A/B cells gains three cells (off by default in
+  code, **activated on Diego's install to test, with the
+  switch to turn off**): **Detile job-list small segments**
+  (`CLANCY_DETILE_JOBLIST_SMALL`, floor 4 to 2 pieces; 44%
+  of segments fell back too_small), **Heap K2 shadow +
+  probe** (counters only, nothing skipped; decides the next
+  heap step) and **Warm compute pipelines**
+  (`CLANCY_PIPELINE_PREBIND=compute`, the Jaxe piece
+  reimplemented, counted in the log). Diagnostic counters
+  gain detile/vodka/indirect (log only) and staged-null
+  gains slot repeat age.
+- The upscaler picker gains **the game's own TAA at native
+  scale** (full render, costs FPS/VRAM): an image option,
+  not on by default. Forced committed ray-query, texture
+  override and beyond-title full reflections stayed out
+  with reasons. The loading-crash suspects (group, async,
+  dynamic chunk) stay off.
+- No gain declared without Diego driving and the log read
+  afterwards.
+
 ## V4.10 - heap K1: C++ kernel emission + divergence counter
 
 - Advanced > A/B cells gains **Heap kernel C++ emission

@@ -712,7 +712,7 @@ unsafe fn try_joblist(
     list: &ID3D12GraphicsCommandList,
     pieces: &[&Prepared],
 ) -> Result<(ID3D12Resource, usize, usize), JoblistFallback> {
-    if pieces.len() < JOBLIST_MIN_JOBS {
+    if pieces.len() < joblist_min(crate::perf_flags::detile_joblist_small()) {
         return Err(JoblistFallback::TooSmall);
     }
     let Some(job_pass) = joblist_pass() else {
@@ -912,6 +912,12 @@ const JOB_WORDS: usize = 32;
 /// table's allocation and copy are not worth one dispatch saved,
 /// and the segment records per piece as before.
 const JOBLIST_MIN_JOBS: usize = 4;
+/// The job-list floor with the small-segment cell
+/// (`CLANCY_DETILE_JOBLIST_SMALL`): 2 pieces, never 1 (a table
+/// for one piece saves no dispatch). Pure.
+fn joblist_min(small: bool) -> usize {
+    if small { 2 } else { JOBLIST_MIN_JOBS }
+}
 /// D3D12's dispatch limit on one axis: a job list with more
 /// workgroups records as consecutive dispatches over group ranges.
 const JOBLIST_MAX_GROUPS_X: u32 = 65_535;
@@ -932,6 +938,10 @@ static JOBLIST_SUCCESS_SEGMENTS: AtomicU64 = AtomicU64::new(0);
 static JOBLIST_FALLBACK_PIECES: AtomicU64 = AtomicU64::new(0);
 static JOBLIST_FALLBACK_BY_REASON: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static JOBLIST_FALLBACK_PIECES_BY_REASON: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// `too_small` segments by size (1, 2, 3 pieces): separates what
+/// the floor of 4 refused into what the small cell captures
+/// (2-3) and what stays per piece either way (1).
+static JOBLIST_TOO_SMALL_SIZES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 static JOBLIST_NO_PERPIECE_RUNS: AtomicU64 = AtomicU64::new(0);
 static JOBLIST_NO_PERPIECE_PIECES: AtomicU64 = AtomicU64::new(0);
 /// Grouping accounting (`CLANCY_DETILE_JOBLIST_GROUP`): attempts are
@@ -986,7 +996,7 @@ fn joblist_log_line() {
         ]
     };
     tracing::info!(
-        "gpu detile job list (CLANCY_DETILE_JOBLIST): {} segments ({} pieces),          {} job-list segments, {} dispatches for {} jobs,          {} fallback segments ({} pieces) by reason too_small/no_pass/plan_declined/no_table          segments {:?} pieces {:?}, no per-piece pass {} runs ({} pieces),          group (CLANCY_DETILE_JOBLIST_GROUP): {} attempts, {} grouped          ({} source segments, {} merged, {} pieces),          group fallback by reason {:?}",
+        "gpu detile job list (CLANCY_DETILE_JOBLIST): {} segments ({} pieces),          {} job-list segments, {} dispatches for {} jobs,          {} fallback segments ({} pieces) by reason too_small/no_pass/plan_declined/no_table          segments {:?} pieces {:?}, too_small sizes 1/2/3 {:?}, no per-piece pass {} runs ({} pieces),          group (CLANCY_DETILE_JOBLIST_GROUP): {} attempts, {} grouped          ({} source segments, {} merged, {} pieces),          group fallback by reason {:?}",
         JOBLIST_SEGMENTS.load(Ordering::Relaxed),
         JOBLIST_PIECES.load(Ordering::Relaxed),
         JOBLIST_SUCCESS_SEGMENTS.load(Ordering::Relaxed),
@@ -995,6 +1005,11 @@ fn joblist_log_line() {
         JOBLIST_FALLBACK_SEGMENTS.load(Ordering::Relaxed),
         JOBLIST_FALLBACK_PIECES.load(Ordering::Relaxed),
         by_reason(&JOBLIST_FALLBACK_BY_REASON),
+        [
+            JOBLIST_TOO_SMALL_SIZES[0].load(Ordering::Relaxed),
+            JOBLIST_TOO_SMALL_SIZES[1].load(Ordering::Relaxed),
+            JOBLIST_TOO_SMALL_SIZES[2].load(Ordering::Relaxed),
+        ],
         by_reason(&JOBLIST_FALLBACK_PIECES_BY_REASON),
         JOBLIST_NO_PERPIECE_RUNS.load(Ordering::Relaxed),
         JOBLIST_NO_PERPIECE_PIECES.load(Ordering::Relaxed),
@@ -1023,6 +1038,9 @@ fn note_joblist_segment(pieces: usize, outcome: Result<(usize, usize), JoblistFa
             JOBLIST_FALLBACK_BY_REASON[reason.index()].fetch_add(1, Ordering::Relaxed);
             JOBLIST_FALLBACK_PIECES_BY_REASON[reason.index()]
                 .fetch_add(pieces as u64, Ordering::Relaxed);
+            if reason == JoblistFallback::TooSmall && (1..=3).contains(&pieces) {
+                JOBLIST_TOO_SMALL_SIZES[pieces - 1].fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
     let total = JOBLIST_SEGMENTS.fetch_add(1, Ordering::Relaxed) + 1;
@@ -2312,6 +2330,9 @@ mod tests {
         assert!(!joblist_log_due(1001));
         assert!(joblist_log_due(2000));
         assert!(!joblist_log_due(0));
+        // The small-segment cell lowers the floor to 2, never 1.
+        assert_eq!(joblist_min(false), 4);
+        assert_eq!(joblist_min(true), 2);
     }
 
     #[test]

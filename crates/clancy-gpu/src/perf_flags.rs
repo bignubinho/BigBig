@@ -41,6 +41,7 @@ pub(crate) const FLAGS: &[&str] = &[
     "CLANCY_DETILE_TILE8",
     "CLANCY_DETILE_JOBLIST",
     "CLANCY_DETILE_JOBLIST_GROUP",
+    "CLANCY_DETILE_JOBLIST_SMALL",
     "CLANCY_UPLOAD_HEAP_RETAIN",
     "CLANCY_HEAP_GROW_ONE",
     "CLANCY_FILLED_LEVELS",
@@ -764,6 +765,23 @@ pub(crate) fn detile_joblist() -> bool {
 pub(crate) fn detile_joblist_group() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_flag(&ON, "CLANCY_DETILE_JOBLIST_GROUP", "perf: GPU detile job-list grouping across arena rolls (CLANCY_DETILE_JOBLIST_GROUP)", false)
+}
+
+/// Small-segment job-list detile (`CLANCY_DETILE_JOBLIST_SMALL=1`,
+/// opt-in; inert without [`detile_joblist`]): the job-list floor
+/// drops from 4 pieces to 2, so segments of 2-3 pieces record as
+/// one dispatch over a job table instead of per piece. The log of
+/// 17/12 had 44% of segments falling back `too_small` at the
+/// floor of 4; a segment of 1 still records per piece (a table
+/// for one piece saves no dispatch). Same kernel, table and
+/// lifetime as segments of 4+; only the minimum changes, and the
+/// fallback counters gain a 1/2/3-piece histogram so the capture
+/// is proved in the log. Cost: one job table per small segment.
+/// Off: floor of 4, as before. Runtime-only in the warm manifest.
+#[inline]
+pub(crate) fn detile_joblist_small() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_flag(&ON, "CLANCY_DETILE_JOBLIST_SMALL", "perf: GPU detile job-list floor of 2 pieces (CLANCY_DETILE_JOBLIST_SMALL)", false)
 }
 
 /// Bounded upload heap reserve (`crate::heaps`), opt-in

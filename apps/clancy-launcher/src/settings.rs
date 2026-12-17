@@ -117,6 +117,13 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("remake_stats", "off"),
     ("copy_flush_stats", "off"),
     ("root_stats", "off"),
+    // V4.11 roadmap cells (opt-in, off by default in code;
+    // activated on Diego's install with the switch to turn
+    // off): detile floor of 2, heap K2 shadow + probe, warm
+    // compute prebind (Jaxe piece, reimplemented).
+    ("detile_joblist_small", "off"),
+    ("heap_k2_shadow", "off"),
+    ("pipeline_prebind_compute", "off"),
 ];
 
 /// The keys a Reset puts back to their defaults: every choice of the pages (the game folder is
@@ -165,6 +172,7 @@ pub const PROFILE_KEYS: &[&str] = &[
     "ryzen_ds", "ryzen_early", "cores_reserve1", "pipeline_inworld_1", "recording_6",
     "paging_heartbeat_stats", "kept_trim_outside", "hosted_retry", "dynamic_chunk",
     "async_compute", "remake_stats", "copy_flush_stats", "root_stats",
+    "detile_joblist_small", "heap_k2_shadow", "pipeline_prebind_compute",
 ];
 
 /// The keys a profile never carries: folders, the launcher's language,
@@ -196,7 +204,8 @@ const CHOICE_KEYS: &[&str] = &[
     "thin_priority_demand", "ryzen_ds", "ryzen_early", "cores_reserve1",
     "pipeline_inworld_1", "recording_6", "paging_heartbeat_stats", "kept_trim_outside",
     "hosted_retry", "dynamic_chunk", "async_compute", "remake_stats", "copy_flush_stats",
-    "root_stats",
+    "root_stats", "detile_joblist_small", "heap_k2_shadow",
+    "pipeline_prebind_compute",
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]

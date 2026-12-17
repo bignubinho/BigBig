@@ -87,12 +87,16 @@ cell_detile_group = Detile job list: group across arena rolls
 cell_detile_group_note = Off by default, and inert without the job-list switch above (CLANCY_DETILE_JOBLIST_GROUP). On: segments separated by another arena pair record as one job list, so an arena rolling A-B-A costs two dispatches, not three. Same bytes written; fallback stays per segment, then per piece. Cost/risk: dispatch order inside the run changes; judge by preparing/frametime in an A/B, one factor at a time.
 cell_detile_joblist = Detile job list (one dispatch per segment)
 cell_detile_joblist_note = Off by default (CLANCY_DETILE_JOBLIST; needs GPU detile, which the presets ship). On: a run of GPU detile pieces records as one compute dispatch over a job table instead of one dispatch per piece; the bytes written are the same and a segment that cannot form a job list falls back per piece. Cost/risk: job-table setup per segment; if most segments fall back, it cannot pay. Judge by preparing/frametime in an A/B, one factor at a time.
+cell_detile_small = Detile job-list small segments (floor of 2)
+cell_detile_small_note = Off by default in code (CLANCY_DETILE_JOBLIST_SMALL, needs the detile job list above); activated on Diego's install to test, turn it off here to roll back. On: segments of 2-3 pieces record as one GPU dispatch over a job table instead of per piece (44% of segments fell back too_small at the floor of 4 in the 17/12 log); a single piece stays per piece. Same kernel and bytes; cost is one job table per small segment. The log histogram (too_small sizes 1/2/3, no_table staying 0) proves the capture.
 cell_diag = Diagnostic counters (mip gap + descriptors + drain + DirectStorage + texture age)
 cell_diag_note = Off by default (CLANCY_MIP_GAP + CLANCY_DESCRIPTOR_CENSUS + CLANCY_DRAIN_STATS + CLANCY_DS_STATS + CLANCY_TEX_AGE + CLANCY_DXGI_BUDGET_LOG + CLANCY_FLAG_DUMP). Counters only, no behaviour change: texture wanted-vs-shown, descriptor census, drain cap/EMA, DirectStorage queue/inflight/waits/fallbacks, texture age and deferred-visible, the DXGI budget line and a one-time alphabetical dump of effective flags, so the diff between A/B legs is only the cell. Cost: log volume (DirectStorage report every ~5 s, about 150 dump lines once) and a tiny CPU cost; leave it on for both sides of an A/B so the instrumentation is identical.
 cell_drain_extra = Visible texture does not wait for the queue (+12 MiB)
 cell_drain_extra_note = Off by default (CLANCY_DRAIN_VISIBLE_EXTRA_MB=12). On: a mip group whose texture is on screen may pass the drain cap on an extra 12 MiB allowance per drain; invisible groups stay cap-bound. This attacks the queue before the copy, where the placeholder waits. Cost/risk: upload peaks can trade the blurry texture for a submit hitch; judge deferred-visible and the 1% low in an A/B, one factor at a time, no frame generation.
 cell_dynamic_chunk = Descriptors in 1024 chunks (dynamic chunk)
 cell_dynamic_chunk_note = Off by default (CLANCY_DYNAMIC_CHUNK=1024). Each recording thread takes a 1024-slot descriptor chunk at once: less heap-lock wait. Cost/risk: chunk remainders retain up to ~16k live slots - if the census shows a full ring, this cell worsens saturation. Judge lock/preparing/P95 and chunk-remainder vs free, one factor at a time.
+cell_heap_k2 = Heap K2 shadow + pass probe (counters only)
+cell_heap_k2_note = Off by default in code (CLANCY_HEAP_K2_SHADOW + CLANCY_HEAP_PROBE); activated on Diego's install to test, turn it off here. Counters only, nothing is skipped: classifies heap refreshes dirty/clean with a false-skip oracle and splits the heap pass cost (collect/resolve/spans/refresh). It decides whether a real skip or a hold-set cell is worth building. Cost: instrumentation CPU while on.
 cell_heap_kernel = Heap kernel C++ shadow (K0, compare only)
 cell_heap_kernel_emit = Heap kernel C++ emission (K1)
 cell_heap_kernel_emit_note = Off by default (CLANCY_HEAP_KERNEL_EMIT, needs the K0 shadow above). On: candidates come from the C++ kernel watch index (no by_watch scan) and refreshes iterate its bulk spans, plain owned copies held under one lock - the heap pass that cost a 7.36 ms median. Every pass still compares spans against Rust first; a divergence falls back that same pass and disables the kernel, and the log counts compares/emit/divergences every 1,000 passes. Turn it off here to roll back.
@@ -106,6 +110,8 @@ cell_paging_hb = Paging heartbeat (counter only)
 cell_paging_hb_note = Off by default (CLANCY_PAGING_HEARTBEAT). Counter only: the two unbounded waits (drain vs texture thread and a full DirectStorage queue) wake every 50 ms and count how long they waited; nothing is released or shed by this switch. Cost: wakeups during a long wait already in progress. Can stay on both sides of an A/B.
 cell_pipeline1 = Ryzen: in-world pipeline 3 to 1
 cell_pipeline1_note = Off by default (CLANCY_IN_WORLD_PIPELINE_WORKERS=1). A traversal cell: on a warm route the median does not move; judge P95/hitch entering a new area and time to a warm cache. Do not claim a median gain from it.
+cell_prebind_compute = Warm compute pipelines (bind ahead of first use)
+cell_prebind_compute_note = Off by default in code (CLANCY_PIPELINE_PREBIND=compute); activated on Diego's install to test, turn it off here. On: compute pipelines are bind-warmed on the worker that made them, in a list that is closed and never executed, so the driver finishes them there instead of inside the first dispatch (the Jaxe warm-compute piece, reimplemented). Counted in the log; judged by pipeline waits and hitches. Cost: a little worker CPU per pipeline made in play.
 cell_recording6 = Recording 5 to 6 (turns title async off)
 cell_recording6_note = Off by default (CLANCY_SUBRENDER_WORKERS=6). Declared cost: above 5 the title's async compute turns off (track slots) - not an oversubscription step, a trade. Last cell of the ladder; judge the picture too, one factor at a time.
 cell_remake_stats = Remake stats (shadow counter only)
@@ -610,6 +616,7 @@ v_fsr_ultra_quality = FSR Ultra-Qualität (77%)
 v_full = Voll
 v_fullscreen = Vollbild
 v_game_taa = TAA des Spiels
+v_game_taa_native = The game's own TAA at native scale (full render, costs FPS/VRAM)
 v_keys = Tastaturtasten
 v_lang_auto = Automatisch (Windows-Sprache)
 v_max = maximal

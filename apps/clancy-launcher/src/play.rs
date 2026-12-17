@@ -290,6 +290,13 @@ pub fn menu_choices(s: &Settings, layer: Option<&Layer>) -> (Values, Values) {
     } else {
         file.push(("upscaler", "off".into()));
         file.push(("frame_generation", "off".into()));
+        // Game TAA native (V4.11, Jaxe piece): the title's own
+        // TAA at full render scale (scaling_mode 1/1) instead
+        // of its 2/3 default. Plain game TAA writes the 2/3
+        // back, so switching away restores the title default.
+        // Cost: full native render, FPS/VRAM; an image option,
+        // never a preset default.
+        file.push(("scaling_mode", if up == "game taa native" { "1/1".into() } else { "2/3".into() }));
     }
     file.push(("exposure", exposure(s.get("exposure"))));
     file.push(("texture_detail", s.get("texture_detail").into()));
@@ -443,9 +450,9 @@ pub fn f10_changes(before: &str, settings: &str, menu: &str, controls: &str, dls
         out.push(("frame_rate", v));
     }
     const MODES: [&str; 6] = ["native", "ultra quality", "quality", "balanced", "performance", "ultra performance"];
-    if st("upscaler").is_some() || st("upscaler_mode").is_some() {
+    if st("upscaler").is_some() || st("upscaler_mode").is_some() || st("scaling_mode").is_some() {
         match (now("upscaler").as_deref(), now("upscaler_mode")) {
-            (Some("off"), _) => out.push(("upscaler", "game taa".into())),
+            (Some("off"), _) => out.push(("upscaler", if now("scaling_mode").as_deref() == Some("1/1") { "game taa native".into() } else { "game taa".into() })),
             (Some(by @ ("fsr" | "dlss")), Some(mode)) if (by == "fsr" || dlss) && MODES.contains(&mode.as_str()) => {
                 out.push(("upscaler", format!("{by} {mode}")));
             }
@@ -1031,6 +1038,12 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
         set(&mut e, "CLANCY_TEX_AGE", "1".into());
         set(&mut e, "CLANCY_DXGI_BUDGET_LOG", "1".into());
         set(&mut e, "CLANCY_FLAG_DUMP", "1".into());
+        // V4.11 orphan counters join the diagnostic set (log
+        // only): detile refusals, wait/miss/bind/owned and
+        // ExecuteIndirect drop reasons.
+        set(&mut e, "CLANCY_DETILE_STATS", "1".into());
+        set(&mut e, "CLANCY_VODKA_STATS", "1".into());
+        set(&mut e, "CLANCY_INDIRECT_STATS", "1".into());
     }
     if s.on("detile_joblist") {
         // One GPU detile dispatch per run segment (job list)
@@ -1112,6 +1125,26 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
         // synchronized. Cost: extra CPU per heap pass; it proves
         // divergence zero (counter line every 1,000 passes).
         set(&mut e, "CLANCY_HEAP_KERNEL", "1".into());
+    }
+    if s.on("detile_joblist_small") {
+        // Job-list floor 4 -> 2 pieces (V4.11); inert without
+        // the job-list switch (the page disables it until then).
+        set(&mut e, "CLANCY_DETILE_JOBLIST_SMALL", "1".into());
+    }
+    if s.on("heap_k2_shadow") {
+        // K2 dirty/clean shadow + heap pass probe (V4.11):
+        // counters only, nothing is skipped; the false-skip
+        // oracle and the pass split decide the next heap cell.
+        // Cost: instrumentation CPU, said in the note.
+        set(&mut e, "CLANCY_HEAP_K2_SHADOW", "1".into());
+        set(&mut e, "CLANCY_HEAP_PROBE", "1".into());
+    }
+    if s.on("pipeline_prebind_compute") {
+        // Warm compute (V4.11, Jaxe piece reimplemented):
+        // compute pipelines bind-warmed on the worker that made
+        // them, never executed, counted in the log; judged by
+        // pipeline waits/hitches, not by the count alone.
+        set(&mut e, "CLANCY_PIPELINE_PREBIND", "compute".into());
     }
     if s.on("heap_kernel_emit") {
         // K1 emission: candidates from the kernel watch index
@@ -2451,6 +2484,66 @@ mod tests {
         for preset in crate::profiles::ENGINE_PRESETS {
             assert!(!preset.extra.contains("CLANCY_HEAP_KERNEL"), "{} ships K1", preset.id);
         }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn roadmap411_cells_are_off_by_default_and_extra_still_wins() {
+        // V4.11: detile floor 2, heap K2 shadow + probe and warm
+        // compute prebind. Off by default, nothing reaches the
+        // environment; on, exactly their flags; extra keeps the
+        // last word; no preset sets a switch or ships a flag.
+        // Game TAA native writes scaling_mode 1/1, plain game
+        // TAA writes the title 2/3 back.
+        let d = scratch("roadmap411");
+        let layer = layer_in(&d, false, false);
+        let mut s = Settings::default();
+        for key in ["detile_joblist_small", "heap_k2_shadow", "pipeline_prebind_compute"] {
+            assert!(!s.on(key), "{key} must be off by default");
+        }
+        let flags = [
+            "CLANCY_DETILE_JOBLIST_SMALL", "CLANCY_HEAP_K2_SHADOW",
+            "CLANCY_HEAP_PROBE", "CLANCY_PIPELINE_PREBIND",
+        ];
+        let env = environment(&s, &layer, true, "0");
+        for flag in flags {
+            assert!(!env.iter().any(|(n, _)| n == flag), "{flag} leaked while off");
+        }
+        s.set("detile_joblist_small", "on");
+        s.set("heap_k2_shadow", "on");
+        s.set("pipeline_prebind_compute", "on");
+        let env = environment(&s, &layer, true, "0");
+        let get = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("CLANCY_DETILE_JOBLIST_SMALL"), Some("1"));
+        assert_eq!(get("CLANCY_HEAP_K2_SHADOW"), Some("1"));
+        assert_eq!(get("CLANCY_HEAP_PROBE"), Some("1"));
+        assert_eq!(get("CLANCY_PIPELINE_PREBIND"), Some("compute"));
+        s.set("extra", "CLANCY_DETILE_JOBLIST_SMALL=0;CLANCY_PIPELINE_PREBIND=off");
+        let env = environment(&s, &layer, true, "0");
+        let get = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("CLANCY_DETILE_JOBLIST_SMALL"), Some("0"), "extra wins");
+        assert_eq!(get("CLANCY_PIPELINE_PREBIND"), Some("off"), "extra wins");
+        for preset in crate::profiles::IMAGE_PRESETS {
+            for (key, _) in preset.settings {
+                assert!(
+                    !["detile_joblist_small", "heap_k2_shadow", "pipeline_prebind_compute"].contains(key),
+                    "{} sets a V4.11 cell", preset.id
+                );
+            }
+        }
+        for preset in crate::profiles::ENGINE_PRESETS {
+            for flag in flags {
+                assert!(!preset.extra.contains(flag), "{} ships {flag}", preset.id);
+            }
+        }
+        let mut s = Settings::default();
+        s.set("upscaler", "game taa native");
+        let (file, _) = menu_choices(&s, None);
+        assert!(file.iter().any(|(k, v)| *k == "upscaler" && v == "off"));
+        assert!(file.iter().any(|(k, v)| *k == "scaling_mode" && v == "1/1"));
+        s.set("upscaler", "game taa");
+        let (file, _) = menu_choices(&s, None);
+        assert!(file.iter().any(|(k, v)| *k == "scaling_mode" && v == "2/3"));
         let _ = std::fs::remove_dir_all(&d);
     }
 

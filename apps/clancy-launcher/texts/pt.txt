@@ -87,12 +87,16 @@ cell_detile_group = Detile job list: agrupar entre trocas de arena
 cell_detile_group_note = Desligado por padr?o, e inerte sem o interruptor de job list acima (CLANCY_DETILE_JOBLIST_GROUP). Ligado: segmentos separados por outro par de arenas gravam como uma job list s?, ent?o uma arena alternando A-B-A custa dois dispatches, n?o tr?s. Mesmos bytes escritos; o fallback segue por segmento, depois por pe?a. Custo/risco: a ordem dos dispatches dentro do run muda; julgue por preparing/frametime em A/B, um fator por vez.
 cell_detile_joblist = Detile job list (um dispatch por segmento)
 cell_detile_joblist_note = Desligado por padr?o (CLANCY_DETILE_JOBLIST; precisa do detile GPU, que os presets j? trazem). Ligado: um run de pe?as de detile GPU grava como um dispatch de compute sobre uma tabela de jobs em vez de um dispatch por pe?a; os bytes escritos s?o os mesmos e um segmento que n?o forma job list volta a pe?a a pe?a. Custo/risco: montar a tabela por segmento; se a maioria cair no fallback, n?o se paga. Julgue por preparing/frametime em A/B, um fator por vez.
+cell_detile_small = Detile job-list segmentos pequenos (piso de 2)
+cell_detile_small_note = Desligado por padrão no código (CLANCY_DETILE_JOBLIST_SMALL, precisa do detile job-list acima); ativado na instalação do Diego para testar, desligue aqui para voltar atrás. Ligado: segmentos de 2-3 peças gravam como um dispatch de GPU sobre uma tabela de jobs em vez de peça a peça (44% dos segmentos caíam em too_small no piso de 4 no log de 17/12); peça única continua por peça. Mesmo kernel e mesmos bytes; custo é uma tabela por segmento pequeno. O histograma no log (too_small tamanhos 1/2/3, no_table em 0) prova a captura.
 cell_diag = Contadores de diagnóstico (mip gap + descritores + drain + DirectStorage + idade de textura)
 cell_diag_note = Desligado por padrão (CLANCY_MIP_GAP + CLANCY_DESCRIPTOR_CENSUS + CLANCY_DRAIN_STATS + CLANCY_DS_STATS + CLANCY_TEX_AGE + CLANCY_DXGI_BUDGET_LOG + CLANCY_FLAG_DUMP). Só contadores, sem mudar comportamento: textura desejada x mostrada, censo de descritores, teto/EMA do drain, fila/inflight/esperas/fallbacks do DirectStorage, idade de textura e deferred-visible, a linha de budget DXGI e um dump único alfabético das flags efetivas, para o diff entre as pernas do A/B ser só a célula. Custo: volume de log (relatório DirectStorage a cada ~5 s, umas 150 linhas de dump uma vez) e um custo pequeno de CPU; deixe ligado nos dois lados de um A/B para a instrumentação ser idêntica.
 cell_drain_extra = Textura vis?vel n?o espera a fila (+12 MiB)
 cell_drain_extra_note = Desligado por padr?o (CLANCY_DRAIN_VISIBLE_EXTRA_MB=12). Ligado: um grupo de mip cuja textura est? na tela pode passar do teto do drain gastando uma allowance extra de 12 MiB por drain; grupo invis?vel continua preso ao teto. Isso ataca a fila antes da c?pia, onde o placeholder espera. Custo/risco: picos de upload podem trocar a massinha por engasgo de submit; julgue deferred-visible e o 1% low em A/B, um fator por vez, sem frame generation.
 cell_dynamic_chunk = Descritores em lote 1024 (dynamic chunk)
 cell_dynamic_chunk_note = Desligado por padrão (CLANCY_DYNAMIC_CHUNK=1024). Cada thread de gravação toma um lote de 1024 slots de descritor de uma vez: menos espera no lock do heap. Custo/risco: restos de lote retêm até ~16 mil slots vivos - se o censo mostrar anel cheio, esta célula piora a saturação. Julgue lock/preparing/P95 e chunk-remainder x free, um fator por vez.
+cell_heap_k2 = Heap K2 sombra + probe do passe (só contadores)
+cell_heap_k2_note = Desligado por padrão no código (CLANCY_HEAP_K2_SHADOW + CLANCY_HEAP_PROBE); ativado na instalação do Diego para testar, desligue aqui. Só contadores, nada é pulado: classifica os refreshes do heap dirty/clean com oráculo de false-skip e separa o custo do passe (collect/resolve/spans/refresh). Decide se vale construir o skip de verdade ou a célula do hold. Custo: CPU de instrumentação enquanto ligado.
 cell_heap_kernel = Kernel heap C++ sombra (K0, s? compara)
 cell_heap_kernel_emit = Kernel heap C++ emissão (K1)
 cell_heap_kernel_emit_note = Desligado por padrão (CLANCY_HEAP_KERNEL_EMIT, precisa da sombra K0 acima). Ligado: os candidatos vêm do índice C++ (sem varrer o by_watch) e o refresh usa os spans em lote do kernel, cópias owned seguradas sob um lock só - o passe de heap que custava 7,36 ms de mediana. Todo passe ainda compara os spans com o Rust antes; divergência volta ao Rust no mesmo passe e desliga o kernel, e o log conta compares/emit/divergências a cada 1.000 passes. Desligue aqui para voltar atrás.
@@ -106,6 +110,8 @@ cell_paging_hb = Paging heartbeat (só contador)
 cell_paging_hb_note = Desligado por padrão (CLANCY_PAGING_HEARTBEAT). Só contador: as duas esperas sem teto (drain x thread de textura e fila DirectStorage cheia) acordam a cada 50 ms e contam quanto esperaram; nada é liberado nem descartado por este interruptor. Custo: wakeups durante espera longa já em curso. Pode ficar ligado nos dois lados do A/B.
 cell_pipeline1 = Ryzen: pipeline in-world 3 para 1
 cell_pipeline1_note = Desligado por padrão (CLANCY_IN_WORLD_PIPELINE_WORKERS=1). Célula de travessia: em rota quente a mediana não move; julgue P95/engasgo entrando em área nova e tempo até o cache esquentar. Não declare ganho de mediana a partir dela.
+cell_prebind_compute = Warm compute pipelines (bind antes do primeiro uso)
+cell_prebind_compute_note = Desligado por padrão no código (CLANCY_PIPELINE_PREBIND=compute); ativado na instalação do Diego para testar, desligue aqui. Ligado: pipelines de compute recebem bind no worker que os fez, numa lista fechada e nunca executada, para o driver terminar ali em vez de dentro do primeiro dispatch (peça warm-compute do Jaxe, reimplementada). Contado no log; julgado por esperas de pipeline e engasgos. Custo: um pouco de CPU do worker por pipeline feito em jogo.
 cell_recording6 = Recording 5 para 6 (desliga async do título)
 cell_recording6_note = Desligado por padrão (CLANCY_SUBRENDER_WORKERS=6). Custo declarado: acima de 5 o async compute do título desliga (track slots) - não é degrau de oversubscription, é uma troca. Última célula da escada; julgue também o visual, um fator por vez.
 cell_remake_stats = Remake stats (só contador sombra)
@@ -610,6 +616,7 @@ v_fsr_ultra_quality = FSR Ultra Qualidade (77%)
 v_full = Completo
 v_fullscreen = Tela cheia
 v_game_taa = TAA do próprio jogo
+v_game_taa_native = TAA do próprio jogo em escala nativa (render cheio, custa FPS/VRAM)
 v_keys = Teclas do teclado
 v_lang_auto = Automático (idioma do Windows)
 v_max = máxima

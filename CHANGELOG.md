@@ -11,6 +11,29 @@ Base: Clancy oficial v1.8.3, fork lado a lado, oficial intacto como rollback.
 Hardware de medição: RX 9070 16 GB + Ryzen 5 5600 + 32 GB DDR4-3200,
 2560×1440. Meta: tudo no full, 35 fps nativos, sem gráfico feio.
 
+## V4.11 - roadmap: detile piso 2 + K2 sombra + warm compute + TAA nativo
+
+- Avançado > Células A/B ganha três células (desligadas por
+  padrão no código, **ativadas na instalação do Diego para
+  testar, com interruptor para desligar**): **Detile job-list
+  segmentos pequenos** (`CLANCY_DETILE_JOBLIST_SMALL`, piso de
+  4 para 2 peças; 44% dos segmentos caíam em too_small),
+  **Heap K2 sombra + probe** (só contadores, nada pulado;
+  decide o próximo passo do heap) e **Warm compute pipelines**
+  (`CLANCY_PIPELINE_PREBIND=compute`, peça do Jaxe
+  reimplementada, com contador no log). Contadores de
+  diagnóstico ganham detile/vodka/indirect (só log) e a
+  staged-null ganha idade de repetição por slot.
+- Picker de upscaler ganha **TAA do próprio jogo em escala
+  nativa** (render cheio, custa FPS/VRAM): opção de imagem
+  disponível, não ligada por padrão. Ray-query committed
+  forçado, texture override e reflexo full além do título
+  ficaram fora com motivo (já temos onde é correto / feature
+  inexistente / sem ponto de apoio). Suspeitos do crash de
+  loading (grupo, async, dynamic chunk) seguem desligados.
+- Nenhum ganho declarado sem o teste do Diego dirigindo e o
+  log lido depois.
+
 ## V4.10 - heap K1: emissão do kernel C++ + contador de divergência
 
 - Avançado > Células A/B ganha **Kernel heap C++ emissão

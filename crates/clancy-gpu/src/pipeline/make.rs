@@ -3864,7 +3864,15 @@ static MESH_WARMED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// V4.01 prebind: bind-only warm (heaps, root, PSO, Close), never
 /// executed, no draw/dispatch. Hypothesis the cell measures.
+/// Compute/graphics pipelines bind-warmed ahead of first use
+/// (`CLANCY_PIPELINE_PREBIND`), and the us it took: the Jaxe
+/// warm-compute cell's own counter, judged beside
+/// `PipelineWaitUs` (a bind-only warm the driver ignores would
+/// show count climbing with waits unmoved).
+static PREBIND_WARMED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 fn warm_prebind(p: &HostPipeline, compute: bool) {
+    let began = Instant::now();
     let Some(host) = crate::host::host() else { return };
     let _ = WARM_LIST.try_with(|slot| {
         let mut slot = slot.borrow_mut();
@@ -3888,6 +3896,18 @@ fn warm_prebind(p: &HostPipeline, compute: bool) {
         lease.closed(); drop(lease);
         if closed.is_ok() { *slot = Some(warm); }
     });
+    let us = u64::try_from(began.elapsed().as_micros()).unwrap_or(u64::MAX);
+    let n = PREBIND_WARMED[0].fetch_add(1, Ordering::Relaxed) + 1;
+    let total = PREBIND_WARMED[1].fetch_add(us, Ordering::Relaxed) + us;
+    if n <= 8 || n.is_power_of_two() || us >= 100_000 {
+        tracing::info!(
+            warmed = n,
+            compute,
+            this_ms = us / 1000,
+            ms_so_far = total / 1000,
+            "pipelines: a pipeline was bind-warmed on its worker ahead of its first use (CLANCY_PIPELINE_PREBIND)"
+        );
+    }
 }
 fn warm_mesh(p: &HostPipeline) {
     let Some(host) = crate::host::host() else { return };

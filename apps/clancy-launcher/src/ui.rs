@@ -236,6 +236,7 @@ const SEARCH_INDEX: &[(&str, usize)] = &[
     ("rt_omm", 5), ("wait", 5), ("prio", 5), ("mmcss", 5), ("extra_title", 5),
     ("cell_drain_extra", 5), ("cell_diag", 5), ("cell_detile_joblist", 5),
     ("cell_detile_group", 5), ("cell_heap_kernel", 5), ("cell_heap_kernel_emit", 5),
+    ("cell_detile_small", 5), ("cell_heap_k2", 5), ("cell_prebind_compute", 5),
     ("mods_load", 6), ("store_ultimate", 6), ("store_vice_city", 6),
     ("spotify_title", 6), ("os_title", 6),
     ("t_ab", 7), ("t_zip", 7), ("t_logs", 7), ("t_cache", 7),
@@ -1544,6 +1545,7 @@ impl App {
                     v.push((format!("fsr {m}"), self.t(&key).to_owned()));
                 }
                 v.push(("game taa".into(), t("v_game_taa")));
+                v.push(("game taa native".into(), t("v_game_taa_native")));
                 v
             }
             "fsr_version" => vec![("newest".into(), t("v_newest")), ("3.1".into(), "FSR 3.1".into())],
@@ -4121,6 +4123,9 @@ impl App {
                 "remake_stats" => "cell_remake_stats",
                 "copy_flush_stats" => "cell_copy_flush_stats",
                 "root_stats" => "cell_root_stats",
+                "detile_joblist_small" => "cell_detile_small",
+                "heap_k2_shadow" => "cell_heap_k2",
+                "pipeline_prebind_compute" => "cell_prebind_compute",
                 "pipeline_wait" => "wait",
                 "priority" => "prio",
                 "mods" => "mods_load",
@@ -5110,6 +5115,11 @@ impl App {
         self.toggle_card(ui, "remake_stats", "cell_remake_stats", "cell_remake_stats_note", true);
         self.toggle_card(ui, "copy_flush_stats", "cell_copy_flush_stats", "cell_copy_flush_stats_note", true);
         self.toggle_card(ui, "root_stats", "cell_root_stats", "cell_root_stats_note", true);
+        // V4.11 roadmap cells, same rules. The small-segment
+        // switch needs the job list, like the group switch.
+        self.toggle_card(ui, "detile_joblist_small", "cell_detile_small", "cell_detile_small_note", joblist_on);
+        self.toggle_card(ui, "heap_k2_shadow", "cell_heap_k2", "cell_heap_k2_note", true);
+        self.toggle_card(ui, "pipeline_prebind_compute", "cell_prebind_compute", "cell_prebind_compute_note", true);
         head(ui, self.t("grp_extra"), false);
         let mut extra = self.s.get("extra").to_owned();
         let mut extra_focused = false;

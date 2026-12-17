@@ -151,6 +151,7 @@ pub fn managed(s: &Settings) -> Vec<&'static str> {
         "frame_rate",
         "upscaler",
         "upscaler_mode",
+        "scaling_mode",
         "upscaler_sharpening",
         "frame_generation",
         "frame_generator",

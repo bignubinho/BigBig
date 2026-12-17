@@ -377,10 +377,59 @@ const STAGED_NULL_NAMES: [&str; 10] = [
     "a mip handle's view before its texture (its creation view)",
 ];
 
-pub(crate) fn note_staged_null(why: u8) {
-    if why != 0 && crate::perf_flags::descriptor_census() {
-        STAGED_NULL[usize::from(why).min(9)].fetch_add(1, Relaxed);
+/// Repeat age of staged nulls (V4.11 counter): the same slot
+/// born null for the same reason again, aged in submissions
+/// since its first null. Slot-keyed, not texture identity (a
+/// slot can be reused), so it bounds the phenomenon instead of
+/// naming a texture: repeats past 30,000 submissions are the
+/// old-null mass a retry-by-age cell would need to condemn.
+/// Bounded map, cleared when full; census-gated, counter only.
+static STAGED_NULL_AGE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static SUBMISSIONS_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+/// Age bucket of a repeat: 0 first sight, 1 repeat within
+/// 30,000 submissions, 2 repeat older than that. Pure.
+pub(crate) fn staged_null_age_bucket(first: Option<u64>, now: u64) -> usize {
+    match first {
+        None => 0,
+        Some(at) if now.saturating_sub(at) > 30_000 => 2,
+        Some(_) => 1,
     }
+}
+
+pub(crate) fn note_staged_null(why: u8) {
+    note_staged_null_at(why, 0);
+}
+
+pub(crate) fn note_staged_null_at(why: u8, slot: u64) {
+    if why == 0 || !crate::perf_flags::descriptor_census() {
+        return;
+    }
+    STAGED_NULL[usize::from(why).min(9)].fetch_add(1, Relaxed);
+    if slot == 0 {
+        return;
+    }
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    static FIRST: Mutex<Option<HashMap<(u64, u8), u64>>> = Mutex::new(None);
+    let now = SUBMISSIONS_TOTAL.load(Relaxed);
+    let mut guard = FIRST.lock().unwrap_or_else(|e| e.into_inner());
+    let map = guard.get_or_insert_with(HashMap::new);
+    if map.len() >= 4096 {
+        map.clear();
+    }
+    let first = map.get(&(slot, why)).copied();
+    let bucket = staged_null_age_bucket(first, now);
+    STAGED_NULL_AGE[bucket].fetch_add(1, Relaxed);
+    map.entry((slot, why)).or_insert(now);
+}
+
+fn staged_null_age_take() -> [u64; 3] {
+    [
+        STAGED_NULL_AGE[0].swap(0, Relaxed),
+        STAGED_NULL_AGE[1].swap(0, Relaxed),
+        STAGED_NULL_AGE[2].swap(0, Relaxed),
+    ]
 }
 
 fn staged_null_take() -> Vec<(&'static str, u64)> {
@@ -474,6 +523,7 @@ pub(crate) fn window_tick() {
     }
     static SUBMISSIONS: AtomicU64 = AtomicU64::new(0);
     let n = SUBMISSIONS.fetch_add(1, Relaxed) + 1;
+    SUBMISSIONS_TOTAL.store(n, Relaxed);
     if !n.is_multiple_of(1000) {
         return;
     }
@@ -608,13 +658,15 @@ pub(crate) fn window_tick() {
             // by reason since the last line. Counter only; a
             // retry-by-age cell exists only if this condemns.
             let staged = staged_null_take();
+            let age = staged_null_age_take();
             tracing::info!(
-                "motor322 staged-null (CLANCY_DESCRIPTOR_CENSUS), 1000 submissions: {}",
+                "motor322 staged-null (CLANCY_DESCRIPTOR_CENSUS), 1000 submissions: {}; slot repeat age first/young/over-30000-submissions {}/{}/{} (counter only, no retry)",
                 if staged.is_empty() {
                     "none".to_owned()
                 } else {
                     staged.iter().map(|(why, n)| format!("{why} {n}")).collect::<Vec<_>>().join(", ")
                 },
+                age[0], age[1], age[2],
             );
         }
     }
@@ -623,6 +675,15 @@ pub(crate) fn window_tick() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[test]
+    fn staged_null_age_buckets_are_exact() {
+        assert_eq!(staged_null_age_bucket(None, 50_000), 0);
+        assert_eq!(staged_null_age_bucket(Some(1_000), 31_000), 1);
+        assert_eq!(staged_null_age_bucket(Some(1_000), 31_001), 2);
+        assert_eq!(staged_null_age_bucket(Some(9_000), 1_000), 1);
+    }
 
     #[test]
     fn remake_class_matrix_is_exact() {

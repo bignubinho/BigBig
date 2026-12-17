@@ -4380,12 +4380,12 @@ fn make_event_found(
     let (hosted, words) = match found {
         Ok(found) => found,
         Err(_miss) => {
-            crate::motor322::note_staged_null(match _miss {
+            crate::motor322::note_staged_null_at(match _miss {
                 crate::texevents::Miss::NoEntry => 1,
                 crate::texevents::Miss::Other => 2,
                 crate::texevents::Miss::NoMemory => 3,
                 crate::texevents::Miss::Creation => 9,
-            });
+            }, at.ptr as u64);
             #[cfg(feature = "diagnostics")]
             crate::nullviews::made(match _miss {
                 crate::texevents::Miss::NoEntry => crate::nullviews::NO_ENTRY,
