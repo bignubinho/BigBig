@@ -31,6 +31,15 @@
 //! The boost runs the lighting phase and the ray-tracing structures' phase
 //! at `THREAD_PRIORITY_HIGHEST` or `THREAD_PRIORITY_TIME_CRITICAL` and gives
 //! the thread its priority back after.
+//!
+//! V4.15 (dense-area audit): the mechanism counts itself in the log
+//! (batches, phases placed at a batch's start, phases moved at a pop,
+//! batches too big to reorder, batches with no room), `order_wave`
+//! allocates nothing under the ring's lock, and a batch that will not
+//! be reordered (too big, no room, nothing to order) has its start
+//! events set at the batch-end lock instead of held to the unlock --
+//! the threads still cannot pop before the unlock, so the order they
+//! take is unchanged; only the wake latency overlaps the unlock.
 
 use std::cell::Cell;
 use std::sync::OnceLock;
@@ -72,7 +81,20 @@ static WAVE_THREADS: AtomicU32 = AtomicU32::new(5);
 static ACTIVE: AtomicU32 = AtomicU32::new(0);
 /// Of a batch's first pops, how many take one of its moved phases' counts.
 static INITIAL: AtomicU32 = AtomicU32::new(0);
-static MOVED: AtomicUsize = AtomicUsize::new(0);
+/// Phases placed at a batch's start (step 2) and moved at a
+/// pop (step 3), and the batches seen: the log line's counts
+/// (V4.15; `MOVED` alone was accumulated and never said, so
+/// an A/B of the order was blind on the mechanism's side).
+static PLACED: AtomicUsize = AtomicUsize::new(0);
+static POP_MOVED: AtomicUsize = AtomicUsize::new(0);
+static BATCHES: AtomicUsize = AtomicUsize::new(0);
+static BATCHES_TOO_BIG: AtomicUsize = AtomicUsize::new(0);
+static BATCHES_NO_ROOM: AtomicUsize = AtomicUsize::new(0);
+/// When the counts were last said (us, [`now_us`]'s clock)
+/// and the placed+moved total then: a line at most every
+/// ten seconds, and only where something moved since.
+static REPORTED_AT_US: AtomicUsize = AtomicUsize::new(0);
+static REPORTED_MOVED: AtomicUsize = AtomicUsize::new(0);
 
 thread_local! {
     /// This thread's phase counts against [`ACTIVE`].
@@ -295,19 +317,32 @@ extern "system" fn flush_lock(lock: usize) -> usize {
     let previous_pops = WAVE_POPS.swap(0, Ordering::AcqRel);
     let workers = wave_threads(pending, THREADS.load(Ordering::Relaxed));
     let (room, carried) = begin_wave(&ACTIVE, &INITIAL, &WAVE_THREADS, previous_pops, workers);
-    if room > 0 {
-        // SAFETY: the ring's lock is held, and no thread has its start
-        // event: none takes from the ring.
-        let (ring, read, write, count) = unsafe { ring(q, base) };
-        if count > 1 && count <= MOST && (read + count) % RING == write % RING {
-            // SAFETY: tasks in the ring under its lock, not yet run (a task
-            // and its phase live until run).
-            let moved = order_wave(ring, read, count, carried, HOIST_CAP.min(room), |task| unsafe { weigh(q, base, task) }.1);
-            grant(&ACTIVE, &INITIAL, moved as u32);
-            MOVED.fetch_add(moved, Ordering::Relaxed);
-        }
+    BATCHES.fetch_add(1, Ordering::Relaxed);
+    if room == 0 {
+        BATCHES_NO_ROOM.fetch_add(1, Ordering::Relaxed);
     }
-    if !WAKE_AT_UNLOCK.load(Ordering::Acquire) {
+    // SAFETY: the ring's lock is held, and no thread has its start
+    // event: none takes from the ring.
+    let (ring, read, write, count) = unsafe { ring(q, base) };
+    if count > MOST {
+        BATCHES_TOO_BIG.fetch_add(1, Ordering::Relaxed);
+    }
+    let reorders = room > 0 && count > 1 && count <= MOST && (read + count) % RING == write % RING;
+    if reorders {
+        // SAFETY: tasks in the ring under its lock, not yet run (a task
+        // and its phase live until run).
+        let moved = order_wave(ring, read, count, carried, HOIST_CAP.min(room), |task| unsafe { weigh(q, base, task) }.1);
+        grant(&ACTIVE, &INITIAL, moved as u32);
+        PLACED.fetch_add(moved, Ordering::Relaxed);
+    }
+    if !reorders || !WAKE_AT_UNLOCK.load(Ordering::Acquire) {
+        // Nothing was (or will be) reordered in this batch:
+        // the start events are set now instead of held to
+        // the unlock. The threads wake and wait on the
+        // ring's lock, so they still pop in the title's
+        // order after the unlock; only the wake latency is
+        // overlapped. A reordered batch keeps the held wake,
+        // so no thread pops before the order is in place.
         wake_pending();
     }
     result
@@ -321,7 +356,47 @@ extern "system" fn flush_unlock(lock: usize) -> usize {
     let unlock_fn: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(base + q.unlock) };
     let result = unlock_fn(lock);
     wake_pending();
+    report_counts();
     result
+}
+
+/// Whether the counts line is due: ten seconds since the
+/// last, and something moved since it. Pure.
+fn report_due(last_us: usize, now_us: usize, moved: usize, reported: usize) -> bool {
+    moved > reported && now_us.saturating_sub(last_us) >= 10_000_000
+}
+
+/// The order's counts in the log, at most every ten seconds
+/// (after the batch-end unlock, never under the ring's lock):
+/// batches seen, phases placed at a batch's start and moved
+/// at a pop, and the batches that paid the held wake without
+/// reordering (too big, or no room) -- the mechanism's side
+/// of an A/B of the order.
+fn report_counts() {
+    if !ORDER.load(Ordering::Relaxed) {
+        return;
+    }
+    let moved = PLACED.load(Ordering::Relaxed) + POP_MOVED.load(Ordering::Relaxed);
+    let now = now_us() as usize;
+    let last = REPORTED_AT_US.load(Ordering::Relaxed);
+    if !report_due(last, now, moved, REPORTED_MOVED.load(Ordering::Relaxed)) {
+        return;
+    }
+    if REPORTED_AT_US
+        .compare_exchange(last, now, Ordering::AcqRel, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    REPORTED_MOVED.store(moved, Ordering::Relaxed);
+    tracing::info!(
+        "render phase order: {} batches, {} phases placed at a batch's start, {} moved at a pop, {} batches too big to reorder (>{MOST} tasks), {} with no room",
+        BATCHES.load(Ordering::Relaxed),
+        PLACED.load(Ordering::Relaxed),
+        POP_MOVED.load(Ordering::Relaxed),
+        BATCHES_TOO_BIG.load(Ordering::Relaxed),
+        BATCHES_NO_ROOM.load(Ordering::Relaxed),
+    );
 }
 
 /// In place of the lock of a recording thread's pop: a longer ready phase
@@ -345,7 +420,7 @@ extern "system" fn pop_lock(lock: usize) -> usize {
             if pick(ring, read, count, |task| unsafe { weigh(q, base, task) }).is_some() {
                 ACTIVE.fetch_add(1, Ordering::AcqRel);
                 HOISTED.with(|h| h.set(true));
-                MOVED.fetch_add(1, Ordering::Relaxed);
+                POP_MOVED.fetch_add(1, Ordering::Relaxed);
             }
         }
     }
@@ -503,25 +578,58 @@ fn pop_credit(pop: u32, initial: u32, threads: u32, active: u32, count: usize) -
 /// `limit` heaviest first (heaviest first, the earlier first of equals),
 /// then all the others in their order. How many were moved ahead.
 fn order_wave(ring: &mut [usize; RING], read: usize, count: usize, carried: usize, limit: usize, weigh: impl Fn(usize) -> u32) -> usize {
+    // Fixed buffers, no allocation: this runs under the
+    // ring's lock on the render thread, where every
+    // recording thread waits (V4.15; it allocated four
+    // `Vec`s there). The batch is at most the ring, and
+    // the caller already bounds it to [`MOST`]. The result
+    // is the same order the allocating version produced:
+    // same selection, same stable sort, same tie-break.
     let at = |j: usize| (read + 1 + j) % RING;
-    let bounded = (0..count).take_while(|&j| ring[at(j)] != 0).count();
+    let bounded = (0..count.min(RING)).take_while(|&j| ring[at(j)] != 0).count();
     let pinned = carried.min(bounded);
-    let tasks: Vec<(usize, u32)> = (pinned..bounded).map(|j| (ring[at(j)], weigh(ring[at(j)]))).collect();
-    let mut heavy: Vec<usize> = (0..tasks.len()).filter(|&i| tasks[i].1 >= HEAVY_US).collect();
-    heavy.sort_by(|&a, &b| tasks[b].1.cmp(&tasks[a].1).then(a.cmp(&b)));
-    heavy.truncate(limit);
-    let mut chosen = vec![false; tasks.len()];
-    let mut out: Vec<usize> = Vec::with_capacity(tasks.len());
-    for &i in &heavy {
-        chosen[i] = true;
-        out.push(tasks[i].0);
+    let n = bounded - pinned;
+    let mut tasks = [(0usize, 0u32); RING];
+    for (i, task) in tasks.iter_mut().take(n).enumerate() {
+        let t = ring[at(pinned + i)];
+        *task = (t, weigh(t));
     }
-    out.extend((0..tasks.len()).filter(|&i| !chosen[i]).map(|i| tasks[i].0));
-    debug_assert!(same_tasks(&tasks.iter().map(|t| t.0).collect::<Vec<_>>(), &out));
-    for (k, task) in out.into_iter().enumerate() {
+    let tasks = &tasks[..n];
+    let mut heavy = [0usize; RING];
+    let mut heavy_len = 0;
+    for i in 0..n {
+        if tasks[i].1 >= HEAVY_US {
+            heavy[heavy_len] = i;
+            heavy_len += 1;
+        }
+    }
+    let heavy = &mut heavy[..heavy_len];
+    heavy.sort_by(|&a, &b| tasks[b].1.cmp(&tasks[a].1).then(a.cmp(&b)));
+    let placed = heavy_len.min(limit);
+    let heavy = &heavy[..placed];
+    let mut chosen = [false; RING];
+    let mut out = [0usize; RING];
+    let mut out_len = 0;
+    for &i in heavy {
+        chosen[i] = true;
+        out[out_len] = tasks[i].0;
+        out_len += 1;
+    }
+    for i in 0..n {
+        if !chosen[i] {
+            out[out_len] = tasks[i].0;
+            out_len += 1;
+        }
+    }
+    debug_assert_eq!(out_len, n);
+    debug_assert!(same_tasks(
+        &tasks.iter().map(|t| t.0).collect::<Vec<_>>(),
+        &out[..out_len]
+    ));
+    for (k, &task) in out[..out_len].iter().enumerate() {
         ring[at(pinned + k)] = task;
     }
-    heavy.len()
+    placed
 }
 
 /// Step 3: if a ready task behind the front, before the ring's first null,
@@ -559,11 +667,25 @@ fn pick(ring: &mut [usize; RING], read: usize, count: usize, weigh: impl Fn(usiz
 
 /// The same tasks, in any order (a debug check of every reorder).
 fn same_tasks(before: &[usize], after: &[usize]) -> bool {
-    let mut a = before.to_vec();
-    let mut b = after.to_vec();
-    a.sort_unstable();
-    b.sort_unstable();
-    a == b
+    if before.len() != after.len() {
+        return false;
+    }
+    if before.len() > RING {
+        // Only a test can hand this more than a ring; the
+        // debug check under the lock never sees it.
+        let mut a = before.to_vec();
+        let mut b = after.to_vec();
+        a.sort_unstable();
+        b.sort_unstable();
+        return a == b;
+    }
+    let mut a = [0usize; RING];
+    let mut b = [0usize; RING];
+    a[..before.len()].copy_from_slice(before);
+    b[..after.len()].copy_from_slice(after);
+    a[..before.len()].sort_unstable();
+    b[..after.len()].sort_unstable();
+    a[..before.len()] == b[..after.len()]
 }
 
 #[cfg(test)]
@@ -755,6 +877,14 @@ mod tests {
         assert_eq!(seed(&seeds, 25, 0x111_C540), 9_200);
         assert_eq!(seed(&seeds, 23, 0x111_C540), 3_700);
         assert_eq!(seed(&seeds, 23, 0x111_C541), 0);
+    }
+
+    #[test]
+    fn the_counts_line_is_due_every_ten_seconds_where_something_moved() {
+        assert!(!report_due(0, 9_999_999, 5, 0));
+        assert!(report_due(0, 10_000_000, 5, 0));
+        assert!(!report_due(0, 20_000_000, 5, 5));
+        assert!(report_due(10_000_000, 20_000_000, 6, 5));
     }
 
     #[test]

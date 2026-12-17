@@ -12,6 +12,43 @@ rollback. Measurement hardware: RX 9070 16 GB + Ryzen 5 5600 + 32 GB
 DDR4-3200, 2560×1440. Goal: everything on full, 35 native fps, no ugly
 picture.
 
+## V4.15 - F10 divergence warning + dense-area audit fixes
+
+- **Warning when the game menu (F10) diverges from the
+  launcher**: if F10 changed the upscaler (e.g. Quality in
+  the launcher, Ultra Quality in game -- a third more
+  pixels), vsync or frame generation, the Quality page
+  shows both values. Nothing is overwritten: make the
+  launcher match if the change was intended, or change it
+  back in F10.
+- **Higher, not top, priority for the heavy phases** (same
+  switch): one step below the maximum, so it cannot invert
+  against whoever holds the descriptor ring or jump ahead
+  of sound and input. The manual setting can still ask for
+  the maximum.
+- **The phase order now counts itself in the log**: batches,
+  phases placed at a batch's start, phases moved at a pop,
+  batches too big to reorder and batches with no room --
+  every ten seconds. A batch that will not reorder no
+  longer holds the threads' wake to the end; the order they
+  take phases in does not change. Reordering also no longer
+  allocates memory while holding the ring's lock.
+- **Card-readback measurement sampled** (same switch,
+  counter only): classifies 1 in every 16 landings instead
+  of all of them, and the log declares the sampling. In
+  the dense area it cost 0.5 ms a frame on average (6.4 ms
+  peak) just to log; the figures are now the sampled
+  landings' own, not extrapolated.
+- **Diagnostic counters gain the preparing split by stage**:
+  with them on, the log carries each preparing stage's time
+  (write-watch asking, small/heap send, sparse, card
+  before...) with average, maximum and histogram every
+  thousand submissions. Counter only; off, nothing changes.
+- No FPS gain is claimed: the audit's dense area at 20 FPS
+  was Ultra Quality switched on in F10 over an already full
+  card, plus diagnostics left on for playing. The judge is
+  a driving test in the same area, with the log read after.
+
 ## V4.14 - heavy phases first + 1.9.6/1.9.7 cells
 
 - **Heavy phases first** (Clancy 1.9.6 piece, on by

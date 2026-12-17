@@ -4933,6 +4933,22 @@ impl App {
         {
             banner(ui, self.t("denoiser_off_warn"), true);
         }
+        // The game's menu (F10) changed the upscaler, vsync
+        // or frame generation away from the launcher's
+        // choices: said out loud with both values, never
+        // overwritten in silence (the audited case was FSR
+        // Quality in the launcher, Ultra Quality in F10 --
+        // a third more pixels with the card already full).
+        if let Some(layer) = &self.root.layer {
+            let divergence = play::settings_divergence(&self.s, layer);
+            if !divergence.is_empty() {
+                banner(
+                    ui,
+                    &fmt(self.t("settings_divergence_warn"), &[&divergence.join(", ")]),
+                    true,
+                );
+            }
+        }
         head(ui, self.t("grp_memory"), false);
         self.picker_card(ui, "texture_detail", "texture", "texture_note", true);
         // V4.02 image options (Clancy 1.9.4 switches): off by default,

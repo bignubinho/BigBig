@@ -151,6 +151,52 @@ pub fn denoiser_warning(s: &Settings, layer: &Layer) -> bool {
     denoiser_off_without_rr(s.get("upscaler"), &settings, s.get("extra"))
 }
 
+/// Where `settings.ini` now differs from what the launcher's
+/// choices write ([`menu_choices`]) on the keys a change in
+/// the game's menu (F10) can silently make heavier or
+/// different: upscaler and its mode, vsync, frame generation
+/// and its generator. Each entry names the launcher's value
+/// and the file's. Nothing is overwritten here or by the
+/// warning that shows this: making the two agree is the
+/// player's visible decision (change the launcher to match
+/// an intended F10 change, or change it back in F10). A key
+/// the file has no line for is not a divergence. Pure.
+pub fn settings_divergence_from(file: &Values, settings: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for (key, value) in file {
+        let label = match *key {
+            "upscaler" => "upscaler",
+            "upscaler_mode" => "upscaler mode",
+            "vsync" => "vsync",
+            "frame_generation" => "frame generation",
+            "frame_generator" => "frame generator",
+            _ => continue,
+        };
+        if let Some(is) = crate::options::value_in(settings, key) {
+            let is = is.trim();
+            if !is.eq_ignore_ascii_case(value.trim()) {
+                out.push(format!("{label} launcher={value} F10={is}"));
+            }
+        }
+    }
+    out
+}
+
+/// [`settings_divergence_from`] for `game_dir`'s title in
+/// `layer`'s data folder, with the launcher's own choices.
+pub fn settings_divergence(s: &Settings, layer: &Layer) -> Vec<String> {
+    let Some(id) = crate::paths::title_id(s.get("game_dir")) else {
+        return Vec::new();
+    };
+    let settings = crate::options::read_text(
+        &layer.home.join("data").join(id).join("settings.ini"),
+    );
+    if settings.is_empty() {
+        return Vec::new();
+    }
+    settings_divergence_from(&menu_choices(s, Some(layer)).0, &settings)
+}
+
 /// The card-memory saving state the Quality page reports (information
 /// only, no switch): cards of the 8 GB class get the automatic budget
 /// and the saving that comes with it; a 16 GB card gets neither, and
@@ -1112,6 +1158,12 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
         // V4.13: kernel C++ counter deltas on the compare
         // line, counting only.
         set(&mut e, "CLANCY_HEAP_KERNEL_COUNTERS", "1".into());
+        // V4.15: the preparing split by stage (submitzones'
+        // existing submission-stage averages + submit_split
+        // histogram/population every 1,000 submissions),
+        // counting only. Without it the preparing tail had
+        // no named owner in a diagnostic session's log.
+        set(&mut e, "CLANCY_SUBMIT_TIMES", "1".into());
     }
     if s.on("detile_joblist") {
         // One GPU detile dispatch per run segment (job list)
@@ -1271,7 +1323,13 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
     // no preset sets them.
     set(&mut e, "CLANCY_SUBRENDER_ORDER", if s.on("recording_order") { "1" } else { "0" }.into());
     if s.on("recording_boost") {
-        set(&mut e, "CLANCY_SUBRENDER_BOOST", "time_critical".into());
+        // V4.15: highest, not time_critical. The top step
+        // can invert against a normal-priority lock holder
+        // (the descriptor ring) and preempt sound/input on
+        // few cores; one step below keeps the two longest
+        // phases ahead of normal work. Extra can still ask
+        // for time_critical by hand (last word).
+        set(&mut e, "CLANCY_SUBRENDER_BOOST", "highest".into());
     }
     set(&mut e, "CLANCY_AMD_SKIP_LENS_PREPASS", if s.on("lens_prepass_skip") { "1" } else { "0" }.into());
     if s.on("stream_pool_12g") {
@@ -1281,9 +1339,12 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
         set(&mut e, "CLANCY_XMA_SIMD", "1".into());
     }
     if s.on("hybrid_um_shadow") {
-        // Log only: counts readback bytes, unchanged/changed
-        // 256B chunks and the ownership-verification cost at
-        // each landing; writes everything as before.
+        // Log only, sampled (V4.15: 1 in every 16 landings
+        // by default, declared in the log line;
+        // CLANCY_HYBRID_UM_SHADOW_EVERY in extra overrides):
+        // counts readback bytes, unchanged/changed 256B
+        // chunks and the ownership-verification cost at the
+        // sampled landings; writes everything as before.
         set(&mut e, "CLANCY_HYBRID_UM_SHADOW", "1".into());
     }
     if s.on("heap_kernel_emit") {
@@ -2575,6 +2636,7 @@ mod tests {
             "CLANCY_TEX_AGE",
             "CLANCY_DXGI_BUDGET_LOG",
             "CLANCY_FLAG_DUMP",
+            "CLANCY_SUBMIT_TIMES",
             "CLANCY_DETILE_JOBLIST",
             "CLANCY_DETILE_JOBLIST_GROUP",
             "CLANCY_HEAP_KERNEL",
@@ -2600,6 +2662,7 @@ mod tests {
         assert_eq!(get("CLANCY_TEX_AGE"), Some("1"));
         assert_eq!(get("CLANCY_DXGI_BUDGET_LOG"), Some("1"));
         assert_eq!(get("CLANCY_FLAG_DUMP"), Some("1"));
+        assert_eq!(get("CLANCY_SUBMIT_TIMES"), Some("1"));
         assert_eq!(get("CLANCY_DETILE_JOBLIST"), Some("1"));
         assert_eq!(get("CLANCY_DETILE_JOBLIST_GROUP"), Some("1"));
         assert_eq!(get("CLANCY_HEAP_KERNEL"), Some("1"));
@@ -2799,6 +2862,33 @@ mod tests {
     }
 
     #[test]
+    fn settings_divergence_names_f10_changes_and_nothing_else() {
+        // V4.15: the audited case -- launcher FSR Quality +
+        // XeSS (settings frame generation off) + vsync off,
+        // F10 left Ultra Quality + FSR 2x + vsync on.
+        let file: Values = vec![
+            ("upscaler", "fsr".into()),
+            ("upscaler_mode", "quality".into()),
+            ("frame_generation", "off".into()),
+            ("vsync", "off".into()),
+            ("exposure", "+1.0".into()),
+        ];
+        let settings = "upscaler = fsr\nupscaler_mode = ultra quality\n                        frame_generation = 2x\nframe_generator = fsr\n                        vsync = on\nexposure = +1.5\n";
+        assert_eq!(
+            settings_divergence_from(&file, settings),
+            [
+                "upscaler mode launcher=quality F10=ultra quality",
+                "frame generation launcher=off F10=2x",
+                "vsync launcher=off F10=on",
+            ]
+        );
+        // Agreement (case aside) and missing lines: no warning.
+        let same = "upscaler = FSR\nupscaler_mode = quality\nvsync = off\n";
+        assert!(settings_divergence_from(&file, same).is_empty());
+        assert!(settings_divergence_from(&file, "").is_empty());
+    }
+
+    #[test]
     fn upstream414_cells_defaults_extra_and_presets() {
         // V4.14: order + lens skip on by default (engine
         // default too, off says 0); boost/pool/XMA off by
@@ -2830,7 +2920,7 @@ mod tests {
         let get = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
         assert_eq!(get("CLANCY_SUBRENDER_ORDER"), Some("0"));
         assert_eq!(get("CLANCY_AMD_SKIP_LENS_PREPASS"), Some("0"));
-        assert_eq!(get("CLANCY_SUBRENDER_BOOST"), Some("time_critical"));
+        assert_eq!(get("CLANCY_SUBRENDER_BOOST"), Some("highest"));
         assert_eq!(get("CLANCY_STREAM_POOL_12G"), Some("1"));
         assert_eq!(get("CLANCY_XMA_SIMD"), Some("1"));
         assert_eq!(get("CLANCY_HYBRID_UM_SHADOW"), Some("1"));

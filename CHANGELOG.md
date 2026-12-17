@@ -11,6 +11,42 @@ Base: Clancy oficial v1.8.3, fork lado a lado, oficial intacto como rollback.
 Hardware de medição: RX 9070 16 GB + Ryzen 5 5600 + 32 GB DDR4-3200,
 2560×1440. Meta: tudo no full, 35 fps nativos, sem gráfico feio.
 
+## V4.15 - aviso de divergência do F10 + correções da auditoria da área densa
+
+- **Aviso quando o menu do jogo (F10) diverge do launcher**:
+  se o F10 mudou o upscaler (ex.: Quality no launcher, Ultra
+  Quality no jogo - um terço a mais de pixels), o vsync ou a
+  geração de quadros, a página de Qualidade mostra os dois
+  valores. Nada é sobrescrito: ajuste o launcher se a
+  mudança foi de propósito, ou volte atrás no F10.
+- **Prioridade alta, não máxima, nas fases pesadas** (mesmo
+  interruptor): um degrau abaixo do máximo, para não travar
+  quem segura a fila de descritores nem passar na frente de
+  som e comandos. O ajuste manual continua podendo pedir o
+  máximo.
+- **A ordem das fases agora se conta no registro**: lotes,
+  fases colocadas no começo do lote, fases movidas na
+  retirada, lotes grandes demais para reordenar e lotes sem
+  espaço - a cada dez segundos. Lote que não vai reordenar
+  não segura mais a acordada das threads até o fim; a ordem
+  em que pegam as fases não muda. A reordenação também não
+  aloca mais memória segurando a trava da fila.
+- **Medir retorno da placa amostrado** (mesmo interruptor,
+  só contador): classifica 1 de cada 16 retornos em vez de
+  todos, e o registro declara a amostragem. Na área densa
+  ele custava em média 0,5 ms por quadro (pico de 6,4 ms)
+  só para anotar; os números agora são os dos retornos
+  amostrados, sem extrapolar.
+- **Contadores de diagnóstico ganham o preparo por etapa**:
+  com eles ligados, o registro traz o tempo de cada etapa
+  do preparo (pergunta de escrita, envio pequeno/heap,
+  sombra, antes da placa...) com média, máximo e histograma
+  a cada mil envios. Só contador; desligado, nada muda.
+- Nenhum ganho de FPS é declarado: a área densa a 20 FPS da
+  auditoria era Ultra Quality ligado no F10 sobre placa já
+  cheia, mais diagnóstico ligado para jogar. O juiz é o
+  teste dirigindo na mesma área, com o registro lido depois.
+
 ## V4.14 - fases pesadas primeiro + c?lulas do 1.9.6/1.9.7
 
 - **Fases pesadas primeiro** (pe?a do Clancy 1.9.6, ligada

@@ -556,3 +556,12 @@ fn hybrid_um_chunks_split_unchanged_changed_and_short_tail() {
     assert_eq!(classify_chunks(&[], &[], 256), (0, 0, 0, 0));
     assert_eq!(classify_chunks(&[1, 1, 1, 1], &[1, 1, 1, 2], 2), (1, 1, 2, 2));
 }
+
+#[test]
+fn hybrid_shadow_samples_one_in_every_n_landings() {
+    // 1 in 16 by default: landings 0, 16, 32 classified.
+    let sampled: Vec<u64> = (0..48).filter(|&s| hybrid_sampled(s, 16)).collect();
+    assert_eq!(sampled, [0, 16, 32]);
+    // A step of 1 is V4.14's every-landing behaviour.
+    assert!((0..8).all(|s| hybrid_sampled(s, 1)));
+}

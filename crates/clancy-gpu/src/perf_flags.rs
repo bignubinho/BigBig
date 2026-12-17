@@ -148,8 +148,9 @@ pub(crate) const FLAGS: &[&str] = &[
     "CLANCY_COPY_FLUSH_STATS",
     "CLANCY_ROOT_STATS",
     // V4.14 Hybrid UM shadow counter: counting only,
-    // runtime-only.
+    // runtime-only. V4.15: its sampling step likewise.
     "CLANCY_HYBRID_UM_SHADOW",
+    "CLANCY_HYBRID_UM_SHADOW_EVERY",
 ];
 
 fn format_flag_log(var: &str, label: &str) -> String {
@@ -1200,20 +1201,57 @@ pub(crate) fn card_passes_log() -> bool {
 }
 
 /// Hybrid UM shadow counter (`CLANCY_HYBRID_UM_SHADOW=1`,
-/// opt-in, default off, counting only): at each readback
-/// object's landing, `crate::copyback::readbacks` classifies
-/// the incoming ranges in 256-byte chunks against title
-/// memory (unchanged/changed ranges and bytes) and times
-/// the ownership verification (alive + `seq` stable), then
-/// writes every range exactly as before -- nothing is
-/// skipped, reused or reordered. It measures whether a
-/// Hybrid-UM-style send-only-changed-ranges piece could
-/// ever pay here. Runtime-only. Off: one OnceLock load per
-/// landing, no clock, no compare.
+/// opt-in, default off, counting only): at a sampled
+/// readback object's landing (V4.15: 1 in every
+/// [`hybrid_um_shadow_every`], 16 by default -- the dense
+/// area measured 0.5 ms/frame average and 6.4 ms/frame at
+/// the peak for a question already answered, all of it
+/// inside the alive lock), `crate::copyback::readbacks`
+/// classifies the incoming ranges in 256-byte chunks
+/// against title memory (unchanged/changed ranges and
+/// bytes) and times the ownership verification (alive +
+/// `seq` stable), then writes every range exactly as
+/// before -- nothing is skipped, reused or reordered. It
+/// measures whether a Hybrid-UM-style
+/// send-only-changed-ranges piece could ever pay here.
+/// The log line declares the sampling; its per-frame
+/// figures are the sampled landings' own (the verification
+/// cost is what was actually paid), not extrapolated.
+/// Runtime-only. Off: one OnceLock load per landing, no
+/// clock, no compare.
 #[inline]
 pub(crate) fn hybrid_um_shadow() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_flag(&ON, "CLANCY_HYBRID_UM_SHADOW", "perf: Hybrid UM readback shadow counter, log only (CLANCY_HYBRID_UM_SHADOW)", false)
+}
+
+/// The Hybrid UM shadow's sampling step
+/// (`CLANCY_HYBRID_UM_SHADOW_EVERY`, default 16, clamped
+/// 1..=1024; 1 classifies every landing, as V4.14 did).
+/// Behind the same switch: the launcher sets only
+/// `CLANCY_HYBRID_UM_SHADOW`, `extra` may override the step
+/// (last word). Runtime-only.
+#[inline]
+pub(crate) fn hybrid_um_shadow_every() -> u64 {
+    static EVERY: OnceLock<u64> = OnceLock::new();
+    *EVERY.get_or_init(|| {
+        let every = parse_hybrid_every(
+            std::env::var("CLANCY_HYBRID_UM_SHADOW_EVERY").ok().as_deref(),
+        );
+        tracing::info!(
+            every,
+            "perf: Hybrid UM shadow sampling, 1 in every {every} landings (CLANCY_HYBRID_UM_SHADOW_EVERY)"
+        );
+        every
+    })
+}
+
+/// `CLANCY_HYBRID_UM_SHADOW_EVERY`'s value. Pure.
+fn parse_hybrid_every(value: Option<&str>) -> u64 {
+    value
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&n| (1..=1024).contains(&n))
+        .unwrap_or(16)
 }
 
 /// Resolve without the unchanged-slot clone
@@ -2563,6 +2601,16 @@ mod tests {
         assert_eq!(b.bytes_left, None);
         assert_eq!(b.time_left, None);
         assert_eq!(b.debit(1 << 30, Duration::from_secs(1)), 0);
+    }
+
+    #[test]
+    fn hybrid_shadow_sampling_step_defaults_to_sixteen() {
+        assert_eq!(super::parse_hybrid_every(None), 16);
+        assert_eq!(super::parse_hybrid_every(Some("1")), 1);
+        assert_eq!(super::parse_hybrid_every(Some(" 64 ")), 64);
+        assert_eq!(super::parse_hybrid_every(Some("0")), 16);
+        assert_eq!(super::parse_hybrid_every(Some("2048")), 16);
+        assert_eq!(super::parse_hybrid_every(Some("all")), 16);
     }
 
     #[test]

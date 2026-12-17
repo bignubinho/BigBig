@@ -551,7 +551,9 @@ fn title_hash(rb: &Readback) -> Option<[u8; 32]> {
 // ----- Hybrid UM shadow counter (log only) -----
 //
 // `CLANCY_HYBRID_UM_SHADOW=1` (`crate::perf_flags`): before a
-// landing writes its ranges, classify them in 256-byte chunks
+// sampled landing (1 in every `hybrid_um_shadow_every`,
+// 16 by default, V4.15) writes its ranges, classify them
+// in 256-byte chunks
 // against title memory as it stands, timing the ownership
 // verification a send-only-changed-ranges piece would need
 // (the object alive under its lock, `seq` even and unchanged
@@ -575,6 +577,17 @@ const H_NOT_VERIFIABLE: usize = 8;
 const H_UNREADABLE_BYTES: usize = 9;
 const H_N: usize = 10;
 static HYBRID: [AtomicU64; H_N] = [const { AtomicU64::new(0) }; H_N];
+/// Landings seen while the counter is on, for the sampling
+/// step: every `every`-th is classified, the rest write
+/// exactly as with the counter off (no clock, no compare,
+/// no time inside the alive lock beyond one atomic).
+static HYBRID_SEEN: AtomicU64 = AtomicU64::new(0);
+
+/// Whether landing number `seen` (0-based, while the
+/// counter is on) is the sampled one of its `every`. Pure.
+fn hybrid_sampled(seen: u64, every: u64) -> bool {
+    every <= 1 || seen.is_multiple_of(every)
+}
 
 fn hybrid_add(i: usize, n: u64) {
     HYBRID[i].fetch_add(n, Relaxed);
@@ -668,7 +681,8 @@ pub(crate) fn hybrid_um_line(frames: f64) {
     let per = |i: usize| c[i] as f64 / frames;
     let classified = c[H_UNCHANGED_BYTES] + c[H_CHANGED_BYTES];
     tracing::info!(
-        "hybrid_um_shadow (log only, nothing skipped): readback objects landed {:.1}/frame, {:.1} ranges,          {:.3} MB readback/frame; 256B chunks unchanged {:.1} ({:.3} MB, {:.1}% of classified bytes),          changed {:.1} ({:.3} MB); ownership verification {:.3} ms/frame ({:.1} us/landing),          not verifiable {:.2}/frame, unreadable {:.3} MB/frame",
+        "hybrid_um_shadow sampled 1/{} landings (log only, nothing skipped; figures are the sampled landings' own, not extrapolated): sampled objects landed {:.1}/frame, {:.1} ranges,          {:.3} MB readback/frame; 256B chunks unchanged {:.1} ({:.3} MB, {:.1}% of classified bytes),          changed {:.1} ({:.3} MB); ownership verification {:.3} ms/frame ({:.1} us/landing),          not verifiable {:.2}/frame, unreadable {:.3} MB/frame",
+        crate::perf_flags::hybrid_um_shadow_every(),
         per(H_LANDINGS),
         per(H_RANGES),
         per(H_BYTES) / 1e6,
@@ -715,9 +729,14 @@ pub(crate) fn land(backs: Vec<Back>) {
             once!("a readback object's read-back buffer could not be mapped: not written");
             continue;
         }
-        if crate::perf_flags::hybrid_um_shadow() {
-            // Log only: classify, then write every range below
-            // exactly as without the counter.
+        if crate::perf_flags::hybrid_um_shadow()
+            && hybrid_sampled(
+                HYBRID_SEEN.fetch_add(1, Relaxed),
+                crate::perf_flags::hybrid_um_shadow_every(),
+            )
+        {
+            // Log only, sampled: classify, then write every
+            // range below exactly as without the counter.
             hybrid_shadow(rb, &c.ranges, data);
         }
         rb.begin_land();
