@@ -366,6 +366,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "CLANCY_DRAIN_DEADLINE",
     "CLANCY_MIPS_TAKE_UNLOCKED",
     "CLANCY_DRAIN_CAP_ADAPTIVE_HYST",
+    "CLANCY_DRAIN_VISIBLE_EXTRA_MB",
     "CLANCY_DETILE_CACHE",
     "CLANCY_BLOB_FSYNC",
     // Population density (title getters, no pipeline) and the zlib

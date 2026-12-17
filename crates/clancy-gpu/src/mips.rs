@@ -796,7 +796,7 @@ fn select_groups(
     prio: bool,
     visible_prio: bool,
 ) -> Vec<usize> {
-    select_groups_boost(groups, cap, deadline, prio, visible_prio, false, 0)
+    select_groups_boost(groups, cap, deadline, prio, visible_prio, false, 0, 0)
 }
 
 fn select_groups_boost(
@@ -807,15 +807,34 @@ fn select_groups_boost(
     visible_prio: bool,
     expected_boost: bool,
     now_frame: u64,
+    visible_extra: u64,
 ) -> Vec<usize> {
     let mut taken = Vec::new();
     let mut taken_bytes = 0u64;
+    // V4.04 (CLANCY_DRAIN_VISIBLE_EXTRA_MB, opt-in, 0 = off): bytes
+    // of visible groups taken past the cap under the extra
+    // allowance. Invisible groups never spend it.
+    let mut extra_used = 0u64;
     if !(deadline || prio || visible_prio || expected_boost) {
+        // FIFO, with the visible extra (V4.04) still honored: past
+        // the cap only a visible group may go, on the extra, and
+        // the scan continues past invisible groups while it lasts.
+        // Extra 0 is exactly the old break-at-the-cap selection.
+        // (Per-handle order: a later group of a handle whose first
+        // group waited could pass it here only if it is visible and
+        // the first is not -- the visible set is per handle, so both
+        // share the mark and the first spends the extra first.)
         for (at, group) in groups.iter().enumerate() {
-            if !crate::texevents::drain_cap_allows_opt(cap, taken_bytes) {
+            if crate::texevents::drain_cap_allows_opt(cap, taken_bytes) {
+                taken_bytes = taken_bytes.saturating_add(group.bytes);
+            } else if group.visible && extra_used < visible_extra {
+                extra_used = extra_used.saturating_add(group.bytes);
+                taken_bytes = taken_bytes.saturating_add(group.bytes);
+            } else if extra_used < visible_extra {
+                continue;
+            } else {
                 break;
             }
-            taken_bytes = taken_bytes.saturating_add(group.bytes);
             taken.push(at);
         }
         return taken;
@@ -858,13 +877,31 @@ fn select_groups_boost(
                 (rank, slots, 0, 0)
             }
         });
+        let mut took_any = false;
         for at in ordered {
-            if !crate::texevents::drain_cap_allows_opt(cap, taken_bytes) {
+            if crate::texevents::drain_cap_allows_opt(cap, taken_bytes) {
+                taken_bytes = taken_bytes.saturating_add(groups[at].bytes);
+            } else if groups[at].visible && extra_used < visible_extra {
+                // Past the cap on the visible allowance: one group
+                // may overshoot the extra, as the head may overshoot
+                // the cap, so a big visible texture always gets in.
+                extra_used = extra_used.saturating_add(groups[at].bytes);
+                taken_bytes = taken_bytes.saturating_add(groups[at].bytes);
+            } else {
+                // Cap spent and no allowance for this group: a
+                // visible group later in the round may still spend
+                // the extra, so keep scanning while it lasts.
+                if extra_used < visible_extra {
+                    continue;
+                }
                 return taken;
             }
-            taken_bytes = taken_bytes.saturating_add(groups[at].bytes);
             gone[at] = true;
+            took_any = true;
             taken.push(at);
+        }
+        if !took_any {
+            return taken;
         }
     }
 }
@@ -1115,7 +1152,11 @@ pub(crate) fn take() -> Vec<Vec<QueuedOp>> {
     // descriptor registry's); the handles are snapshotted under the
     // lock, sorted and deduped in place. A handle queued meanwhile
     // is not in the set and counts invisible this drain, as before.
-    let visible_set = if visible_prio || expected_boost || mip_gap {
+    let visible_set = if visible_prio
+        || expected_boost
+        || mip_gap
+        || crate::perf_flags::drain_visible_extra_bytes() > 0
+    {
         let handles: Vec<u64> = {
             let queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
             if queued.is_empty() {
@@ -1217,7 +1258,8 @@ fn take_from(
             shows: matches!(q.op, Op::Shows { .. }),
         }
     });
-    if (visible_prio || expected_boost) && !visible_set.is_empty() {
+    let visible_extra = crate::perf_flags::drain_visible_extra_bytes();
+    if (visible_prio || expected_boost || visible_extra > 0) && !visible_set.is_empty() {
         for group in &mut groups {
             if let Some(&slots) = visible_set.get(&group.handle) {
                 group.visible = true;
@@ -1253,6 +1295,7 @@ fn take_from(
             visible_prio,
             expected_boost,
             crate::frame::current(),
+            visible_extra,
         )
     };
     if crate::perf_flags::tex_age() || drain_stats {
@@ -5025,6 +5068,7 @@ mod mips_drain_tests {
                         true,
                         true,
                         64,
+                        0,
                     )
                     .len();
                 } else {
@@ -5038,6 +5082,7 @@ mod mips_drain_tests {
                         true,
                         true,
                         64,
+                        0,
                     )
                     .len();
                 }
@@ -5111,7 +5156,7 @@ mod mips_drain_tests {
         groups[3].visible = true;
         groups[3].slots = 8;
         assert_eq!(
-            select_groups_boost(&groups, None, false, false, false, true, 100),
+            select_groups_boost(&groups, None, false, false, false, true, 100, 0),
             [0, 2, 3, 4, 1]
         );
         // Slot count breaks a tier tie: 8 slots before 1.
@@ -5119,7 +5164,7 @@ mod mips_drain_tests {
         groups[1].ready = false;
         groups[1].slots = 8;
         assert_eq!(
-            select_groups_boost(&groups, None, false, false, false, true, 100),
+            select_groups_boost(&groups, None, false, false, false, true, 100, 0),
             [0, 1, 2, 3, 4]
         );
         // Age escalation: an invisible refill queued at frame 0 is
@@ -5127,7 +5172,7 @@ mod mips_drain_tests {
         let mut aged = group_ops(&[group(1, 100, 100, true), group(2, 0, 10, true), group(3, 100, 10, false)]);
         aged[2].visible = true;
         assert_eq!(
-            select_groups_boost(&aged, None, false, false, false, true, 100),
+            select_groups_boost(&aged, None, false, false, false, true, 100, 0),
             [0, 1, 2]
         );
         // Boost off: plain FIFO, exactly as before.
@@ -5151,8 +5196,61 @@ mod mips_drain_tests {
         groups[2].visible = true;
         groups[2].slots = 1;
         assert_eq!(
-            select_groups_boost(&groups, None, true, false, true, true, 100),
+            select_groups_boost(&groups, None, true, false, true, true, 100, 0),
             [0, 2, 1]
+        );
+    }
+
+    #[test]
+    fn visible_extra_lets_visible_groups_past_the_cap_only() {
+        // V4.04 CLANCY_DRAIN_VISIBLE_EXTRA_MB, FIFO path: cap 100
+        // spent by 60+40; the visible group (50) still goes on a
+        // 40-byte extra (one group may overshoot it), the invisible
+        // one behind it does not.
+        let mut groups = group_ops(&[
+            group(1, 0, 60, true),
+            group(2, 0, 40, true),
+            group(3, 0, 50, false),
+            group(4, 0, 10, false),
+        ]);
+        groups[2].visible = true;
+        // Extra off: exactly the old selection.
+        assert_eq!(
+            select_groups_boost(&groups, Some(100), false, false, false, false, 0, 0),
+            [0, 1]
+        );
+        assert_eq!(
+            select_groups_boost(&groups, Some(100), false, false, false, false, 0, 40),
+            [0, 1, 2]
+        );
+        // An invisible group never spends the extra, and does not
+        // block a visible one behind it while the extra lasts.
+        let mut groups = group_ops(&[
+            group(1, 0, 100, true),
+            group(2, 0, 10, false),
+            group(3, 0, 50, false),
+        ]);
+        groups[2].visible = true;
+        assert_eq!(
+            select_groups_boost(&groups, Some(100), false, false, false, false, 0, 40),
+            [0, 2]
+        );
+        // The extra is spent once: a second visible group past a
+        // spent extra waits, however small. Ordered path too.
+        let mut groups = group_ops(&[
+            group(1, 0, 100, true),
+            group(2, 0, 50, false),
+            group(3, 0, 10, false),
+        ]);
+        groups[1].visible = true;
+        groups[2].visible = true;
+        assert_eq!(
+            select_groups_boost(&groups, Some(100), false, false, true, false, 0, 40),
+            [0, 1]
+        );
+        assert_eq!(
+            select_groups_boost(&groups, Some(100), false, false, true, false, 0, 0),
+            [0]
         );
     }
 

@@ -11,6 +11,27 @@ Base: Clancy oficial v1.8.3, fork lado a lado, oficial intacto como rollback.
 Hardware de medição: RX 9070 16 GB + Ryzen 5 5600 + 32 GB DDR4-3200,
 2560×1440. Meta: tudo no full, 35 fps nativos, sem gráfico feio.
 
+## V4.04 - textura visivel nao espera o teto do drain (opt-in)
+
+- Relato urgente de massinha com delay grande; log da sessao de
+  16/12/2026 (10 min dirigindo, V4.03) medido: upload depois de
+  aceito pousa em no maximo 1 frame e o flip media 0,42 frame, mas
+  o teto de drain de 12 MiB adiou 13.358 eventos de grupo antes do
+  upload, 1.097 deles visiveis na tela. A espera e na fila antes da
+  copia, nao na copia. Kept mips saturado no teto de 2048 MiB
+  (1990-2047) e VRAM 11,6/13,7 GB do orcamento registrados; censo
+  de descritores e mip desejado-vs-mostrado estavam desligados,
+  sem dado nesta sessao.
+- Novo opt-in `CLANCY_DRAIN_VISIBLE_EXTRA_MB=<MiB>` (desligado por
+  padrao, clamp 64 MiB, runtime-only): grupo de mip visivel pode
+  passar do teto do drain gastando uma allowance extra por drain;
+  grupo invisivel continua preso ao teto, e desligado a selecao e
+  identica a anterior (teste trava). Sugerido para A/B: 12.
+  Nenhum ganho declarado sem A/B na mesma rota sem Frame
+  Generation, lendo o deferred-visible da linha TEX_AGE e o 1% low.
+- F9 e F10 nossos intocados; launcher.ini preservado no deploy
+  (upscaler FSR Quality e escolha do jogador).
+
 ## V4.03 - launcher tunado: cards de preset e chips de prontidao
 
 - Inicio vira tela de largada: os presets de motor existentes

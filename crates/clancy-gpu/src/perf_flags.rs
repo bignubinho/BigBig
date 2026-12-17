@@ -1561,6 +1561,44 @@ pub(crate) fn drain_cap_effective() -> u64 {
     adaptive_cap(base, DRAIN_EMA_MS_X1000.load(std::sync::atomic::Ordering::Relaxed))
 }
 
+/// Extra drain allowance for visible mip groups only
+/// (`CLANCY_DRAIN_VISIBLE_EXTRA_MB=<n>`, opt-in, 0/absent/garbage =
+/// off, clamped to 64 MiB): in `crate::mips::take` a group whose
+/// handle a live descriptor slot shows may be taken past the drain
+/// cap, up to this many extra bytes a drain (one group may overshoot
+/// the extra, as the head may overshoot the cap). Invisible groups
+/// stay cap-bound exactly as before, and with the flag off selection
+/// is byte-for-byte the old one. Measured V4.03 session 16/12/2026
+/// (10 min driving): uploads once taken landed in at most 1 frame
+/// and flips averaged 0.42 frames, but the 12 MiB cap deferred
+/// 13,358 group-events (1,097 of them visible) before upload -- the
+/// queue before the copy, not the copy, is where the placeholder
+/// waits. Runtime-only in the manifest, like the cap itself. The
+/// gain is NOT QUANTIFIABLE WITHOUT BENCHMARK: A/B it one factor at
+/// a time on the same route, reading the deferred-visible count in
+/// the TEX_AGE stages line and the 1% low.
+pub(crate) fn drain_visible_extra_bytes() -> u64 {
+    static EXTRA: OnceLock<u64> = OnceLock::new();
+    *EXTRA.get_or_init(|| {
+        let extra =
+            parse_drain_visible_extra_mb(std::env::var("CLANCY_DRAIN_VISIBLE_EXTRA_MB").ok().as_deref());
+        tracing::info!(
+            extra_bytes = extra,
+            "perf: extra drain allowance for visible mip groups (CLANCY_DRAIN_VISIBLE_EXTRA_MB, 0 = off)"
+        );
+        extra
+    })
+}
+
+/// `CLANCY_DRAIN_VISIBLE_EXTRA_MB`'s value: absent/garbage/0 is off,
+/// a number clamps to at most 64 MiB. Pure.
+fn parse_drain_visible_extra_mb(value: Option<&str>) -> u64 {
+    const MIB: u64 = 1 << 20;
+    value
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map_or(0, |n| n.min(64) * MIB)
+}
+
 /// Mip drain selection outside the queue lock
 /// (`CLANCY_MIPS_TAKE_UNLOCKED=1`, opt-in, default off): `mips::take`
 /// swaps the queued ops out under a short lock, groups/selects/
@@ -1983,6 +2021,16 @@ mod tests {
         for v in ["1", "1 ", " on ", "ON", "true", "yes"] {
             assert!(flag_in("CLANCY_TEST", Some(OsStr::new(v)), false), "{v:?}");
         }
+    }
+
+    #[test]
+    fn drain_visible_extra_parses_off_and_clamps() {
+        const MIB: u64 = 1 << 20;
+        assert_eq!(super::parse_drain_visible_extra_mb(None), 0);
+        assert_eq!(super::parse_drain_visible_extra_mb(Some("0")), 0);
+        assert_eq!(super::parse_drain_visible_extra_mb(Some("lixo")), 0);
+        assert_eq!(super::parse_drain_visible_extra_mb(Some(" 12 ")), 12 * MIB);
+        assert_eq!(super::parse_drain_visible_extra_mb(Some("999")), 64 * MIB);
     }
 
     #[test]

@@ -12,6 +12,28 @@ rollback. Measurement hardware: RX 9070 16 GB + Ryzen 5 5600 + 32 GB
 DDR4-3200, 2560×1440. Goal: everything on full, 35 native fps, no ugly
 picture.
 
+## V4.04 - visible textures do not wait for the drain cap (opt-in)
+
+- Urgent report of long-delayed placeholder textures; the
+  16/12/2026 session log (10 min driving, V4.03) measured: once
+  taken, uploads land within 1 frame and flips average 0.42
+  frames, but the 12 MiB drain cap deferred 13,358 group-events
+  before upload, 1,097 of them visible on screen. The wait is in
+  the queue before the copy, not in the copy. Kept mips saturated
+  at the 2048 MiB ceiling (1990-2047) and VRAM at 11.6/13.7 GB of
+  budget recorded; descriptor census and wanted-vs-shown mip
+  counters were off, so no data this session.
+- New opt-in `CLANCY_DRAIN_VISIBLE_EXTRA_MB=<MiB>` (off by
+  default, clamped to 64 MiB, runtime-only): a visible mip group
+  may pass the drain cap spending an extra per-drain allowance;
+  invisible groups stay cap-bound, and off the selection is
+  identical to before (test-locked). Suggested A/B value: 12. No
+  gain claimed without an A/B on the same route without Frame
+  Generation, reading deferred-visible in the TEX_AGE line and
+  the 1% low.
+- Our F9 and F10 untouched; launcher.ini preserved on deploy
+  (FSR Quality upscaler is the player's choice).
+
 ## V4.03 - tuned launcher: preset cards and readiness chips
 
 - Inicio becomes the start screen: the existing engine presets

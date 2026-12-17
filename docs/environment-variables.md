@@ -262,6 +262,7 @@ The F10 unit tests set `CLANCY_TEST_F10_CONTROLS_CHILD` to the parent test proce
 | `CLANCY_DETILE_WIDE` | `1`/`on` | off | Opt-in, needs `CLANCY_GPU_DETILE`: wide GPU detile eligibility (more shapes/sizes detiled on the card). |
 | `CLANCY_DRAIN_BUDGET_MS` | `<ms>` | `0` (no budget) | The texture drain's time budget a submission; with `CLANCY_DRAIN_CAP_MB`, the cap the drain orders under (`CLANCY_DRAIN_DEADLINE`/`CLANCY_DRAIN_PRIO`). |
 | `CLANCY_DRAIN_CAP_ADAPTIVE_HYST` | `1`/`on` | off | Opt-in, needs `CLANCY_DRAIN_CAP_ADAPTIVE`: the adaptive drain cap moves one level per sample (hysteresis). |
+| `CLANCY_DRAIN_VISIBLE_EXTRA_MB` | `<MiB>` | `0` (off) | Opt-in: extra drain allowance (clamped to 64 MiB) that only visible mip groups may spend past `CLANCY_DRAIN_CAP_MB`; invisible groups stay cap-bound. A/B on the same route, reading deferred-visible in the TEX_AGE stages line. |
 | `CLANCY_DRAIN_DEADLINE` | `1`/`on` | off | Opt-in: drain deadline order (first copy before refill) under a drain cap/budget; replaces `CLANCY_DRAIN_PRIO` when both are set. |
 | `CLANCY_DRAIN_PRIO` | `1`/`on` | off | Opt-in: drain priority smallest first under `CLANCY_DRAIN_CAP_MB`. Superseded by `CLANCY_DRAIN_DEADLINE` in the presets; kept for A/B. |
 | `CLANCY_FED_GPU_UPLOAD` | `0`/`off`, `1`/`on` | on | Alias of `CLANCY_FED_MAPPED` (the larp 4.7 name): the fed graphics heap in card memory the CPU maps. `CLANCY_FED_MAPPED` wins where both are set and disagree. |
