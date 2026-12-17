@@ -133,6 +133,19 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("shader_f16_native", "off"),
     ("detile_joblist_lds", "off"),
     ("heap_hold_move", "off"),
+    // V4.13 exact cells (off by default in code; the first
+    // six activated on Diego's install with the switch to
+    // turn off) and the shader-identity toggles, which stay
+    // OFF until the F16/card-times bracket closes: they
+    // retranslate on the first open.
+    ("heap_resolve_no_clone", "off"),
+    ("heap_checksum_once", "off"),
+    ("wide_left_atomic", "off"),
+    ("card_compare_tree", "off"),
+    ("card_fetch_one_barrier", "off"),
+    ("card_state_hoist", "off"),
+    ("shader_opt_scan", "off"),
+    ("shader_licm_probe", "off"),
 ];
 
 /// The keys a Reset puts back to their defaults: every choice of the pages (the game folder is
@@ -183,6 +196,9 @@ pub const PROFILE_KEYS: &[&str] = &[
     "async_compute", "remake_stats", "copy_flush_stats", "root_stats",
     "detile_joblist_small", "heap_k2_shadow", "pipeline_prebind_compute",
     "gpu_card_times", "shader_f16_native", "detile_joblist_lds", "heap_hold_move",
+    "heap_resolve_no_clone", "heap_checksum_once", "wide_left_atomic",
+    "card_compare_tree", "card_fetch_one_barrier", "card_state_hoist",
+    "shader_opt_scan", "shader_licm_probe",
 ];
 
 /// The keys a profile never carries: folders, the launcher's language,
@@ -216,7 +232,10 @@ const CHOICE_KEYS: &[&str] = &[
     "hosted_retry", "dynamic_chunk", "async_compute", "remake_stats", "copy_flush_stats",
     "root_stats", "detile_joblist_small", "heap_k2_shadow",
     "pipeline_prebind_compute", "gpu_card_times", "shader_f16_native",
-    "detile_joblist_lds", "heap_hold_move",
+    "detile_joblist_lds", "heap_hold_move", "heap_resolve_no_clone",
+    "heap_checksum_once", "wide_left_atomic", "card_compare_tree",
+    "card_fetch_one_barrier", "card_state_hoist", "shader_opt_scan",
+    "shader_licm_probe",
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -1808,9 +1808,15 @@ struct Picks<T = crate::shadow::Shadow> {
     /// The slots whose view reads a copy.
     views: u32,
     /// Cached snapshot of `(shadow, min_from, max_to)` for every entry in
-    /// `spans`. Adding/removing a copy or moving an outer endpoint clears
-    /// the cache immediately. A pass already using the old slice owns its own reference.
-    published: Option<std::sync::Arc<[(std::sync::Arc<T>, u64, u64)]>>,
+    /// `spans`, with its span checksum when computed
+    /// (`CLANCY_HEAP_CHECKSUM_ONCE`). The checksum lives inside
+    /// the same `Option` as the snapshot, so every invalidation
+    /// below drops both together by construction -- a stale
+    /// checksum can never be compared against. Adding/removing
+    /// a copy or moving an outer endpoint clears the cache
+    /// immediately. A pass already using the old slice owns its
+    /// own reference.
+    published: Option<(std::sync::Arc<[(std::sync::Arc<T>, u64, u64)]>, Option<u64>)>,
     /// The C++ kernel shadow (`crate::heap_kernel`,
     /// `CLANCY_HEAP_KERNEL`), created on the heap's first pass with
     /// the flag on and dropped with the heap. `None` is the Rust-only
@@ -2004,16 +2010,71 @@ impl<T> Picks<T> {
         true
     }
 
+    /// [`Self::update`] for the kernel queue
+    /// (`CLANCY_HEAP_RESOLVE_NO_CLONE`): `None` where the slot
+    /// did not change (nothing to queue, and no clone was
+    /// made for it), else the tuple to queue -- `Some(None)`
+    /// for a slot that went away. `want` false still reports
+    /// the change, with a `None` tuple the caller ignores.
+    /// The queued tuple is cloned only in the changed branch,
+    /// from the same `now` the old path cloned up front, so
+    /// the queued set and order are identical.
+    #[allow(clippy::type_complexity)]
+    fn update_queued(
+        &mut self,
+        slot: u32,
+        now: Option<Picked<T>>,
+        want: bool,
+    ) -> Option<Option<(Option<u32>, (u64, u64), Option<(std::sync::Arc<T>, u64, u64)>)>> {
+        match (self.slots.get(&slot), now.as_ref()) {
+            (None, None) => return None,
+            (Some(was), Some(next)) if was.same(next) => return None,
+            _ => {}
+        }
+        let queued = want.then(|| {
+            now.as_ref()
+                .map(|p| (p.entry, p.watch, p.copy.clone()))
+        });
+        self.take(slot);
+        if let Some(now) = now {
+            self.put(slot, now);
+        }
+        Some(queued.flatten())
+    }
+
     /// Returns the cached snapshot of `(shadow, min_from, max_to)` for every
     /// copy in `spans`, rebuilding only when a span was added, removed, or
     /// changed its outer endpoints.
     fn published_spans(&mut self) -> std::sync::Arc<[(std::sync::Arc<T>, u64, u64)]> {
-        let snapshot = self.published.get_or_insert_with(|| {
+        let (snapshot, _) = self.published.get_or_insert_with(|| {
             let built: Vec<_> =
                 self.spans.values().map(|span| (span.shadow.clone(), span.min_from, span.max_to)).collect();
-            std::sync::Arc::from(built)
+            (std::sync::Arc::from(built), None)
         });
         snapshot.clone()
+    }
+
+    /// [`Self::published_spans`] with its checksum
+    /// (`CLANCY_HEAP_CHECKSUM_ONCE`): computed from the
+    /// snapshot the first time it is asked for and cached
+    /// inside the same `Option`, so a pass whose snapshot did
+    /// not change pays no checksum pass at all. `id_of` names
+    /// a copy the way the kernel compare does.
+    fn published_spans_checksum(
+        &mut self,
+        id_of: impl Fn(&T) -> u64,
+    ) -> (std::sync::Arc<[(std::sync::Arc<T>, u64, u64)]>, u64) {
+        let snapshot = self.published_spans();
+        if let Some((_, Some(checksum))) = &self.published {
+            return (snapshot, *checksum);
+        }
+        let checksum = crate::heap_kernel::spans_checksum(
+            snapshot.iter().map(|(s, from, to)| (id_of(s), *from, *to)),
+        );
+        if let Some((_, slot)) = &mut self.published {
+            *slot = Some(checksum);
+        }
+        (snapshot, checksum)
     }
 
     /// What a look at a slot no event named found changed, as an index of
@@ -4499,8 +4560,15 @@ impl State {
             #[cfg(feature = "diagnostics")]
             let swept = (n >= named)
                 .then(|| (host.buffer_changed(index), crate::descriptor::stage::seq(), crate::descriptor::ended_count()));
+            // Resolve split (probe only): four clocks a named
+            // slot, summed into the sample; off, no clock read.
+            let t_mirror = probe.then(std::time::Instant::now);
             let handle = heap.handle(index);
             let view = handle.and_then(|handle| host.mirror(index, handle, true));
+            let t_found = probe.then(std::time::Instant::now);
+            if let (Some(a), Some(b)) = (t_mirror, t_found) {
+                sample.resolve_mirror_ns += b.duration_since(a).as_nanos() as u64;
+            }
             let now = match (&view, handle) {
                 (Some(view), Some(handle)) => {
                     // Every 64 views while the device lives (a cheap query).
@@ -4533,6 +4601,9 @@ impl State {
                 }
                 _ => None,
             };
+            if let (Some(a), Some(b)) = (t_found, probe.then(std::time::Instant::now)) {
+                sample.resolve_found_ns += b.duration_since(a).as_nanos() as u64;
+            }
             #[cfg(feature = "diagnostics")]
             if let Some((written, seq_then, ended_then)) = swept
                 && let before = picks.slots.get(&index)
@@ -4574,9 +4645,25 @@ impl State {
                     }
                 }
             }
-            let kernel_now =
-                kernel_on.then(|| now.as_ref().map(|p| (p.entry, p.watch, p.copy.clone())));
-            if picks.update(index, now) {
+            let t_update = probe.then(std::time::Instant::now);
+            // B1 cell: clone the kernel tuple only for a slot
+            // that changed; off, the clone up front as before.
+            // Either way the queued set and order are the same.
+            let (changed, kernel_now) = if crate::perf_flags::heap_resolve_no_clone() {
+                match picks.update_queued(index, now, kernel_on) {
+                    Some(queued) => (true, kernel_on.then_some(queued)),
+                    None => (false, None),
+                }
+            } else {
+                let kernel_now =
+                    kernel_on.then(|| now.as_ref().map(|p| (p.entry, p.watch, p.copy.clone())));
+                (picks.update(index, now), kernel_now)
+            };
+            let t_queue = probe.then(std::time::Instant::now);
+            if let (Some(a), Some(b)) = (t_update, t_queue) {
+                sample.resolve_update_ns += b.duration_since(a).as_nanos() as u64;
+            }
+            if changed {
                 if probe {
                     sample.resolve_changed += 1;
                 }
@@ -4585,6 +4672,9 @@ impl State {
                 {
                     kernel.queue(index, kernel_now);
                 }
+            }
+            if let Some(a) = t_queue {
+                sample.resolve_queue_ns += a.elapsed().as_nanos() as u64;
             }
         }
         // Per host copy, the span its picked views cover ([`Picks`]' own).
@@ -4595,7 +4685,16 @@ impl State {
             sample.spans_rebuild = u64::from(picks.published.is_none());
             t_resolve = Some(std::time::Instant::now());
         }
-        let spans = picks.published_spans();
+        // B2 cell: the Rust checksum rides the cached
+        // snapshot; off, it is recomputed below as before.
+        let checksum_once = crate::perf_flags::heap_checksum_once();
+        let (spans, rust_checksum_cached) = if checksum_once {
+            let (spans, checksum) =
+                picks.published_spans_checksum(|s: &crate::shadow::Shadow| s.id());
+            (spans, Some(checksum))
+        } else {
+            (picks.published_spans(), None)
+        };
         // Kernel flush + bulk emit, compared against the Rust spans
         // every pass (count + order-independent checksum) in both K0
         // and K1: a mismatch refreshes from Rust this pass and
@@ -4605,14 +4704,27 @@ impl State {
         let mut holds: Vec<std::sync::Arc<crate::shadow::Shadow>> = Vec::new();
         if kernel_on {
             let kernel = picks.kernel.as_deref_mut().expect("kernel made above");
-            match kernel.flush().and_then(|()| kernel.emit()) {
+            match kernel.flush().and_then(|()| kernel.emit(checksum_once)) {
                 Ok(()) => {
-                    let kernel_checksum = crate::heap_kernel::spans_checksum(
-                        kernel.spans().iter().map(|(s, from, to)| (s.id(), *from, *to)),
-                    );
-                    let rust_checksum = crate::heap_kernel::spans_checksum(
-                        spans.iter().map(|(s, from, to)| (s.id(), *from, *to)),
-                    );
+                    // The compare runs every pass either way;
+                    // B2 only changes where the two checksums
+                    // were computed, never whether.
+                    let kernel_checksum = if checksum_once {
+                        kernel.spans_checksum()
+                    } else {
+                        crate::heap_kernel::spans_checksum(
+                            kernel.spans().iter().map(|(s, from, to)| (s.id(), *from, *to)),
+                        )
+                    };
+                    let rust_checksum = rust_checksum_cached.unwrap_or_else(|| {
+                        crate::heap_kernel::spans_checksum(
+                            spans.iter().map(|(s, from, to)| (s.id(), *from, *to)),
+                        )
+                    });
+                    if probe || crate::perf_flags::heap_kernel_counters() {
+                        let deltas = kernel.counters_delta();
+                        crate::heap_kernel::record_kernel_deltas(deltas);
+                    }
                     if kernel.spans().len() != spans.len()
                         || kernel_checksum != rust_checksum
                     {
@@ -9311,6 +9423,82 @@ mod picks_tests {
         let snap = picks.published_spans();
         picks.update(3, Some(diff_range));
         assert!(!Arc::ptr_eq(&snap, &picks.published_spans()));
+    }
+
+    #[test]
+    fn update_queued_clones_only_changed_slots() {
+        // B1: unchanged and none-to-none queue nothing and
+        // make no clone; changed queues the same tuple the
+        // old path cloned up front, in slot order.
+        let a = Arc::new(1u32);
+        let b = Arc::new(2u32);
+        let mut picks = Picks::<u32>::default();
+        let picked = |c: &Arc<u32>, from: u64| {
+            Some(Picked { copy: Some((c.clone(), from, from + 100)), watch: (from, from + 100), entry: Some(7) })
+        };
+        // None -> Some queues the tuple.
+        let q = picks.update_queued(0, picked(&a, 100), true).expect("changed");
+        let (entry, watch, copy) = q.expect("tuple");
+        assert_eq!(entry, Some(7));
+        assert_eq!(watch, (100, 200));
+        assert!(Arc::ptr_eq(&copy.expect("copy").0, &a));
+        // Unchanged: nothing queued, strong count back to
+        // the slot's own reference plus ours.
+        let before = Arc::strong_count(&a);
+        assert!(picks.update_queued(0, picked(&a, 100), true).is_none());
+        assert_eq!(Arc::strong_count(&a), before, "unchanged slot cloned");
+        // None -> None queues nothing.
+        assert!(picks.update_queued(99, None, true).is_none());
+        // Some -> None queues the removal.
+        assert_eq!(picks.update_queued(0, None, true), Some(None));
+        // Mixed sequence queues exactly the changed, in order.
+        picks.update_queued(1, picked(&a, 0), true);
+        picks.update_queued(2, picked(&b, 0), true);
+        let mut queued = Vec::new();
+        for (slot, now) in [(1, picked(&a, 0)), (2, picked(&b, 50)), (3, picked(&a, 9)), (1, None)] {
+            if let Some(q) = picks.update_queued(slot, now, true) {
+                queued.push((slot, q.map(|(_, watch, _)| watch)));
+            }
+        }
+        assert_eq!(queued, vec![(2, Some((50, 150))), (3, Some((9, 109))), (1, None)]);
+    }
+
+    #[test]
+    fn published_checksum_matches_recomputation_across_churn() {
+        // B2: the cached checksum equals a fresh checksum of
+        // the snapshot after every operation, interior moves
+        // included; it lives and dies with the snapshot.
+        let copies: Vec<Arc<u32>> = (0..6u32).map(Arc::new).collect();
+        let mut picks = Picks::<u32>::default();
+        let mut state: u64 = 0x9abc_def0_1234_5678;
+        let mut next = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            state >> 32
+        };
+        for _ in 0..1_000 {
+            let slot = (next() % 32) as u32;
+            let now = if next() % 4 == 0 {
+                None
+            } else {
+                let c = &copies[(next() % copies.len() as u64) as usize];
+                let from = (next() % 16) * 64;
+                Some(Picked {
+                    copy: Some((c.clone(), from, from + 128)),
+                    watch: (from, from + 128),
+                    entry: None,
+                })
+            };
+            picks.update(slot, now);
+            let (spans, cached) = picks.published_spans_checksum(|s: &u32| u64::from(*s));
+            let fresh = crate::heap_kernel::spans_checksum(
+                spans.iter().map(|(s, from, to)| (u64::from(**s), *from, *to)),
+            );
+            assert_eq!(cached, fresh);
+            // Second ask: same snapshot, same checksum.
+            let (again, cached_again) = picks.published_spans_checksum(|s: &u32| u64::from(*s));
+            assert!(Arc::ptr_eq(&spans, &again));
+            assert_eq!(cached, cached_again);
+        }
     }
 
     #[ignore = "microbenchmark"]

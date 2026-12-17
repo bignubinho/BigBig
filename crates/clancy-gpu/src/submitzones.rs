@@ -37,9 +37,60 @@ const TIMES_EVERY: u64 = 1000;
 static SUMS: [AtomicU64; PLACES] = [const { AtomicU64::new(0) }; PLACES];
 static TIMED: AtomicU64 = AtomicU64::new(0);
 
+/// Split line (V4.13, counting only, same flag and cadence
+/// as the averages): per stage a histogram on the preparing
+/// edges and the maximum, plus the window population
+/// (lists, steps by kind where the probe counted them, ask
+/// ranges). Averages alone gave the cold preparing tail no
+/// owner; this says which stage has the tail and how much
+/// work the window carried. Off with the timing flag: the
+/// clocks that already exist plus relaxed atomics.
+
+const SPLIT_EDGES: [u64; 11] = [
+    500, 1000, 2000, 3000, 4000, 5000, 6500, 8000, 10000, 13000, 16000,
+];
+
+static SPLIT_HIST: [[AtomicU64; 12]; PLACES] =
+    [const { [const { AtomicU64::new(0) }; 12] }; PLACES];
+
+static SPLIT_MAX: [AtomicU64; PLACES] = [const { AtomicU64::new(0) }; PLACES];
+
+/// Population sums: lists, ask ranges, then steps by kind
+/// (the probe's seven), and the maxima of lists/ask ranges.
+
+static POP_SUMS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+
+static POP_MAX: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+fn split_bucket(us: u64) -> usize {
+    SPLIT_EDGES.iter().position(|&e| us < e).unwrap_or(SPLIT_EDGES.len())
+}
+
+/// One submission's population, where the host already
+/// knows it. No-op with the timing flag off.
+
+pub(crate) fn population(lists: usize, steps: [u64; 7], ask_ranges: usize) {
+    if !timing() {
+        return;
+    }
+    POP_SUMS[0].fetch_add(lists as u64, Ordering::Relaxed);
+    POP_SUMS[1].fetch_add(ask_ranges as u64, Ordering::Relaxed);
+    for (i, v) in steps.into_iter().enumerate() {
+        if v != 0 {
+            POP_SUMS[2 + i].fetch_add(v, Ordering::Relaxed);
+        }
+    }
+    POP_MAX[0].fetch_max(lists as u64, Ordering::Relaxed);
+    POP_MAX[1].fetch_max(ask_ranges as u64, Ordering::Relaxed);
+}
+
+
 /// The stage being timed on this thread and when it began.
 fn add(place: Place, since: Instant) {
-    SUMS[place as usize].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
+    let us = since.elapsed().as_micros() as u64;
+    SUMS[place as usize].fetch_add(us, Ordering::Relaxed);
+    SPLIT_HIST[place as usize][split_bucket(us)].fetch_add(1, Ordering::Relaxed);
+    SPLIT_MAX[place as usize].fetch_max(us, Ordering::Relaxed);
 }
 
 /// One submission timed: every [`TIMES_EVERY`], the averages said and the sums begun again.
@@ -61,6 +112,65 @@ fn submission_timed() {
         "submission stages (CLANCY_SUBMIT_TIMES), average of {TIMES_EVERY} submissions: {:.0} us in all; {parts}",
         all as f64 / TIMES_EVERY as f64
     );
+    // The split line: histogram, maximum and population for
+    // the same window, stages in the averages' order.
+    let stages: Vec<(&str, f64, u64, [u64; 12])> = by
+        .iter()
+        .map(|&(i, us)| {
+            (
+                NAMES[i],
+                us as f64 / TIMES_EVERY as f64,
+                SPLIT_MAX[i].swap(0, Ordering::Relaxed),
+                std::array::from_fn(|b| SPLIT_HIST[i][b].swap(0, Ordering::Relaxed)),
+            )
+        })
+        .collect();
+    // Stages with no time this window still reset, so a
+    // later window never inherits their counts.
+    for i in 0..PLACES {
+        if !by.iter().any(|&(j, _)| j == i) {
+            SPLIT_MAX[i].swap(0, Ordering::Relaxed);
+            for b in 0..12 {
+                SPLIT_HIST[i][b].swap(0, Ordering::Relaxed);
+            }
+        }
+    }
+    let pop_sums: [u64; 9] = std::array::from_fn(|i| POP_SUMS[i].swap(0, Ordering::Relaxed));
+    let pop_max: [u64; 2] = std::array::from_fn(|i| POP_MAX[i].swap(0, Ordering::Relaxed));
+    tracing::info!("{}", split_line(TIMES_EVERY, &stages, &pop_sums, &pop_max));
+}
+
+/// The `submit_split v1` line, pure: per stage average,
+/// maximum and histogram (edges [`SPLIT_EDGES`]), then the
+/// window population a submission.
+fn split_line(
+    window: u64,
+    stages: &[(&str, f64, u64, [u64; 12])],
+    pop_sums: &[u64; 9],
+    pop_max: &[u64; 2],
+) -> String {
+    let n = window.max(1) as f64;
+    let parts = stages
+        .iter()
+        .map(|(name, avg, max, hist)| {
+            let hist = hist.iter().map(u64::to_string).collect::<Vec<_>>().join(",");
+            format!("{name} avg={avg:.0} max={max} hist={hist}")
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    let steps = pop_sums[2..]
+        .iter()
+        .map(|v| format!("{:.1}", *v as f64 / n))
+        .collect::<Vec<_>>()
+        .join("/");
+    format!(
+        "submit_split v1 window={window} lists={:.1} lists_max={} ask_ranges={:.1} \
+         ask_max={} steps={steps}; {parts}",
+        pop_sums[0] as f64 / n,
+        pop_max[0],
+        pop_sums[1] as f64 / n,
+        pop_max[1],
+    )
 }
 
 /// The stages' names for the timing line, by `Place as usize`.
@@ -279,4 +389,37 @@ pub(crate) fn within(kind: Kind) -> Zone {
 pub(crate) fn host<R>(f: impl FnOnce() -> R) -> R {
     let _host = within(Kind::Host);
     f()
+}
+
+#[cfg(test)]
+mod split_tests {
+    use super::*;
+
+    #[test]
+    fn split_buckets_are_first_edge_above() {
+        assert_eq!(split_bucket(0), 0);
+        assert_eq!(split_bucket(499), 0);
+        assert_eq!(split_bucket(500), 1);
+        assert_eq!(split_bucket(15_999), 10);
+        assert_eq!(split_bucket(16_000), 11);
+        assert_eq!(split_bucket(u64::MAX), 11);
+    }
+
+    #[test]
+    fn split_line_names_stages_histogram_and_population() {
+        let mut hist = [0u64; 12];
+        hist[0] = 900;
+        hist[11] = 100;
+        let stages = [("steps", 1200.0, 20_000, hist), ("flushes", 300.0, 900, [0; 12])];
+        let pop = [2000, 5000, 1000, 2000, 0, 0, 0, 0, 0];
+        let line = split_line(1000, &stages, &pop, &[4, 9]);
+        assert!(line.starts_with("submit_split v1 window=1000 "), "{line}");
+        assert!(line.contains("lists=2.0 lists_max=4"), "{line}");
+        assert!(line.contains("ask_ranges=5.0 ask_max=9"), "{line}");
+        assert!(line.contains("steps=1.0/2.0/0.0"), "{line}");
+        assert!(line.contains("steps avg=1200 max=20000 hist=900,0"), "{line}");
+        // Histogram counts sum to the window for a stage
+        // seen every submission.
+        assert_eq!(hist.iter().sum::<u64>(), 1000);
+    }
 }

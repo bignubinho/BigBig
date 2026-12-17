@@ -12,6 +12,43 @@ rollback. Measurement hardware: RX 9070 16 GB + Ryzen 5 5600 + 32 GB
 DDR4-3200, 2560×1440. Goal: everything on full, 35 native fps, no ugly
 picture.
 
+## V4.13 - exact cells + shadow counters + simple texts
+
+- Advanced > Test settings gains six exact cells (off by
+  default in code, **activated on Diego's install to test,
+  with the switch to turn off**; same result, same bytes,
+  one factor per cell): **copy only what changed** and
+  **check once** in fast preparation (the proof still runs
+  every pass, nothing sampled), **helpers without extra
+  queue**, **check card pieces as a group** and **fetch
+  with one wait** (HLSL, byte-for-byte gate on the RX 9070)
+  and **send copies without repeating setup**.
+- New shadow counters, log only: submission-split
+  histogram/maximum/population, C++ kernel counters on the
+  compare line, resolve split in the probe and fetch groups
+  on the card-passes line.
+- **Effects group reading** and **only count repeats** ship
+  **off**: they retranslate on the first start and do not
+  stack with the F16/card-times bracket in progress. When
+  on, they compose their bit into the mask the preset
+  already chose instead of being annulled by it.
+- Visible warning on Graphics when the reflection/
+  indirect-light noise reducer is off with no replacement:
+  nothing is restored silently, restoring is a decision
+  with a cost. No graphics behavior changes.
+- Every Advanced description is now short and simple, with
+  no internal variable name; manual-value warnings show the
+  setting's simple name. Text only.
+- V4.12 correction (judged a downgrade by eye): F16 cell
+  text corrected (it changes rounding, not exact) and, by
+  Diego's call, F16 and card-times stay **off in his combo**
+  (diagnostic/retranslation only in a measurement session).
+  Retranslate with Prepare shaders to leave the F16 cache
+  before judging the picture.
+- Loading-crash suspects (group/async/dynamic) stay off.
+  No gain declared without Diego driving the same route,
+  frame generation off, and the log read.
+
 ## V4.12 - CPUxGPU: GPU phase times + exact F16 + detile LDS + hold without clone
 
 - Advanced > A/B cells gains four cells (off by default in

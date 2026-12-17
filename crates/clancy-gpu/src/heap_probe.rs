@@ -79,6 +79,12 @@ pub(crate) struct PassSample {
     pub defer_dup: u64,
     pub bytes_defer: u64,
     pub bytes_owned: u64,
+    /// Resolve split (V4.13, probe only): nanoseconds summed
+    /// over the named slots, mirror / found / update / queue.
+    pub resolve_mirror_ns: u64,
+    pub resolve_found_ns: u64,
+    pub resolve_update_ns: u64,
+    pub resolve_queue_ns: u64,
 }
 
 // Pass aggregates, by index.
@@ -111,7 +117,8 @@ const P_DEFER_DUP: usize = 29;
 const P_BYTES_DEFER: usize = 30;
 const P_BYTES_OWNED: usize = 31;
 const P_FRAME_LAST: usize = 32;
-const P_N: usize = 33;
+const P_RESOLVE_MIRROR_NS: usize = 33; // 4: mirror, found, update, queue
+const P_N: usize = 37;
 
 static PASS: [AtomicU64; P_N] = [const { AtomicU64::new(0) }; P_N];
 /// Phase histograms: collect, bywatch, resolve, spans, refresh, total.
@@ -189,7 +196,7 @@ pub(crate) fn record_pass(s: &PassSample) {
         add(&PASS[P_ALL_US], s.total_us);
         return;
     }
-    let pairs: [(usize, u64); 24] = [
+    let pairs: [(usize, u64); 28] = [
         (P_COLLECT, s.collect_us),
         (P_BYWATCH, s.bywatch_us),
         (P_RESOLVE, s.resolve_us),
@@ -214,6 +221,10 @@ pub(crate) fn record_pass(s: &PassSample) {
         (P_DEFER_DUP, s.defer_dup),
         (P_BYTES_DEFER, s.bytes_defer),
         (P_BYTES_OWNED, s.bytes_owned),
+        (P_RESOLVE_MIRROR_NS, s.resolve_mirror_ns),
+        (P_RESOLVE_MIRROR_NS + 1, s.resolve_found_ns),
+        (P_RESOLVE_MIRROR_NS + 2, s.resolve_update_ns),
+        (P_RESOLVE_MIRROR_NS + 3, s.resolve_queue_ns),
     ];
     for (i, v) in pairs {
         add(&PASS[i], v);
@@ -281,6 +292,8 @@ fn format_pass(p: &[u64; P_N], hist: &[[u64; 8]; 6]) -> String {
          named={:.1} why={}/{}/{}/{}/{} views={:.0} slots={:.0} copies={:.1} \
          collect_us={:.1} bywatch_us={:.1} bywatch_keys={:.0} bywatch_hit_keys={:.1} \
          changes_raw={:.1} changes_joined={:.1} resolve_us={:.1} resolve_changed={:.1} \
+         resolve_mirror_ns={:.0} resolve_found_ns={:.0} resolve_update_ns={:.0} \
+         resolve_queue_ns={:.0} \
          spans_us={:.1} spans_rebuild={:.2} refresh_us={:.1} other_us={:.1} total_us={:.1} \
          hist_collect={} hist_bywatch={} hist_resolve={} hist_spans={} hist_refresh={} hist_total={} \
          skip_unwatched={:.1} owned={:.1} owned_first={:.1} defer={:.1} defer_dup={:.1} \
@@ -306,6 +319,10 @@ fn format_pass(p: &[u64; P_N], hist: &[[u64; 8]; 6]) -> String {
         avg(p[P_CHANGES_JOINED], n),
         avg(p[P_RESOLVE], n),
         avg(p[P_RESOLVE_CHANGED], n),
+        avg(p[P_RESOLVE_MIRROR_NS], p[P_NAMED].max(1)),
+        avg(p[P_RESOLVE_MIRROR_NS + 1], p[P_NAMED].max(1)),
+        avg(p[P_RESOLVE_MIRROR_NS + 2], p[P_NAMED].max(1)),
+        avg(p[P_RESOLVE_MIRROR_NS + 3], p[P_NAMED].max(1)),
         avg(p[P_SPANS], n),
         avg(p[P_SPANS_REBUILD], n),
         avg(p[P_REFRESH], n),
@@ -438,6 +455,8 @@ mod tests {
         assert!(line.contains("bywatch_keys=24000"), "{line}");
         assert!(line.contains("copies=6192.0"), "{line}");
         assert!(line.contains("hist_total=0,0,0,0,0,0,0,0"), "{line}");
+        assert!(line.contains("resolve_mirror_ns=0"), "{line}");
+        assert!(line.contains("resolve_queue_ns=0"), "{line}");
 
         let mut s = [0u64; S_N];
         s[S_SUBMISSIONS] = 512;

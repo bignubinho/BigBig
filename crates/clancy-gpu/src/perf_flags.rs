@@ -76,6 +76,15 @@ pub(crate) const FLAGS: &[&str] = &[
     "CLANCY_HEAP_K2_SHADOW",
     "CLANCY_HEAP_HOLD_MOVE",
     "CLANCY_CARD_PASSES_LOG",
+    // V4.13 exact cells + kernel counters line: all opt-in,
+    // all runtime-only.
+    "CLANCY_HEAP_RESOLVE_NO_CLONE",
+    "CLANCY_HEAP_CHECKSUM_ONCE",
+    "CLANCY_WIDE_LEFT_ATOMIC",
+    "CLANCY_CARD_COMPARE_TREE",
+    "CLANCY_CARD_FETCH_ONE_BARRIER",
+    "CLANCY_CARD_STATE_HOIST",
+    "CLANCY_HEAP_KERNEL_COUNTERS",
     // Clancy 1.9.2 piece (upstream f3a455a053), opt-in here.
     "CLANCY_MESH_WARM",
     "CLANCY_TEX_AGE",
@@ -1185,6 +1194,89 @@ pub(crate) fn heap_hold_move() -> bool {
 pub(crate) fn card_passes_log() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_flag(&ON, "CLANCY_CARD_PASSES_LOG", "perf: card hash/compare passes line at info (CLANCY_CARD_PASSES_LOG)", false)
+}
+
+/// Resolve without the unchanged-slot clone
+/// (`CLANCY_HEAP_RESOLVE_NO_CLONE=1`, opt-in; inert without the
+/// kernel): the tuple queued to the C++ kernel is cloned only
+/// for a slot that changed, not for every named slot. Same
+/// queued set and order; judged by the probe's resolve split
+/// and picked_ms. Off: clone first, as before. Runtime-only.
+#[inline]
+pub(crate) fn heap_resolve_no_clone() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_flag(&ON, "CLANCY_HEAP_RESOLVE_NO_CLONE", "perf: heap resolve clones only changed slots (CLANCY_HEAP_RESOLVE_NO_CLONE)", false)
+}
+
+/// Span checksum computed once (`CLANCY_HEAP_CHECKSUM_ONCE=1`,
+/// opt-in; inert without the kernel): the Rust checksum is
+/// cached inside the published-spans snapshot and the kernel
+/// checksum is fused into its emit loop. The compare still
+/// runs every pass; judged by spans_us and divergence 0.
+/// Off: two checksum passes a pass, as before. Runtime-only.
+#[inline]
+pub(crate) fn heap_checksum_once() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_flag(&ON, "CLANCY_HEAP_CHECKSUM_ONCE", "perf: heap span checksum once (CLANCY_HEAP_CHECKSUM_ONCE)", false)
+}
+
+/// Wide pool without the per-job wrapper
+/// (`CLANCY_WIDE_LEFT_ATOMIC=1`, opt-in): a batch's remaining
+/// count is an atomic the job's runner decrements, so no
+/// wrapper allocation and no mutex per finished job. Same
+/// jobs, same order; judged by the flush wall and preparing.
+/// Off: the wrapper closure, as before. Runtime-only.
+#[inline]
+pub(crate) fn wide_left_atomic() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_flag(&ON, "CLANCY_WIDE_LEFT_ATOMIC", "perf: wide pool atomic left count (CLANCY_WIDE_LEFT_ATOMIC)", false)
+}
+
+/// Card compare hash reduced in a tree
+/// (`CLANCY_CARD_COMPARE_TREE=1`, opt-in): the 64 threads sum
+/// their partial hashes in shared memory by strides instead
+/// of thread 0 summing serially. Same hash bits (uint sum is
+/// associative); judged by the compare layer in card-times.
+/// Off: the serial sum, as before. Runtime-only.
+#[inline]
+pub(crate) fn card_compare_tree() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_flag(&ON, "CLANCY_CARD_COMPARE_TREE", "perf: card compare tree reduction (CLANCY_CARD_COMPARE_TREE)", false)
+}
+
+/// Card fetch with one group barrier a piece
+/// (`CLANCY_CARD_FETCH_ONE_BARRIER=1`, opt-in): the ticket
+/// alternates two shared slots by iteration parity, so one
+/// barrier a piece suffices. Same tickets, table and bytes;
+/// judged by the fetch layer in card-times. Off: two
+/// barriers, as before. Runtime-only.
+#[inline]
+pub(crate) fn card_fetch_one_barrier() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_flag(&ON, "CLANCY_CARD_FETCH_ONE_BARRIER", "perf: card fetch one barrier (CLANCY_CARD_FETCH_ONE_BARRIER)", false)
+}
+
+/// Card send-up state set once (`CLANCY_CARD_STATE_HOIST=1`,
+/// opt-in): root signature and pipeline state are set on the
+/// first qualifying copy of the send-up list and reused.
+/// Same dispatches and order; judged by the card_before
+/// stage. Off: state per copy, as before. Runtime-only.
+#[inline]
+pub(crate) fn card_state_hoist() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_flag(&ON, "CLANCY_CARD_STATE_HOIST", "perf: card send-up state hoisted (CLANCY_CARD_STATE_HOIST)", false)
+}
+
+/// Kernel C++ counters in the log
+/// (`CLANCY_HEAP_KERNEL_COUNTERS=1`, opt-in, counting only):
+/// per-kernel deltas of pending scanned, rebuilds, stale
+/// skipped, allocations and watch pending, said on the
+/// 1,000-compare line. The heap probe implies it in the
+/// pass. Runtime-only.
+#[inline]
+pub(crate) fn heap_kernel_counters() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_flag(&ON, "CLANCY_HEAP_KERNEL_COUNTERS", "perf: heap kernel counters in log (CLANCY_HEAP_KERNEL_COUNTERS)", false)
 }
 
 /// Mesh pipeline warm-up (`CLANCY_MESH_WARM=1`, opt-in, default off;

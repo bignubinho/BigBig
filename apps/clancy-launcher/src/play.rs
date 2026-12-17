@@ -98,6 +98,59 @@ pub fn pool_native_inert(s: &Settings, vram_gb: Option<f64>) -> bool {
     asked && stream_budget(s.get("stream_budget")).is_none() && vram_gb.is_none_or(|gb| gb >= 10.0)
 }
 
+/// Whether the title's reflection/GI denoisers are turned
+/// down or off while no DLSS Ray Reconstruction replaces
+/// them: the hidden-quality case the Quality page warns
+/// about. `settings` is settings.ini's text (where F10 and
+/// old presets put `title_denoisers`/`dlss_rr`); `extra`
+/// may override either by variable, as everywhere. Nothing
+/// is restored here -- restoring is the player's visible
+/// decision, with its cost; this only says it out loud.
+/// Pure.
+pub fn denoiser_off_without_rr(upscaler: &str, settings: &str, extra: &str) -> bool {
+    let extra_of = |name: &str| {
+        let (vars, _) = parse_extra(extra);
+        vars.iter()
+            .rev()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.trim().to_ascii_lowercase())
+    };
+    let denoisers = extra_of("CLANCY_TITLE_DENOISERS")
+        .or_else(|| {
+            crate::options::value_in(settings, "title_denoisers")
+                .map(|v| v.trim().to_ascii_lowercase())
+        })
+        .unwrap_or_else(|| "on".to_owned());
+    let turned_down = matches!(
+        denoisers.as_str(),
+        "off" | "3" | "reflections" | "1" | "reflections raw" | "2"
+    );
+    if !turned_down {
+        return false;
+    }
+    let rr = extra_of("CLANCY_DLSS_RR")
+        .or_else(|| {
+            crate::options::value_in(settings, "dlss_rr")
+                .map(|v| v.trim().to_ascii_lowercase())
+        })
+        .unwrap_or_else(|| "off".to_owned());
+    let rr_on = matches!(rr.as_str(), "on" | "1" | "true" | "yes")
+        && upscaler.trim().to_ascii_lowercase().starts_with("dlss");
+    !rr_on
+}
+
+/// [`denoiser_off_without_rr`] for `game_dir`'s title in
+/// `layer`'s data folder, with the launcher's own choices.
+pub fn denoiser_warning(s: &Settings, layer: &Layer) -> bool {
+    let Some(id) = crate::paths::title_id(s.get("game_dir")) else {
+        return false;
+    };
+    let settings = crate::options::read_text(
+        &layer.home.join("data").join(id).join("settings.ini"),
+    );
+    denoiser_off_without_rr(s.get("upscaler"), &settings, s.get("extra"))
+}
+
 /// The card-memory saving state the Quality page reports (information
 /// only, no switch): cards of the 8 GB class get the automatic budget
 /// and the saving that comes with it; a 16 GB card gets neither, and
@@ -145,6 +198,15 @@ pub fn extra_overrides(s: &Settings, layer: &Layer) -> Vec<(String, String, Stri
     let cell_wins: Vec<String> = cell_overrides(s).into_iter().map(|(n, _, _)| n).collect();
     for (name, value) in vars {
         if cell_wins.iter().any(|n| n.eq_ignore_ascii_case(&name)) {
+            continue;
+        }
+        // The shader mask composes with the SCAN/LICM
+        // toggles instead of extra winning or losing whole:
+        // cell_overrides names the composition, so it is not
+        // listed here as extra winning.
+        if name.eq_ignore_ascii_case("CLANCY_SHADER_OPT")
+            && (s.on("shader_opt_scan") || s.on("shader_licm_probe"))
+        {
             continue;
         }
         if let Some((_, was)) = base.iter().find(|(n, _)| n.eq_ignore_ascii_case(&name))
@@ -1047,6 +1109,9 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
         // V4.12: hash/compare passes over copies at info (the
         // CARD_FETCH volume judge), counting only.
         set(&mut e, "CLANCY_CARD_PASSES_LOG", "1".into());
+        // V4.13: kernel C++ counter deltas on the compare
+        // line, counting only.
+        set(&mut e, "CLANCY_HEAP_KERNEL_COUNTERS", "1".into());
     }
     if s.on("detile_joblist") {
         // One GPU detile dispatch per run segment (job list)
@@ -1178,6 +1243,28 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
         // kernel emission (the page disables it until then).
         set(&mut e, "CLANCY_HEAP_HOLD_MOVE", "1".into());
     }
+    // V4.13 exact cells, off by default in code. Each is
+    // semantically identical (same set/order/bytes), with
+    // its own switch for its own A/B; extra keeps the last
+    // word and no preset sets them.
+    if s.on("heap_resolve_no_clone") {
+        set(&mut e, "CLANCY_HEAP_RESOLVE_NO_CLONE", "1".into());
+    }
+    if s.on("heap_checksum_once") {
+        set(&mut e, "CLANCY_HEAP_CHECKSUM_ONCE", "1".into());
+    }
+    if s.on("wide_left_atomic") {
+        set(&mut e, "CLANCY_WIDE_LEFT_ATOMIC", "1".into());
+    }
+    if s.on("card_compare_tree") {
+        set(&mut e, "CLANCY_CARD_COMPARE_TREE", "1".into());
+    }
+    if s.on("card_fetch_one_barrier") {
+        set(&mut e, "CLANCY_CARD_FETCH_ONE_BARRIER", "1".into());
+    }
+    if s.on("card_state_hoist") {
+        set(&mut e, "CLANCY_CARD_STATE_HOIST", "1".into());
+    }
     if s.on("heap_kernel_emit") {
         // K1 emission: candidates from the kernel watch index
         // (no by_watch scan), refresh from its bulk spans, plain
@@ -1211,7 +1298,50 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
             set(&mut e, flag, cell.into());
         }
     }
+    // Shader-identity toggles (V4.13, OFF until the
+    // F16/card-times bracket closes): SCAN and the LICM
+    // probe are bits of the shader-optimization mask, and
+    // the presets ship that mask in `extra`
+    // (CLANCY_SHADER_OPT=31999), so a plain env set before
+    // extra would be silently annulled. The toggles compose
+    // instead: final mask = the mask extra (or the preset
+    // base) already chose, with their bits added. This is
+    // the one documented exception to "extra wins", and
+    // cell_overrides names it on the page. Extra keeps the
+    // last word on every other bit.
+    if s.on("shader_opt_scan") || s.on("shader_licm_probe") {
+        let current = e
+            .iter()
+            .rev()
+            .find(|(n, _)| n == "CLANCY_SHADER_OPT")
+            .map(|(_, v)| v.as_str());
+        let mask = shader_opt_mask(current, s.on("shader_opt_scan"), s.on("shader_licm_probe"));
+        set(&mut e, "CLANCY_SHADER_OPT", mask.to_string());
+    }
     e
+}
+
+/// The shader-optimization mask with the SCAN (32768) and
+/// LICM-probe (65536) bits composed in. `current` is the
+/// mask already chosen (extra's word, decimal or `0x` hex
+/// as the engine reads it); absent, the preset base 31999
+/// stands -- never the engine default 10495, which would
+/// silently drop the preset's passes. An unreadable value
+/// composes from the engine's own fallback mask (10495),
+/// matching what the engine would have used. Pure.
+pub fn shader_opt_mask(current: Option<&str>, scan: bool, licm: bool) -> u32 {
+    let base = match current {
+        None => 31999,
+        Some(v) => {
+            let v = v.trim();
+            let parsed = match v.strip_prefix("0x") {
+                Some(hex) => u32::from_str_radix(hex, 16).ok(),
+                None => v.parse().ok(),
+            };
+            parsed.unwrap_or(10495)
+        }
+    };
+    base | if scan { 32768 } else { 0 } | if licm { 65536 } else { 0 }
 }
 
 /// Whether a stepped cell (`off|4|3` style) wins over `extra`:
@@ -1234,6 +1364,21 @@ pub fn cell_overrides(s: &Settings) -> Vec<(String, String, String)> {
         let cell = s.get(key);
         if cell != "off" && extra_value(s, flag).as_deref() == Some(preset) {
             out.push((flag.to_owned(), preset.to_owned(), cell.to_owned()));
+        }
+    }
+    // The SCAN/LICM composition over the mask in extra (or
+    // the preset base): said in the same place, in the
+    // direction it happens, never silent.
+    if s.on("shader_opt_scan") || s.on("shader_licm_probe") {
+        let extra = extra_value(s, "CLANCY_SHADER_OPT");
+        let composed = shader_opt_mask(
+            extra.as_deref(),
+            s.on("shader_opt_scan"),
+            s.on("shader_licm_probe"),
+        );
+        let base = extra.unwrap_or_else(|| "31999".to_owned());
+        if base != composed.to_string() {
+            out.push(("CLANCY_SHADER_OPT".to_owned(), base, composed.to_string()));
         }
     }
     out
@@ -2629,6 +2774,104 @@ mod tests {
                 assert!(!preset.extra.contains(flag), "{} ships {flag}", preset.id);
             }
         }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn exact413_cells_off_by_default_scan_composes_denoiser_warns() {
+        // V4.13: six exact cells + SCAN/LICM toggles. Off by
+        // default; on, exactly their flags; extra wins on the
+        // exact cells and composes on the shader mask; no
+        // preset sets a switch or ships a flag (the mask in
+        // preset extra is the composition base, by design).
+        let d = scratch("exact413");
+        let layer = layer_in(&d, false, false);
+        let keys = [
+            "heap_resolve_no_clone", "heap_checksum_once", "wide_left_atomic",
+            "card_compare_tree", "card_fetch_one_barrier", "card_state_hoist",
+            "shader_opt_scan", "shader_licm_probe",
+        ];
+        let flags = [
+            "CLANCY_HEAP_RESOLVE_NO_CLONE", "CLANCY_HEAP_CHECKSUM_ONCE",
+            "CLANCY_WIDE_LEFT_ATOMIC", "CLANCY_CARD_COMPARE_TREE",
+            "CLANCY_CARD_FETCH_ONE_BARRIER", "CLANCY_CARD_STATE_HOIST",
+            "CLANCY_HEAP_KERNEL_COUNTERS",
+        ];
+        let mut s = Settings::default();
+        for key in keys {
+            assert!(!s.on(key), "{key} must be off by default");
+        }
+        let env = environment(&s, &layer, true, "0");
+        for flag in flags {
+            assert!(!env.iter().any(|(n, _)| n == flag), "{flag} leaked while off");
+        }
+        assert!(!env.iter().any(|(n, _)| n == "CLANCY_SHADER_OPT"), "mask leaked while off");
+        for key in keys {
+            s.set(key, "on");
+        }
+        s.set("diag_counters", "on");
+        let env = environment(&s, &layer, true, "0");
+        let get = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+        for flag in flags {
+            assert_eq!(get(flag), Some("1"), "{flag}");
+        }
+        // No extra: preset base 31999 + SCAN + LICM.
+        assert_eq!(get("CLANCY_SHADER_OPT"), Some("130303"));
+        // Extra 31999 (Diego's) composes, never annuls.
+        s.set("shader_licm_probe", "off");
+        s.set("extra", "CLANCY_SHADER_OPT=31999;CLANCY_WIDE_LEFT_ATOMIC=0");
+        let env = environment(&s, &layer, true, "0");
+        let get = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("CLANCY_SHADER_OPT"), Some("64767"), "SCAN composes over extra");
+        assert_eq!(get("CLANCY_WIDE_LEFT_ATOMIC"), Some("0"), "extra wins");
+        assert!(cell_overrides(&s).iter().any(|(n, was, now)| {
+            n == "CLANCY_SHADER_OPT" && was == "31999" && now == "64767"
+        }), "composition is named");
+        assert!(!extra_overrides(&s, &layer).iter().any(|(n, _, _)| n == "CLANCY_SHADER_OPT"));
+        // Toggle off: extra keeps the whole word.
+        s.set("shader_opt_scan", "off");
+        s.set("extra", "CLANCY_SHADER_OPT=64767");
+        let env = environment(&s, &layer, true, "0");
+        let get = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("CLANCY_SHADER_OPT"), Some("64767"));
+        // Pure mask composition, hex and junk included.
+        assert_eq!(shader_opt_mask(Some("31999"), true, false), 64767);
+        assert_eq!(shader_opt_mask(Some("64767"), false, false), 64767);
+        assert_eq!(shader_opt_mask(None, true, false), 64767);
+        assert_eq!(shader_opt_mask(None, true, true), 130303);
+        assert_eq!(shader_opt_mask(Some("0x7cff"), true, false), 31999 | 32768);
+        assert_eq!(shader_opt_mask(Some("junk"), true, false), 10495 | 32768);
+        for preset in crate::profiles::IMAGE_PRESETS {
+            for (key, _) in preset.settings {
+                assert!(!keys.contains(key), "{} sets a V4.13 cell", preset.id);
+            }
+        }
+        for preset in crate::profiles::ENGINE_PRESETS {
+            for flag in flags {
+                assert!(!preset.extra.contains(flag), "{} ships {flag}", preset.id);
+            }
+        }
+        // Denoiser warning: off without RR warns, RR or on
+        // does not, extra overrides settings.ini.
+        assert!(denoiser_off_without_rr("fsr quality", "title_denoisers = off\n", ""));
+        assert!(denoiser_off_without_rr("fsr quality", "", "CLANCY_TITLE_DENOISERS=off"));
+        assert!(!denoiser_off_without_rr("fsr quality", "title_denoisers = on\n", ""));
+        assert!(!denoiser_off_without_rr("fsr quality", "", ""));
+        assert!(!denoiser_off_without_rr(
+            "dlss quality",
+            "title_denoisers = off\ndlss_rr = on\n",
+            ""
+        ));
+        assert!(denoiser_off_without_rr(
+            "fsr quality",
+            "title_denoisers = off\ndlss_rr = on\n",
+            ""
+        ));
+        assert!(!denoiser_off_without_rr(
+            "fsr quality",
+            "title_denoisers = off\n",
+            "CLANCY_TITLE_DENOISERS=on"
+        ));
         let _ = std::fs::remove_dir_all(&d);
     }
 

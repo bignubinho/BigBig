@@ -4766,6 +4766,80 @@ void main(uint3 group : SV_GroupID, uint t : SV_GroupIndex) {
 }
 "#;
 
+/// [`CARD_COMPARE_WIDE`] with the partial hashes reduced in
+/// a shared-memory tree (`CLANCY_CARD_COMPARE_TREE`): strides
+/// 32/16/8/4/2/1 with a barrier each, instead of thread 0
+/// summing 64 `uint4` serially. Uint addition is associative
+/// and commutative modulo 2^32, so `hashes`/`differs` are
+/// bit-for-bit the serial shader's. No thread returns before
+/// the barriers (the `pieces` guard stays after them, as in
+/// the serial form) and shared memory does not grow.
+pub(crate) const CARD_COMPARE_WIDE_TREE: &str = r#"
+cbuffer Span : register(b0) {
+    uint first;
+    uint skew;
+    uint size;
+    uint pieces;
+    uint out_at;
+    uint compare;
+};
+StructuredBuffer<uint> now : register(t0);
+RWStructuredBuffer<uint> hashes : register(u0);
+RWStructuredBuffer<uint> differs : register(u1);
+groupshared uint4 part[64];
+[numthreads(64, 1, 1)]
+void main(uint3 group : SV_GroupID, uint t : SV_GroupIndex) {
+    uint piece = first + group.x;
+    uint lo = piece * 65536u;
+    lo = lo > skew ? lo - skew : 0u;
+    uint hi = min((piece + 1u) * 65536u - skew, size);
+    lo = lo & ~15u;
+    hi = (hi + 15u) & ~15u;
+    uint4 h = uint4(0x9E3779B9u, 0x85EBCA6Bu, 0xC2B2AE35u, 0x27D4EB2Fu) ^ ((t + 1u) * 0x9E3779B1u);
+    [loop]
+    for (uint at = lo + t * 16u; at < hi; at += 1024u) {
+        uint w = at / 4u;
+        uint4 v = uint4(now[w], now[w + 1u], now[w + 2u], now[w + 3u]);
+        h = (h ^ v) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+        h = h.yzwx ^ (h >> 15);
+    }
+    // Two rounds in which every word goes into every other.
+    h = (h ^ (h >> 16)) * 0x85EBCA6Bu;
+    h += h.yzwx;
+    h = (h ^ (h >> 13)) * 0xC2B2AE35u;
+    h += h.zwxy;
+    h ^= h >> 16;
+    part[t] = h;
+    GroupMemoryBarrierWithGroupSync();
+    [loop]
+    for (uint stride = 32u; stride > 0u; stride >>= 1u) {
+        if (t < stride) {
+            part[t] += part[t + stride];
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (t != 0u || group.x >= pieces) return;
+    uint4 all = part[0];
+    uint hw = piece * 4u;
+    if (compare != 0u) {
+        uint4 old = uint4(hashes[hw], hashes[hw + 1u], hashes[hw + 2u], hashes[hw + 3u]);
+        differs[(out_at / 4u) + group.x] = any(all != old) ? 1u : 0u;
+        if (compare == 2u) {
+            hashes[hw] = all.x;
+            hashes[hw + 1u] = all.y;
+            hashes[hw + 2u] = all.z;
+            hashes[hw + 3u] = all.w;
+        }
+    } else {
+        hashes[hw] = all.x;
+        hashes[hw + 1u] = all.y;
+        hashes[hw + 2u] = all.z;
+        hashes[hw + 3u] = all.w;
+    }
+}
+"#;
+
+
 /// Whether the pieces a flight's compare flags come down to the PC inside
 /// the flight itself: with [`late`].
 ///
@@ -4916,10 +4990,464 @@ void main(uint3 group : SV_GroupID, uint t : SV_GroupIndex) {
 }
 "#;
 
+/// [`CARD_FETCH`] with one group barrier a piece
+/// (`CLANCY_CARD_FETCH_ONE_BARRIER`): the ticket alternates
+/// two shared slots by iteration parity, so the next
+/// iteration writes the other slot and reuse of a slot is
+/// two iterations (and two barriers) later. Tickets, table,
+/// slots and bytes copied are identical, in the same
+/// `InterlockedAdd` order a group. (A wave broadcast was
+/// rejected: with wave32, threads 32-63 are another wave and
+/// would take a duplicate ticket.)
+pub(crate) const CARD_FETCH_ONE_BARRIER: &str = r#"
+#define SLOT 65552u
+#define NONE 0xffffffffu
+cbuffer Span : register(b0) {
+    uint first;    // the first piece
+    uint skew;     // where the copy starts in its piece 0
+    uint size;     // the copy's buffer, in bytes (a multiple of 64 KiB)
+    uint pieces;
+    uint out_at;   // the first piece's dword in `differs`, in bytes
+    uint landed;   // every ticket below it is landed
+    uint slots;    // slots of `fetched`
+    uint groups;   // groups dispatched
+};
+StructuredBuffer<uint> now : register(t0);
+RWStructuredBuffer<uint> differs : register(u0);
+RWStructuredBuffer<uint> table : register(u1);
+RWStructuredBuffer<uint> fetched : register(u2);
+groupshared uint ticket[2];
+[numthreads(64, 1, 1)]
+void main(uint3 group : SV_GroupID, uint t : SV_GroupIndex) {
+    uint parity = 0u;
+    [loop]
+    for (uint i = group.x; i < pieces; i += groups) {
+        if (t == 0u) {
+            uint entry = NONE;
+            if (differs[(out_at / 4u) + i] != 0u) {
+                uint k;
+                InterlockedAdd(table[0], 1u, k);
+                entry = k;
+            }
+            table[1u + (out_at / 4u) + i] = entry;
+            ticket[parity] = entry;
+        }
+        GroupMemoryBarrierWithGroupSync();
+        uint k = ticket[parity];
+        parity ^= 1u;
+        if (k != NONE && (k - landed) < slots) {
+            uint piece = first + i;
+            uint lo = piece * 65536u;
+            lo = lo > skew ? lo - skew : 0u;
+            uint hi = min((piece + 1u) * 65536u - skew, size);
+            lo = lo & ~15u;
+            hi = (hi + 15u) & ~15u;
+            uint into = (k % slots) * (SLOT / 4u);
+            [loop]
+            for (uint at = lo + t * 16u; at < hi; at += 1024u) {
+                uint w = at / 4u;
+                uint d = into + (at - lo) / 4u;
+                fetched[d] = now[w];
+                fetched[d + 1u] = now[w + 1u];
+                fetched[d + 2u] = now[w + 2u];
+                fetched[d + 3u] = now[w + 3u];
+            }
+        }
+    }
+}
+"#;
+
+
 /// Since the last frame-rate line, of our own passes over copies in the
 /// card's memory: hash passes after ranges were sent up, the pieces they
-/// hashed, and compare passes after the lists.
-static CARD_PASSES: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+/// hashed, compare passes after the lists, and CARD_FETCH
+/// groups recorded (one a compared piece, clamped: the
+/// volume a compacted fetch would have to beat).
+static CARD_PASSES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// The card-passes line, pure so the wording is testable:
+/// per frame, hash passes/pieces, compare passes and the
+/// CARD_FETCH groups recorded.
+fn card_passes_line(passes: f64, pieces: f64, compares: f64, fetch_groups: f64) -> String {
+    format!(
+        "our passes over copies in the card's memory per frame: {passes:.0} hash passes over {pieces:.0} pieces after \
+         ranges were sent up, {compares:.0} compare passes, {fetch_groups:.0} fetch groups"
+    )
+}
+
+/// How many times the send-up sets compute state for
+/// `qualifying` copies (`CLANCY_CARD_STATE_HOIST`): once on
+/// the first, never when none qualifies. Pure.
+fn card_state_sets(qualifying: usize, hoist: bool) -> usize {
+    if hoist {
+        usize::from(qualifying > 0)
+    } else {
+        qualifying
+    }
+}
+
+#[cfg(test)]
+mod card_cell_tests {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+    use windows::Win32::Graphics::Direct3D::ID3DBlob;
+
+    use super::*;
+
+    fn compile(source: &str) -> Vec<u8> {
+        let mut code: Option<ID3DBlob> = None;
+        let mut errors: Option<ID3DBlob> = None;
+        // SAFETY: static source and literals live for the call.
+        let res = unsafe {
+            D3DCompile(
+                source.as_ptr().cast(),
+                source.len(),
+                windows::core::s!("card cell test"),
+                None,
+                None,
+                windows::core::s!("main"),
+                windows::core::s!("cs_5_1"),
+                0,
+                0,
+                &mut code,
+                Some(&mut errors),
+            )
+        };
+        if let Err(e) = res {
+            let text = errors.map(|b| {
+                // SAFETY: the blob's own bytes.
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(b.GetBufferPointer().cast::<u8>(), b.GetBufferSize())
+                };
+                String::from_utf8_lossy(bytes).into_owned()
+            });
+            panic!("card shader did not compile: {e:?} {text:?}");
+        }
+        let blob = code.expect("compiled blob");
+        // SAFETY: the blob's own bytes, copied out.
+        unsafe {
+            std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize())
+                .to_vec()
+        }
+    }
+
+    #[test]
+    fn card_cell_shaders_compile_and_differ_only_where_named() {
+        // FXC gate (pure): a compile failure here would turn
+        // card copies off (compare) or degrade the fetch on
+        // Diego's session, so both variants compile in the
+        // suite, not first in his run.
+        for source in [CARD_COMPARE_WIDE, CARD_COMPARE_WIDE_TREE, CARD_FETCH, CARD_FETCH_ONE_BARRIER] {
+            assert!(!compile(source).is_empty());
+        }
+        assert!(CARD_COMPARE_WIDE_TREE.contains("stride >>= 1u"));
+        assert!(!CARD_COMPARE_WIDE.contains("stride"));
+        assert_eq!(CARD_FETCH.matches("GroupMemoryBarrierWithGroupSync").count(), 2);
+        assert_eq!(CARD_FETCH_ONE_BARRIER.matches("GroupMemoryBarrierWithGroupSync").count(), 1);
+        assert!(CARD_FETCH_ONE_BARRIER.contains("ticket[parity]"));
+    }
+
+    #[test]
+    fn card_state_hoist_sets_once_or_per_copy() {
+        assert_eq!(card_state_sets(0, true), 0);
+        assert_eq!(card_state_sets(1, true), 1);
+        assert_eq!(card_state_sets(9, true), 1);
+        assert_eq!(card_state_sets(0, false), 0);
+        assert_eq!(card_state_sets(9, false), 9);
+        let line = card_passes_line(2.0, 30.0, 4.0, 25.0);
+        assert!(line.contains("4 compare passes, 25 fetch groups"), "{line}");
+    }
+
+    /// Device gate for B4/B5, byte for byte on the real
+    /// card. Run explicitly, game/launcher closed:
+    /// `cargo test -p clancy-gpu --lib card_cells -- --ignored --nocapture`
+    /// Synthetic pieces with a skew and edge sizes, compare
+    /// modes 0/1/2, fetch patterns none/all/alternating with
+    /// pieces > groups (the parity loop) and tickets without
+    /// a slot: hashes, differs, table and fetched slots of
+    /// the new variants equal the old ones exactly.
+    type Shared<'a> = &'a dyn Fn(u64) -> (ID3D12Resource, *mut u32);
+    type Pso<'a> = &'a dyn Fn(&str, &ID3D12RootSignature) -> ID3D12PipelineState;
+    type Run<'a> = &'a mut dyn FnMut(&dyn Fn(&ID3D12GraphicsCommandList));
+
+    unsafe fn fill(ptr: *mut u32, dwords: usize, seed: u32) {
+        // SAFETY: caller passes a mapped buffer of `dwords`.
+        unsafe {
+        for i in 0..dwords {
+            *ptr.add(i) = seed
+                .wrapping_add((i as u32).wrapping_mul(0x9e37_79b1))
+                .rotate_left((i % 13) as u32);
+        }
+        }
+    }
+
+    unsafe fn read(ptr: *const u32, dwords: usize) -> Vec<u32> {
+        // SAFETY: caller passes a mapped buffer of `dwords`.
+        unsafe { std::slice::from_raw_parts(ptr, dwords).to_vec() }
+    }
+
+    unsafe fn card_compare_gate(device: &ID3D12Device, shared: Shared, pso: Pso, run: Run) {
+        // SAFETY: see the device test; buffers mapped and
+        // kept alive until each fence completes.
+        unsafe {
+        let (pieces, skew) = (3u32, 16u32);
+        let size = pieces * 65536;
+        let (now, now_p) = shared(u64::from(size));
+        let (hashes, hashes_p) = shared(64 * 4);
+        let (differs, differs_p) = shared(64 * 4);
+        fill(now_p, (size / 4) as usize, 0x1234_5678);
+        let root = card_compare_root_signature(device).expect("root");
+        let dispatch = |run: Run, source: &str, compare: u32| {
+            let state = pso(source, &root);
+            run(&|list: &ID3D12GraphicsCommandList| {
+                list.SetComputeRootSignature(&root);
+                list.SetPipelineState(&state);
+                let constants = [0, skew, size, pieces, 0, compare];
+                list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+                list.SetComputeRootShaderResourceView(1, now.GetGPUVirtualAddress());
+                list.SetComputeRootUnorderedAccessView(2, hashes.GetGPUVirtualAddress());
+                list.SetComputeRootUnorderedAccessView(3, differs.GetGPUVirtualAddress());
+                // Two groups past the pieces: the guard must
+                // keep them from writing.
+                list.Dispatch(pieces + 2, 1, 1);
+            });
+        };
+        let reset = |ptr: *mut u32| fill(ptr, 64, 0xabcd_0000);
+        // Store (compare 0): hashes equal, sentinel intact.
+        reset(hashes_p);
+        dispatch(run, CARD_COMPARE_WIDE, 0);
+        let old_hashes = read(hashes_p, 64);
+        reset(hashes_p);
+        dispatch(run, CARD_COMPARE_WIDE_TREE, 0);
+        assert_eq!(read(hashes_p, 64), old_hashes, "tree hashes differ");
+        assert!(old_hashes[12..].iter().all(|&v| v != 0), "sentinel overwritten");
+        // One byte changes in piece 1: compare 1 flags it.
+        *now_p.add(65536 / 4 + 40) ^= 0xff;
+        reset(differs_p);
+        dispatch(run, CARD_COMPARE_WIDE, 1);
+        let old_differs = read(differs_p, 64);
+        assert_eq!(&old_differs[..3], &[0, 1, 0]);
+        reset(differs_p);
+        dispatch(run, CARD_COMPARE_WIDE_TREE, 1);
+        assert_eq!(read(differs_p, 64), old_differs, "tree differs differ");
+        // Compare 2 (flag and store) from the same hashes.
+        let before = read(hashes_p, 64);
+        reset(differs_p);
+        dispatch(run, CARD_COMPARE_WIDE, 2);
+        let (old_hashes2, old_differs2) = (read(hashes_p, 64), read(differs_p, 64));
+        for (i, v) in before.iter().enumerate() {
+            *hashes_p.add(i) = *v;
+        }
+        reset(differs_p);
+        dispatch(run, CARD_COMPARE_WIDE_TREE, 2);
+        assert_eq!(read(hashes_p, 64), old_hashes2, "tree compare-2 hashes differ");
+        assert_eq!(read(differs_p, 64), old_differs2, "tree compare-2 differs differ");
+        }
+    }
+
+    unsafe fn card_fetch_gate(device: &ID3D12Device, shared: Shared, pso: Pso, run: Run) {
+        // SAFETY: see the device test; buffers mapped and
+        // kept alive until each fence completes.
+        unsafe {
+        let pieces = 5u32;
+        let size = pieces * 65536;
+        let (now, now_p) = shared(u64::from(size));
+        let (differs, differs_p) = shared(64 * 4);
+        let (table, table_p) = shared(64 * 4);
+        let slots = 4u32;
+        let fetched_dwords = (slots * (INFLIGHT_SLOT as u32) / 4) as usize;
+        let (fetched, fetched_p) = shared((fetched_dwords * 4) as u64);
+        fill(now_p, (size / 4) as usize, 0x7777_1111);
+        let root = card_fetch_root_signature(device).expect("root");
+        // Patterns: none, all, alternating; slots 4 (every
+        // ticket lands) and 2 (later tickets get no slot).
+        for (pattern, use_slots) in [
+            ([0u32; 5], slots),
+            ([1; 5], slots),
+            ([1, 0, 1, 1, 0], slots),
+            ([1; 5], 2),
+            ([0, 1, 0, 1, 1], 2),
+        ] {
+            let mut results = Vec::new();
+            for source in [CARD_FETCH, CARD_FETCH_ONE_BARRIER] {
+                for (i, v) in pattern.iter().enumerate() {
+                    *differs_p.add(i) = *v;
+                }
+                fill(table_p, 64, 0xabcd_0000);
+                *table_p = 0;
+                fill(fetched_p, fetched_dwords, 0x5555_0000);
+                let state = pso(source, &root);
+                // One group looping over every piece: ticket
+                // order is then deterministic, so table and
+                // fetched slots compare byte for byte. (With
+                // several groups the ticket race itself swaps
+                // slots between runs of the SAME shader; that
+                // case is checked as an invariant below.)
+                let groups = 1u32;
+                run(&|list: &ID3D12GraphicsCommandList| {
+                    list.SetComputeRootSignature(&root);
+                    list.SetPipelineState(&state);
+                    let constants = [0, 0, size, pieces, 0, 0, use_slots, groups];
+                    list.SetComputeRoot32BitConstants(0, 8, constants.as_ptr().cast(), 0);
+                    list.SetComputeRootShaderResourceView(1, now.GetGPUVirtualAddress());
+                    list.SetComputeRootUnorderedAccessView(2, differs.GetGPUVirtualAddress());
+                    list.SetComputeRootUnorderedAccessView(3, table.GetGPUVirtualAddress());
+                    list.SetComputeRootUnorderedAccessView(4, fetched.GetGPUVirtualAddress());
+                    list.Dispatch(groups, 1, 1);
+                });
+                results.push((read(table_p, 64), read(fetched_p, fetched_dwords)));
+            }
+            if results[0] != results[1] {
+                let table_diff: Vec<usize> = (0..64)
+                    .filter(|&i| results[0].0[i] != results[1].0[i])
+                    .collect();
+                let fetched_diff: Vec<usize> = (0..fetched_dwords)
+                    .filter(|&i| results[0].1[i] != results[1].1[i])
+                    .collect();
+                panic!(
+                    "fetch differs for {pattern:?} slots {use_slots}: \
+                     table old {:?} new {:?} diff {table_diff:?}; \
+                     fetched diff {} dwords first {:?}",
+                    &results[0].0[..8],
+                    &results[1].0[..8],
+                    fetched_diff.len(),
+                    &fetched_diff[..fetched_diff.len().min(8)],
+                );
+            }
+            // The counter counts the flagged pieces.
+            assert_eq!(results[0].0[0], pattern.iter().sum::<u32>());
+        }
+        // Multi-group invariant (both variants): counter =
+        // flagged pieces, tickets are a permutation, and
+        // every landed slot holds its piece's first dwords.
+        for source in [CARD_FETCH, CARD_FETCH_ONE_BARRIER] {
+            for i in 0..5 {
+                *differs_p.add(i) = 1;
+            }
+            fill(table_p, 64, 0xabcd_0000);
+            *table_p = 0;
+            fill(fetched_p, fetched_dwords, 0x5555_0000);
+            let state = pso(source, &root);
+            run(&|list: &ID3D12GraphicsCommandList| {
+                list.SetComputeRootSignature(&root);
+                list.SetPipelineState(&state);
+                let constants = [0, 0, size, pieces, 0, 0, slots, 2];
+                list.SetComputeRoot32BitConstants(0, 8, constants.as_ptr().cast(), 0);
+                list.SetComputeRootShaderResourceView(1, now.GetGPUVirtualAddress());
+                list.SetComputeRootUnorderedAccessView(2, differs.GetGPUVirtualAddress());
+                list.SetComputeRootUnorderedAccessView(3, table.GetGPUVirtualAddress());
+                list.SetComputeRootUnorderedAccessView(4, fetched.GetGPUVirtualAddress());
+                list.Dispatch(2, 1, 1);
+            });
+            let table = read(table_p, 64);
+            assert_eq!(table[0], 5, "multi-group counter");
+            let mut tickets: Vec<u32> = table[1..6].to_vec();
+            tickets.sort_unstable();
+            assert_eq!(tickets, [0, 1, 2, 3, 4], "tickets are a permutation");
+            let fetched = read(fetched_p, fetched_dwords);
+            let slot_dwords = (INFLIGHT_SLOT / 4) as usize;
+            for piece in 0..5usize {
+                let ticket = table[1 + piece] as usize;
+                if ticket < slots as usize {
+                    let base = ticket * slot_dwords;
+                    assert_eq!(
+                        fetched[base],
+                        *now_p.add(piece * 65536 / 4),
+                        "slot {ticket} holds piece {piece}"
+                    );
+                }
+            }
+        }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a D3D12 device"]
+    fn card_cells_match_old_shaders_byte_for_byte() {
+        // SAFETY: plain device/queue/list creation on the
+        // default adapter; every buffer is a mapped shared
+        // UAV kept alive until its fence completes.
+        unsafe {
+            let mut device: Option<ID3D12Device> = None;
+            D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)
+                .expect("D3D12CreateDevice");
+            let device = device.expect("device");
+            let queue: ID3D12CommandQueue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    ..Default::default()
+                })
+                .expect("queue");
+            let allocator: ID3D12CommandAllocator = device
+                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+                .expect("allocator");
+            let list: ID3D12GraphicsCommandList = device
+                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)
+                .expect("list");
+            list.Close().expect("close");
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("fence");
+            let event = CreateEventW(None, false, false, None).expect("event");
+            let mut fence_value = 0u64;
+            let mut run = |record: &dyn Fn(&ID3D12GraphicsCommandList)| {
+                allocator.Reset().expect("reset allocator");
+                list.Reset(&allocator, None).expect("reset list");
+                record(&list);
+                list.Close().expect("close list");
+                queue.ExecuteCommandLists(&[Some(list.cast().expect("cast"))]);
+                fence_value += 1;
+                queue.Signal(&fence, fence_value).expect("signal");
+                if fence.GetCompletedValue() < fence_value {
+                    fence.SetEventOnCompletion(fence_value, event).expect("event on");
+                    WaitForSingleObject(event, INFINITE);
+                }
+            };
+            let shared = |bytes: u64| -> (ID3D12Resource, *mut u32) {
+                let heap = D3D12_HEAP_PROPERTIES {
+                    Type: D3D12_HEAP_TYPE_CUSTOM,
+                    CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+                    MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+                    ..Default::default()
+                };
+                let desc = D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                    Width: bytes,
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                    Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                    ..Default::default()
+                };
+                let mut buf: Option<ID3D12Resource> = None;
+                let mut ptr = std::ptr::null_mut();
+                device
+                    .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buf)
+                    .expect("shared buffer");
+                let buf = buf.expect("buffer");
+                buf.Map(0, None, Some(&mut ptr)).expect("map");
+                std::ptr::write_bytes(ptr.cast::<u8>(), 0, bytes as usize);
+                (buf, ptr.cast::<u32>())
+            };
+            let pso = |source: &str, root: &ID3D12RootSignature| -> ID3D12PipelineState {
+                let bytes = compile(source);
+                device
+                    .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                        pRootSignature: std::mem::transmute_copy(root),
+                        CS: D3D12_SHADER_BYTECODE {
+                            pShaderBytecode: bytes.as_ptr().cast(),
+                            BytecodeLength: bytes.len(),
+                        },
+                        ..Default::default()
+                    })
+                    .expect("pso")
+            };
+            card_compare_gate(&device, &shared, &pso, &mut run);
+            card_fetch_gate(&device, &shared, &pso, &mut run);
+            let _ = CloseHandle(event);
+        }
+    }
+}
 
 /// One declared range of a copy in the card's memory, in a submission.
 struct CardRange {
@@ -10239,7 +10767,14 @@ impl Host {
         use windows::Win32::Graphics::Direct3D::ID3DBlob;
         let mut code: Option<ID3DBlob> = None;
         let mut errors: Option<ID3DBlob> = None;
-        let source = CARD_COMPARE_WIDE;
+        // B4 cell: tree reduction or the serial sum, chosen
+        // once where the pass is made; off compiles exactly
+        // the source of before.
+        let source = if crate::perf_flags::card_compare_tree() {
+            CARD_COMPARE_WIDE_TREE
+        } else {
+            CARD_COMPARE_WIDE
+        };
         // SAFETY: the source and names live through the call; the out
         // pointer is ours.
         let compiled = unsafe {
@@ -10312,10 +10847,17 @@ impl Host {
             let mut code: Option<ID3DBlob> = None;
             // SAFETY: the source and names live through the call; the out
             // pointer is ours.
+            // B5 cell: one barrier a piece or two, chosen
+            // once where the pass is made.
+            let source = if crate::perf_flags::card_fetch_one_barrier() {
+                CARD_FETCH_ONE_BARRIER
+            } else {
+                CARD_FETCH
+            };
             unsafe {
                 D3DCompile(
-                    CARD_FETCH.as_ptr().cast(),
-                    CARD_FETCH.len(),
+                    source.as_ptr().cast(),
+                    source.len(),
                     windows::core::s!("card fetch in flight"),
                     None,
                     None,
@@ -10511,6 +11053,15 @@ impl Host {
                     if !barriers.is_empty() {
                         list.ResourceBarrier(&barriers);
                     }
+                    // B6 cell: root signature and pipeline
+                    // state set lazily on the first qualifying
+                    // copy and reused; off, set per copy as
+                    // before. Nothing between iterations
+                    // changes compute state (only the per-copy
+                    // SRV/UAV/constants below), so dispatches
+                    // and order are identical.
+                    let hoist_state = crate::perf_flags::card_state_hoist();
+                    let mut state_set = false;
                     for (shadow, ranges) in &dirty {
                         let Some((_, before, size)) = shadow.card_sides() else {
                             continue;
@@ -10524,8 +11075,11 @@ impl Host {
                         // hashed again, all of them the first time; the
                         // compare after the lists hashes the declared
                         // pieces and flags those whose hash is another.
-                        list.SetComputeRootSignature(&work.root);
-                        list.SetPipelineState(&work.pso);
+                        if !hoist_state || !state_set {
+                            list.SetComputeRootSignature(&work.root);
+                            list.SetPipelineState(&work.pso);
+                            state_set = true;
+                        }
                         list.SetComputeRootShaderResourceView(1, shadow.buffer.GetGPUVirtualAddress());
                         list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
                         list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
@@ -10707,6 +11261,7 @@ impl Host {
                             list.SetComputeRoot32BitConstants(0, 8, constants.as_ptr().cast(), 0);
                             list.SetComputeRootShaderResourceView(1, r.shadow.buffer.GetGPUVirtualAddress());
                             list.Dispatch(groups, 1, 1);
+                            CARD_PASSES[3].fetch_add(u64::from(groups), Ordering::Relaxed);
                         }
                         plan.inflight = every;
                         plan.inflight_landed = inflight.landed;
@@ -12389,6 +12944,9 @@ impl Host {
         // wait for the card and the copy-back have their own places on the
         // frame line (one run showed them twice, "preparing" 250 ms for 135).
         let mut settled = std::time::Duration::ZERO;
+        // Population of this submission for the submit split
+        // line (counting only, read where it is already known).
+        let mut ask_ranges = 0usize;
         crate::submitzones::to(crate::submitzones::Place::AskOnce);
         crate::vmcalls::set(crate::vmcalls::Phase::AskOnce);
         // One write-watch asking for everything the submission refreshes
@@ -12440,6 +12998,7 @@ impl Host {
                     }
                 });
                 ranges.extend(spans.values().copied());
+                ask_ranges = ranges.len();
                 crate::watch::ask_once(ranges);
                 // Steps planned for the card whose source the title wrote under
                 // the flights' writes: off the plan, and if that blocks the
@@ -12562,6 +13121,7 @@ impl Host {
         }
         crate::submitzones::to(crate::submitzones::Place::Flush);
         batch.flush();
+        crate::submitzones::population(runs.len(), batch.probe_steps, ask_ranges);
         if batch.probe {
             crate::heap_probe::record_steps(batch.probe_steps);
             crate::heap_probe::record_flushes(
@@ -17003,20 +17563,16 @@ impl Meter {
         presents_ahead_line();
         crate::shadow::back_line(frames);
         {
-            let [passes, pieces, compares] = [0, 1, 2].map(|i| CARD_PASSES[i].swap(0, Ordering::Relaxed) as f64 / frames);
+            let [passes, pieces, compares, fetch_groups] =
+                [0, 1, 2, 3].map(|i| CARD_PASSES[i].swap(0, Ordering::Relaxed) as f64 / frames);
             if passes + compares > 0.0 {
                 // Counting only: at info under the diagnostic flag
                 // (the CARD_FETCH volume judge), debug otherwise.
+                let line = card_passes_line(passes, pieces, compares, fetch_groups);
                 if crate::perf_flags::card_passes_log() {
-                    tracing::info!(
-                        "our passes over copies in the card's memory per frame: {passes:.0} hash passes over {pieces:.0} pieces after \
-                         ranges were sent up, {compares:.0} compare passes"
-                    );
+                    tracing::info!("{line}");
                 } else {
-                    tracing::debug!(
-                        "our passes over copies in the card's memory per frame: {passes:.0} hash passes over {pieces:.0} pieces after \
-                         ranges were sent up, {compares:.0} compare passes"
-                    );
+                    tracing::debug!("{line}");
                 }
             }
         }

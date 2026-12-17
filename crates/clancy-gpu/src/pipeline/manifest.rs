@@ -332,6 +332,13 @@ const RUNTIME_ONLY: &[&str] = &[
     "CLANCY_HEAP_K2_SHADOW",
     "CLANCY_HEAP_HOLD_MOVE",
     "CLANCY_CARD_PASSES_LOG",
+    "CLANCY_HEAP_RESOLVE_NO_CLONE",
+    "CLANCY_HEAP_CHECKSUM_ONCE",
+    "CLANCY_WIDE_LEFT_ATOMIC",
+    "CLANCY_CARD_COMPARE_TREE",
+    "CLANCY_CARD_FETCH_ONE_BARRIER",
+    "CLANCY_CARD_STATE_HOIST",
+    "CLANCY_HEAP_KERNEL_COUNTERS",
     // How the storage workers inflate zlib (clancy_hle dstorage): the
     // same bytes either way, never a pipeline description.
     "CLANCY_INFLATE",

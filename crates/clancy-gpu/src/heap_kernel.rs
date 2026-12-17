@@ -135,6 +135,21 @@ static DIVERGENCES: AtomicU64 = AtomicU64::new(0);
 static CANDIDATE_COMPARES: AtomicU64 = AtomicU64::new(0);
 static SPAN_COMPARES: AtomicU64 = AtomicU64::new(0);
 static EMIT_PASSES: AtomicU64 = AtomicU64::new(0);
+/// Kernel C++ counter deltas since the last 1,000-compare
+/// line (V4.13, counting only): pending scanned, rebuilds,
+/// stale skipped, alloc events, watch pending. Each kernel
+/// reports its own delta ([`ShadowKernel::counters_delta`]),
+/// so several heaps sum without going backwards.
+static KERNEL_DELTAS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// One kernel's counter delta since its last report.
+pub(crate) fn record_kernel_deltas(deltas: [u64; 5]) {
+    for (at, v) in KERNEL_DELTAS.iter().zip(deltas) {
+        if v != 0 {
+            at.fetch_add(v, Ordering::Relaxed);
+        }
+    }
+}
 
 /// One K0 candidate-set comparison against the Rust collect.
 pub(crate) fn record_candidate_compare() {
@@ -161,17 +176,27 @@ pub(crate) fn record_span_compare(emit: bool) {
                 EMIT_PASSES.load(Ordering::Relaxed),
                 DIVERGENCES.load(Ordering::Relaxed),
                 kernel_disabled(),
+                std::array::from_fn(|i| KERNEL_DELTAS[i].swap(0, Ordering::Relaxed)),
             )
         );
     }
 }
 
 /// The periodic counter line, pure so the wording is testable.
-fn stats_line(candidates: u64, spans: u64, emit: u64, divergences: u64, disabled: bool) -> String {
+fn stats_line(
+    candidates: u64,
+    spans: u64,
+    emit: u64,
+    divergences: u64,
+    disabled: bool,
+    deltas: [u64; 5],
+) -> String {
     format!(
         "heap kernel (CLANCY_HEAP_KERNEL): candidate compares {candidates}, \
          span compares {spans}, emit passes {emit}, divergences {divergences}, \
-         disabled {disabled}"
+         disabled {disabled}, kernel_delta pending_scanned={} rebuilds={} \
+         stale_skipped={} alloc_events={} watch_pending={}",
+        deltas[0], deltas[1], deltas[2], deltas[3], deltas[4]
     )
 }
 
@@ -193,17 +218,32 @@ pub(crate) fn disable_kernel(why: &str) {
 /// Rust spans are in hash order, the kernel's in copy order, so the
 /// comparison must not care about order. Splitmix-style mixing of
 /// `(shadow id, from, to)`, summed.
+pub(crate) fn span_checksum_one(id: u64, from: u64, to: u64) -> u64 {
+    let mut x = id
+        ^ from.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        ^ to.wrapping_mul(0xc2b2_ae3d_27d4_eb4f);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
 pub(crate) fn spans_checksum<'a>(spans: impl Iterator<Item = (u64, u64, u64)> + 'a) -> u64 {
-    let mut sum = 0u64;
-    for (id, from, to) in spans {
-        let mut x = id
-            ^ from.wrapping_mul(0x9e37_79b9_7f4a_7c15)
-            ^ to.wrapping_mul(0xc2b2_ae3d_27d4_eb4f);
-        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        sum = sum.wrapping_add(x ^ (x >> 31));
-    }
-    sum
+    spans.fold(0u64, |sum, (id, from, to)| {
+        sum.wrapping_add(span_checksum_one(id, from, to))
+    })
+}
+
+/// The five logged kernel counters of `now` less `before`
+/// (saturating: a counter that went backwards reports 0,
+/// never a wrapped delta). Pure.
+fn counter_deltas(before: &Counters, now: &Counters) -> [u64; 5] {
+    [
+        now.pending_scanned.saturating_sub(before.pending_scanned),
+        now.rebuilds.saturating_sub(before.rebuilds),
+        now.stale_skipped.saturating_sub(before.stale_skipped),
+        now.alloc_events.saturating_sub(before.alloc_events),
+        now.watch_pending.saturating_sub(before.watch_pending),
+    ]
 }
 
 /// The raw FFI kernel. Only touched under `HEAP_PICKS` (see module
@@ -354,6 +394,13 @@ pub(crate) struct ShadowKernel {
     spans: Vec<(Arc<Shadow>, u64, u64)>,
     holds: Vec<Arc<Shadow>>,
     changes: Vec<Range>,
+    /// Checksum of the last [`Self::emit`] when it was asked
+    /// to fuse it (`CLANCY_HEAP_CHECKSUM_ONCE`); meaningless
+    /// otherwise.
+    spans_checksum: u64,
+    /// The counters at the last [`Self::counters_delta`]
+    /// report (the first report only sets the baseline).
+    last_counters: Option<Counters>,
 }
 
 impl ShadowKernel {
@@ -371,6 +418,8 @@ impl ShadowKernel {
             spans: Vec::new(),
             holds: Vec::new(),
             changes: Vec::new(),
+            spans_checksum: 0,
+            last_counters: None,
         })
     }
 
@@ -506,9 +555,15 @@ impl ShadowKernel {
     /// Emits every live copy's span, resolving handles back to
     /// `Arc<Shadow>` clones. A handle that does not resolve (stale
     /// generation, retired copy) is an error: the caller falls back.
-    pub(crate) fn emit(&mut self) -> Result<(), i32> {
+    /// `fuse_checksum` (`CLANCY_HEAP_CHECKSUM_ONCE`): the
+    /// spans' checksum is mixed in this same loop, which
+    /// already touches every span to clone its `Arc`, and
+    /// kept for [`Self::spans_checksum`]. Off, no mix here
+    /// and the caller checksums in its own pass, as before.
+    pub(crate) fn emit(&mut self, fuse_checksum: bool) -> Result<(), i32> {
         self.raw.emit(&mut self.raw_spans)?;
         self.spans.clear();
+        let mut checksum = 0u64;
         for span in &self.raw_spans {
             let idx = span.copy_handle as u32 as usize;
             let generation = (span.copy_handle >> 32) as u32;
@@ -518,9 +573,35 @@ impl ShadowKernel {
             if self.gens[idx] != generation {
                 return Err(-1);
             }
+            if fuse_checksum {
+                checksum = checksum
+                    .wrapping_add(span_checksum_one(entry.id, span.from, span.to));
+            }
             self.spans.push((entry.shadow.clone(), span.from, span.to));
         }
+        self.spans_checksum = checksum;
         Ok(())
+    }
+
+    /// The checksum fused by the last [`Self::emit`] that
+    /// was asked for it; equal to `spans_checksum` over
+    /// [`Self::spans`] by construction (same mix, same set).
+    pub(crate) fn spans_checksum(&self) -> u64 {
+        self.spans_checksum
+    }
+
+    /// This kernel's logged-counter delta since the last
+    /// report (counting only). The first report is all
+    /// zeros: it only sets the baseline, so a kernel made
+    /// mid-window never dumps its whole history as a delta.
+    pub(crate) fn counters_delta(&mut self) -> [u64; 5] {
+        let now = self.raw.counters();
+        let deltas = self
+            .last_counters
+            .as_ref()
+            .map_or([0; 5], |before| counter_deltas(before, &now));
+        self.last_counters = Some(now);
+        deltas
     }
 
     pub(crate) fn spans(&self) -> &[(Arc<Shadow>, u64, u64)] {
@@ -651,6 +732,42 @@ mod tests {
         fn below(&mut self, n: u64) -> u64 {
             self.next() % n
         }
+    }
+
+    #[test]
+    fn fused_checksum_mix_equals_the_pass_checksum() {
+        // The emit loop adds span_checksum_one per span; the
+        // old pass folds the same mix. Same set, any order.
+        let spans = [(7u64, 0u64, 4096u64), (9, 128, 8192), (7, 4096, 8192), (1, 0, 64)];
+        let fused = spans.iter().fold(0u64, |sum, &(id, from, to)| {
+            sum.wrapping_add(span_checksum_one(id, from, to))
+        });
+        assert_eq!(fused, spans_checksum(spans.iter().copied()));
+        let mut reversed = spans;
+        reversed.reverse();
+        assert_eq!(fused, spans_checksum(reversed.iter().copied()));
+        assert_eq!(spans_checksum(std::iter::empty()), 0);
+    }
+
+    #[test]
+    fn counter_deltas_saturate_and_name_the_five() {
+        let before = Counters {
+            pending_scanned: 100,
+            rebuilds: 3,
+            stale_skipped: 9,
+            alloc_events: 40,
+            watch_pending: 7,
+            ..Default::default()
+        };
+        let now = Counters {
+            pending_scanned: 160,
+            rebuilds: 3,
+            stale_skipped: 4,
+            alloc_events: 41,
+            watch_pending: 7,
+            ..Default::default()
+        };
+        assert_eq!(counter_deltas(&before, &now), [60, 0, 0, 1, 0]);
     }
 
     #[test]
@@ -940,13 +1057,16 @@ mod tests {
         // The gate evidence line: compares climbing with
         // divergences 0 is a clean shadow/emit run; the counts
         // must all be named, never a bare "ok".
-        let line = stats_line(1200, 3000, 2500, 0, false);
+        let line = stats_line(1200, 3000, 2500, 0, false, [11, 2, 3, 4, 5]);
         assert!(line.contains("candidate compares 1200"), "{line}");
         assert!(line.contains("span compares 3000"), "{line}");
         assert!(line.contains("emit passes 2500"), "{line}");
         assert!(line.contains("divergences 0"), "{line}");
         assert!(line.contains("disabled false"), "{line}");
-        let bad = stats_line(10, 10, 0, 1, true);
+        assert!(line.contains("kernel_delta pending_scanned=11"), "{line}");
+        assert!(line.contains("rebuilds=2"), "{line}");
+        assert!(line.contains("watch_pending=5"), "{line}");
+        let bad = stats_line(10, 10, 0, 1, true, [0; 5]);
         assert!(bad.contains("divergences 1"), "{bad}");
         assert!(bad.contains("disabled true"), "{bad}");
     }

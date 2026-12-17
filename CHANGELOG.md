@@ -11,6 +11,45 @@ Base: Clancy oficial v1.8.3, fork lado a lado, oficial intacto como rollback.
 Hardware de medição: RX 9070 16 GB + Ryzen 5 5600 + 32 GB DDR4-3200,
 2560×1440. Meta: tudo no full, 35 fps nativos, sem gráfico feio.
 
+## V4.13 - células exatas + contadores sombra + textos simples
+
+- Avançado > Ajustes de teste ganha seis células exatas
+  (desligadas por padrão no código, **ativadas na instalação
+  do Diego para testar, com interruptor para desligar**;
+  mesmo resultado, mesmos bytes, um fator por célula):
+  **copiar só o que mudou** e **conferência uma vez só** no
+  preparo rápido (a prova continua em toda passagem, nada
+  amostrado), **ajudantes sem fila extra**, **conferir peças
+  da placa em grupo** e **buscar com uma espera só** (HLSL,
+  gate byte a byte na RX 9070) e **enviar cópias sem repetir
+  o ajuste**.
+- Contadores sombra novos, só log: histograma/máximo/
+  população do split de submissão, contadores do kernel C++
+  na linha de comparação, split do resolve no probe e
+  grupos de busca na linha de passes da placa.
+- **Leitura em grupo dos efeitos** e **só contar repetição**
+  entram **desligados**: retraduzem na primeira abertura e
+  não empilham com o bracket F16/tempos de placa em curso.
+  Ligados, compõem o bit na máscara que o preset já escolheu
+  em vez de serem anulados por ela.
+- Aviso visível no Gráfico quando o redutor de ruído de
+  reflexos/luz indireta está desligado sem substituto:
+  nada é restaurado em silêncio, restaurar é decisão com
+  custo. Nenhum comportamento gráfico muda.
+- Todas as descrições do Avançado ficam curtas e simples,
+  sem nome de variável interna; os avisos de valor manual
+  mostram o nome simples do ajuste. Só texto.
+- Correção da V4.12 (julgada downgrade no olho): texto da
+  célula F16 corrigido (muda o arredondamento, não é exata)
+  e, por decisão do Diego, F16 e tempos de placa ficam
+  **desligados no combo dele** (diagnóstico/retradução só em
+  sessão de medição). Retraduzir com Preparar shaders para
+  sair do cache F16 antes de julgar o gráfico.
+- Suspeitos do crash de loading (grupo/async/dynamic)
+  seguem desligados. Nenhum ganho declarado sem o Diego
+  dirigir a mesma rota, sem frame generation, e o log ser
+  lido.
+
 ## V4.12 - CPUxGPU: tempos GPU por fase + F16 exato + detile LDS + hold sem clone
 
 - Avançado > Células A/B ganha quatro células (desligadas por

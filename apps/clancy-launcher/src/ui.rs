@@ -239,6 +239,10 @@ const SEARCH_INDEX: &[(&str, usize)] = &[
     ("cell_detile_small", 5), ("cell_heap_k2", 5), ("cell_prebind_compute", 5),
     ("cell_gpu_times", 5), ("cell_f16_native", 5), ("cell_detile_lds", 5),
     ("cell_heap_hold_move", 5),
+    ("cell_heap_resolve_no_clone", 5), ("cell_heap_checksum_once", 5),
+    ("cell_wide_left_atomic", 5), ("cell_card_compare_tree", 5),
+    ("cell_card_fetch_one_barrier", 5), ("cell_card_state_hoist", 5),
+    ("cell_shader_opt_scan", 5), ("cell_shader_licm_probe", 5),
     ("mods_load", 6), ("store_ultimate", 6), ("store_vice_city", 6),
     ("spotify_title", 6), ("os_title", 6),
     ("t_ab", 7), ("t_zip", 7), ("t_logs", 7), ("t_cache", 7),
@@ -806,6 +810,49 @@ impl App {
 
     fn t(&self, key: &str) -> &'static str {
         text(self.lang, key)
+    }
+
+    /// An internal variable's simple display name for the
+    /// override banners: the card title where the variable
+    /// has a card, else the name without its prefix. The
+    /// banner still says the values and who wins; only the
+    /// jargon goes. Extra keeps the last word exactly as
+    /// before -- this changes display, never the environment.
+    fn flag_display(&self, name: &str) -> String {
+        let key = match name {
+            "CLANCY_ANISOTROPY" => Some("aniso16"),
+            "CLANCY_AMD_TEXTURE_DISTANCE" => Some("amd_texdist"),
+            "CLANCY_SHADER_OPT" => Some("cell_shader_opt_scan"),
+            "CLANCY_DSTORAGE_WORKERS" => Some("cell_ryzen_ds"),
+            "CLANCY_EARLY_THREADS" => Some("cell_ryzen_early"),
+            "CLANCY_HEAP_RESOLVE_NO_CLONE" => Some("cell_heap_resolve_no_clone"),
+            "CLANCY_HEAP_CHECKSUM_ONCE" => Some("cell_heap_checksum_once"),
+            "CLANCY_WIDE_LEFT_ATOMIC" => Some("cell_wide_left_atomic"),
+            "CLANCY_CARD_COMPARE_TREE" => Some("cell_card_compare_tree"),
+            "CLANCY_CARD_FETCH_ONE_BARRIER" => Some("cell_card_fetch_one_barrier"),
+            "CLANCY_CARD_STATE_HOIST" => Some("cell_card_state_hoist"),
+            "CLANCY_CARD_TIMES" => Some("cell_gpu_times"),
+            "CLANCY_F16_NATIVE" => Some("cell_f16_native"),
+            "CLANCY_DETILE_JOBLIST_LDS" => Some("cell_detile_lds"),
+            "CLANCY_HEAP_HOLD_MOVE" => Some("cell_heap_hold_move"),
+            "CLANCY_HEAP_KERNEL_EMIT" => Some("cell_heap_kernel_emit"),
+            "CLANCY_HEAP_KERNEL_SHADOW" => Some("cell_heap_kernel"),
+            "CLANCY_HEAP_K2_SHADOW" => Some("cell_heap_k2"),
+            "CLANCY_DETILE_JOBLIST" => Some("cell_detile_joblist"),
+            "CLANCY_DETILE_JOBLIST_GROUP" => Some("cell_detile_group"),
+            "CLANCY_DETILE_JOBLIST_SMALL" => Some("cell_detile_small"),
+            "CLANCY_ASYNC_COMPUTE" => Some("cell_async_compute"),
+            "CLANCY_DYNAMIC_CHUNK" => Some("cell_dynamic_chunk"),
+            _ => None,
+        };
+        match key {
+            Some(key) => self.t(key).to_owned(),
+            None => name
+                .strip_prefix("CLANCY_")
+                .unwrap_or(name)
+                .to_ascii_lowercase()
+                .replace('_', " "),
+        }
     }
 
     /// Entrance progress (0..1) for an element delayed by `delay`
@@ -4132,6 +4179,14 @@ impl App {
                 "shader_f16_native" => "cell_f16_native",
                 "detile_joblist_lds" => "cell_detile_lds",
                 "heap_hold_move" => "cell_heap_hold_move",
+                "heap_resolve_no_clone" => "cell_heap_resolve_no_clone",
+                "heap_checksum_once" => "cell_heap_checksum_once",
+                "wide_left_atomic" => "cell_wide_left_atomic",
+                "card_compare_tree" => "cell_card_compare_tree",
+                "card_fetch_one_barrier" => "cell_card_fetch_one_barrier",
+                "card_state_hoist" => "cell_card_state_hoist",
+                "shader_opt_scan" => "cell_shader_opt_scan",
+                "shader_licm_probe" => "cell_shader_licm_probe",
                 "pipeline_wait" => "wait",
                 "priority" => "prio",
                 "mods" => "mods_load",
@@ -4854,6 +4909,15 @@ impl App {
         } else if !up.ends_with(" native") && up != "game taa" {
             banner(ui, self.t("upscaling_note"), false);
         }
+        // Reflection/GI denoiser turned down or off with no
+        // DLSS Ray Reconstruction replacing it: said out
+        // loud, never restored in silence. Restoring is a
+        // decision with a cost (F10 / preset), not ours.
+        if let Some(layer) = &self.root.layer
+            && play::denoiser_warning(&self.s, layer)
+        {
+            banner(ui, self.t("denoiser_off_warn"), true);
+        }
         head(ui, self.t("grp_memory"), false);
         self.picker_card(ui, "texture_detail", "texture", "texture_note", true);
         // V4.02 image options (Clancy 1.9.4 switches): off by default,
@@ -4874,7 +4938,7 @@ impl App {
             if let Some(v) = play::extra_value(&self.s, name)
                 && v != screen
             {
-                image_extra.push(format!("{name}: {screen} -> {v}"));
+                image_extra.push(format!("{}: {screen} -> {v}", self.flag_display(name)));
             }
         }
         if !image_extra.is_empty() {
@@ -5134,6 +5198,18 @@ impl App {
         self.toggle_card(ui, "detile_joblist_lds", "cell_detile_lds", "cell_detile_lds_note", joblist_on);
         let emit_on = self.s.on("heap_kernel_emit");
         self.toggle_card(ui, "heap_hold_move", "cell_heap_hold_move", "cell_heap_hold_move_note", emit_on);
+        // V4.13 exact cells, same rules. The two heap cells
+        // need kernel emission; SCAN/LICM stay off (they
+        // retranslate and the F16 bracket is open) -- their
+        // notes say so, and nothing enables them by default.
+        self.toggle_card(ui, "heap_resolve_no_clone", "cell_heap_resolve_no_clone", "cell_heap_resolve_no_clone_note", emit_on);
+        self.toggle_card(ui, "heap_checksum_once", "cell_heap_checksum_once", "cell_heap_checksum_once_note", emit_on);
+        self.toggle_card(ui, "wide_left_atomic", "cell_wide_left_atomic", "cell_wide_left_atomic_note", true);
+        self.toggle_card(ui, "card_compare_tree", "cell_card_compare_tree", "cell_card_compare_tree_note", true);
+        self.toggle_card(ui, "card_fetch_one_barrier", "cell_card_fetch_one_barrier", "cell_card_fetch_one_barrier_note", true);
+        self.toggle_card(ui, "card_state_hoist", "cell_card_state_hoist", "cell_card_state_hoist_note", true);
+        self.toggle_card(ui, "shader_opt_scan", "cell_shader_opt_scan", "cell_shader_opt_scan_note", true);
+        self.toggle_card(ui, "shader_licm_probe", "cell_shader_licm_probe", "cell_shader_licm_probe_note", true);
         head(ui, self.t("grp_extra"), false);
         let mut extra = self.s.get("extra").to_owned();
         let mut extra_focused = false;
@@ -5155,7 +5231,9 @@ impl App {
             if !overrides.is_empty() {
                 let list = overrides
                     .iter()
-                    .map(|(name, screen, extra)| format!("{name}: {screen} -> {extra}"))
+                    .map(|(name, screen, extra)| {
+                        format!("{}: {screen} -> {extra}", self.flag_display(name))
+                    })
                     .collect::<Vec<_>>()
                     .join("; ");
                 banner(ui, &fmt(self.t("extra_override"), &[&list]), true);
@@ -5166,7 +5244,9 @@ impl App {
             if !cells.is_empty() {
                 let list = cells
                     .iter()
-                    .map(|(name, preset, cell)| format!("{name}: {preset} -> {cell}"))
+                    .map(|(name, preset, cell)| {
+                        format!("{}: {preset} -> {cell}", self.flag_display(name))
+                    })
                     .collect::<Vec<_>>()
                     .join("; ");
                 banner(ui, &fmt(self.t("cell_override"), &[&list]), true);

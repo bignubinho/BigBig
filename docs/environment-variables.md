@@ -278,6 +278,13 @@ The F10 unit tests set `CLANCY_TEST_F10_CONTROLS_CHILD` to the parent test proce
 | `CLANCY_HEAP_K2_SHADOW` | `1`/`on` | off | Opt-in: K2 dirty/clean shadow counters with false-skip oracle (skips nothing; measures the would-skip population and its update cost). |
 | `CLANCY_HEAP_HOLD_MOVE` | `1`/`on` | off | Opt-in, needs `CLANCY_HEAP_KERNEL_EMIT`: K1 spans drain by value (plain-owned Arc moves into holds, no second clone) and kernel candidates skip the redundant sort/dedup. Runtime-only. |
 | `CLANCY_CARD_PASSES_LOG` | `1`/`on` | off | Opt-in counters only: hash/compare passes over copies in the card's memory said at info (CARD_FETCH volume judge). Runtime-only. |
+| `CLANCY_HEAP_RESOLVE_NO_CLONE` | `1`/`on` | off | Opt-in, needs the heap kernel: the tuple queued to the kernel is cloned only for a slot that changed. Same queued set and order. Runtime-only. |
+| `CLANCY_HEAP_CHECKSUM_ONCE` | `1`/`on` | off | Opt-in, needs the heap kernel: Rust span checksum cached with the published snapshot, kernel checksum fused into emit; the compare still runs every pass. Runtime-only. |
+| `CLANCY_WIDE_LEFT_ATOMIC` | `1`/`on` | off | Opt-in: the wide thread pool counts a batch's remaining jobs atomically, no wrapper allocation or mutex per job. Same jobs and order. Runtime-only. |
+| `CLANCY_CARD_COMPARE_TREE` | `1`/`on` | off | Opt-in: card compare partial hashes reduced in a shared-memory tree instead of serially on thread 0. Same hash bits. Runtime-only. |
+| `CLANCY_CARD_FETCH_ONE_BARRIER` | `1`/`on` | off | Opt-in: card fetch ticket double-buffered by iteration parity, one group barrier a piece instead of two. Same tickets and bytes. Runtime-only. |
+| `CLANCY_CARD_STATE_HOIST` | `1`/`on` | off | Opt-in: card send-up root signature/pipeline state set once a list instead of once a copy. Same dispatches. Runtime-only. |
+| `CLANCY_HEAP_KERNEL_COUNTERS` | `1`/`on` | off | Opt-in counters only: kernel pending/rebuild/stale/alloc/watch deltas on the 1,000-compare line (the heap probe also turns it on in the pass). Runtime-only. |
 | `CLANCY_CARD_TIMES` | `1`/`on` | off | Opt-in diagnostic: GPU time summed by render phase/pipeline/upscaler/between lists in the log; timestamps perturb the measurement, judge on both sides of an A/B or neither. |
 | `CLANCY_F16_NATIVE` | `1`/`on` | off | Opt-in: exact native f32-to-f16 narrowing in translated shaders (same bits, fewer ops than emulation); shader identity, first open retranslates. |
 | `CLANCY_HEAP_PROBE` | `1`/`on` | off | Opt-in: heap-buffer pass split probe (timings in the log). |
