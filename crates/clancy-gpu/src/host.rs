@@ -9416,6 +9416,24 @@ impl Host {
         keep_small(number, (lease, list), held);
     }
 
+    /// Ahead of submission `number`'s lists, under the submission lock: the
+    /// clears of the owned copies' ranges freed since the last
+    /// (`crate::ownedslab::take_clears`), on the copy queue. The ranges are
+    /// placed again once this submission has finished (its queues run
+    /// behind the copies, [`Host::behind_copies`]); until then nothing
+    /// names them. Counted with the buffer objects' copies.
+    fn slab_clears_send(&self, number: u64) {
+        let Some((clears, cleared)) = crate::ownedslab::take_clears() else {
+            return;
+        };
+        let copies: Vec<CopyUp> = clears
+            .into_iter()
+            .map(|(from, to, at, len)| CopyUp { class: CopyClass::Object, to, from, offset: 0, at, len })
+            .collect();
+        self.copy_send(number, &copies);
+        retire((copies, cleared));
+    }
+
     fn small_send(&self, number: u64) {
         let _zone = clancy_tracy::zone!("small_send");
         let owned = if crate::shadow::owned_sends_waiting() { crate::shadow::owned_sends(number) } else { Vec::new() };
@@ -13273,6 +13291,11 @@ impl Host {
         SENT_OBJECTS.with(|s| *s.borrow_mut() = sent_objects);
         #[cfg(feature = "diagnostics")]
         crate::bufobj::check::sweep();
+        // The ranges of owned copies freed since (`CLANCY_SLAB_REUSE`):
+        // cleared on the copy queue, placed again once this has finished.
+        if crate::ownedslab::clears_waiting() {
+            self.slab_clears_send(this_submission);
+        }
         // Taken buffers' and buffer objects' bytes
         // (`crate::shadow::owned_sends`): up ahead of everything.
         crate::submitzones::to(crate::submitzones::Place::SmallSend);
