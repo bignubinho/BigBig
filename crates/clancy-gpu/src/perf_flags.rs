@@ -155,6 +155,14 @@ pub(crate) const FLAGS: &[&str] = &[
     "CLANCY_HEAP_COMPARE_EVERY",
     "CLANCY_CARD_BEFORE_LAZY",
     "CLANCY_SEND_EARLY_OUT",
+    // V4.18 ranking pack (Vodka/Funk/OceanDrive/Tequila/
+    // Mothercore/Dagorhir audit): opt-in, runtime-only.
+    "CLANCY_THIN_EMPTY_SKIP",
+    "CLANCY_DISPATCH_CLAMP",
+    "CLANCY_PACE_PRECISE",
+    "CLANCY_CARD_COMPARE_MERGE_RUNS",
+    "CLANCY_REAPER_BATCH",
+    "CLANCY_KEEP_SHOWN_STATS",
 ];
 
 fn format_flag_log(var: &str, label: &str) -> String {
@@ -167,6 +175,67 @@ fn format_flag_log(var: &str, label: &str) -> String {
         clean = rest.trim();
     }
     format!("perf: {clean} ({var})")
+}
+
+/// V4.18 ranking pack flags, all opt-in (`=1` on), all
+/// runtime-only: an A/B toggle never cools the manifest.
+macro_rules! v418_flag {
+    ($name:ident, $var:literal, $doc:literal) => {
+        #[doc = $doc]
+        #[inline]
+        pub(crate) fn $name() -> bool {
+            static ON: OnceLock<bool> = OnceLock::new();
+            env_flag(&ON, $var, concat!("perf: ", $doc, " (", $var, ")"), false)
+        }
+    };
+}
+v418_flag!(thin_empty_skip, "CLANCY_THIN_EMPTY_SKIP", "skip deferred lists that only set state");
+v418_flag!(dispatch_clamp, "CLANCY_DISPATCH_CLAMP", "clamp direct dispatch dimensions to 65535");
+v418_flag!(pace_precise, "CLANCY_PACE_PRECISE", "precise hybrid sleep for frame pacing waits");
+v418_flag!(card_compare_merge_runs, "CLANCY_CARD_COMPARE_MERGE_RUNS", "merge overlapping card-compare hash runs");
+v418_flag!(reaper_batch, "CLANCY_REAPER_BATCH", "hand retired objects to the reaper in batches of 64");
+v418_flag!(keep_shown_stats, "CLANCY_KEEP_SHOWN_STATS", "count refused views shown as null (anti-flash sizing)");
+
+/// Each dispatch dimension clamped to the host limit of
+/// 65,535 groups (V4.18, Tequila audit): only ever changes
+/// a dispatch that is invalid on the host today. Pure.
+pub(crate) fn dispatch_clamp_dims(dims: [u32; 3]) -> [u32; 3] {
+    dims.map(|d| d.min(65_535))
+}
+
+/// Sorted ranges with overlapping or touching ones merged
+/// (V4.18, OceanDrive audit): the same set of bytes, fewer
+/// runs. Pure.
+pub(crate) fn merge_ranges(ranges: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let mut sorted = ranges.to_vec();
+    sorted.sort_unstable();
+    let mut out: Vec<(usize, usize)> = Vec::with_capacity(sorted.len());
+    for (from, to) in sorted {
+        match out.last_mut() {
+            Some(last) if from <= last.1 => last.1 = last.1.max(to),
+            _ => out.push((from, to)),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod v418_tests {
+    use super::{dispatch_clamp_dims, merge_ranges};
+
+    #[test]
+    fn dispatch_clamp_only_touches_invalid_dimensions() {
+        assert_eq!(dispatch_clamp_dims([0, 1, 65_535]), [0, 1, 65_535]);
+        assert_eq!(dispatch_clamp_dims([65_536, u32::MAX, 7]), [65_535, 65_535, 7]);
+    }
+
+    #[test]
+    fn merge_ranges_keeps_the_same_bytes() {
+        assert_eq!(merge_ranges(&[]), []);
+        assert_eq!(merge_ranges(&[(10, 20), (0, 5)]), [(0, 5), (10, 20)]);
+        assert_eq!(merge_ranges(&[(0, 10), (5, 12), (12, 15), (30, 31)]), [(0, 15), (30, 31)]);
+        assert_eq!(merge_ranges(&[(0, 100), (10, 20)]), [(0, 100)]);
+    }
 }
 
 #[inline]

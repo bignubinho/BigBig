@@ -186,6 +186,26 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     // is never activated for him.
     ("rt_reduced", "off"),
     ("rt_no_hits", "off"),
+    // V4.18 ranking pack cells: off by default in code;
+    // the safe ones activated on Diego's install with
+    // the switch to turn off. compiler_guard defaults on
+    // (the engine default on AMD; off writes the =0).
+    // zlib_store and no_shader_replace are diagnostics,
+    // never activated for him. mip_bias is a picker.
+    ("thin_empty_skip", "off"),
+    ("dispatch_clamp", "off"),
+    ("made_ready", "off"),
+    ("mips_visible_prio", "off"),
+    ("mips_expected_boost", "off"),
+    ("mips_take_unlocked", "off"),
+    ("reaper_batch", "off"),
+    ("pace_precise", "off"),
+    ("card_compare_merge_runs", "off"),
+    ("antiflash_count", "off"),
+    ("compiler_guard", "on"),
+    ("mip_bias", "off"),
+    ("zlib_store", "off"),
+    ("no_shader_replace", "off"),
 ];
 
 /// The keys a Reset puts back to their defaults: every choice of the pages (the game folder is
@@ -244,6 +264,8 @@ pub const PROFILE_KEYS: &[&str] = &[
     "barrier_batch", "slab_reuse", "async_log", "heap_compare_sample", "card_before_lazy", "send_early_out", "pipeline_inworld_4", "drain_carry",
     "fsr_fg_proxy", "recording_time_sample", "vram_governor_enforce", "denoiser_raw", "quality_shadows", "quality_rt", "quality_reflection",
     "rt_reduced", "rt_no_hits",
+    "thin_empty_skip", "dispatch_clamp", "made_ready", "mips_visible_prio", "mips_expected_boost", "mips_take_unlocked", "reaper_batch",
+    "pace_precise", "card_compare_merge_runs", "antiflash_count", "compiler_guard", "mip_bias", "zlib_store", "no_shader_replace",
 ];
 
 /// The keys a profile never carries: folders, the launcher's language,
@@ -286,6 +308,8 @@ const CHOICE_KEYS: &[&str] = &[
     "barrier_batch", "slab_reuse", "async_log", "heap_compare_sample", "card_before_lazy", "send_early_out", "pipeline_inworld_4", "drain_carry",
     "fsr_fg_proxy", "recording_time_sample", "vram_governor_enforce", "denoiser_raw", "quality_shadows", "quality_rt", "quality_reflection",
     "rt_reduced", "rt_no_hits",
+    "thin_empty_skip", "dispatch_clamp", "made_ready", "mips_visible_prio", "mips_expected_boost", "mips_take_unlocked", "reaper_batch",
+    "pace_precise", "card_compare_merge_runs", "antiflash_count", "compiler_guard", "mip_bias", "zlib_store", "no_shader_replace",
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]

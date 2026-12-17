@@ -5143,6 +5143,29 @@ impl State {
         self.observe_rr_dispatch(p);
         let asked = [x, y, z];
         let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
+        // V4.18 (`CLANCY_DISPATCH_CLAMP`, Tequila audit): a
+        // direct dispatch past the host's 65,535-group
+        // dimension limit is invalid there (the split path
+        // below only covers X with a group base); clamp
+        // each dimension instead of handing the host an
+        // invalid dispatch. In range, nothing changes.
+        let [x, y, z] = if crate::perf_flags::dispatch_clamp() {
+            let clamped = crate::perf_flags::dispatch_clamp_dims([x, y, z]);
+            if clamped != [x, y, z] {
+                static CLAMPED: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(0);
+                let n = CLAMPED.fetch_add(1, Ordering::Relaxed) + 1;
+                if n == 1 || n % 10_000 == 0 {
+                    tracing::warn!(
+                        clamped = n,
+                        "dispatch clamped to 65535 a dimension (CLANCY_DISPATCH_CLAMP)"
+                    );
+                }
+            }
+            clamped
+        } else {
+            [x, y, z]
+        };
         #[cfg(feature = "diagnostics")]
         if threads {
             let all = |n: [u32; 3]| n.iter().map(|n| u64::from(*n)).product();
@@ -7117,6 +7140,24 @@ impl State {
                 }
                 Got::Direct(view) | Got::Other(view) => Some(view),
                 Got::Refused(view) => {
+                    // V4.18 (`CLANCY_KEEP_SHOWN_STATS`,
+                    // OceanDrive audit): count refused views
+                    // shown as null -- the black-flash
+                    // candidates -- before any hold is
+                    // built, so its size is measured first.
+                    // Counting only; the null path below is
+                    // untouched.
+                    if crate::perf_flags::keep_shown_stats() {
+                        static REFUSED_NULL: std::sync::atomic::AtomicU64 =
+                            std::sync::atomic::AtomicU64::new(0);
+                        let n = REFUSED_NULL.fetch_add(1, Ordering::Relaxed) + 1;
+                        if n % 5_000 == 0 {
+                            tracing::info!(
+                                refused_null = n,
+                                "refused views shown as null so far (CLANCY_KEEP_SHOWN_STATS)"
+                            );
+                        }
+                    }
                     null_read(&view);
                     let index = match kept_as(Own::Refused) {
                         Some(index) => index,

@@ -249,6 +249,8 @@ const SEARCH_INDEX: &[(&str, usize)] = &[
     ("cell_barrier_batch", 5), ("cell_slab_reuse", 5), ("cell_async_log", 5), ("cell_heap_compare_sample", 5), ("cell_card_before_lazy", 5), ("cell_send_early_out", 5), ("cell_pipeline4", 5), ("cell_drain_carry", 5),
     ("cell_fsr_fg_proxy", 5), ("cell_recording_time_sample", 5), ("cell_vram_governor_enforce", 5), ("cell_denoiser_raw", 5), ("cell_quality_shadows", 5), ("cell_quality_rt", 5), ("cell_quality_reflection", 5),
     ("cell_rt_reduced", 5), ("cell_rt_no_hits", 5),
+    ("cell_thin_empty_skip", 5), ("cell_dispatch_clamp", 5), ("cell_made_ready", 5), ("cell_mips_visible_prio", 5), ("cell_mips_expected_boost", 5), ("cell_mips_take_unlocked", 5), ("cell_reaper_batch", 5),
+    ("cell_pace_precise", 5), ("cell_card_compare_merge_runs", 5), ("cell_antiflash_count", 5), ("cell_compiler_guard", 5), ("cell_mip_bias", 5), ("cell_zlib_store", 5), ("cell_no_shader_replace", 5),
     ("mods_load", 6), ("store_ultimate", 6), ("store_vice_city", 6),
     ("spotify_title", 6), ("os_title", 6),
     ("t_ab", 7), ("t_zip", 7), ("t_logs", 7), ("t_cache", 7),
@@ -868,6 +870,19 @@ impl App {
             "CLANCY_VRAM_GOVERNOR" => Some("cell_vram_governor_enforce"),
             "CLANCY_TITLE_DENOISERS" => Some("cell_denoiser_raw"),
             "CLANCY_RT_NO_HITS" => Some("cell_rt_no_hits"),
+            "CLANCY_THIN_EMPTY_SKIP" => Some("cell_thin_empty_skip"),
+            "CLANCY_DISPATCH_CLAMP" => Some("cell_dispatch_clamp"),
+            "CLANCY_OPT_MADE_READY" => Some("cell_made_ready"),
+            "CLANCY_MIPS_VISIBLE_PRIO" => Some("cell_mips_visible_prio"),
+            "CLANCY_MIPS_EXPECTED_BOOST" => Some("cell_mips_expected_boost"),
+            "CLANCY_MIPS_TAKE_UNLOCKED" => Some("cell_mips_take_unlocked"),
+            "CLANCY_REAPER_BATCH" => Some("cell_reaper_batch"),
+            "CLANCY_PACE_PRECISE" => Some("cell_pace_precise"),
+            "CLANCY_CARD_COMPARE_MERGE_RUNS" => Some("cell_card_compare_merge_runs"),
+            "CLANCY_KEEP_SHOWN_STATS" => Some("cell_antiflash_count"),
+            "CLANCY_COMPILER_GUARD" => Some("cell_compiler_guard"),
+            "CLANCY_MIP_BIAS" => Some("cell_mip_bias"),
+            "CLANCY_ZLIB_STORE" => Some("cell_zlib_store"),
             _ => None,
         };
         match key {
@@ -1682,6 +1697,7 @@ impl App {
             // V4.08 stepped cells: `off` = the engine/preset value.
             "ryzen_thin" => vec![("off".into(), t("v_off_f")), ("5".into(), "5".into()), ("4".into(), "4".into())],
             "ryzen_ds" => vec![("off".into(), t("v_off_f")), ("4".into(), "4".into()), ("3".into(), "3".into())],
+            "mip_bias" => vec![("off".into(), t("v_off_f")), ("auto-soft".into(), "auto-soft".into())],
             "ryzen_early" => vec![("off".into(), t("v_off_f")), ("2".into(), "2".into()), ("3".into(), "3".into())],
             _ => Vec::new(),
         };
@@ -4235,6 +4251,20 @@ impl App {
                 "quality_reflection" => "cell_quality_reflection",
                 "rt_reduced" => "cell_rt_reduced",
                 "rt_no_hits" => "cell_rt_no_hits",
+                "thin_empty_skip" => "cell_thin_empty_skip",
+                "dispatch_clamp" => "cell_dispatch_clamp",
+                "made_ready" => "cell_made_ready",
+                "mips_visible_prio" => "cell_mips_visible_prio",
+                "mips_expected_boost" => "cell_mips_expected_boost",
+                "mips_take_unlocked" => "cell_mips_take_unlocked",
+                "reaper_batch" => "cell_reaper_batch",
+                "pace_precise" => "cell_pace_precise",
+                "card_compare_merge_runs" => "cell_card_compare_merge_runs",
+                "antiflash_count" => "cell_antiflash_count",
+                "compiler_guard" => "cell_compiler_guard",
+                "mip_bias" => "cell_mip_bias",
+                "zlib_store" => "cell_zlib_store",
+                "no_shader_replace" => "cell_no_shader_replace",
                 "pipeline_wait" => "wait",
                 "priority" => "prio",
                 "mods" => "mods_load",
@@ -5331,6 +5361,20 @@ impl App {
             eprintln!("reduced ray tracing not put back: {e}");
         }
         self.toggle_card(ui, "rt_no_hits", "cell_rt_no_hits", "cell_rt_no_hits_note", true);
+        self.toggle_card(ui, "thin_empty_skip", "cell_thin_empty_skip", "cell_thin_empty_skip_note", true);
+        self.toggle_card(ui, "dispatch_clamp", "cell_dispatch_clamp", "cell_dispatch_clamp_note", true);
+        self.toggle_card(ui, "made_ready", "cell_made_ready", "cell_made_ready_note", true);
+        self.toggle_card(ui, "mips_visible_prio", "cell_mips_visible_prio", "cell_mips_visible_prio_note", true);
+        self.toggle_card(ui, "mips_expected_boost", "cell_mips_expected_boost", "cell_mips_expected_boost_note", true);
+        self.toggle_card(ui, "mips_take_unlocked", "cell_mips_take_unlocked", "cell_mips_take_unlocked_note", true);
+        self.toggle_card(ui, "reaper_batch", "cell_reaper_batch", "cell_reaper_batch_note", true);
+        self.toggle_card(ui, "pace_precise", "cell_pace_precise", "cell_pace_precise_note", true);
+        self.toggle_card(ui, "card_compare_merge_runs", "cell_card_compare_merge_runs", "cell_card_compare_merge_runs_note", true);
+        self.toggle_card(ui, "antiflash_count", "cell_antiflash_count", "cell_antiflash_count_note", true);
+        self.toggle_card(ui, "compiler_guard", "cell_compiler_guard", "cell_compiler_guard_note", true);
+        self.picker_card(ui, "mip_bias", "cell_mip_bias", "cell_mip_bias_note", true);
+        self.toggle_card(ui, "zlib_store", "cell_zlib_store", "cell_zlib_store_note", true);
+        self.toggle_card(ui, "no_shader_replace", "cell_no_shader_replace", "cell_no_shader_replace_note", true);
         head(ui, self.t("grp_extra"), false);
         let mut extra = self.s.get("extra").to_owned();
         let mut extra_focused = false;

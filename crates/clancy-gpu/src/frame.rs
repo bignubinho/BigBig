@@ -69,6 +69,27 @@ fn even_pacing() -> bool {
     }
 }
 
+/// V4.18 (`CLANCY_PACE_PRECISE`, Funk audit): sleep most
+/// of a pacing wait, then spin at most 500 us to the
+/// deadline, so the wait ends on time instead of a
+/// scheduler quantum late. Inert when the wait is zero
+/// (a late frame) and capped so a 6-core part does not
+/// burn a core. Off, the plain sleep it replaces.
+fn pace_sleep(wait: Duration) {
+    if wait.is_zero() {
+        return;
+    }
+    if !crate::perf_flags::pace_precise() || wait <= Duration::from_micros(600) {
+        std::thread::sleep(wait);
+        return;
+    }
+    let deadline = Instant::now() + wait;
+    std::thread::sleep(wait - Duration::from_micros(500));
+    while Instant::now() < deadline {
+        std::hint::spin_loop();
+    }
+}
+
 fn clock() -> std::sync::MutexGuard<'static, Option<Clock>> {
     CLOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -243,14 +264,14 @@ pub(crate) extern "system" fn wait(
     crate::framewaits::slept(wait.min(limit).as_micros() as u64);
     let hr = if wait > limit {
         if !limit.is_zero() {
-            std::thread::sleep(limit);
+            pace_sleep(limit);
         }
         TIMEOUT
     } else {
         // V3.5 (CPU-10): a late frame's wait is zero; Sleep(0) there
         // yields the core exactly when the frame must finish.
         if !wait.is_zero() {
-            std::thread::sleep(wait);
+            pace_sleep(wait);
         }
         last(kind).fetch_max(tick, Ordering::Relaxed);
         if even {

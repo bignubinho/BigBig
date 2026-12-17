@@ -12,6 +12,34 @@ rollback. Measurement hardware: RX 9070 16 GB + Ryzen 5 5600 + 32 GB
 DDR4-3200, 2560×1440. Goal: everything on full, 35 native fps, no ugly
 picture.
 
+## V4.18 - ranking pack (Vodka, Funk, OceanDrive, Tequila, Mothercore, Dagorhir)
+
+- Piece-by-piece audit of the ranking builds against our
+  code: what we already had was not duplicated (grouped
+  card notices, on-screen textures first, paced uploads,
+  AMD compiler protection and the read-helper floor were
+  already active); what was missing landed behind switches
+  in Advanced, off in code and activated on Diego's
+  install to test, always with the switch to turn off.
+- New: skip state-only lists, clamp giant card compute,
+  check textures without locking, on-screen textures first
+  and expected textures early (their own switches), pick
+  textures without locking, clean memory in batches,
+  precise frame pacing, merge card checks, count black
+  flashes in the log, visible AMD compiler protection and
+  sharper textures under FSR (soft, no doubled offset).
+- Diagnostics off and not activated: keep reads on disk
+  (it caused second-long hitches) and no effect
+  replacements (the picture may break and effects are
+  rebuilt).
+- Out with a reason: holding an old texture against
+  flashes, skipping a check without proof and merging a
+  copy across a gap land first as counting/proof, not
+  blind; Dagorhir code is not copied (license) and
+  Mothercore becomes the diagnostic question above.
+- No FPS gain is claimed: the judge is a driving test in
+  the same dense area, with the log read after.
+
 ## V4.17 - reduced ray tracing + no-hits diagnostic
 
 - **Reduced ray tracing** (new switch in Advanced, off in

@@ -11,6 +11,35 @@ Base: Clancy oficial v1.8.3, fork lado a lado, oficial intacto como rollback.
 Hardware de medição: RX 9070 16 GB + Ryzen 5 5600 + 32 GB DDR4-3200,
 2560×1440. Meta: tudo no full, 35 fps nativos, sem gráfico feio.
 
+## V4.18 - pacote do ranking (Vodka, Funk, OceanDrive, Tequila, Mothercore, Dagorhir)
+
+- Auditoria peça a peça dos builds do ranking contra o
+  nosso código: o que já tínhamos equivalente não foi
+  duplicado (barreira em grupo, textura da tela primeiro,
+  ritmo de envio, proteção do compilador AMD e piso de
+  ajudantes de leitura já estavam ativos); o que faltava
+  entrou atrás de interruptor no Avançado, desligado no
+  código e ativado na instalação do Diego para testar,
+  sempre com opção de desligar.
+- Novos: pular lista só de estado, travar cálculo gigante
+  da placa, conferir textura sem travar, textura da tela
+  primeiro e adiantar a esperada (interruptores próprios),
+  separar textura sem travar, limpar memória em lotes,
+  ritmo de quadro preciso, juntar conferências da placa,
+  contar piscadas pretas no registro, proteção do
+  compilador AMD visível e textura mais nítida no FSR
+  (suave, sem dobrar o ajuste).
+- Diagnósticos desligados e não ativados: guardar leitura
+  em disco (já causou engasgo de segundos) e sem troca de
+  efeito (imagem pode quebrar e os efeitos são refeitos).
+- Fora com motivo: segurar textura velha contra piscada,
+  pular conferência sem prova e juntar cópia com buraco
+  entram primeiro como contagem/prova, não no escuro;
+  código do Dagorhir não é copiado (licença) e o
+  Mothercore vira a pergunta do diagnóstico acima.
+- Nenhum ganho de FPS é declarado: o juiz é o teste
+  dirigindo na mesma área densa, com o registro lido depois.
+
 ## V4.17 - raio de luz reduzido + diagnóstico sem acerto
 
 - **Raio de luz reduzido** (interruptor novo no Avançado,

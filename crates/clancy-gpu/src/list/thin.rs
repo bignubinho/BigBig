@@ -177,6 +177,43 @@ unsafe fn com_release(ptr: This) {
     release(ptr);
 }
 
+/// V4.18: state-only list ops for
+/// `CLANCY_THIN_EMPTY_SKIP` -- setting state a discarded
+/// list never uses. Everything else (draw, dispatch,
+/// copy, barrier, upload, clear, query, sync, indirect)
+/// is work. Conservative on purpose: an op not named
+/// here keeps its list.
+fn state_only_op(op: u64) -> bool {
+    matches!(
+        op,
+        x if x == Plain::TOPOLOGY as u64
+            || x == Plain::STENCIL_REF as u64
+            || x == Plain::DEPTH_BOUNDS as u64
+            || x == Plain::QUAD_MASK as u64
+            || x == Plain::COMPUTE_CONSTANT as u64
+            || x == Plain::GRAPHICS_CONSTANT as u64
+            || x == Plain::COMPUTE_VIEW as u64
+            || x == Plain::GRAPHICS_VIEW as u64
+            || x == Plain::SET_PIPELINE as u64
+            || x == RESET
+            || x == CLOSE
+            || x == VIEWPORTS
+            || x == SCISSORS
+            || x == BLEND_FACTOR
+            || x == HEAPS
+            || x == COMPUTE_CONSTANTS
+            || x == GRAPHICS_CONSTANTS
+            || x == INDEX_BUFFER
+            || x == VERTEX_BUFFERS
+            || x == TARGETS
+            || x == TABLE
+            || x == ROOT_VIEW
+    )
+}
+
+/// State-only lists dropped by `CLANCY_THIN_EMPTY_SKIP`.
+static THIN_EMPTY_SKIPPED: AtomicU64 = AtomicU64::new(0);
+
 fn release_refs(refs: Vec<usize>) {
     for ptr in refs {
         // SAFETY: every entry came from `Front::retain`, which called `com_add_ref`.
@@ -199,6 +236,12 @@ pub(super) struct Front {
     last_ref: usize,
     closed: bool,
     submitted: bool,
+    /// V4.18 (`CLANCY_THIN_EMPTY_SKIP`): any op that does
+    /// work was recorded (draw, dispatch, copy, barrier,
+    /// upload, clear, query, sync...). State-only ops do
+    /// not set it; a list that closes without it is
+    /// dropped instead of translated and submitted.
+    saw_work: bool,
     /// Blocks [`allocate_upload`] handed out while nothing was recorded (the
     /// list closed): kept until the next reset, as without the deferral.
     unrecorded: Vec<Vec<u8>>,
@@ -261,6 +304,7 @@ impl Front {
         self.unrecorded.clear();
         self.closed = false;
         self.submitted = false;
+        self.saw_work = false;
         self.retain(pipeline);
         self.put(RESET, &[pipeline as u64]);
     }
@@ -269,6 +313,9 @@ impl Front {
     fn put(&mut self, op: u64, args: &[u64]) {
         if self.closed || self.recording.is_none() {
             return;
+        }
+        if !state_only_op(op) {
+            self.saw_work = true;
         }
         self.words.push(op | (args.len() as u64) << 16);
         self.words.extend_from_slice(args);
@@ -281,6 +328,9 @@ impl Front {
     fn put_with(&mut self, op: u64, args: &[u64], blobs: &[&[u8]]) {
         if self.closed || self.recording.is_none() {
             return;
+        }
+        if !state_only_op(op) {
+            self.saw_work = true;
         }
         let at = self.words.len();
         self.words.push(0);
@@ -339,6 +389,43 @@ impl Front {
 
     fn close(&mut self) {
         if self.closed {
+            return;
+        }
+        // V4.18 (`CLANCY_THIN_EMPTY_SKIP`, Vodka audit): a
+        // list that only set state and never handed a chunk
+        // over has no effect once discarded -- the next
+        // list resets its own state -- so it is dropped
+        // here instead of translated, scheduled and waited
+        // on at submission (which already omits a null
+        // back). Barriers, uploads and every work op mark
+        // `saw_work`, so only pure state is skipped; a
+        // handed-over chunk or an upload block also keeps
+        // the list. Off, the path below is untouched.
+        if crate::perf_flags::thin_empty_skip()
+            && !self.saw_work
+            && self.unrecorded.is_empty()
+            && let Some(recording) = &self.recording
+            && {
+                let inner = held(&recording.inner);
+                inner.chunks.is_empty() && !inner.scheduled && inner.back == 0
+            }
+        {
+            self.closed = true;
+            self.words.clear();
+            self.last_ref = 0;
+            let refs = std::mem::take(&mut self.refs);
+            if !refs.is_empty() {
+                release_refs(refs);
+            }
+            recording.done.store(true, Release);
+            recording.moved.notify_all();
+            let skipped = THIN_EMPTY_SKIPPED.fetch_add(1, Relaxed) + 1;
+            if skipped == 1 || skipped % 100_000 == 0 {
+                tracing::info!(
+                    skipped,
+                    "deferred lists: state-only lists skipped (CLANCY_THIN_EMPTY_SKIP)"
+                );
+            }
             return;
         }
         self.put(CLOSE, &[]);

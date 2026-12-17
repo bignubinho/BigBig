@@ -494,6 +494,17 @@ const RUNTIME_ONLY: &[&str] = &[
     "CLANCY_SEND_EARLY_OUT",
     "CLANCY_SUBRENDER_TIME_SAMPLE",
     "CLANCY_FSR_FG_PROXY",
+    // V4.18 ranking pack: when work runs / how it is
+    // counted, never a pipeline description. Not
+    // CLANCY_SHADER_REPLACE (a description input) -- the
+    // no-replace diagnostic retranslates on purpose.
+    "CLANCY_THIN_EMPTY_SKIP",
+    "CLANCY_DISPATCH_CLAMP",
+    "CLANCY_PACE_PRECISE",
+    "CLANCY_CARD_COMPARE_MERGE_RUNS",
+    "CLANCY_REAPER_BATCH",
+    "CLANCY_KEEP_SHOWN_STATS",
+    "CLANCY_COMPILER_GUARD",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["CLANCY_PRELOAD_", "CLANCY_LOG_"];

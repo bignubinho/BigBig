@@ -1550,15 +1550,37 @@ fn bury(finished: u64) {
     {
         let prev = REAPER_BYTES.fetch_add(batch_bytes, Ordering::Relaxed);
         if prev.saturating_add(batch_bytes) <= REAPER_BYTE_BUDGET {
-            if let Err(
-                std::sync::mpsc::TrySendError::Full((bytes, batch))
-                | std::sync::mpsc::TrySendError::Disconnected((bytes, batch)),
-            ) = tx.try_send((batch_bytes, release_done))
-            {
-                if bytes != 0 {
-                    REAPER_BYTES.fetch_sub(bytes, Ordering::Relaxed);
+            // V4.18 (`CLANCY_REAPER_BATCH`, Tequila audit):
+            // hand the reaper at most 64 entries a batch, so
+            // one bury cannot queue an unbounded drop list
+            // behind the channel; the byte budget above is
+            // unchanged and a full channel still drops
+            // inline. Off, one batch as before.
+            let mut rest = release_done;
+            loop {
+                let batch: Vec<ReleaseEntry> = if crate::perf_flags::reaper_batch()
+                    && rest.len() > 64
+                {
+                    rest.drain(..64).collect()
+                } else {
+                    std::mem::take(&mut rest)
+                };
+                let bytes = batch
+                    .iter()
+                    .fold(0usize, |acc, (_, b, _)| acc.saturating_add(*b));
+                if let Err(
+                    std::sync::mpsc::TrySendError::Full((bytes, batch))
+                    | std::sync::mpsc::TrySendError::Disconnected((bytes, batch)),
+                ) = tx.try_send((bytes, batch))
+                {
+                    if bytes != 0 {
+                        REAPER_BYTES.fetch_sub(bytes, Ordering::Relaxed);
+                    }
+                    drop(batch);
                 }
-                drop(batch);
+                if rest.is_empty() {
+                    break;
+                }
             }
             return;
         }
@@ -11268,6 +11290,21 @@ impl Host {
                         list.SetComputeRootShaderResourceView(1, shadow.buffer.GetGPUVirtualAddress());
                         list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
                         list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
+                        // V4.18 (`CLANCY_CARD_COMPARE_MERGE_RUNS`,
+                        // OceanDrive audit): overlapping or
+                        // touching declared ranges hash the
+                        // same pieces twice; merging them
+                        // first hashes the same set of bytes
+                        // in fewer dispatches, like the
+                        // compare plan already merges spans.
+                        let merged;
+                        let ranges: &[(usize, usize)] =
+                            if crate::perf_flags::card_compare_merge_runs() {
+                                merged = crate::perf_flags::merge_ranges(ranges);
+                                &merged
+                            } else {
+                                ranges
+                            };
                         let runs: Vec<crate::shadow::CardSpan> = if whole.iter().any(|s| Arc::ptr_eq(s, shadow)) {
                             vec![shadow.card_run(0, usize::MAX)]
                         } else {

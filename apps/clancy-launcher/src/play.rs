@@ -1513,6 +1513,60 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
         // nothing, so the file's value (today off) stands.
         set(&mut e, "CLANCY_TITLE_DENOISERS", "reflections raw".into());
     }
+    // V4.18 ranking pack cells (Vodka/Funk/OceanDrive/
+    // Tequila/Mothercore/Dagorhir audit): off by default
+    // in code, the safe ones activated on Diego's install
+    // with the switch to turn off; extra keeps the last
+    // word and no preset sets them. zlib_store (hitch
+    // history) and no_shader_replace (retranslates, may
+    // break the picture) are diagnostics, never activated
+    // for him. compiler_guard only writes when off, so
+    // the engine's AMD default stands while on.
+    if s.on("thin_empty_skip") {
+        set(&mut e, "CLANCY_THIN_EMPTY_SKIP", "1".into());
+    }
+    if s.on("dispatch_clamp") {
+        set(&mut e, "CLANCY_DISPATCH_CLAMP", "1".into());
+    }
+    if s.on("made_ready") {
+        set(&mut e, "CLANCY_OPT_MADE_READY", "1".into());
+    }
+    if s.on("mips_visible_prio") {
+        set(&mut e, "CLANCY_MIPS_VISIBLE_PRIO", "1".into());
+    }
+    if s.on("mips_expected_boost") {
+        set(&mut e, "CLANCY_MIPS_EXPECTED_BOOST", "1".into());
+    }
+    if s.on("mips_take_unlocked") {
+        set(&mut e, "CLANCY_MIPS_TAKE_UNLOCKED", "1".into());
+    }
+    if s.on("reaper_batch") {
+        set(&mut e, "CLANCY_REAPER_BATCH", "1".into());
+    }
+    if s.on("pace_precise") {
+        set(&mut e, "CLANCY_PACE_PRECISE", "1".into());
+    }
+    if s.on("card_compare_merge_runs") {
+        set(&mut e, "CLANCY_CARD_COMPARE_MERGE_RUNS", "1".into());
+    }
+    if s.on("antiflash_count") {
+        set(&mut e, "CLANCY_KEEP_SHOWN_STATS", "1".into());
+    }
+    if !s.on("compiler_guard") {
+        set(&mut e, "CLANCY_COMPILER_GUARD", "0".into());
+    }
+    if s.get("mip_bias") == "auto-soft" {
+        // Soft only: plain auto would sum the upscaler
+        // bias twice with the secondary bias on.
+        set(&mut e, "CLANCY_MIP_BIAS", "auto-soft".into());
+    }
+    if s.on("zlib_store") {
+        set(&mut e, "CLANCY_ZLIB_STORE", "1".into());
+        set(&mut e, "CLANCY_DSTORAGE_CACHE_GB", "32".into());
+    }
+    if s.on("no_shader_replace") {
+        set(&mut e, "CLANCY_SHADER_REPLACE", "0".into());
+    }
     if s.on("rt_no_hits") {
         // V4.17 diagnostic only, off by default and never
         // activated on Diego's install: every ray misses,
@@ -3211,6 +3265,90 @@ mod tests {
                     assert!(preset.extra.contains("CLANCY_VRAM_GOVERNOR=shadow"), "{} governor", preset.id);
                     continue;
                 }
+                assert!(!preset.extra.contains(flag), "{} ships {flag}", preset.id);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn v418_ranking_cells_defaults_env_extra_and_presets() {
+        // V4.18 ranking pack: safe cells off by default in
+        // code (compiler_guard on, the engine AMD default;
+        // mip_bias picker off), on writes exactly its flag,
+        // diagnostics off and exact, extra keeps last word,
+        // no preset sets a switch or ships a flag.
+        let d = scratch("v418");
+        let layer = layer_in(&d, false, false);
+        let mut s = Settings::default();
+        let toggles = [
+            "thin_empty_skip", "dispatch_clamp", "made_ready",
+            "mips_visible_prio", "mips_expected_boost",
+            "mips_take_unlocked", "reaper_batch", "pace_precise",
+            "card_compare_merge_runs", "antiflash_count",
+            "zlib_store", "no_shader_replace",
+        ];
+        for key in toggles {
+            assert!(!s.on(key), "{key} must be off by default");
+        }
+        assert!(s.on("compiler_guard"), "compiler guard on by default");
+        assert_eq!(s.get("mip_bias"), "off");
+        let env = environment(&s, &layer, true, "0");
+        let get = |e: &Vec<(String, String)>, k: &str| {
+            e.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone())
+        };
+        for flag in [
+            "CLANCY_THIN_EMPTY_SKIP", "CLANCY_DISPATCH_CLAMP",
+            "CLANCY_OPT_MADE_READY", "CLANCY_MIPS_VISIBLE_PRIO",
+            "CLANCY_MIPS_EXPECTED_BOOST", "CLANCY_MIPS_TAKE_UNLOCKED",
+            "CLANCY_REAPER_BATCH", "CLANCY_PACE_PRECISE",
+            "CLANCY_CARD_COMPARE_MERGE_RUNS", "CLANCY_KEEP_SHOWN_STATS",
+            "CLANCY_COMPILER_GUARD", "CLANCY_MIP_BIAS",
+            "CLANCY_ZLIB_STORE",
+        ] {
+            assert_eq!(get(&env, flag), None, "{flag} leaked while off");
+        }
+        assert_ne!(get(&env, "CLANCY_SHADER_REPLACE").as_deref(), Some("0"));
+        for key in toggles {
+            s.set(key, "on");
+        }
+        s.set("compiler_guard", "off");
+        s.set("mip_bias", "auto-soft");
+        let env = environment(&s, &layer, true, "0");
+        for (flag, want) in [
+            ("CLANCY_THIN_EMPTY_SKIP", "1"),
+            ("CLANCY_DISPATCH_CLAMP", "1"),
+            ("CLANCY_OPT_MADE_READY", "1"),
+            ("CLANCY_MIPS_VISIBLE_PRIO", "1"),
+            ("CLANCY_MIPS_EXPECTED_BOOST", "1"),
+            ("CLANCY_MIPS_TAKE_UNLOCKED", "1"),
+            ("CLANCY_REAPER_BATCH", "1"),
+            ("CLANCY_PACE_PRECISE", "1"),
+            ("CLANCY_CARD_COMPARE_MERGE_RUNS", "1"),
+            ("CLANCY_KEEP_SHOWN_STATS", "1"),
+            ("CLANCY_COMPILER_GUARD", "0"),
+            ("CLANCY_MIP_BIAS", "auto-soft"),
+            ("CLANCY_ZLIB_STORE", "1"),
+            ("CLANCY_DSTORAGE_CACHE_GB", "32"),
+            ("CLANCY_SHADER_REPLACE", "0"),
+        ] {
+            assert_eq!(get(&env, flag).as_deref(), Some(want), "{flag}");
+        }
+        s.set("extra", "CLANCY_THIN_EMPTY_SKIP=0;CLANCY_MIP_BIAS=off");
+        let env = environment(&s, &layer, true, "0");
+        assert_eq!(get(&env, "CLANCY_THIN_EMPTY_SKIP").as_deref(), Some("0"), "extra wins");
+        assert_eq!(get(&env, "CLANCY_MIP_BIAS").as_deref(), Some("off"), "extra wins");
+        for preset in crate::profiles::IMAGE_PRESETS {
+            for (key, _) in preset.settings {
+                assert!(
+                    !toggles.contains(key) && *key != "compiler_guard" && *key != "mip_bias",
+                    "{} sets a V4.18 cell",
+                    preset.id
+                );
+            }
+        }
+        for preset in crate::profiles::ENGINE_PRESETS {
+            for flag in ["CLANCY_THIN_EMPTY_SKIP", "CLANCY_PACE_PRECISE", "CLANCY_ZLIB_STORE"] {
                 assert!(!preset.extra.contains(flag), "{} ships {flag}", preset.id);
             }
         }
