@@ -361,6 +361,10 @@ const RUNTIME_ONLY: &[&str] = &[
     // V4.08 paging/kept cells: residence/wait, no pipeline.
     "CLANCY_PAGING_HEARTBEAT",
     "CLANCY_KEPT_TRIM_OUTSIDE",
+    // V4.09 shadow counters: logging only.
+    "CLANCY_REMAKE_STATS",
+    "CLANCY_COPY_FLUSH_STATS",
+    "CLANCY_ROOT_STATS",
     "CLANCY_DIRECT_SLAB",
     "CLANCY_SENDPREP_SPLIT",
     "CLANCY_PIPELINE_PREBIND",

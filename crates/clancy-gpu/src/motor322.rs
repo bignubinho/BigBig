@@ -390,6 +390,72 @@ fn staged_null_take() -> Vec<(&'static str, u64)> {
         .collect()
 }
 
+/// Remake shadow counts (V4.09): total, unchanged, away, null,
+/// changed, unchanged us, total us. Counter only.
+static REMAKE: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+
+/// Which remake class a slot is: 1 unchanged (same record key,
+/// view present), 2 away (held view of another texture), 3
+/// null (no view), 4 changed. Pure; `away` is the caller's
+/// REMADE_AWAY judgement.
+pub(crate) fn remake_class(prev_made: u64, current: u64, away: bool) -> usize {
+    if away {
+        2
+    } else if current == 0 {
+        3
+    } else if prev_made == current {
+        1
+    } else {
+        4
+    }
+}
+
+thread_local! {
+    /// Class of the remake this thread is making, for its time.
+    static REMAKE_CLASS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(crate) fn note_remake(prev_made: u64, current: u64, away: bool) -> usize {
+    let class = remake_class(prev_made, current, away);
+    REMAKE_CLASS.set(class);
+    if crate::perf_flags::remake_stats() {
+        REMAKE[0].fetch_add(1, Relaxed);
+        REMAKE[class].fetch_add(1, Relaxed);
+    }
+    class
+}
+
+pub(crate) fn note_remake_us(us: u64) {
+    if crate::perf_flags::remake_stats() {
+        REMAKE[6].fetch_add(us, Relaxed);
+        if REMAKE_CLASS.get() == 1 {
+            REMAKE[5].fetch_add(us, Relaxed);
+        }
+    }
+    REMAKE_CLASS.set(0);
+}
+
+/// Copy-flush shadow counts (V4.09): sends, runs, multi-run
+/// sends, runs in multi-run sends, bytes, submissions today
+/// for multi-run sends without the barrier. Counter only.
+static COPY_FLUSH: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+pub(crate) fn note_copy_flush(runs: u64, bytes: u64, barriers_on: bool) {
+    if !crate::perf_flags::copy_flush_stats() {
+        return;
+    }
+    COPY_FLUSH[0].fetch_add(1, Relaxed);
+    COPY_FLUSH[1].fetch_add(runs, Relaxed);
+    COPY_FLUSH[4].fetch_add(bytes, Relaxed);
+    if runs > 1 {
+        COPY_FLUSH[2].fetch_add(1, Relaxed);
+        COPY_FLUSH[3].fetch_add(runs, Relaxed);
+        if !barriers_on {
+            COPY_FLUSH[5].fetch_add(runs, Relaxed);
+        }
+    }
+}
+
 pub(crate) fn window_tick() {
     let vram = crate::perf_flags::vram_saving();
     let quad = crate::perf_flags::quad_mask_stats();
@@ -397,7 +463,10 @@ pub(crate) fn window_tick() {
     let census = crate::perf_flags::descriptor_census();
     let bogdy = crate::perf_flags::bogdy_audit_stats();
     let heartbeat = crate::perf_flags::paging_heartbeat();
-    if !vram && !quad && !indirect && !census && !bogdy && !heartbeat
+    let remake = crate::perf_flags::remake_stats();
+    let copy_flush = crate::perf_flags::copy_flush_stats();
+    let root = crate::perf_flags::root_stats();
+    if !vram && !quad && !indirect && !census && !bogdy && !heartbeat && !remake && !copy_flush && !root
         && !crate::perf_flags::pipeline_defer()
         && !crate::perf_flags::heap_trim_empty()
     {
@@ -462,6 +531,27 @@ pub(crate) fn window_tick() {
              ({} lists, upper bound: weight counted as lists only); worker prebind candidates {} \
              (mesh warm already covers mesh); AMD VRAM guard at 88% would-enter {} (budget {} MB)",
             b[0], b[1], b[2], b[3], b[4], b[5], b[6], guard.0, guard.1,
+        );
+    }
+    if remake {
+        let r: Vec<u64> = REMAKE.iter().map(|c| c.swap(0, Relaxed)).collect();
+        tracing::info!(
+            "motor322 remake shadow (CLANCY_REMAKE_STATS), 1000 submissions: remakes {} unchanged {} away {} null {} changed {}; unchanged {} us of {} us total (counter only, nothing skipped)",
+            r[0], r[1], r[2], r[3], r[4], r[5], r[6],
+        );
+    }
+    if copy_flush {
+        let c: Vec<u64> = COPY_FLUSH.iter().map(|x| x.swap(0, Relaxed)).collect();
+        tracing::info!(
+            "motor322 copy flush shadow (CLANCY_COPY_FLUSH_STATS), 1000 submissions: sends {} runs {} multi-run sends {} runs in them {} bytes {}; submissions today for multi-run sends without the barrier {} (counter only, nothing joined, no enhanced barrier)",
+            c[0], c[1], c[2], c[3], c[4], c[5],
+        );
+    }
+    if root {
+        let r = crate::pipeline::promote::root_stats_take();
+        tracing::info!(
+            "motor322 root shadow (CLANCY_ROOT_STATS), 1000 submissions: pipelines {} legacy dwords under32 {} 32-47 {} 48-55 {} 56-59 {} 60-63 {} 64+ {}; candidates {} promoted {} dropped {} (counter only, nothing promoted or reordered by this)",
+            r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9],
         );
     }
     if heartbeat {
@@ -533,6 +623,16 @@ pub(crate) fn window_tick() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remake_class_matrix_is_exact() {
+        assert_eq!(remake_class(7, 7, false), 1);
+        assert_eq!(remake_class(7, 7, true), 2);
+        assert_eq!(remake_class(7, 0, false), 3);
+        assert_eq!(remake_class(0, 0, false), 3);
+        assert_eq!(remake_class(7, 8, false), 4);
+        assert_eq!(remake_class(0, 8, false), 4);
+    }
 
     #[test]
     fn vram_saving_only_on_8gb_class_under_pressure() {

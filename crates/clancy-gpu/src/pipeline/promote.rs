@@ -200,7 +200,47 @@ pub(crate) struct Decision {
 /// nothing and is no error here: an over-budget legacy signature is
 /// refused where it always was, at serialization, with the count now
 /// logged first.
+/// Root shadow counts (V4.09, `CLANCY_ROOT_STATS`): pipelines,
+/// legacy-dword buckets (under 32, 32-47, 48-55, 56-59, 60-63,
+/// 64+), candidates, promoted, dropped. Counter only.
+static ROOT_STATS: [std::sync::atomic::AtomicU64; 10] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 10];
+
+/// Which legacy-dword bucket a pipeline lands in. Pure.
+pub(crate) fn root_dword_bucket(legacy_dwords: u32) -> usize {
+    match legacy_dwords {
+        0..32 => 1,
+        32..48 => 2,
+        48..56 => 3,
+        56..60 => 4,
+        60..64 => 5,
+        _ => 6,
+    }
+}
+
+pub(crate) fn root_stats_take() -> [u64; 10] {
+    std::array::from_fn(|i| ROOT_STATS[i].swap(0, std::sync::atomic::Ordering::Relaxed))
+}
+
+fn note_root_stats(legacy_dwords: u32, candidates: usize, decision: &Decision) {
+    if !crate::perf_flags::root_stats() {
+        return;
+    }
+    use std::sync::atomic::Ordering::Relaxed;
+    ROOT_STATS[0].fetch_add(1, Relaxed);
+    ROOT_STATS[root_dword_bucket(legacy_dwords)].fetch_add(1, Relaxed);
+    ROOT_STATS[7].fetch_add(candidates as u64, Relaxed);
+    ROOT_STATS[8].fetch_add(decision.promoted.len() as u64, Relaxed);
+    ROOT_STATS[9].fetch_add(decision.dropped as u64, Relaxed);
+}
+
 pub(crate) fn decide(enabled: bool, legacy_dwords: u32, candidates: &[Candidate]) -> Decision {
+    let decision = decide_inner(enabled, legacy_dwords, candidates);
+    note_root_stats(legacy_dwords, candidates.len(), &decision);
+    decision
+}
+
+fn decide_inner(enabled: bool, legacy_dwords: u32, candidates: &[Candidate]) -> Decision {
     let mut ordered: Vec<Candidate> = candidates.to_vec();
     ordered.sort_unstable();
     ordered.dedup();
@@ -234,6 +274,22 @@ mod tests {
 
     fn candidate(stage: u8, table_slot: u8, entry: u32, register: u32) -> Candidate {
         Candidate { stage, table_slot, entry, kind: CandidateKind::Srv, register }
+    }
+
+    #[test]
+    fn root_dword_buckets_are_bounded() {
+        assert_eq!(root_dword_bucket(0), 1);
+        assert_eq!(root_dword_bucket(31), 1);
+        assert_eq!(root_dword_bucket(32), 2);
+        assert_eq!(root_dword_bucket(47), 2);
+        assert_eq!(root_dword_bucket(48), 3);
+        assert_eq!(root_dword_bucket(55), 3);
+        assert_eq!(root_dword_bucket(56), 4);
+        assert_eq!(root_dword_bucket(59), 4);
+        assert_eq!(root_dword_bucket(60), 5);
+        assert_eq!(root_dword_bucket(63), 5);
+        assert_eq!(root_dword_bucket(64), 6);
+        assert_eq!(root_dword_bucket(200), 6);
     }
 
     #[test]

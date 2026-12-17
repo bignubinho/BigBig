@@ -130,6 +130,10 @@ pub(crate) const FLAGS: &[&str] = &[
     // V4.08 paging/kept cells: opt-in OFF, runtime-only.
     "CLANCY_PAGING_HEARTBEAT",
     "CLANCY_KEPT_TRIM_OUTSIDE",
+    // V4.09 shadow counters: counting only, runtime-only.
+    "CLANCY_REMAKE_STATS",
+    "CLANCY_COPY_FLUSH_STATS",
+    "CLANCY_ROOT_STATS",
 ];
 
 fn format_flag_log(var: &str, label: &str) -> String {
@@ -2041,6 +2045,35 @@ pub(crate) fn paging_heartbeat() -> bool {
 pub(crate) fn kept_trim_outside() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_flag(&ON, "CLANCY_KEPT_TRIM_OUTSIDE", "perf: kept trim outside the MIPS lock (CLANCY_KEPT_TRIM_OUTSIDE)", false)
+}
+
+/// Remake shadow counter (`CLANCY_REMAKE_STATS=1`, opt-in OFF,
+/// V4.09): descriptor remakes by unchanged/away/null/changed
+/// plus their time. Counter only; no skip. Runtime-only.
+#[inline]
+pub(crate) fn remake_stats() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_flag(&ON, "CLANCY_REMAKE_STATS", "perf: descriptor remake shadow counter (CLANCY_REMAKE_STATS)", false)
+}
+
+/// Copy-flush shadow counter (`CLANCY_COPY_FLUSH_STATS=1`,
+/// opt-in OFF, V4.09): copy-queue sends/runs/submissions.
+/// Counter only; no single-flush, no enhanced barrier.
+/// Runtime-only.
+#[inline]
+pub(crate) fn copy_flush_stats() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_flag(&ON, "CLANCY_COPY_FLUSH_STATS", "perf: copy flush shadow counter (CLANCY_COPY_FLUSH_STATS)", false)
+}
+
+/// Root-signature shadow counter (`CLANCY_ROOT_STATS=1`,
+/// opt-in OFF, V4.09): DWORD distribution and promoted/
+/// refused per pipeline. Counter only; no promote/reorder
+/// change. Runtime-only.
+#[inline]
+pub(crate) fn root_stats() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_flag(&ON, "CLANCY_ROOT_STATS", "perf: root signature shadow counter (CLANCY_ROOT_STATS)", false)
 }
 
 /// Effective-flag dump (`CLANCY_FLAG_DUMP=1`, opt-in OFF, V4.07):

@@ -77,6 +77,10 @@ cache_folder = Pasta do cache de shaders
 cache_folder_note = Onde ficam os shaders traduzidos e os pipelines compilados (vários GB). Pode ser outro disco com espaço, ou um mais rápido; o jogo precisa estar fechado para trocar.
 cache_mb = {0} MB (as próximas aberturas são rápidas)
 cache_measuring = Medindo o cache…
+cell_async_compute = Async compute (fila compute de verdade)
+cell_async_compute_note = Desligado por padrão (CLANCY_ASYNC_COMPUTE). O compute do jogo roda numa fila D3D12 COMPUTE de verdade. Custo/risco: com a GPU cheia (91-96%) pode regredir; barreira larga serializa. Célula tardia: julgue os lows (P95/1% low), não a média, também em área densa.
+cell_copy_flush_stats = Copy flush stats (só contador sombra)
+cell_copy_flush_stats_note = Desligado por padrão (CLANCY_COPY_FLUSH_STATS). Só contador: sends, runs e submissões da fila de cópia, sem juntar nada e sem barreira enhanced (proibida em AMD: hang observado). É o dado que decide se um single-flush de runs disjuntos merece existir.
 cell_cores_reserve1 = Ryzen: reservar 1 núcleo (reserve1)
 cell_cores_reserve1_note = Desligado por padrão (CLANCY_CORES=reserve1). Jogo e tradutoras fora de 1 núcleo, o fundo usa ele. Custo/risco: espremer o jogo em 5 núcleos pode regredir. Confira no log que amarrou; se não amarrou, a célula é inválida, não sem efeito.
 cell_detile_group = Detile job list: agrupar entre trocas de arena
@@ -87,6 +91,8 @@ cell_diag = Contadores de diagnóstico (mip gap + descritores + drain + DirectSt
 cell_diag_note = Desligado por padrão (CLANCY_MIP_GAP + CLANCY_DESCRIPTOR_CENSUS + CLANCY_DRAIN_STATS + CLANCY_DS_STATS + CLANCY_TEX_AGE + CLANCY_DXGI_BUDGET_LOG + CLANCY_FLAG_DUMP). Só contadores, sem mudar comportamento: textura desejada x mostrada, censo de descritores, teto/EMA do drain, fila/inflight/esperas/fallbacks do DirectStorage, idade de textura e deferred-visible, a linha de budget DXGI e um dump único alfabético das flags efetivas, para o diff entre as pernas do A/B ser só a célula. Custo: volume de log (relatório DirectStorage a cada ~5 s, umas 150 linhas de dump uma vez) e um custo pequeno de CPU; deixe ligado nos dois lados de um A/B para a instrumentação ser idêntica.
 cell_drain_extra = Textura vis?vel n?o espera a fila (+12 MiB)
 cell_drain_extra_note = Desligado por padr?o (CLANCY_DRAIN_VISIBLE_EXTRA_MB=12). Ligado: um grupo de mip cuja textura est? na tela pode passar do teto do drain gastando uma allowance extra de 12 MiB por drain; grupo invis?vel continua preso ao teto. Isso ataca a fila antes da c?pia, onde o placeholder espera. Custo/risco: picos de upload podem trocar a massinha por engasgo de submit; julgue deferred-visible e o 1% low em A/B, um fator por vez, sem frame generation.
+cell_dynamic_chunk = Descritores em lote 1024 (dynamic chunk)
+cell_dynamic_chunk_note = Desligado por padrão (CLANCY_DYNAMIC_CHUNK=1024). Cada thread de gravação toma um lote de 1024 slots de descritor de uma vez: menos espera no lock do heap. Custo/risco: restos de lote retêm até ~16 mil slots vivos - se o censo mostrar anel cheio, esta célula piora a saturação. Julgue lock/preparing/P95 e chunk-remainder x free, um fator por vez.
 cell_heap_kernel = Kernel heap C++ sombra (K0, s? compara)
 cell_heap_kernel_note = Desligado por padr?o (CLANCY_HEAP_KERNEL). Ligado: o kernel C++ de heap buffers espelha cada passe de heap e compara com a emiss?o Rust, que continua mandando; diverg?ncia desliga o kernel. ? uma prova de corre??o, n?o um ganho: o custo ? CPU extra por passe de heap. S? uma sombra limpa na sua rota merece a c?lula de emiss?o depois.
 cell_hosted_retry = Hosted retry (textura que falhou tenta de novo)
@@ -100,6 +106,10 @@ cell_pipeline1 = Ryzen: pipeline in-world 3 para 1
 cell_pipeline1_note = Desligado por padrão (CLANCY_IN_WORLD_PIPELINE_WORKERS=1). Célula de travessia: em rota quente a mediana não move; julgue P95/engasgo entrando em área nova e tempo até o cache esquentar. Não declare ganho de mediana a partir dela.
 cell_recording6 = Recording 5 para 6 (desliga async do título)
 cell_recording6_note = Desligado por padrão (CLANCY_SUBRENDER_WORKERS=6). Custo declarado: acima de 5 o async compute do título desliga (track slots) - não é degrau de oversubscription, é uma troca. Última célula da escada; julgue também o visual, um fator por vez.
+cell_remake_stats = Remake stats (só contador sombra)
+cell_remake_stats_note = Desligado por padrão (CLANCY_REMAKE_STATS). Só contador: quantos remakes de descritor eram unchanged/away/null e o tempo deles, sem pular nenhum. É o dado que decide se um skip-unchanged merece existir. Custo: comparações e atômicos pequenos; pode ficar nos dois lados do A/B.
+cell_root_stats = Root stats (só contador sombra)
+cell_root_stats_note = Desligado por padrão (CLANCY_ROOT_STATS). Só contador: distribuição de DWORDs/parâmetros de root signature por pipeline e promovidos/recusados, sem promover nem reordenar nada. É o dado que decide se promote/reordem merece existir.
 cell_ryzen_ds = Ryzen: DirectStorage 6 para 4/3
 cell_ryzen_ds_note = Desligado por padrão (off = 6 do preset; ligado emite CLANCY_DSTORAGE_WORKERS e vence o valor do preset, dito na página; um valor manual diferente no extra continua vencendo). Menos workers de leitura disputando núcleo. Custo/risco: é massinha, não FPS - leitura mais lenta pode atrasar textura; se a textura piorar, a célula morre mesmo com FPS melhor.
 cell_ryzen_early = Ryzen: early makers 4 para 2/3

@@ -1086,6 +1086,27 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
     if s.on("hosted_retry") {
         set(&mut e, "CLANCY_HOSTED_RETRY", "1".into());
     }
+    // V4.09 descriptor/CopyBatch cells, off by default.
+    if s.on("dynamic_chunk") {
+        // Descriptor allocation in 1024-slot chunks per
+        // recording thread: less heap-lock wait, but chunk
+        // remainders retain live slots (census names them).
+        set(&mut e, "CLANCY_DYNAMIC_CHUNK", "1024".into());
+    }
+    if s.on("async_compute") {
+        // The title's compute queues on a true compute queue.
+        // Late cell: a full GPU can regress; judge lows.
+        set(&mut e, "CLANCY_ASYNC_COMPUTE", "1".into());
+    }
+    if s.on("remake_stats") {
+        set(&mut e, "CLANCY_REMAKE_STATS", "1".into());
+    }
+    if s.on("copy_flush_stats") {
+        set(&mut e, "CLANCY_COPY_FLUSH_STATS", "1".into());
+    }
+    if s.on("root_stats") {
+        set(&mut e, "CLANCY_ROOT_STATS", "1".into());
+    }
     if s.on("heap_kernel_shadow") {
         // C++ heap-buffer kernel K0: shadow-compare only,
         // emission stays Rust. Cost: extra CPU per heap pass;
@@ -2485,6 +2506,58 @@ mod tests {
                 if flag == "CLANCY_DSTORAGE_WORKERS" || flag == "CLANCY_EARLY_THREADS" {
                     continue;
                 }
+                assert!(!preset.extra.contains(flag), "{} ships {flag}", preset.id);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn descriptor_cells_are_off_by_default_and_extra_still_wins() {
+        // V4.09: dynamic chunk + async compute toggles and the
+        // three shadow counters, all off by default; off
+        // writes nothing, on writes exactly the engine flags,
+        // extra keeps the last word, no preset sets a switch
+        // or ships a flag. K1/K2 emission is never set here.
+        let d = scratch("descriptor-cells");
+        let layer = layer_in(&d, false, false);
+        let keys = ["dynamic_chunk", "async_compute", "remake_stats", "copy_flush_stats", "root_stats"];
+        let flags = [
+            "CLANCY_DYNAMIC_CHUNK", "CLANCY_ASYNC_COMPUTE", "CLANCY_REMAKE_STATS",
+            "CLANCY_COPY_FLUSH_STATS", "CLANCY_ROOT_STATS",
+        ];
+        let mut s = Settings::default();
+        for key in keys {
+            assert!(!s.on(key), "{key} must be off by default");
+        }
+        let env = environment(&s, &layer, true, "0");
+        for flag in flags {
+            assert!(!env.iter().any(|(n, _)| n == flag), "{flag} leaked while off");
+        }
+        for key in keys {
+            s.set(key, "on");
+        }
+        let env = environment(&s, &layer, true, "0");
+        let get = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("CLANCY_DYNAMIC_CHUNK"), Some("1024"));
+        assert_eq!(get("CLANCY_ASYNC_COMPUTE"), Some("1"));
+        assert_eq!(get("CLANCY_REMAKE_STATS"), Some("1"));
+        assert_eq!(get("CLANCY_COPY_FLUSH_STATS"), Some("1"));
+        assert_eq!(get("CLANCY_ROOT_STATS"), Some("1"));
+        assert_eq!(get("CLANCY_HEAP_KERNEL_EMIT"), None);
+        assert_eq!(get("CLANCY_COPY_ENHANCED_BARRIER"), None);
+        s.set("extra", "CLANCY_DYNAMIC_CHUNK=256;CLANCY_ASYNC_COMPUTE=0");
+        let env = environment(&s, &layer, true, "0");
+        let get = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("CLANCY_DYNAMIC_CHUNK"), Some("256"));
+        assert_eq!(get("CLANCY_ASYNC_COMPUTE"), Some("0"));
+        for preset in crate::profiles::IMAGE_PRESETS {
+            for (key, _) in preset.settings {
+                assert!(!keys.contains(key), "{} sets cell {key}", preset.id);
+            }
+        }
+        for preset in crate::profiles::ENGINE_PRESETS {
+            for flag in flags {
                 assert!(!preset.extra.contains(flag), "{} ships {flag}", preset.id);
             }
         }

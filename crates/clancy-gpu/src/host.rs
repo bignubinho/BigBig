@@ -9009,6 +9009,13 @@ impl Host {
         };
         let mut first_list: Option<Small> = None;
         let barriers = opt && count > 1 && self.copy_global_barriers();
+        // V4.09 shadow counter only: sends/runs/bytes as they
+        // are; nothing is joined and no barrier is forced.
+        crate::motor322::note_copy_flush(
+            count as u64,
+            copies.iter().map(|c| c.len).sum(),
+            barriers,
+        );
         if opt && count > 1 && !barriers {
             COPY_BARRIER_COUNTS[1].fetch_add(count as u64, Ordering::Relaxed);
         }

@@ -12,6 +12,26 @@ rollback. Measurement hardware: RX 9070 16 GB + Ryzen 5 5600 + 32 GB
 DDR4-3200, 2560×1440. Goal: everything on full, 35 native fps, no ugly
 picture.
 
+## V4.09 - descriptors/CopyBatch/C++: toggles + shadow counters (opt-in OFF)
+
+- Advanced > A/B cells gains: dynamic chunk 1024
+  (`CLANCY_DYNAMIC_CHUNK=1024`, less descriptor heap lock,
+  remainders retain slots - cost said), async compute
+  (`CLANCY_ASYNC_COMPUTE`, a true compute queue, can regress
+  with a full GPU) and three counting-only shadow counters,
+  no behaviour: `CLANCY_REMAKE_STATS` (unchanged/away/null
+  remakes + time, no skip), `CLANCY_COPY_FLUSH_STATS`
+  (copy-queue sends/runs/submissions, no single-flush and no
+  enhanced barrier on AMD) and `CLANCY_ROOT_STATS`
+  (root-signature DWORDs and promoted/refused, no
+  promote/reorder). Detile job-list/group and the K0 kernel
+  were already toggles (V4.06); K1/K2 did NOT enter without
+  the K0 gate on the route. Texts pt/en, other languages in
+  English; off, nothing reaches the environment, extra has
+  the last word, no preset turns them on.
+- No gain claimed without Diego's A/B, same route, no frame
+  generation, one factor at a time.
+
 ## V4.08 - Ryzen/paging/bindless cells (opt-in OFF)
 
 - Advanced > A/B cells gains ten new cells, all off by

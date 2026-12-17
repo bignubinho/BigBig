@@ -2151,7 +2151,13 @@ impl HostHeap {
     pub(crate) fn remake(&self, index: u32, handle: u64, by: By) {
         #[cfg(feature = "diagnostics")]
         super::RECORDS[super::REMADE].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // V4.09 shadow counter only: time the making as it is;
+        // nothing is skipped.
+        let began = crate::perf_flags::remake_stats().then(std::time::Instant::now);
         let _ = self.make_from(index, handle, by, true);
+        if let Some(began) = began {
+            crate::motor322::note_remake_us(began.elapsed().as_micros() as u64);
+        }
     }
 
     /// [`HostHeap::mirror_by`] for a draw (`for_draw`), else as at the
@@ -2268,6 +2274,9 @@ impl HostHeap {
         // by `crate::slotfree`). Asked only of a making that would change
         // the slot.
         let current = if view.is_some() { key } else { 0 };
+        if again {
+            crate::motor322::note_remake(prev_made, current, prev_made == REMADE_AWAY);
+        }
         if (again || prev_made != current) && crate::texevents::freed_held(handle, view.as_ref(), for_draw) {
             return view;
         }

@@ -11,6 +11,26 @@ Base: Clancy oficial v1.8.3, fork lado a lado, oficial intacto como rollback.
 Hardware de medição: RX 9070 16 GB + Ryzen 5 5600 + 32 GB DDR4-3200,
 2560×1440. Meta: tudo no full, 35 fps nativos, sem gráfico feio.
 
+## V4.09 - descritores/CopyBatch/C++: toggles + contadores sombra (opt-in OFF)
+
+- Avançado > Células A/B ganha: dynamic chunk 1024
+  (`CLANCY_DYNAMIC_CHUNK=1024`, menos lock do heap de
+  descritores, restos retêm slots - custo dito), async
+  compute (`CLANCY_ASYNC_COMPUTE`, fila compute de verdade,
+  pode regredir com GPU cheia) e três contadores sombra só de
+  contagem, sem comportamento: `CLANCY_REMAKE_STATS`
+  (remakes unchanged/away/null + tempo, sem skip),
+  `CLANCY_COPY_FLUSH_STATS` (sends/runs/submissões da fila de
+  cópia, sem single-flush e sem barreira enhanced em AMD) e
+  `CLANCY_ROOT_STATS` (DWORDs de root signature e
+  promovidos/recusados, sem promote/reordem). Detile
+  job-list/grupo e kernel K0 já eram toggles (V4.06); K1/K2
+  NÃO entraram sem gate do K0 na rota. Textos pt/en, demais
+  idiomas em inglês; desligado nada chega ao ambiente, extra
+  com a última palavra, nenhum preset liga.
+- Nenhum ganho declarado sem A/B do Diego, mesma rota, sem
+  frame generation, um fator por vez.
+
 ## V4.08 - células Ryzen/paging/bindless (opt-in OFF)
 
 - Avançado > Células A/B ganha dez células novas, todas

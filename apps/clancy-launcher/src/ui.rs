@@ -4115,6 +4115,11 @@ impl App {
                 "paging_heartbeat_stats" => "cell_paging_hb",
                 "kept_trim_outside" => "cell_kept_trim",
                 "hosted_retry" => "cell_hosted_retry",
+                "dynamic_chunk" => "cell_dynamic_chunk",
+                "async_compute" => "cell_async_compute",
+                "remake_stats" => "cell_remake_stats",
+                "copy_flush_stats" => "cell_copy_flush_stats",
+                "root_stats" => "cell_root_stats",
                 "pipeline_wait" => "wait",
                 "priority" => "prio",
                 "mods" => "mods_load",
@@ -5094,6 +5099,12 @@ impl App {
         self.toggle_card(ui, "paging_heartbeat_stats", "cell_paging_hb", "cell_paging_hb_note", true);
         self.toggle_card(ui, "kept_trim_outside", "cell_kept_trim", "cell_kept_trim_note", true);
         self.toggle_card(ui, "hosted_retry", "cell_hosted_retry", "cell_hosted_retry_note", true);
+        // V4.09 descriptor/CopyBatch cells, same rules.
+        self.toggle_card(ui, "dynamic_chunk", "cell_dynamic_chunk", "cell_dynamic_chunk_note", true);
+        self.toggle_card(ui, "async_compute", "cell_async_compute", "cell_async_compute_note", true);
+        self.toggle_card(ui, "remake_stats", "cell_remake_stats", "cell_remake_stats_note", true);
+        self.toggle_card(ui, "copy_flush_stats", "cell_copy_flush_stats", "cell_copy_flush_stats_note", true);
+        self.toggle_card(ui, "root_stats", "cell_root_stats", "cell_root_stats_note", true);
         head(ui, self.t("grp_extra"), false);
         let mut extra = self.s.get("extra").to_owned();
         let mut extra_focused = false;

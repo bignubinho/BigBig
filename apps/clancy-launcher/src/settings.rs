@@ -104,6 +104,15 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("paging_heartbeat_stats", "off"),
     ("kept_trim_outside", "off"),
     ("hosted_retry", "off"),
+    // V4.09 descriptor/CopyBatch/C++ cells (opt-in, off by
+    // default): two behaviour toggles for engines that already
+    // exist OFF, three shadow counters. K1/K2 emission is
+    // never set here.
+    ("dynamic_chunk", "off"),
+    ("async_compute", "off"),
+    ("remake_stats", "off"),
+    ("copy_flush_stats", "off"),
+    ("root_stats", "off"),
 ];
 
 /// The keys a Reset puts back to their defaults: every choice of the pages (the game folder is
@@ -149,7 +158,8 @@ pub const PROFILE_KEYS: &[&str] = &[
     "close_on_play", "drain_visible_extra", "diag_counters", "detile_joblist",
     "detile_joblist_group", "heap_kernel_shadow", "ryzen_thin", "thin_priority_demand",
     "ryzen_ds", "ryzen_early", "cores_reserve1", "pipeline_inworld_1", "recording_6",
-    "paging_heartbeat_stats", "kept_trim_outside", "hosted_retry",
+    "paging_heartbeat_stats", "kept_trim_outside", "hosted_retry", "dynamic_chunk",
+    "async_compute", "remake_stats", "copy_flush_stats", "root_stats",
 ];
 
 /// The keys a profile never carries: folders, the launcher's language,
@@ -179,7 +189,8 @@ const CHOICE_KEYS: &[&str] = &[
     "detile_joblist", "detile_joblist_group", "heap_kernel_shadow", "ryzen_thin",
     "thin_priority_demand", "ryzen_ds", "ryzen_early", "cores_reserve1",
     "pipeline_inworld_1", "recording_6", "paging_heartbeat_stats", "kept_trim_outside",
-    "hosted_retry",
+    "hosted_retry", "dynamic_chunk", "async_compute", "remake_stats", "copy_flush_stats",
+    "root_stats",
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
