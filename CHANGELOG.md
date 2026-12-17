@@ -11,6 +11,19 @@ Base: Clancy oficial v1.8.3, fork lado a lado, oficial intacto como rollback.
 Hardware de medição: RX 9070 16 GB + Ryzen 5 5600 + 32 GB DDR4-3200,
 2560×1440. Meta: tudo no full, 35 fps nativos, sem gráfico feio.
 
+## V4.20 - launcher organizado: Avancado no topo
+
+- Avancado saiu de dentro de Suporte/Apoio: agora e area
+  propria na barra de cima, ao lado de Jogo e mod, sem
+  painel escondido para abrir. Suporte/Apoio fica so com
+  suporte, logs, saves e cache.
+- Console (Series X/S) subiu para o topo do Inicio, logo
+  antes dos presets de motor: a escolha numero 1 visivel
+  sem rolar a pagina. Presets seguem com diff antes de
+  aplicar e Desfazer; nada aplica so por abrir a tela.
+- Hero aprovado mantido, F9/F10 intocados, nenhum
+  comportamento de motor mudou. Nenhum ganho declarado.
+
 ## V4.19 - auditoria GPT seis frentes (imagem, CPU, GPU)
 
 - Imagem: interruptor novo de distância do material

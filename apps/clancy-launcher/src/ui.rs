@@ -200,11 +200,12 @@ const PAGES: [(&str, &str, char); 8] = [
 /// functional page each one opens. Grafico joins Display+Quality, Controles joins
 /// Controls+Options, Jogo e Mod is Mods and Suporte/Apoio joins Tools with Advanced
 /// behind an explicit gate.
-const AREAS: [(&str, &str, &str, usize); 5] = [
+const AREAS: [(&str, &str, &str, usize); 6] = [
     ("inicio", "area_start", "area_start_desc", 0),
     ("grafico", "area_image", "area_image_desc", 1),
     ("controles", "area_drive", "area_drive_desc", 3),
     ("jogo_mod", "area_workshop", "area_workshop_desc", 6),
+    ("avancado", "tab_advanced", "area_advanced_desc", 5),
     ("suporte", "area_lab", "area_lab_desc", 7),
 ];
 
@@ -215,7 +216,8 @@ fn area_of(page: usize) -> usize {
         1 | 2 => 1,
         3 | 4 => 2,
         6 => 3,
-        _ => 4,
+        5 => 4,
+        _ => 5,
     }
 }
 
@@ -3020,11 +3022,11 @@ impl App {
             labels.iter().map(|t| ui.fonts_mut(|f| f.layout_no_wrap(t.clone(), semi(size), c::TEXT).size().x) + 34.0).collect()
         };
         let mut widths = pill_w(ui, nav_size);
-        while nav_size > 11.0 && widths.iter().sum::<f32>() + 8.0 * 4.0 > span.1 - span.0 {
+        while nav_size > 11.0 && widths.iter().sum::<f32>() + 8.0 * (AREAS.len() - 1) as f32 > span.1 - span.0 {
             nav_size -= 0.5;
             widths = pill_w(ui, nav_size);
         }
-        let total: f32 = widths.iter().sum::<f32>() + 8.0 * 4.0;
+        let total: f32 = widths.iter().sum::<f32>() + 8.0 * (AREAS.len() - 1) as f32;
         let mut x = span.0 + ((span.1 - span.0 - total) / 2.0).max(0.0);
         for (n, (_, _, _, first)) in AREAS.iter().enumerate() {
             let w = widths[n];
@@ -4038,18 +4040,8 @@ impl App {
                 self.page_options(ui);
             }
             3 => self.page_mods(ui),
-            _ => {
-                self.page_tools(ui);
-                ui.add_space(18.0);
-                let mut open = self.lab_open;
-                card(ui, self.t("lab_open"), self.t("lab_closed_note"), true, |ui| {
-                    if toggle(ui, &mut open, self.t("on"), self.t("off")) {}
-                });
-                self.lab_open = open;
-                if self.lab_open {
-                    self.page_advanced(ui);
-                }
-            }
+            4 => self.page_advanced(ui),
+            _ => self.page_tools(ui),
         }
     }
 
@@ -4565,6 +4557,7 @@ impl App {
     }
 
     fn page_game_rest(&mut self, ui: &mut egui::Ui) {
+        self.picker_card(ui, "console", "console", "console_note", true);
         self.preset_cards(ui);
         self.this_pc(ui);
         // A driver of the card older than half a year: said, with the maker's page, until the
@@ -4712,7 +4705,7 @@ impl App {
                 self.prepare_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
             }
         }
-        self.picker_card(ui, "console", "console", "console_note", true);
+
         self.picker_card(ui, "language", "game_language", "game_language_note", true);
         self.picker_card(ui, "prompts", "prompts", "prompts_note", true);
         self.toggle_card(ui, "skip_intro", "skip_intro", "skip_intro_note", true);
@@ -6796,8 +6789,8 @@ mod ui_tests {
     #[test]
     fn areas_group_every_functional_page_once() {
         let grouped: Vec<usize> = (0..PAGES.len()).map(area_of).collect();
-        assert_eq!(grouped, vec![0, 1, 1, 2, 2, 4, 3, 4]);
-        assert_eq!(AREAS.len(), 5);
+        assert_eq!(grouped, vec![0, 1, 1, 2, 2, 4, 3, 5]);
+        assert_eq!(AREAS.len(), 6);
         for (_, _, _, first) in AREAS {
             assert!(first < PAGES.len());
         }

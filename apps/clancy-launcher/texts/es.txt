@@ -21,6 +21,7 @@ amd_texdist = Sharper distant textures (AMD, 11 GB+)
 amd_texdist_note = Keeps texture detail farther away. Costs about 3-5% FPS and more card memory; with the filter below, about 13%. AMD cards with 11 GB or more only.
 aniso16 = Sharper ground and signs from afar (16x)
 aniso16_note = Makes ground, road and signs sharper seen from the side and far away. Costs about 3-5% FPS. On the first start with it, effects may be redone.
+area_advanced_desc = Performance tweaks and engine cells, each with its own switch to turn off.
 area_drive = Controles
 area_drive_desc = Controles y opciones del juego (F10) en un solo lugar.
 area_image = Gráficos

@@ -12,6 +12,18 @@ rollback. Measurement hardware: RX 9070 16 GB + Ryzen 5 5600 + 32 GB
 DDR4-3200, 2560×1440. Goal: everything on full, 35 native fps, no ugly
 picture.
 
+## V4.20 - organised launcher: Advanced on top
+
+- Advanced left Support: it is now its own area on the
+  top bar, next to Game & mods, with no hidden panel to
+  open. Support keeps only support, logs, saves, cache.
+- Console (Series X/S) moved to the top of Home, right
+  before the engine presets: choice number one visible
+  without scrolling. Presets still show a diff before
+  applying and can be undone; nothing applies on open.
+- Approved hero kept, F9/F10 untouched, no engine
+  behaviour changed. No gain claimed.
+
 ## V4.19 - GPT six-front audit (picture, CPU, GPU)
 
 - Picture: new high-detail material distance switch

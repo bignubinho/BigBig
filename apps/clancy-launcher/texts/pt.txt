@@ -21,6 +21,7 @@ amd_texdist = Texturas distantes mais nítidas (AMD, 11 GB+)
 amd_texdist_note = Mantém o detalhe das texturas mais longe. Custa cerca de 3-5% de FPS e mais memória da placa; junto com o filtro abaixo, cerca de 13%. Só para placa AMD com 11 GB ou mais.
 aniso16 = Chão e placas mais nítidos de longe (16x)
 aniso16_note = Deixa chão, estrada e placas mais nítidos vistos de lado e de longe. Custa cerca de 3-5% de FPS. Na primeira abertura com ele, os efeitos podem ser refeitos.
+area_advanced_desc = Ajustes de performance e celulas do motor, cada um com interruptor para desligar.
 area_drive = Controles
 area_drive_desc = Controles e opções do jogo (F10) no mesmo lugar.
 area_image = Gráfico
