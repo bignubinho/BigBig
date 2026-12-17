@@ -153,13 +153,53 @@ fn said(value: Option<&OsStr>) -> Said<'_> {
     }
 }
 
+/// Paging heartbeat slice (`CLANCY_PAGING_HEARTBEAT`, V4.08):
+/// an unbounded wait that opts in wakes every slice and counts
+/// how long it waited, in these buckets. Counter only: the
+/// wait's semantics do not change and nothing is released.
+pub const HEARTBEAT_SLICE_MS: u64 = 50;
+
+/// Which heartbeat bucket a finished wait of `elapsed_ms` lands
+/// in: 0 under 50 ms, 1 under 200, 2 under 1000, 3 at/over
+/// 1000. Pure.
+pub fn heartbeat_bucket(elapsed_ms: u64) -> usize {
+    match elapsed_ms {
+        0..50 => 0,
+        50..200 => 1,
+        200..1000 => 2,
+        _ => 3,
+    }
+}
+
+/// Whether a heartbeat wait keeps waiting in slices: until the
+/// condition it waits on holds (`done`), however long that
+/// takes. The slice only bounds each wake, never the wait.
+/// Pure.
+pub fn heartbeat_step(elapsed_ms: u64, done: bool) -> bool {
+    let _ = elapsed_ms;
+    !done
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Said, exact_on_in, flag_in, said, value_on, word_in};
+    use super::{Said, exact_on_in, flag_in, heartbeat_bucket, heartbeat_step, said, value_on, word_in};
     use std::ffi::OsStr;
 
     fn said_str(value: &str) -> Said<'_> {
         said(Some(OsStr::new(value)))
+    }
+
+    #[test]
+    fn heartbeat_buckets_and_step_are_bounded() {
+        assert_eq!(heartbeat_bucket(0), 0);
+        assert_eq!(heartbeat_bucket(49), 0);
+        assert_eq!(heartbeat_bucket(50), 1);
+        assert_eq!(heartbeat_bucket(199), 1);
+        assert_eq!(heartbeat_bucket(200), 2);
+        assert_eq!(heartbeat_bucket(999), 2);
+        assert_eq!(heartbeat_bucket(1000), 3);
+        assert!(heartbeat_step(10_000, false));
+        assert!(!heartbeat_step(0, true));
     }
 
     #[test]

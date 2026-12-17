@@ -358,6 +358,9 @@ const RUNTIME_ONLY: &[&str] = &[
     // V4.07 diagnostic counters: logging only.
     "CLANCY_DXGI_BUDGET_LOG",
     "CLANCY_FLAG_DUMP",
+    // V4.08 paging/kept cells: residence/wait, no pipeline.
+    "CLANCY_PAGING_HEARTBEAT",
+    "CLANCY_KEPT_TRIM_OUTSIDE",
     "CLANCY_DIRECT_SLAB",
     "CLANCY_SENDPREP_SPLIT",
     "CLANCY_PIPELINE_PREBIND",

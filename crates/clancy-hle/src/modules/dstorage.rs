@@ -1861,6 +1861,37 @@ extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
 /// A queue submits on its own only when it is full and the title could
 /// otherwise wait for room forever (never with the title's batches, which
 /// fit).
+/// Paging heartbeat (`CLANCY_PAGING_HEARTBEAT=1`, opt-in OFF,
+/// V4.08): count title waits on a full DirectStorage queue.
+/// Counter only; read once.
+fn paging_heartbeat() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = clancy_core::switch::flag("CLANCY_PAGING_HEARTBEAT", false);
+        tracing::info!(on, "dstorage: paging heartbeat counter (CLANCY_PAGING_HEARTBEAT)");
+        on
+    })
+}
+
+/// Finished full-queue waits by heartbeat bucket, total ms,
+/// max ms, since the start (said when a wait crosses 1 s).
+static PAGING_HB: [std::sync::atomic::AtomicU64; 6] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+fn note_paging_heartbeat(elapsed_ms: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    PAGING_HB[clancy_core::switch::heartbeat_bucket(elapsed_ms)].fetch_add(1, Relaxed);
+    PAGING_HB[4].fetch_add(elapsed_ms, Relaxed);
+    PAGING_HB[5].fetch_max(elapsed_ms, Relaxed);
+    if elapsed_ms >= 1000 {
+        let h: Vec<u64> = PAGING_HB.iter().map(|c| c.load(Relaxed)).collect();
+        tracing::info!(
+            "dstorage paging heartbeat (CLANCY_PAGING_HEARTBEAT): a full-queue wait of {elapsed_ms} ms; waits under 50 ms {}, 50-200 {}, 200-1000 {}, over 1000 {}; total {} ms, max {} ms (counter only)",
+            h[0], h[1], h[2], h[3], h[4], h[5],
+        );
+    }
+}
+
 fn queue(this: QueueRef, command: Command) {
     // SAFETY: a queue we created and the title still holds.
     let id = unsafe { &*this }.state.id;
@@ -1887,10 +1918,33 @@ fn queue(this: QueueRef, command: Command) {
             continue;
         }
         let waited = Stamp::now();
-        lanes = scheduler
-            .finished
-            .wait(lanes)
-            .unwrap_or_else(|e| e.into_inner());
+        if paging_heartbeat() {
+            // V4.08 counter only: same wait, in 50 ms slices,
+            // counting how long the title waited on a full
+            // queue. Nothing is released by waking; the outer
+            // loop re-judges room exactly as before.
+            let began = std::time::Instant::now();
+            loop {
+                let (next, _) = scheduler
+                    .finished
+                    .wait_timeout(lanes, std::time::Duration::from_millis(clancy_core::switch::HEARTBEAT_SLICE_MS))
+                    .unwrap_or_else(|e| e.into_inner());
+                lanes = next;
+                let room = lanes
+                    .lanes
+                    .get(&id)
+                    .is_some_and(|l| !l.closed && (l.entries() + 1 < l.capacity.max(2) || !l.unsubmitted.is_empty()));
+                if !clancy_core::switch::heartbeat_step(began.elapsed().as_millis() as u64, room) {
+                    break;
+                }
+            }
+            note_paging_heartbeat(began.elapsed().as_millis() as u64);
+        } else {
+            lanes = scheduler
+                .finished
+                .wait(lanes)
+                .unwrap_or_else(|e| e.into_inner());
+        }
         stats::queue_blocked(waited);
     }
     let Lanes { lanes: queues, destinations, .. } = &mut *lanes;

@@ -1603,6 +1603,10 @@ impl App {
                 .collect(),
             "audio_lock" => vec![("auto".into(), t("v_auto")), ("on".into(), t("v_on")), ("off".into(), t("v_off"))],
             "pipeline_wait" => vec![("off".into(), t("v_off_f")), ("4".into(), "4 ms".into()), ("8".into(), "8 ms".into()), ("16".into(), "16 ms".into())],
+            // V4.08 stepped cells: `off` = the engine/preset value.
+            "ryzen_thin" => vec![("off".into(), t("v_off_f")), ("5".into(), "5".into()), ("4".into(), "4".into())],
+            "ryzen_ds" => vec![("off".into(), t("v_off_f")), ("4".into(), "4".into()), ("3".into(), "3".into())],
+            "ryzen_early" => vec![("off".into(), t("v_off_f")), ("2".into(), "2".into()), ("3".into(), "3".into())],
             _ => Vec::new(),
         };
         pairs.into_iter().unzip()
@@ -4101,6 +4105,16 @@ impl App {
                 "detile_joblist" => "cell_detile_joblist",
                 "detile_joblist_group" => "cell_detile_group",
                 "heap_kernel_shadow" => "cell_heap_kernel",
+                "ryzen_thin" => "cell_ryzen_thin",
+                "thin_priority_demand" => "cell_thin_demand",
+                "ryzen_ds" => "cell_ryzen_ds",
+                "ryzen_early" => "cell_ryzen_early",
+                "cores_reserve1" => "cell_cores_reserve1",
+                "pipeline_inworld_1" => "cell_pipeline1",
+                "recording_6" => "cell_recording6",
+                "paging_heartbeat_stats" => "cell_paging_hb",
+                "kept_trim_outside" => "cell_kept_trim",
+                "hosted_retry" => "cell_hosted_retry",
                 "pipeline_wait" => "wait",
                 "priority" => "prio",
                 "mods" => "mods_load",
@@ -5068,6 +5082,18 @@ impl App {
         let joblist_on = self.s.on("detile_joblist");
         self.toggle_card(ui, "detile_joblist_group", "cell_detile_group", "cell_detile_group_note", joblist_on);
         self.toggle_card(ui, "heap_kernel_shadow", "cell_heap_kernel", "cell_heap_kernel_note", true);
+        // V4.08 Ryzen/paging/bindless cells, same rules: off by
+        // default, cost in each note, one factor at a time.
+        self.picker_card(ui, "ryzen_thin", "cell_ryzen_thin", "cell_ryzen_thin_note", true);
+        self.toggle_card(ui, "thin_priority_demand", "cell_thin_demand", "cell_thin_demand_note", true);
+        self.picker_card(ui, "ryzen_ds", "cell_ryzen_ds", "cell_ryzen_ds_note", true);
+        self.picker_card(ui, "ryzen_early", "cell_ryzen_early", "cell_ryzen_early_note", true);
+        self.toggle_card(ui, "cores_reserve1", "cell_cores_reserve1", "cell_cores_reserve1_note", true);
+        self.toggle_card(ui, "pipeline_inworld_1", "cell_pipeline1", "cell_pipeline1_note", true);
+        self.toggle_card(ui, "recording_6", "cell_recording6", "cell_recording6_note", true);
+        self.toggle_card(ui, "paging_heartbeat_stats", "cell_paging_hb", "cell_paging_hb_note", true);
+        self.toggle_card(ui, "kept_trim_outside", "cell_kept_trim", "cell_kept_trim_note", true);
+        self.toggle_card(ui, "hosted_retry", "cell_hosted_retry", "cell_hosted_retry_note", true);
         head(ui, self.t("grp_extra"), false);
         let mut extra = self.s.get("extra").to_owned();
         let mut extra_focused = false;
@@ -5093,6 +5119,17 @@ impl App {
                     .collect::<Vec<_>>()
                     .join("; ");
                 banner(ui, &fmt(self.t("extra_override"), &[&list]), true);
+            }
+            // A V4.08 cell stepping down a preset value: said
+            // in the same place, in the direction it happens.
+            let cells = play::cell_overrides(&self.s);
+            if !cells.is_empty() {
+                let list = cells
+                    .iter()
+                    .map(|(name, preset, cell)| format!("{name}: {preset} -> {cell}"))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                banner(ui, &fmt(self.t("cell_override"), &[&list]), true);
             }
         }
         if play::pool_native_inert(&self.s, self.hw.as_ref().map(|h| h.vram_gb)) {

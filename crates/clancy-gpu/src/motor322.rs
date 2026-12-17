@@ -365,13 +365,40 @@ pub(crate) fn note_bogdy_prebind(mesh: bool, worker: bool, holding: bool) {
 /// One submission done (`crate::texevents::prep_submission`): every
 /// 1,000, the cells' counters are said and begun again. Off (every
 /// flag): one load each and nothing counted, no clock, no snapshot.
+/// Staged/event-view nulls by why (V4.08 counter): 1 no entry,
+/// 2 another description, 3 no memory, 4 refused by the host,
+/// 5 made but not yet filled, 9 creation view. Counted only
+/// while the descriptor census runs; counter only, no retry
+/// by age until this condemns.
+static STAGED_NULL: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+const STAGED_NULL_NAMES: [&str; 10] = [
+    "", "no entry", "another description", "no memory (address 0)",
+    "refused by the host", "made, its texture not yet copied", "", "", "",
+    "a mip handle's view before its texture (its creation view)",
+];
+
+pub(crate) fn note_staged_null(why: u8) {
+    if why != 0 && crate::perf_flags::descriptor_census() {
+        STAGED_NULL[usize::from(why).min(9)].fetch_add(1, Relaxed);
+    }
+}
+
+fn staged_null_take() -> Vec<(&'static str, u64)> {
+    (1..10)
+        .map(|i| (STAGED_NULL_NAMES[i], STAGED_NULL[i].swap(0, Relaxed)))
+        .filter(|&(_, n)| n > 0)
+        .collect()
+}
+
 pub(crate) fn window_tick() {
     let vram = crate::perf_flags::vram_saving();
     let quad = crate::perf_flags::quad_mask_stats();
     let indirect = crate::perf_flags::indirect_stats();
     let census = crate::perf_flags::descriptor_census();
     let bogdy = crate::perf_flags::bogdy_audit_stats();
-    if !vram && !quad && !indirect && !census && !bogdy && !crate::perf_flags::pipeline_defer()
+    let heartbeat = crate::perf_flags::paging_heartbeat();
+    if !vram && !quad && !indirect && !census && !bogdy && !heartbeat
+        && !crate::perf_flags::pipeline_defer()
         && !crate::perf_flags::heap_trim_empty()
     {
         return;
@@ -437,6 +464,13 @@ pub(crate) fn window_tick() {
             b[0], b[1], b[2], b[3], b[4], b[5], b[6], guard.0, guard.1,
         );
     }
+    if heartbeat {
+        let h = crate::texevents::paging_heartbeat_take();
+        tracing::info!(
+            "motor322 paging heartbeat (CLANCY_PAGING_HEARTBEAT), 1000 submissions: drain waits on the texture thread under 50 ms {}, 50-200 {}, 200-1000 {}, over 1000 {}; total {} ms, max {} ms (counter only, nothing released)",
+            h[0], h[1], h[2], h[3], h[4], h[5],
+        );
+    }
     if census {
         let taken: Vec<u64> = DESC_TAKEN.iter().map(|c| c.swap(0, Relaxed)).collect();
         let refused: Vec<u64> = DESC_REFUSED.iter().map(|c| c.swap(0, Relaxed)).collect();
@@ -479,6 +513,18 @@ pub(crate) fn window_tick() {
                 refused[0],
                 refused[1],
                 refused[2],
+            );
+            // V4.08 staged-null counter: event views born null
+            // by reason since the last line. Counter only; a
+            // retry-by-age cell exists only if this condemns.
+            let staged = staged_null_take();
+            tracing::info!(
+                "motor322 staged-null (CLANCY_DESCRIPTOR_CENSUS), 1000 submissions: {}",
+                if staged.is_empty() {
+                    "none".to_owned()
+                } else {
+                    staged.iter().map(|(why, n)| format!("{why} {n}")).collect::<Vec<_>>().join(", ")
+                },
             );
         }
     }

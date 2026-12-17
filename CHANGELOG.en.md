@@ -12,6 +12,28 @@ rollback. Measurement hardware: RX 9070 16 GB + Ryzen 5 5600 + 32 GB
 DDR4-3200, 2560×1440. Goal: everything on full, 35 native fps, no ugly
 picture.
 
+## V4.08 - Ryzen/paging/bindless cells (opt-in OFF)
+
+- Advanced > A/B cells gains ten new cells, all off by
+  default with visible cost (pt/en; other languages in
+  English): thin 6 to 5/4 (`CLANCY_THIN_THREADS`), thin
+  priority on demand (`CLANCY_THIN_PRIORITY=demand`),
+  DirectStorage 6 to 4/3 and early makers 4 to 2/3 (they win
+  over the preset value, said on the page; a different manual
+  `extra` value still wins), reserve1 (`CLANCY_CORES`),
+  in-world pipeline 3 to 1, recording 5 to 6 with the declared
+  cost of turning the title's async compute off, paging
+  heartbeat counter-only (`CLANCY_PAGING_HEARTBEAT`: the two
+  unbounded waits wake every 50 ms and count the wait; nothing
+  is released), kept trim outside the MIPS lock with a
+  512-entry/512 MiB per-look cap (`CLANCY_KEPT_TRIM_OUTSIDE`)
+  and hosted retry in the launcher (`CLANCY_HOSTED_RETRY`, the
+  engine already had it). Governor enforce and the staged-null
+  fix did NOT enter: only with a counter condemning; the
+  staged-null counter by reason joins the descriptor census.
+- No gain claimed without Diego's A/B, same route, no frame
+  generation, one factor at a time.
+
 ## V4.07 - complete diagnostic counters (opt-in OFF)
 
 - The "Diagnostic counters" switch (V4.06) now also turns on

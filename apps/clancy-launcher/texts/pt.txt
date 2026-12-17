@@ -77,6 +77,8 @@ cache_folder = Pasta do cache de shaders
 cache_folder_note = Onde ficam os shaders traduzidos e os pipelines compilados (vários GB). Pode ser outro disco com espaço, ou um mais rápido; o jogo precisa estar fechado para trocar.
 cache_mb = {0} MB (as próximas aberturas são rápidas)
 cache_measuring = Medindo o cache…
+cell_cores_reserve1 = Ryzen: reservar 1 núcleo (reserve1)
+cell_cores_reserve1_note = Desligado por padrão (CLANCY_CORES=reserve1). Jogo e tradutoras fora de 1 núcleo, o fundo usa ele. Custo/risco: espremer o jogo em 5 núcleos pode regredir. Confira no log que amarrou; se não amarrou, a célula é inválida, não sem efeito.
 cell_detile_group = Detile job list: agrupar entre trocas de arena
 cell_detile_group_note = Desligado por padr?o, e inerte sem o interruptor de job list acima (CLANCY_DETILE_JOBLIST_GROUP). Ligado: segmentos separados por outro par de arenas gravam como uma job list s?, ent?o uma arena alternando A-B-A custa dois dispatches, n?o tr?s. Mesmos bytes escritos; o fallback segue por segmento, depois por pe?a. Custo/risco: a ordem dos dispatches dentro do run muda; julgue por preparing/frametime em A/B, um fator por vez.
 cell_detile_joblist = Detile job list (um dispatch por segmento)
@@ -87,6 +89,25 @@ cell_drain_extra = Textura vis?vel n?o espera a fila (+12 MiB)
 cell_drain_extra_note = Desligado por padr?o (CLANCY_DRAIN_VISIBLE_EXTRA_MB=12). Ligado: um grupo de mip cuja textura est? na tela pode passar do teto do drain gastando uma allowance extra de 12 MiB por drain; grupo invis?vel continua preso ao teto. Isso ataca a fila antes da c?pia, onde o placeholder espera. Custo/risco: picos de upload podem trocar a massinha por engasgo de submit; julgue deferred-visible e o 1% low em A/B, um fator por vez, sem frame generation.
 cell_heap_kernel = Kernel heap C++ sombra (K0, s? compara)
 cell_heap_kernel_note = Desligado por padr?o (CLANCY_HEAP_KERNEL). Ligado: o kernel C++ de heap buffers espelha cada passe de heap e compara com a emiss?o Rust, que continua mandando; diverg?ncia desliga o kernel. ? uma prova de corre??o, n?o um ganho: o custo ? CPU extra por passe de heap. S? uma sombra limpa na sua rota merece a c?lula de emiss?o depois.
+cell_hosted_retry = Hosted retry (textura que falhou tenta de novo)
+cell_hosted_retry_note = Desligado por padrão (CLANCY_HOSTED_RETRY). Textura que falhou por memória tenta de novo com espera (até 6x) em vez de ficar borrada para sempre. Custo/risco: pico de alocação e grupo segurado. Julgue placeholder/deferred-visible e os contadores retry, além do frametime.
+cell_kept_trim = Trim kept fora do lock (+ teto)
+cell_kept_trim_note = Desligado por padrão (CLANCY_KEPT_TRIM_OUTSIDE). O drop da textura guardada sai da seção crítica do lock MIPS e o trim_to_limit ganha teto de 512 entradas/512 MiB por look. Custo/risco: o kept pode passar do limite por até um look e a liberação tardia segura VRAM por instantes. Julgue P95 e kept_mb, um fator por vez.
+cell_override = Célula A/B vence o valor do preset: {0}
+cell_paging_hb = Paging heartbeat (só contador)
+cell_paging_hb_note = Desligado por padrão (CLANCY_PAGING_HEARTBEAT). Só contador: as duas esperas sem teto (drain x thread de textura e fila DirectStorage cheia) acordam a cada 50 ms e contam quanto esperaram; nada é liberado nem descartado por este interruptor. Custo: wakeups durante espera longa já em curso. Pode ficar ligado nos dois lados do A/B.
+cell_pipeline1 = Ryzen: pipeline in-world 3 para 1
+cell_pipeline1_note = Desligado por padrão (CLANCY_IN_WORLD_PIPELINE_WORKERS=1). Célula de travessia: em rota quente a mediana não move; julgue P95/engasgo entrando em área nova e tempo até o cache esquentar. Não declare ganho de mediana a partir dela.
+cell_recording6 = Recording 5 para 6 (desliga async do título)
+cell_recording6_note = Desligado por padrão (CLANCY_SUBRENDER_WORKERS=6). Custo declarado: acima de 5 o async compute do título desliga (track slots) - não é degrau de oversubscription, é uma troca. Última célula da escada; julgue também o visual, um fator por vez.
+cell_ryzen_ds = Ryzen: DirectStorage 6 para 4/3
+cell_ryzen_ds_note = Desligado por padrão (off = 6 do preset; ligado emite CLANCY_DSTORAGE_WORKERS e vence o valor do preset, dito na página; um valor manual diferente no extra continua vencendo). Menos workers de leitura disputando núcleo. Custo/risco: é massinha, não FPS - leitura mais lenta pode atrasar textura; se a textura piorar, a célula morre mesmo com FPS melhor.
+cell_ryzen_early = Ryzen: early makers 4 para 2/3
+cell_ryzen_early_note = Desligado por padrão (off = 4 do preset; ligado emite CLANCY_EARLY_THREADS e vence o valor do preset, dito na página; valor manual diferente no extra vence). Textura feita mais tarde pode virar placeholder: julgue deferred-visible e P95, um fator por vez.
+cell_ryzen_thin = Ryzen: tradutoras thin 6 para 5/4
+cell_ryzen_thin_note = Desligado por padrão (off = 6 do motor; ligado emite CLANCY_THIN_THREADS). Menos tradutoras disputando núcleo com o jogo num 6 núcleos. Custo/risco: a tradução pode virar gargalo e o submit esperar (P95 piora). Julgue mediana e P95 em A/B, um fator por vez, sem frame generation.
+cell_thin_demand = Ryzen: prioridade thin só sob demanda
+cell_thin_demand_note = Desligado por padrão (CLANCY_THIN_PRIORITY=demand). A tradutora só sobe de prioridade quando o submit espera, em vez de ficar acima do normal sempre. Custo/risco: acordar tarde e o submit esperar. Separado do degrau de tradutoras: nunca os dois juntos no mesmo A/B.
 check_updates = Verificar atualizações ao abrir
 check_updates_note = Ligado: o BIGBIG verifica o próprio repositório ao abrir o launcher e oferece versão nova no topo. Instalar é sempre seu clique depois de uma pergunta, nunca silencioso. Desligado: não verifica ao abrir; o botão Atualizações verifica quando você pedir
 chip_extra = extra sobrescreve {0} opção(ões)

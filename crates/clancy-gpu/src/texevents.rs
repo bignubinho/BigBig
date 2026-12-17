@@ -1653,6 +1653,23 @@ impl Late {
     }
 }
 
+/// Paging heartbeat counts (V4.08, `CLANCY_PAGING_HEARTBEAT`):
+/// finished drain waits on the texture thread by bucket
+/// (`clancy_core::switch::heartbeat_bucket`), total ms, max ms.
+/// Said and begun again by `crate::motor322::window_tick`.
+static PAGING_HB: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+fn note_paging_heartbeat(elapsed_ms: u64) {
+    PAGING_HB[clancy_core::switch::heartbeat_bucket(elapsed_ms)].fetch_add(1, Relaxed);
+    PAGING_HB[4].fetch_add(elapsed_ms, Relaxed);
+    PAGING_HB[5].fetch_max(elapsed_ms, Relaxed);
+}
+
+/// The heartbeat counts since the last line, begun again.
+pub(crate) fn paging_heartbeat_take() -> [u64; 6] {
+    std::array::from_fn(|i| PAGING_HB[i].swap(0, Relaxed))
+}
+
 /// Reads and detiles `late`'s bytes unless that is done, being done by the
 /// other reader (a drain then waits for it) or of no use any more.
 /// `by_drain`: a drain reads what the texture thread has not reached; the
@@ -1678,8 +1695,29 @@ fn read_late(late: &Late, by_drain: bool) {
 
     {
         let mut state = late.state();
-        while by_drain && matches!(*state, Bytes::Reading) {
-            state = late.settled.wait(state).unwrap_or_else(|e| e.into_inner());
+        if by_drain && matches!(*state, Bytes::Reading) && crate::perf_flags::paging_heartbeat() {
+            // V4.08 counter only: same wait, in 50 ms slices,
+            // counting how long the drain waited on the texture
+            // thread. Nothing is released by waking.
+            let began = std::time::Instant::now();
+            while matches!(*state, Bytes::Reading) {
+                let (next, _) = late
+                    .settled
+                    .wait_timeout(state, std::time::Duration::from_millis(clancy_core::switch::HEARTBEAT_SLICE_MS))
+                    .unwrap_or_else(|e| e.into_inner());
+                state = next;
+                if !clancy_core::switch::heartbeat_step(
+                    began.elapsed().as_millis() as u64,
+                    !matches!(*state, Bytes::Reading),
+                ) {
+                    break;
+                }
+            }
+            note_paging_heartbeat(began.elapsed().as_millis() as u64);
+        } else {
+            while by_drain && matches!(*state, Bytes::Reading) {
+                state = late.settled.wait(state).unwrap_or_else(|e| e.into_inner());
+            }
         }
         if !matches!(*state, Bytes::Waiting) {
             return;

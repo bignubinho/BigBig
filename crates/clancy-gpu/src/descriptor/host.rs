@@ -4371,6 +4371,12 @@ fn make_event_found(
     let (hosted, words) = match found {
         Ok(found) => found,
         Err(_miss) => {
+            crate::motor322::note_staged_null(match _miss {
+                crate::texevents::Miss::NoEntry => 1,
+                crate::texevents::Miss::Other => 2,
+                crate::texevents::Miss::NoMemory => 3,
+                crate::texevents::Miss::Creation => 9,
+            });
             #[cfg(feature = "diagnostics")]
             crate::nullviews::made(match _miss {
                 crate::texevents::Miss::NoEntry => crate::nullviews::NO_ENTRY,
@@ -4384,15 +4390,20 @@ fn make_event_found(
     // (Made here if neither the texture thread nor a drain needed it yet;
     // none: the host had no memory for it.)
     let Some(texture) = hosted.texture(crate::texevents::Maker::Slot) else {
+        crate::motor322::note_staged_null(4);
         #[cfg(feature = "diagnostics")]
         crate::nullviews::made(crate::nullviews::REFUSED);
         return None;
     };
     let mut desc = srv_desc(&words);
     if !fits(texture, Some(&mut desc.Format), false, &[]) || !in_texture(texture, &view_words(&desc), 4, false) {
+        crate::motor322::note_staged_null(4);
         #[cfg(feature = "diagnostics")]
         crate::nullviews::made(crate::nullviews::REFUSED);
         return None;
+    }
+    if !hosted.ready() {
+        crate::motor322::note_staged_null(5);
     }
     #[cfg(feature = "diagnostics")]
     crate::nullviews::made(if hosted.ready() { 0 } else { crate::nullviews::NOT_FILLED });

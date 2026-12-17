@@ -140,7 +140,13 @@ pub fn extra_overrides(s: &Settings, layer: &Layer) -> Vec<(String, String, Stri
     let base = environment(&screen, layer, true, "0");
     let (vars, _) = parse_extra(s.get("extra"));
     let mut out: Vec<(String, String, String)> = Vec::new();
+    // A preset value a V4.08 cell steps down is not extra
+    // winning: cell_overrides lists that direction instead.
+    let cell_wins: Vec<String> = cell_overrides(s).into_iter().map(|(n, _, _)| n).collect();
     for (name, value) in vars {
+        if cell_wins.iter().any(|n| n.eq_ignore_ascii_case(&name)) {
+            continue;
+        }
         if let Some((_, was)) = base.iter().find(|(n, _)| n.eq_ignore_ascii_case(&name))
             && was != &value
         {
@@ -1038,6 +1044,48 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
         // and disables this switch until that one is on).
         set(&mut e, "CLANCY_DETILE_JOBLIST_GROUP", "1".into());
     }
+    // V4.08 Ryzen oversubscription cells, off by default: a
+    // choice of `off` writes nothing (engine/preset stands).
+    // `ryzen_ds`/`ryzen_early` name flags the presets ship in
+    // `extra` (6 / 4): the cell wins over that preset value
+    // only, visibly (cell_overrides); a different manual value
+    // in `extra` still has the last word, as everywhere here.
+    if s.get("ryzen_thin") != "off" {
+        set(&mut e, "CLANCY_THIN_THREADS", s.get("ryzen_thin").into());
+    }
+    if s.on("thin_priority_demand") {
+        set(&mut e, "CLANCY_THIN_PRIORITY", "demand".into());
+    }
+    if s.get("ryzen_ds") != "off" {
+        set(&mut e, "CLANCY_DSTORAGE_WORKERS", s.get("ryzen_ds").into());
+    }
+    if s.get("ryzen_early") != "off" {
+        set(&mut e, "CLANCY_EARLY_THREADS", s.get("ryzen_early").into());
+    }
+    if s.on("cores_reserve1") {
+        set(&mut e, "CLANCY_CORES", "reserve1".into());
+    }
+    if s.on("pipeline_inworld_1") {
+        set(&mut e, "CLANCY_IN_WORLD_PIPELINE_WORKERS", "1".into());
+    }
+    if s.on("recording_6") {
+        // 5 -> 6 recording threads; the engine then turns the
+        // title's async compute off (track slots). Declared in
+        // the note; last cell of the ladder, not a free step.
+        set(&mut e, "CLANCY_SUBRENDER_WORKERS", "6".into());
+    }
+    if s.on("paging_heartbeat_stats") {
+        // Counter only: the two unbounded waits wake every
+        // 50 ms and count how long they waited; nothing is
+        // released or shed by this switch.
+        set(&mut e, "CLANCY_PAGING_HEARTBEAT", "1".into());
+    }
+    if s.on("kept_trim_outside") {
+        set(&mut e, "CLANCY_KEPT_TRIM_OUTSIDE", "1".into());
+    }
+    if s.on("hosted_retry") {
+        set(&mut e, "CLANCY_HOSTED_RETRY", "1".into());
+    }
     if s.on("heap_kernel_shadow") {
         // C++ heap-buffer kernel K0: shadow-compare only,
         // emission stays Rust. Cost: extra CPU per heap pass;
@@ -1055,7 +1103,45 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
     for (name, value) in vars {
         set(&mut e, &name, value);
     }
+    // The two preset-shipped flags a V4.08 cell may step down:
+    // the cell wins over the preset's own value (6 / 4) and
+    // only that value; any other manual `extra` value stands.
+    for (flag, key, preset) in [
+        ("CLANCY_DSTORAGE_WORKERS", "ryzen_ds", "6"),
+        ("CLANCY_EARLY_THREADS", "ryzen_early", "4"),
+    ] {
+        let cell = s.get(key);
+        let extra = extra_value(s, flag);
+        if preset_cell_wins(cell, extra.as_deref(), preset) {
+            set(&mut e, flag, cell.into());
+        }
+    }
     e
+}
+
+/// Whether a stepped cell (`off|4|3` style) wins over `extra`:
+/// only when the cell is set and `extra` holds exactly the
+/// preset's shipped value (or nothing). A different manual
+/// value keeps the last word. Pure.
+pub fn preset_cell_wins(cell: &str, extra: Option<&str>, preset: &str) -> bool {
+    cell != "off" && extra.is_none_or(|v| v == preset)
+}
+
+/// Where a V4.08 cell wins over a preset value in `extra`, as
+/// (name, preset value, cell value): listed on the Advanced
+/// page beside the extra overrides, so the win is never silent.
+pub fn cell_overrides(s: &Settings) -> Vec<(String, String, String)> {
+    let mut out = Vec::new();
+    for (flag, key, preset) in [
+        ("CLANCY_DSTORAGE_WORKERS", "ryzen_ds", "6"),
+        ("CLANCY_EARLY_THREADS", "ryzen_early", "4"),
+    ] {
+        let cell = s.get(key);
+        if cell != "off" && extra_value(s, flag).as_deref() == Some(preset) {
+            out.push((flag.to_owned(), preset.to_owned(), cell.to_owned()));
+        }
+    }
+    out
 }
 
 /// The game's command line after `clancy.exe`.
@@ -2300,6 +2386,108 @@ mod tests {
             .iter()
             .any(|(n, v)| n == "CLANCY_DRAIN_VISIBLE_EXTRA_MB" && v == "12"));
         assert!(env.iter().any(|(n, v)| n == "CLANCY_HEAP_KERNEL" && v == "1"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn ryzen_cells_are_off_by_default_and_preset_win_is_visible() {
+        // V4.08: stepped choices + toggles, all off by default;
+        // off writes nothing. On: exactly the engine flags.
+        // ryzen_ds/ryzen_early win over the preset's shipped
+        // extra value only, visibly; a different manual extra
+        // value still has the last word. No preset sets a cell
+        // switch, and no engine preset ships the non-preset
+        // cell flags.
+        let d = scratch("ryzen-cells");
+        let layer = layer_in(&d, false, false);
+        let mut s = Settings::default();
+        for key in ["ryzen_thin", "ryzen_ds", "ryzen_early"] {
+            assert_eq!(s.get(key), "off", "{key} must default off");
+        }
+        for key in [
+            "thin_priority_demand", "cores_reserve1", "pipeline_inworld_1",
+            "recording_6", "paging_heartbeat_stats", "kept_trim_outside", "hosted_retry",
+        ] {
+            assert!(!s.on(key), "{key} must be off by default");
+        }
+        let flags = [
+            "CLANCY_THIN_THREADS", "CLANCY_THIN_PRIORITY", "CLANCY_DSTORAGE_WORKERS",
+            "CLANCY_EARLY_THREADS", "CLANCY_CORES", "CLANCY_IN_WORLD_PIPELINE_WORKERS",
+            "CLANCY_SUBRENDER_WORKERS", "CLANCY_PAGING_HEARTBEAT",
+            "CLANCY_KEPT_TRIM_OUTSIDE", "CLANCY_HOSTED_RETRY",
+        ];
+        let env = environment(&s, &layer, true, "0");
+        for flag in flags {
+            assert!(!env.iter().any(|(n, _)| n == flag), "{flag} leaked while off");
+        }
+        s.set("ryzen_thin", "4");
+        s.set("thin_priority_demand", "on");
+        s.set("ryzen_ds", "4");
+        s.set("ryzen_early", "2");
+        s.set("cores_reserve1", "on");
+        s.set("pipeline_inworld_1", "on");
+        s.set("recording_6", "on");
+        s.set("paging_heartbeat_stats", "on");
+        s.set("kept_trim_outside", "on");
+        s.set("hosted_retry", "on");
+        let env = environment(&s, &layer, true, "0");
+        let get = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("CLANCY_THIN_THREADS"), Some("4"));
+        assert_eq!(get("CLANCY_THIN_PRIORITY"), Some("demand"));
+        assert_eq!(get("CLANCY_DSTORAGE_WORKERS"), Some("4"));
+        assert_eq!(get("CLANCY_EARLY_THREADS"), Some("2"));
+        assert_eq!(get("CLANCY_CORES"), Some("reserve1"));
+        assert_eq!(get("CLANCY_IN_WORLD_PIPELINE_WORKERS"), Some("1"));
+        assert_eq!(get("CLANCY_SUBRENDER_WORKERS"), Some("6"));
+        assert_eq!(get("CLANCY_PAGING_HEARTBEAT"), Some("1"));
+        assert_eq!(get("CLANCY_KEPT_TRIM_OUTSIDE"), Some("1"));
+        assert_eq!(get("CLANCY_HOSTED_RETRY"), Some("1"));
+        // Preset extra values (6 / 4): the cell wins, visibly,
+        // and extra_overrides does not claim the opposite.
+        s.set("extra", "CLANCY_DSTORAGE_WORKERS=6;CLANCY_EARLY_THREADS=4");
+        let env = environment(&s, &layer, true, "0");
+        let get = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("CLANCY_DSTORAGE_WORKERS"), Some("4"));
+        assert_eq!(get("CLANCY_EARLY_THREADS"), Some("2"));
+        let cells = cell_overrides(&s);
+        assert!(cells.iter().any(|(n, was, now)| n == "CLANCY_DSTORAGE_WORKERS" && was == "6" && now == "4"));
+        assert!(cells.iter().any(|(n, was, now)| n == "CLANCY_EARLY_THREADS" && was == "4" && now == "2"));
+        assert!(!extra_overrides(&s, &layer).iter().any(|(n, _, _)| {
+            n == "CLANCY_DSTORAGE_WORKERS" || n == "CLANCY_EARLY_THREADS"
+        }));
+        // A different manual value keeps the last word.
+        s.set("extra", "CLANCY_DSTORAGE_WORKERS=5;CLANCY_EARLY_THREADS=3;CLANCY_THIN_THREADS=8");
+        let env = environment(&s, &layer, true, "0");
+        let get = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("CLANCY_DSTORAGE_WORKERS"), Some("5"));
+        assert_eq!(get("CLANCY_EARLY_THREADS"), Some("3"));
+        assert_eq!(get("CLANCY_THIN_THREADS"), Some("8"));
+        assert!(cell_overrides(&s).is_empty());
+        // Pure decision.
+        assert!(preset_cell_wins("4", Some("6"), "6"));
+        assert!(preset_cell_wins("4", None, "6"));
+        assert!(!preset_cell_wins("4", Some("5"), "6"));
+        assert!(!preset_cell_wins("off", Some("6"), "6"));
+        // Presets never set a cell switch; engine presets ship
+        // only the two preset values the cells may step down.
+        let keys = [
+            "ryzen_thin", "thin_priority_demand", "ryzen_ds", "ryzen_early",
+            "cores_reserve1", "pipeline_inworld_1", "recording_6",
+            "paging_heartbeat_stats", "kept_trim_outside", "hosted_retry",
+        ];
+        for preset in crate::profiles::IMAGE_PRESETS {
+            for (key, _) in preset.settings {
+                assert!(!keys.contains(key), "{} sets cell {key}", preset.id);
+            }
+        }
+        for preset in crate::profiles::ENGINE_PRESETS {
+            for flag in flags {
+                if flag == "CLANCY_DSTORAGE_WORKERS" || flag == "CLANCY_EARLY_THREADS" {
+                    continue;
+                }
+                assert!(!preset.extra.contains(flag), "{} ships {flag}", preset.id);
+            }
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 

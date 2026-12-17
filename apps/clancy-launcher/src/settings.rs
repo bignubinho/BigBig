@@ -91,6 +91,19 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("detile_joblist", "off"),
     ("detile_joblist_group", "off"),
     ("heap_kernel_shadow", "off"),
+    // V4.08 Ryzen/paging/bindless cells (opt-in, off by default):
+    // choices default `off` = absent from the environment (the
+    // engine/preset value stands); toggles as the V4.06 cells.
+    ("ryzen_thin", "off"),
+    ("thin_priority_demand", "off"),
+    ("ryzen_ds", "off"),
+    ("ryzen_early", "off"),
+    ("cores_reserve1", "off"),
+    ("pipeline_inworld_1", "off"),
+    ("recording_6", "off"),
+    ("paging_heartbeat_stats", "off"),
+    ("kept_trim_outside", "off"),
+    ("hosted_retry", "off"),
 ];
 
 /// The keys a Reset puts back to their defaults: every choice of the pages (the game folder is
@@ -134,7 +147,9 @@ pub const PROFILE_KEYS: &[&str] = &[
     "weather_fix", "rt_omm", "quality_ultra", "metrics", "pipeline_wait", "priority", "mmcss",
     "mods", "store_ultimate", "store_vice_city", "extra", "save_backup", "memory_check",
     "close_on_play", "drain_visible_extra", "diag_counters", "detile_joblist",
-    "detile_joblist_group", "heap_kernel_shadow",
+    "detile_joblist_group", "heap_kernel_shadow", "ryzen_thin", "thin_priority_demand",
+    "ryzen_ds", "ryzen_early", "cores_reserve1", "pipeline_inworld_1", "recording_6",
+    "paging_heartbeat_stats", "kept_trim_outside", "hosted_retry",
 ];
 
 /// The keys a profile never carries: folders, the launcher's language,
@@ -161,7 +176,10 @@ const CHOICE_KEYS: &[&str] = &[
     "metrics", "pipeline_wait", "priority", "mmcss", "mods", "store_ultimate", "store_vice_city",
     "save_backup", "memory_check", "close_on_play", "last_tab", "nv_heap", "saves_import",
     "check_updates", "crash_minidump", "drain_visible_extra", "diag_counters",
-    "detile_joblist", "detile_joblist_group", "heap_kernel_shadow",
+    "detile_joblist", "detile_joblist_group", "heap_kernel_shadow", "ryzen_thin",
+    "thin_priority_demand", "ryzen_ds", "ryzen_early", "cores_reserve1",
+    "pipeline_inworld_1", "recording_6", "paging_heartbeat_stats", "kept_trim_outside",
+    "hosted_retry",
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -646,8 +646,18 @@ struct Mips {
 static MIPS: Mutex<Option<Mips>> = Mutex::new(None);
 
 fn with_mips<R>(f: impl FnOnce(&mut Mips) -> R) -> R {
-    let mut g = MIPS.lock().unwrap_or_else(|e| e.into_inner());
-    f(g.get_or_insert_with(Mips::default))
+    let (out, pending) = {
+        let mut g = MIPS.lock().unwrap_or_else(|e| e.into_inner());
+        let m = g.get_or_insert_with(Mips::default);
+        let out = f(m);
+        // V4.08 kept-trim-outside: drops the trim deferred are
+        // taken under the lock and released after it falls.
+        // Empty unless CLANCY_KEPT_TRIM_OUTSIDE, so the off path
+        // drops nothing here, exactly as before.
+        (out, std::mem::take(&mut m.store.pending_drops))
+    };
+    drop(pending);
+    out
 }
 
 /// Buffers registered and not landed: with none, a request's destination
@@ -2917,6 +2927,11 @@ struct Store {
     /// (shadow counter for a future zone input; V3.8 does not act
     /// on it -- cap+drop+zone in one version would kill attribution).
     gov_streamed_free_min: u64,
+    /// Kept drops deferred past the MIPS lock (V4.08
+    /// `CLANCY_KEPT_TRIM_OUTSIDE`): accounting is done when
+    /// they land here; the `Arc` release runs in `with_mips`
+    /// after the lock falls. Always empty with the flag off.
+    pending_drops: Vec<Stored>,
     /// Last kept ceiling logged, so the effective limit is said
     /// once per change, not the raw cap (STR-04).
     logged_limit: u64,
@@ -3193,10 +3208,20 @@ impl Store {
     }
 
     fn trim_to_limit(&mut self, frame: u64) {
+        // V4.08: with CLANCY_KEPT_TRIM_OUTSIDE the limit trim
+        // gains the pressure trim's per-look work cap (the rest
+        // goes next look; trim runs per submission/release).
+        // Off: the unbounded loop, as before.
+        let capped = crate::perf_flags::kept_trim_outside();
+        let (mut dropped, mut counted) = (0usize, 0u64);
         while self.limit == 0 || self.kept_bytes > self.limit {
-            if self.drop_oldest(frame).is_none() {
+            if capped && trim_cap_reached(dropped, counted) {
+                crate::cardmem::add(crate::cardmem::KEPT_TRIM_CAPPED, 1);
                 break;
             }
+            let Some(d) = self.drop_oldest(frame) else { break };
+            dropped += 1;
+            counted += d.bytes;
         }
     }
 
@@ -3261,7 +3286,15 @@ impl Store {
         add(DROPPED_BYTES, s.bytes);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED, 1);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, s.bytes);
-        Some(Dropped { bytes: s.bytes, releasable })
+        let dropped = Dropped { bytes: s.bytes, releasable };
+        if crate::perf_flags::kept_trim_outside() {
+            // Accounting above is immediate; only the release
+            // of the Arc/texture leaves the lock (with_mips).
+            self.pending_drops.push(s);
+        } else {
+            drop(s);
+        }
+        Some(dropped)
     }
 }
 
@@ -3273,6 +3306,21 @@ impl Store {
 struct Dropped {
     bytes: u64,
     releasable: u64,
+}
+
+/// Whether a capped trim look has spent its work bound
+/// (entries or counted bytes). Pure.
+fn trim_cap_reached(dropped: usize, counted: u64) -> bool {
+    dropped >= TRIM_MAX_ENTRIES || counted >= TRIM_MAX_COUNTED
+}
+
+#[cfg(test)]
+#[test]
+fn trim_cap_bounds_entries_and_counted_bytes() {
+    assert!(!trim_cap_reached(0, 0));
+    assert!(!trim_cap_reached(511, (512 << 20) - 1));
+    assert!(trim_cap_reached(512, 0));
+    assert!(trim_cap_reached(0, 512 << 20));
 }
 
 /// Candidates scanned for a releasable drop within the segment.

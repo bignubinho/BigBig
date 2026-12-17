@@ -127,6 +127,9 @@ pub(crate) const FLAGS: &[&str] = &[
     // V4.07 diagnostic counters: logging only, runtime-only.
     "CLANCY_DXGI_BUDGET_LOG",
     "CLANCY_FLAG_DUMP",
+    // V4.08 paging/kept cells: opt-in OFF, runtime-only.
+    "CLANCY_PAGING_HEARTBEAT",
+    "CLANCY_KEPT_TRIM_OUTSIDE",
 ];
 
 fn format_flag_log(var: &str, label: &str) -> String {
@@ -2016,6 +2019,28 @@ pub(crate) fn budget_line(when: &str, own: [u64; 4], shared: [u64; 4]) -> String
         shared[2] >> 20,
         shared[3] >> 20,
     )
+}
+
+/// Paging heartbeat counter (`CLANCY_PAGING_HEARTBEAT=1`,
+/// opt-in OFF, V4.08): the two unbounded waits (drain vs the
+/// texture thread here, a full DirectStorage queue in the HLE)
+/// wake every 50 ms and count the wait. Counter only, no
+/// release/shed. Runtime-only.
+#[inline]
+pub(crate) fn paging_heartbeat() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_flag(&ON, "CLANCY_PAGING_HEARTBEAT", "perf: paging heartbeat counter (CLANCY_PAGING_HEARTBEAT)", false)
+}
+
+/// Kept trim outside the MIPS lock (`CLANCY_KEPT_TRIM_OUTSIDE=1`,
+/// opt-in OFF, V4.08): the dropped kept texture's release runs
+/// after the lock falls, and `trim_to_limit` gains the pressure
+/// trim's per-look cap. Off: the drop under the lock, as
+/// before. Runtime-only.
+#[inline]
+pub(crate) fn kept_trim_outside() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_flag(&ON, "CLANCY_KEPT_TRIM_OUTSIDE", "perf: kept trim outside the MIPS lock (CLANCY_KEPT_TRIM_OUTSIDE)", false)
 }
 
 /// Effective-flag dump (`CLANCY_FLAG_DUMP=1`, opt-in OFF, V4.07):

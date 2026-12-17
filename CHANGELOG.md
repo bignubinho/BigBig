@@ -11,6 +11,28 @@ Base: Clancy oficial v1.8.3, fork lado a lado, oficial intacto como rollback.
 Hardware de medição: RX 9070 16 GB + Ryzen 5 5600 + 32 GB DDR4-3200,
 2560×1440. Meta: tudo no full, 35 fps nativos, sem gráfico feio.
 
+## V4.08 - células Ryzen/paging/bindless (opt-in OFF)
+
+- Avançado > Células A/B ganha dez células novas, todas
+  desligadas por padrão e com custo visível (pt/en; demais
+  idiomas em inglês): thin 6 para 5/4 (`CLANCY_THIN_THREADS`),
+  prioridade thin sob demanda (`CLANCY_THIN_PRIORITY=demand`),
+  DirectStorage 6 para 4/3 e early makers 4 para 2/3 (vencem o
+  valor do preset, dito na página; valor manual diferente no
+  `extra` continua vencendo), reserve1 (`CLANCY_CORES`),
+  pipeline in-world 3 para 1, recording 5 para 6 com o custo
+  declarado de desligar o async compute do título, paging
+  heartbeat só contador (`CLANCY_PAGING_HEARTBEAT`: as duas
+  esperas sem teto acordam a cada 50 ms e contam a espera;
+  nada é liberado), trim kept fora do lock MIPS com teto de
+  512 entradas/512 MiB por look (`CLANCY_KEPT_TRIM_OUTSIDE`) e
+  hosted retry no launcher (`CLANCY_HOSTED_RETRY`, motor já
+  existia). Governador enforce e correção de staged nula NÃO
+  entraram: só com contador condenando; o contador de staged
+  nula por motivo entra no censo de descritores.
+- Nenhum ganho declarado sem A/B do Diego, mesma rota, sem
+  frame generation, um fator por vez.
+
 ## V4.07 - contadores de diagnóstico completos (opt-in OFF)
 
 - O interruptor "Contadores de diagnóstico" (V4.06) agora liga

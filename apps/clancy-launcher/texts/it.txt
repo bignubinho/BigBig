@@ -77,6 +77,8 @@ cache_folder = Cartella della cache degli shader
 cache_folder_note = Dove sono conservati gli shader tradotti e le pipeline compilate (diversi GB). Va bene un altro disco con spazio, o uno più veloce; per cambiarla il gioco deve essere chiuso.
 cache_mb = {0} MB (gli avvii successivi sono rapidi)
 cache_measuring = Misurazione della cache…
+cell_cores_reserve1 = Ryzen: reserve 1 core (reserve1)
+cell_cores_reserve1_note = Off by default (CLANCY_CORES=reserve1). Game and translators off 1 core, background work uses it. Cost/risk: squeezing the game into 5 cores can regress. Check the log that it bound; if it did not bind, the cell is invalid, not no-effect.
 cell_detile_group = Detile job list: group across arena rolls
 cell_detile_group_note = Off by default, and inert without the job-list switch above (CLANCY_DETILE_JOBLIST_GROUP). On: segments separated by another arena pair record as one job list, so an arena rolling A-B-A costs two dispatches, not three. Same bytes written; fallback stays per segment, then per piece. Cost/risk: dispatch order inside the run changes; judge by preparing/frametime in an A/B, one factor at a time.
 cell_detile_joblist = Detile job list (one dispatch per segment)
@@ -87,6 +89,25 @@ cell_drain_extra = Visible texture does not wait for the queue (+12 MiB)
 cell_drain_extra_note = Off by default (CLANCY_DRAIN_VISIBLE_EXTRA_MB=12). On: a mip group whose texture is on screen may pass the drain cap on an extra 12 MiB allowance per drain; invisible groups stay cap-bound. This attacks the queue before the copy, where the placeholder waits. Cost/risk: upload peaks can trade the blurry texture for a submit hitch; judge deferred-visible and the 1% low in an A/B, one factor at a time, no frame generation.
 cell_heap_kernel = Heap kernel C++ shadow (K0, compare only)
 cell_heap_kernel_note = Off by default (CLANCY_HEAP_KERNEL). On: the C++ heap-buffer kernel mirrors each heap pass and compares against the Rust emission, which stays in charge; divergence disables the kernel. This is a correctness probe, not a speedup: cost is extra CPU per heap pass. Only a clean shadow run on your route earns the emission cell later.
+cell_hosted_retry = Hosted retry (failed texture tries again)
+cell_hosted_retry_note = Off by default (CLANCY_HOSTED_RETRY). A texture that failed for memory retries with backoff (up to 6x) instead of staying blurry forever. Cost/risk: allocation peak and a held group. Judge placeholder/deferred-visible and the retry counters, besides frametime.
+cell_kept_trim = Kept trim outside the lock (+ cap)
+cell_kept_trim_note = Off by default (CLANCY_KEPT_TRIM_OUTSIDE). The kept texture drop leaves the MIPS lock's critical section and trim_to_limit gains a 512-entry/512 MiB cap per look. Cost/risk: kept can pass the limit by up to one look and the late release holds VRAM for instants. Judge P95 and kept_mb, one factor at a time.
+cell_override = A/B cell wins over the preset value: {0}
+cell_paging_hb = Paging heartbeat (counter only)
+cell_paging_hb_note = Off by default (CLANCY_PAGING_HEARTBEAT). Counter only: the two unbounded waits (drain vs texture thread and a full DirectStorage queue) wake every 50 ms and count how long they waited; nothing is released or shed by this switch. Cost: wakeups during a long wait already in progress. Can stay on both sides of an A/B.
+cell_pipeline1 = Ryzen: in-world pipeline 3 to 1
+cell_pipeline1_note = Off by default (CLANCY_IN_WORLD_PIPELINE_WORKERS=1). A traversal cell: on a warm route the median does not move; judge P95/hitch entering a new area and time to a warm cache. Do not claim a median gain from it.
+cell_recording6 = Recording 5 to 6 (turns title async off)
+cell_recording6_note = Off by default (CLANCY_SUBRENDER_WORKERS=6). Declared cost: above 5 the title's async compute turns off (track slots) - not an oversubscription step, a trade. Last cell of the ladder; judge the picture too, one factor at a time.
+cell_ryzen_ds = Ryzen: DirectStorage 6 to 4/3
+cell_ryzen_ds_note = Off by default (off = the preset's 6; on emits CLANCY_DSTORAGE_WORKERS and wins over the preset value, said on the page; a different manual value in extra still wins). Fewer read workers fighting for cores. Cost/risk: this is blurry texture, not FPS - slower reads can delay textures; if texture worsens, the cell dies even with better FPS.
+cell_ryzen_early = Ryzen: early makers 4 to 2/3
+cell_ryzen_early_note = Off by default (off = the preset's 4; on emits CLANCY_EARLY_THREADS and wins over the preset value, said on the page; a different manual extra value wins). Texture made later can become a placeholder: judge deferred-visible and P95, one factor at a time.
+cell_ryzen_thin = Ryzen: thin translators 6 to 5/4
+cell_ryzen_thin_note = Off by default (off = the engine's 6; on emits CLANCY_THIN_THREADS). Fewer translators fighting the game for cores on a 6-core CPU. Cost/risk: translation can become the bottleneck and submit waits (P95 worsens). Judge median and P95 in an A/B, one factor at a time, no frame generation.
+cell_thin_demand = Ryzen: thin priority only on demand
+cell_thin_demand_note = Off by default (CLANCY_THIN_PRIORITY=demand). The translator only rises in priority when submit waits, instead of staying above normal always. Cost/risk: waking late and submit waiting. Separate from the translator step: never both in the same A/B.
 check_updates = Controlla aggiornamenti allapertura
 check_updates_note = Attivo: BIGBIG controlla il suo repository allapertura e offre la nuova versione. Installare è sempre un tuo clic, mai silenzioso. Disattivo: nessun controllo allapertura
 chip_extra = extra overrides {0} option(s)
