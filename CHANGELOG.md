@@ -11,6 +11,33 @@ Base: Clancy oficial v1.8.3, fork lado a lado, oficial intacto como rollback.
 Hardware de medição: RX 9070 16 GB + Ryzen 5 5600 + 32 GB DDR4-3200,
 2560×1440. Meta: tudo no full, 35 fps nativos, sem gráfico feio.
 
+## V4.02 - opcoes de imagem no launcher + RT hold 1.9.5 opt-in OFF
+
+- Interruptores novos na pagina Qualidade/Grafico, desligados por
+  padrao, custo visivel no texto: filtro anisotropico 16x
+  (`anisotropy_16x` -> `CLANCY_ANISOTROPY=16`, motor ja existia;
+  ~3-5% de FPS em 1440p na RX 7800 XT do Clancy oficial, local nao
+  quantificavel sem A/B) e texturas distantes mais nitidas AMD
+  11 GB+ (`amd_texture_distance` -> `CLANCY_AMD_TEXTURE_DISTANCE=1`;
+  distancia 1,5 so em runtime, valor escolhido diferente de 1,0
+  mantido, nada gravado nas settings; os dois juntos ~13% na
+  referencia upstream). Onde o `extra` (preset) ja define a
+  variavel, a pagina nomeia a divergencia em vez de o interruptor
+  parecer a verdade. O interruptor AMD so aparece onde serve
+  (AMD 11 GB+ ou placa desconhecida).
+- RT hold na forma do Clancy 1.9.5, nunca a do 1.9.4:
+  `CLANCY_RT_HOLD_FRAMES=60` segura os dispatches RT nos primeiros
+  60 quadros que tracam, uma vez por partida; pausa/mapa/loading
+  nao redisparam (teste trava isso). Opt-in OFF, runtime-only.
+  Gather barrier e FSR FG hold do 1.9.4 ficam fora desta versao,
+  declarados; traducao de shader nova/epoch tambem fora.
+- Correcoes 1.9.4 conferidas seletivamente: retry de leitura com
+  sharing violation e diagnostico de device-removed ja tinham
+  equivalente local e nao foram duplicados. Nenhum ganho de FPS
+  declarado sem A/B um fator por vez, mesma rota, sem FG.
+  Credito: interruptores e RT hold do Clancy 1.9.4/1.9.5 (ka1qux),
+  reimplementados; ver NOTICE.
+
 ## V4.01 - restante Bogdy/LARP opt-in OFF
 
 - DirectSlab geometrico em scratch GPU_UPLOAD (`CLANCY_DIRECT_SLAB`), contador heap direto, sendprep seguro decisao/vetos (`CLANCY_SENDPREP_SPLIT`), prebind bind-only (`CLANCY_PIPELINE_PREBIND`), VRAM guard histerese 90/88/85 (`CLANCY_VRAM_GUARD`, shadow primeiro), contador compilacao shader, `CLANCY_CORES=reserve1/2/3`. Equivalentes ja existentes nao duplicados. Tudo OFF, nenhum ganho declarado sem A/B.

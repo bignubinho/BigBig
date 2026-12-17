@@ -113,6 +113,27 @@ pub fn vram_saving_small_card(vram_gb: Option<f64>) -> Option<bool> {
 /// `extra` keeping the last word is the A/B mechanism and stays; what
 /// changes is that it is no longer silent -- the Advanced page lists
 /// these, so "selected" and "running" can be compared at a glance.
+/// The last value `extra` sets for `name`, if any (the A/B mechanism's
+/// word, for the Quality page to name where it differs from a switch).
+pub fn extra_value(s: &Settings, name: &str) -> Option<String> {
+    let (vars, _) = parse_extra(s.get("extra"));
+    vars.iter().rev().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, v)| v.clone())
+}
+
+/// Whether the AMD distant-texture switch is shown: an AMD card of
+/// 11 GB or more, or a card not known yet (Clancy 1.9.4's rule). On a
+/// card it cannot serve it is hidden, never a dead switch. `gpu` is
+/// the detected name and VRAM in GB.
+pub fn amd_texture_distance_visible(gpu: Option<(&str, f64)>) -> bool {
+    match gpu {
+        None => true,
+        Some((name, vram_gb)) => {
+            let n = name.to_ascii_uppercase();
+            (n.contains("AMD") || n.contains("RADEON")) && vram_gb >= 11.0
+        }
+    }
+}
+
 pub fn extra_overrides(s: &Settings, layer: &Layer) -> Vec<(String, String, String)> {
     let mut screen = s.clone();
     screen.set("extra", "");
@@ -961,6 +982,16 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
     // crash path never runs. Absent while off, as every opt-in here.
     if s.on("crash_minidump") {
         set(&mut e, "CLANCY_CRASH_MINIDUMP", "1".into());
+    }
+    // V4.02 image options, off by default: absent while off, so an A/B
+    // toggle writes no `=0` anywhere. `extra` below still wins (the
+    // presets ship CLANCY_ANISOTROPY=16 there) and the Quality page
+    // names that instead of letting the switch look like the truth.
+    if s.on("anisotropy_16x") {
+        set(&mut e, "CLANCY_ANISOTROPY", "16".into());
+    }
+    if s.on("amd_texture_distance") {
+        set(&mut e, "CLANCY_AMD_TEXTURE_DISTANCE", "1".into());
     }
     // The extra variables last, so they replace earlier ones; a piece
     // that is not CLANCY_NAME=value is said, not silently dropped (the
@@ -2084,6 +2115,36 @@ mod tests {
         );
         s.set("extra", "");
         assert!(extra_overrides(&s, &layer_in(&d, false, false)).is_empty());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn image_switches_are_off_by_default_and_extra_still_wins() {
+        let d = scratch("image-switches");
+        let layer = layer_in(&d, false, false);
+        let mut s = Settings::default();
+        assert!(!s.on("anisotropy_16x") && !s.on("amd_texture_distance"));
+        let env = environment(&s, &layer, true, "0");
+        assert!(!env.iter().any(|(n, _)| n == "CLANCY_ANISOTROPY"));
+        assert!(!env.iter().any(|(n, _)| n == "CLANCY_AMD_TEXTURE_DISTANCE"));
+        s.set("anisotropy_16x", "on");
+        s.set("amd_texture_distance", "on");
+        let env = environment(&s, &layer, true, "0");
+        assert!(env.iter().any(|(n, v)| n == "CLANCY_ANISOTROPY" && v == "16"));
+        assert!(env.iter().any(|(n, v)| n == "CLANCY_AMD_TEXTURE_DISTANCE" && v == "1"));
+        // extra keeps the last word, and the override is listed.
+        s.set("extra", "CLANCY_ANISOTROPY=8");
+        let env = environment(&s, &layer, true, "0");
+        assert!(env.iter().any(|(n, v)| n == "CLANCY_ANISOTROPY" && v == "8"));
+        assert_eq!(extra_value(&s, "CLANCY_ANISOTROPY").as_deref(), Some("8"));
+        assert!(extra_overrides(&s, &layer)
+            .iter()
+            .any(|(n, was, now)| n == "CLANCY_ANISOTROPY" && was == "16" && now == "8"));
+        // Visibility: AMD 11 GB+ or unknown only.
+        assert!(amd_texture_distance_visible(None));
+        assert!(amd_texture_distance_visible(Some(("AMD Radeon RX 9070", 16.0))));
+        assert!(!amd_texture_distance_visible(Some(("AMD Radeon RX 7600", 8.0))));
+        assert!(!amd_texture_distance_visible(Some(("NVIDIA GeForce RTX 4070", 12.0))));
         let _ = std::fs::remove_dir_all(&d);
     }
 

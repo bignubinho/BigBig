@@ -12,6 +12,32 @@ rollback. Measurement hardware: RX 9070 16 GB + Ryzen 5 5600 + 32 GB
 DDR4-3200, 2560×1440. Goal: everything on full, 35 native fps, no ugly
 picture.
 
+## V4.02 - image options in the launcher + RT hold 1.9.5 opt-in OFF
+
+- New switches on the Quality page, off by default, cost visible in
+  the text: anisotropic filtering 16x (`anisotropy_16x` ->
+  `CLANCY_ANISOTROPY=16`, the engine already had it; ~3-5% FPS at
+  1440p on official Clancy's RX 7800 XT, local cost not quantifiable
+  without an A/B) and sharper distant textures AMD 11 GB+
+  (`amd_texture_distance` -> `CLANCY_AMD_TEXTURE_DISTANCE=1`;
+  distance 1.5 runtime-only, a chosen value other than 1.0 kept,
+  nothing written to settings; both together ~13% in the upstream
+  reference). Where `extra` (a preset) already sets the variable,
+  the page names the divergence instead of the switch looking like
+  the truth. The AMD switch only shows where it can serve
+  (AMD 11 GB+ or an unknown card).
+- RT hold in Clancy 1.9.5's form, never 1.9.4's:
+  `CLANCY_RT_HOLD_FRAMES=60` holds RT dispatches for the first 60
+  tracing frames, once per session; pause/map/loading never
+  retrigger it (a test locks that). Opt-in OFF, runtime-only.
+  1.9.4's gather barrier and FSR FG hold stay out of this version,
+  declared; the new shader translation/epoch too.
+- 1.9.4 fixes checked selectively: sharing-violation read retry and
+  device-removed diagnostics already had local equivalents and were
+  not duplicated. No FPS gain claimed without a one-factor A/B,
+  same route, no Frame Generation. Credit: the switches and RT
+  hold are Clancy 1.9.4/1.9.5's (ka1qux), reimplemented; see NOTICE.
+
 ## V4.01 - remaining Bogdy/LARP opt-in OFF
 
 - Geometric DirectSlab in GPU_UPLOAD scratch (`CLANCY_DIRECT_SLAB`), heap-direct ratio counter, safe sendprep decision/vetoes (`CLANCY_SENDPREP_SPLIT`), bind-only prebind (`CLANCY_PIPELINE_PREBIND`), VRAM guard hysteresis 90/88/85 (`CLANCY_VRAM_GUARD`, shadow first), shader compile counter, `CLANCY_CORES=reserve1/2/3`. Existing equivalents not duplicated. All OFF, no gain claimed without A/B.

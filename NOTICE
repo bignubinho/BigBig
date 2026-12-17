@@ -92,3 +92,8 @@ Changes in this tree were made with Claude Code (https://claude.com/claude-code)
 
 This repository contains no game files, code or assets, and it is not
 affiliated with or endorsed by any game's developer or publisher.
+
+- Clancy 1.9.4/1.9.5 (ka1qux/clancy-larp): the anisotropic 16x and
+  AMD distant-texture launcher switches and the once-per-session RT
+  hold (1.9.5 form), reimplemented in BIGBIG V4.02 from the release
+  notes. GPL-3.0-or-later.

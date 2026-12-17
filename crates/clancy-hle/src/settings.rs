@@ -1255,6 +1255,41 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
     }
 }
 
+/// V4.02 (Clancy 1.9.4's switch, reimplemented): with
+/// `CLANCY_AMD_TEXTURE_DISTANCE=1`, on an AMD card of 11 GB or more,
+/// `texture_distance_all` at the title's default or 1.0 is made 1.5
+/// in the block the title is about to make current -- runtime only,
+/// nothing is written to settings.ini/F10, so turning the switch off
+/// returns to the value before with no residue. A value the player
+/// chose other than 1.0 is kept. Pure, for the matrix test.
+fn amd_texture_distance_value(
+    enabled: bool,
+    vendor: u32,
+    vram_bytes: u64,
+    current: f64,
+) -> Option<f64> {
+    const AMD: u32 = 0x1002;
+    const ELEVEN_GB: u64 = 11 << 30;
+    (enabled && vendor == AMD && vram_bytes >= ELEVEN_GB && (current - 1.0).abs() < 1e-4)
+        .then_some(1.5)
+}
+
+/// Whether the switch is asked for, read once.
+fn amd_texture_distance_asked() -> bool {
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| {
+        std::env::var("CLANCY_AMD_TEXTURE_DISTANCE")
+            .is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true" | "yes"))
+    })
+}
+
+/// The card's vendor and own memory, asked once (`host_adapter`
+/// creates a device; the settings apply must not do that per frame).
+fn card_vendor_vram() -> Option<(u32, u64)> {
+    static CARD: std::sync::OnceLock<Option<(u32, u64)>> = std::sync::OnceLock::new();
+    *CARD.get_or_init(|| clancy_gpu::host_adapter().map(|(_, vram, vendor, _, _, _)| (vendor, vram)))
+}
+
 /// At the entry of `frame_settings_mgr_apply(manager, block, flag)`: our
 /// values into `block`, which the title is about to make current; the
 /// title's own values read from it first where ours are not in it.
@@ -1280,7 +1315,21 @@ pub unsafe fn applying(block: *mut u8) {
         if first {
             own.push((o.def.key, o.number(was)));
         }
-        let effective = o.written();
+        let mut effective = o.written();
+        if o.def.key == "texture_distance_all" && amd_texture_distance_asked() {
+            let current = effective.unwrap_or(was);
+            if let Some((vendor, vram)) = card_vendor_vram()
+                && let Some(v) = amd_texture_distance_value(true, vendor, vram, current)
+            {
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| {
+                    println!(
+                        "settings       texture_distance_all {current} -> {v} (CLANCY_AMD_TEXTURE_DISTANCE, AMD 11 GB+, runtime only)"
+                    );
+                });
+                effective = Some(v);
+            }
+        }
         if o.def.key == "frame_rate" {
             // The cap the block takes: the frame clock follows it (120 and
             // 240 need a faster clock than the 60 Hz the title asks for).
@@ -1484,6 +1533,23 @@ fn thread() -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn amd_texture_distance_matrix() {
+        let amd = 0x1002;
+        let nv = 0x10de;
+        let gb = |n: u64| n << 30;
+        // Only AMD >= 11 GB with default/1.0 becomes 1.5.
+        assert_eq!(super::amd_texture_distance_value(true, amd, gb(16), 1.0), Some(1.5));
+        assert_eq!(super::amd_texture_distance_value(true, amd, gb(11), 1.0), Some(1.5));
+        assert_eq!(super::amd_texture_distance_value(true, amd, gb(8), 1.0), None);
+        assert_eq!(super::amd_texture_distance_value(true, nv, gb(16), 1.0), None);
+        assert_eq!(super::amd_texture_distance_value(false, amd, gb(16), 1.0), None);
+        // A chosen value other than 1.0 is kept.
+        for v in [0.25, 0.5, 0.75, 1.5, 2.0, 4.0] {
+            assert_eq!(super::amd_texture_distance_value(true, amd, gb(16), v), None, "{v}");
+        }
+    }
+
     use std::path::PathBuf;
     use std::sync::atomic::Ordering;
 

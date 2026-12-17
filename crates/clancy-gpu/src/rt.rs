@@ -1244,6 +1244,13 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
     if let Some(title) = title
         && let Some(s) = map_read().as_ref().and_then(|m| m.get(&title)).filter(|s| s.top)
     {
+        // V4.02 RT hold (1.9.5 form, opt-in): the dispatch that would
+        // trace this built top level is dropped, the same drop as an
+        // unbuilt structure below.
+        if rt_hold_active() {
+            count(hash, P_DROPPED);
+            return None;
+        }
         list.keep(&s.resource);
         keep_span(list, &s.span);
         if let Some(holds) = &s.holds {
@@ -1308,6 +1315,95 @@ fn skip_unbuilt_on(amd: bool, asked: Option<&str>) -> bool {
         Some(v) if v == "0" || v.eq_ignore_ascii_case("off") => false,
         _ => amd,
     }
+}
+
+/// V4.02 RT hold, in Clancy 1.9.5's form only (never 1.9.4's): with
+/// `CLANCY_RT_HOLD_FRAMES=<n>` (60 upstream), dispatches that would
+/// trace a built top level are dropped for the first `n` frames that
+/// trace, once per session, at world entry. It never re-arms: a
+/// pause, map or loading stretch after that cannot retrigger it --
+/// 1.9.4's retrigger left the RT light buffers unwritten and the
+/// temporal accumulation kept coloured grain after unpausing.
+/// Unset/`0`/`off` is off (upstream defaults it on for AMD; here it
+/// is opt-in until Diego's A/B). Pure state, for the tests.
+#[derive(Clone, Copy, Debug, Default)]
+struct RtHold {
+    first: Option<u64>,
+    done: bool,
+}
+
+impl RtHold {
+    /// Whether a tracing dispatch at `frame` is held. The first
+    /// tracing frame starts the count; frames are counted from it,
+    /// so a stretch with no tracing (pause/map) neither extends nor
+    /// restarts the hold, and once `frames` have passed it is done
+    /// for the session.
+    fn holds(&mut self, frame: u64, frames: u64) -> bool {
+        if frames == 0 || self.done {
+            return false;
+        }
+        let first = *self.first.get_or_insert(frame);
+        if frame.saturating_sub(first) < frames {
+            true
+        } else {
+            self.done = true;
+            false
+        }
+    }
+}
+
+fn rt_hold_frames() -> u64 {
+    static FRAMES: OnceLock<u64> = OnceLock::new();
+    *FRAMES.get_or_init(|| {
+        let n = std::env::var("CLANCY_RT_HOLD_FRAMES")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|n| (1..=600).contains(n))
+            .unwrap_or(0);
+        if n > 0 {
+            tracing::info!(frames = n, "host ray tracing: RT hold armed once per session (CLANCY_RT_HOLD_FRAMES, 1.9.5 form)");
+        }
+        n
+    })
+}
+
+fn rt_hold_active() -> bool {
+    let frames = rt_hold_frames();
+    if frames == 0 {
+        return false;
+    }
+    static HOLD: std::sync::Mutex<RtHold> = std::sync::Mutex::new(RtHold { first: None, done: false });
+    let held = HOLD
+        .lock()
+        .map(|mut h| h.holds(crate::frame::current(), frames))
+        .unwrap_or(false);
+    if held {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!(frames, "host ray tracing: holding RT dispatches for the first tracing frames, once (CLANCY_RT_HOLD_FRAMES)");
+        });
+    }
+    held
+}
+
+#[test]
+fn rt_hold_is_once_per_session_and_never_retriggers() {
+    // Off: never holds.
+    let mut h = RtHold::default();
+    assert!(!h.holds(100, 0));
+    // 60 frames from the first tracing frame, then done forever:
+    // a pause/map gap (frames jump) does not re-arm it (1.9.5 form;
+    // the 1.9.4 retrigger form would hold again after the gap).
+    let mut h = RtHold::default();
+    assert!(h.holds(1000, 60));
+    assert!(h.holds(1059, 60));
+    assert!(!h.holds(1060, 60));
+    assert!(!h.holds(5000, 60), "pause/map must not retrigger");
+    assert!(!h.holds(5001, 60));
+    // A gap inside the window does not extend it past first+frames.
+    let mut h = RtHold::default();
+    assert!(h.holds(10, 60));
+    assert!(!h.holds(100, 60));
 }
 
 #[test]

@@ -3156,6 +3156,8 @@ impl App {
                 "sdl_pads" => "sdl",
                 "perf_panel" => "perf",
                 "weather_fix" => "weather",
+                "anisotropy_16x" => "aniso16",
+                "amd_texture_distance" => "amd_texdist",
                 "pipeline_wait" => "wait",
                 "priority" => "prio",
                 "mods" => "mods_load",
@@ -3629,6 +3631,30 @@ impl App {
         }
         head(ui, self.t("grp_memory"), false);
         self.picker_card(ui, "texture_detail", "texture", "texture_note", true);
+        // V4.02 image options (Clancy 1.9.4 switches): off by default,
+        // the measured cost in the note, and where `extra` (a preset)
+        // already sets the variable the page says so -- the switch is
+        // never silently not the truth.
+        head(ui, self.t("grp_image"), false);
+        self.toggle_card(ui, "anisotropy_16x", "aniso16", "aniso16_note", true);
+        let gpu = self.hw.as_ref().map(|h| (h.gpu.as_str(), h.vram_gb));
+        if play::amd_texture_distance_visible(gpu) {
+            self.toggle_card(ui, "amd_texture_distance", "amd_texdist", "amd_texdist_note", true);
+        }
+        let mut image_extra: Vec<String> = Vec::new();
+        for (name, screen) in [
+            ("CLANCY_ANISOTROPY", if self.s.on("anisotropy_16x") { "16" } else { "off" }),
+            ("CLANCY_AMD_TEXTURE_DISTANCE", if self.s.on("amd_texture_distance") { "1" } else { "off" }),
+        ] {
+            if let Some(v) = play::extra_value(&self.s, name)
+                && v != screen
+            {
+                image_extra.push(format!("{name}: {screen} -> {v}"));
+            }
+        }
+        if !image_extra.is_empty() {
+            banner(ui, &fmt(self.t("extra_override"), &[&image_extra.join(", ")]), true);
+        }
         self.slider_card(ui, "stream_budget", "budget", "budget_note", true);
         // Card memory, information only (no switch): the saving of the
         // 8 GB class is visible where it applies and plainly off on a

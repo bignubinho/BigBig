@@ -31,6 +31,10 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("frame_generation", "off"),
     ("fg_backend", "ngx"),
     ("texture_detail", "full"),
+    // V4.02 image options (Clancy 1.9.4 switches, reimplemented):
+    // both off by default, cost said on the Quality page.
+    ("anisotropy_16x", "off"),
+    ("amd_texture_distance", "off"),
     ("stream_budget", "default"),
     ("texture_upgrades", "default"),
     ("crowd_density", "100%"),
@@ -114,7 +118,8 @@ pub const RESET_KEEPS: &[&str] = &[
 pub const PROFILE_KEYS: &[&str] = &[
     "console", "language", "skip_intro", "window_mode", "monitor", "resolution", "screen_size",
     "frame_rate", "vsync", "even_pacing", "hdr", "exposure", "upscaler", "fsr_version",
-    "sharpening", "frame_generation", "fg_backend", "texture_detail", "stream_budget",
+    "sharpening", "frame_generation", "fg_backend", "texture_detail", "anisotropy_16x",
+    "amd_texture_distance", "stream_budget",
     "texture_upgrades", "crowd_density", "traffic_density", "input", "mouse_sens", "invert_y",
     "prompts", "ds_triggers", "sdl_pads", "first_person", "perf_panel", "audio_lock",
     "weather_fix", "rt_omm", "quality_ultra", "metrics", "pipeline_wait", "priority", "mmcss",
@@ -139,7 +144,8 @@ pub const PROFILE_NEVER: &[&str] = &[
 const CHOICE_KEYS: &[&str] = &[
     "console", "skip_intro", "window_mode", "resolution", "screen_size", "frame_rate", "vsync",
     "even_pacing", "hdr", "exposure", "upscaler", "fsr_version", "sharpening", "frame_generation",
-    "fg_backend", "texture_detail", "stream_budget", "texture_upgrades", "crowd_density",
+    "fg_backend", "texture_detail", "anisotropy_16x", "amd_texture_distance", "stream_budget",
+    "texture_upgrades", "crowd_density",
     "traffic_density", "input", "mouse_sens", "invert_y", "prompts", "ds_triggers", "sdl_pads",
     "first_person", "perf_panel", "audio_lock", "weather_fix", "rt_omm", "quality_ultra",
     "metrics", "pipeline_wait", "priority", "mmcss", "mods", "store_ultimate", "store_vice_city",

@@ -67,6 +67,10 @@ const RUNTIME_ONLY: &[&str] = &[
     // Feeding the title watchdog during a long card wait (host.rs):
     // runtime only, no pipeline.
     "CLANCY_CARD_WAIT_WATCHDOG",
+    // V4.02: image distance and the RT hold change no pipeline
+    // description; an A/B toggle keeps the warm manifest.
+    "CLANCY_AMD_TEXTURE_DISTANCE",
+    "CLANCY_RT_HOLD_FRAMES",
     "CLANCY_KEEP_WORLD_LOAD",
     "CLANCY_QUAD_PREWARM",
     "CLANCY_QUAD_VARIANT_WAIT",
