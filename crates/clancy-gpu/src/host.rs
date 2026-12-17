@@ -17005,10 +17005,19 @@ impl Meter {
         {
             let [passes, pieces, compares] = [0, 1, 2].map(|i| CARD_PASSES[i].swap(0, Ordering::Relaxed) as f64 / frames);
             if passes + compares > 0.0 {
-                tracing::debug!(
-                    "our passes over copies in the card's memory per frame: {passes:.0} hash passes over {pieces:.0} pieces after \
-                     ranges were sent up, {compares:.0} compare passes"
-                );
+                // Counting only: at info under the diagnostic flag
+                // (the CARD_FETCH volume judge), debug otherwise.
+                if crate::perf_flags::card_passes_log() {
+                    tracing::info!(
+                        "our passes over copies in the card's memory per frame: {passes:.0} hash passes over {pieces:.0} pieces after \
+                         ranges were sent up, {compares:.0} compare passes"
+                    );
+                } else {
+                    tracing::debug!(
+                        "our passes over copies in the card's memory per frame: {passes:.0} hash passes over {pieces:.0} pieces after \
+                         ranges were sent up, {compares:.0} compare passes"
+                    );
+                }
             }
         }
         {

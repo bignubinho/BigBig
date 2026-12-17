@@ -237,6 +237,8 @@ const SEARCH_INDEX: &[(&str, usize)] = &[
     ("cell_drain_extra", 5), ("cell_diag", 5), ("cell_detile_joblist", 5),
     ("cell_detile_group", 5), ("cell_heap_kernel", 5), ("cell_heap_kernel_emit", 5),
     ("cell_detile_small", 5), ("cell_heap_k2", 5), ("cell_prebind_compute", 5),
+    ("cell_gpu_times", 5), ("cell_f16_native", 5), ("cell_detile_lds", 5),
+    ("cell_heap_hold_move", 5),
     ("mods_load", 6), ("store_ultimate", 6), ("store_vice_city", 6),
     ("spotify_title", 6), ("os_title", 6),
     ("t_ab", 7), ("t_zip", 7), ("t_logs", 7), ("t_cache", 7),
@@ -4126,6 +4128,10 @@ impl App {
                 "detile_joblist_small" => "cell_detile_small",
                 "heap_k2_shadow" => "cell_heap_k2",
                 "pipeline_prebind_compute" => "cell_prebind_compute",
+                "gpu_card_times" => "cell_gpu_times",
+                "shader_f16_native" => "cell_f16_native",
+                "detile_joblist_lds" => "cell_detile_lds",
+                "heap_hold_move" => "cell_heap_hold_move",
                 "pipeline_wait" => "wait",
                 "priority" => "prio",
                 "mods" => "mods_load",
@@ -5120,6 +5126,14 @@ impl App {
         self.toggle_card(ui, "detile_joblist_small", "cell_detile_small", "cell_detile_small_note", joblist_on);
         self.toggle_card(ui, "heap_k2_shadow", "cell_heap_k2", "cell_heap_k2_note", true);
         self.toggle_card(ui, "pipeline_prebind_compute", "cell_prebind_compute", "cell_prebind_compute_note", true);
+        // V4.12 CPUxGPU cells, same rules. LDS needs the job
+        // list and hold-move needs kernel emission: disabled
+        // until then, never a dead button.
+        self.toggle_card(ui, "gpu_card_times", "cell_gpu_times", "cell_gpu_times_note", true);
+        self.toggle_card(ui, "shader_f16_native", "cell_f16_native", "cell_f16_native_note", true);
+        self.toggle_card(ui, "detile_joblist_lds", "cell_detile_lds", "cell_detile_lds_note", joblist_on);
+        let emit_on = self.s.on("heap_kernel_emit");
+        self.toggle_card(ui, "heap_hold_move", "cell_heap_hold_move", "cell_heap_hold_move_note", emit_on);
         head(ui, self.t("grp_extra"), false);
         let mut extra = self.s.get("extra").to_owned();
         let mut extra_focused = false;

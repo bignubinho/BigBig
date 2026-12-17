@@ -906,6 +906,65 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
 }
 "#;
 
+
+/// The job-list kernel with the record loaded once per workgroup
+/// into groupshared (`CLANCY_DETILE_JOBLIST_LDS`): thread 0 runs
+/// the same binary search, threads 0-31 load one word of the
+/// 32-word record each, both barriers sit before any return (the
+/// edge guard stays after them), and the body below is the
+/// JOBLIST_SHADER body reading `job[...]` instead of repeating
+/// ~22 uniform `jobs.Load`s in all 64 threads.
+const JOBLIST_SHADER_LDS: &str = r#"
+cbuffer JobParams : register(b0) {
+    uint job_count, group_offset, tile8_flag, pad;
+};
+ByteAddressBuffer tiled : register(t0);
+ByteAddressBuffer jobs : register(t1);
+RWByteAddressBuffer out_bytes : register(u0);
+groupshared uint job[32];
+groupshared uint job_base;
+[numthreads(64, 1, 1)]
+void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint flat : SV_GroupIndex) {
+    uint group = group_offset + gid.x;
+    if (flat == 0) {
+        uint lo = 0, hi = job_count;
+        while (lo + 1 < hi) {
+            uint mid = (lo + hi) / 2;
+            if (jobs.Load(mid * 128 + 112) <= group) lo = mid;
+            else hi = mid;
+        }
+        job_base = lo * 128;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (flat < 32) job[flat] = jobs.Load(job_base + flat * 4);
+    GroupMemoryBarrierWithGroupSync();
+    uint width = job[0];
+    uint height = job[1];
+    uint row_pitch = job[2];
+    uint bpe = job[3];
+    uint local = group - job[28];
+    uint groups_x = job[29];
+    uint gx = local % groups_x, gy = local / groups_x;
+    uint x = gx * (tile8_flag != 0 ? 8 : 64) + tid.x;
+    uint y = gy * (tile8_flag != 0 ? 8 : 1) + tid.y;
+    if (x >= width || y >= height) return;
+    uint sx = x + job[24], sy = y + job[25];
+    uint src = (((sy >> job[5]) * job[6]) + (sx >> job[4])) * job[7];
+    src |= ((sx & 1) != 0 ? job[8] : 0) | ((sx & 2) != 0 ? job[9] : 0);
+    src |= ((sx & 4) != 0 ? job[10] : 0) | ((sx & 8) != 0 ? job[11] : 0);
+    src |= ((sx & 16) != 0 ? job[12] : 0) | ((sx & 32) != 0 ? job[13] : 0);
+    src |= ((sx & 64) != 0 ? job[14] : 0) | ((sx & 128) != 0 ? job[15] : 0);
+    src |= ((sy & 1) != 0 ? job[16] : 0) | ((sy & 2) != 0 ? job[17] : 0);
+    src |= ((sy & 4) != 0 ? job[18] : 0) | ((sy & 8) != 0 ? job[19] : 0);
+    src |= ((sy & 16) != 0 ? job[20] : 0) | ((sy & 32) != 0 ? job[21] : 0);
+    src |= ((sy & 64) != 0 ? job[22] : 0) | ((sy & 128) != 0 ? job[23] : 0);
+    src += job[26];
+    uint dst = job[27] + y * row_pitch + x * bpe;
+    if (bpe == 8) out_bytes.Store2(dst, tiled.Load2(src));
+    else out_bytes.Store4(dst, tiled.Load4(src));
+}
+"#;
+
 /// Words in one job record (128 bytes).
 const JOB_WORDS: usize = 32;
 /// The smallest segment recorded as a job list: below this the job
@@ -1087,12 +1146,20 @@ fn note_joblist_group(
 /// The job-list shader in the pass's workgroup shape, as
 /// [`detile_shader`] does for the per-piece shader.
 fn joblist_shader(tile8: bool) -> std::borrow::Cow<'static, str> {
+    joblist_shader_for(tile8, crate::perf_flags::detile_joblist_lds())
+}
+
+/// The job-list source for a workgroup shape and record path:
+/// `lds` picks the groupshared record load, off is the current
+/// shader exactly. Pure, so the selection is unit-tested.
+fn joblist_shader_for(tile8: bool, lds: bool) -> std::borrow::Cow<'static, str> {
+    let source = if lds { JOBLIST_SHADER_LDS } else { JOBLIST_SHADER };
     if tile8 {
         std::borrow::Cow::Owned(
-            JOBLIST_SHADER.replace("[numthreads(64, 1, 1)]", "[numthreads(8, 8, 1)]"),
+            source.replace("[numthreads(64, 1, 1)]", "[numthreads(8, 8, 1)]"),
         )
     } else {
-        std::borrow::Cow::Borrowed(JOBLIST_SHADER)
+        std::borrow::Cow::Borrowed(source)
     }
 }
 
@@ -2333,6 +2400,13 @@ mod tests {
         // The small-segment cell lowers the floor to 2, never 1.
         assert_eq!(joblist_min(false), 4);
         assert_eq!(joblist_min(true), 2);
+        // LDS record path: source selection is exact, both shapes.
+        assert!(joblist_shader_for(false, false).contains("[numthreads(64, 1, 1)]"));
+        assert!(!joblist_shader_for(false, false).contains("groupshared"));
+        assert!(joblist_shader_for(true, false).contains("[numthreads(8, 8, 1)]"));
+        assert!(joblist_shader_for(false, true).contains("groupshared uint job[32]"));
+        assert!(joblist_shader_for(true, true).contains("[numthreads(8, 8, 1)]"));
+        assert!(joblist_shader_for(true, true).contains("GroupMemoryBarrierWithGroupSync"));
     }
 
     #[test]

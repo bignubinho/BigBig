@@ -1044,6 +1044,9 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
         set(&mut e, "CLANCY_DETILE_STATS", "1".into());
         set(&mut e, "CLANCY_VODKA_STATS", "1".into());
         set(&mut e, "CLANCY_INDIRECT_STATS", "1".into());
+        // V4.12: hash/compare passes over copies at info (the
+        // CARD_FETCH volume judge), counting only.
+        set(&mut e, "CLANCY_CARD_PASSES_LOG", "1".into());
     }
     if s.on("detile_joblist") {
         // One GPU detile dispatch per run segment (job list)
@@ -1145,6 +1148,35 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
         // them, never executed, counted in the log; judged by
         // pipeline waits/hitches, not by the count alone.
         set(&mut e, "CLANCY_PIPELINE_PREBIND", "compute".into());
+    }
+    // V4.12 CPUxGPU cells, off by default in code.
+    if s.on("gpu_card_times") {
+        // GPU time summed by render phase/pipeline/upscaler and
+        // between lists (cardzones): the instrument that says
+        // where the frame's GPU ms go. Diagnostic: timestamps
+        // perturb the measurement, so it rides both sides of an
+        // A/B or neither; cost said in the note.
+        set(&mut e, "CLANCY_CARD_TIMES", "1".into());
+    }
+    if s.on("shader_f16_native") {
+        // Exact f32->f16 narrowing in the shader translator
+        // (same bits for every input, fewer ops than the
+        // emulation). Shader identity: the first open
+        // retranslates; the note says so and points at
+        // Prepare shaders. A visual difference is a defect.
+        set(&mut e, "CLANCY_F16_NATIVE", "1".into());
+    }
+    if s.on("detile_joblist_lds") {
+        // Job-list record loaded once per workgroup into
+        // groupshared; inert without the job-list switch (the
+        // page disables it until then). Same bytes written.
+        set(&mut e, "CLANCY_DETILE_JOBLIST_LDS", "1".into());
+    }
+    if s.on("heap_hold_move") {
+        // K1 hold without the double Arc clone + kernel
+        // candidates skip the redundant sort; inert without
+        // kernel emission (the page disables it until then).
+        set(&mut e, "CLANCY_HEAP_HOLD_MOVE", "1".into());
     }
     if s.on("heap_kernel_emit") {
         // K1 emission: candidates from the kernel watch index
@@ -2544,6 +2576,59 @@ mod tests {
         s.set("upscaler", "game taa");
         let (file, _) = menu_choices(&s, None);
         assert!(file.iter().any(|(k, v)| *k == "scaling_mode" && v == "2/3"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn cpugpu412_cells_are_off_by_default_and_extra_still_wins() {
+        // V4.12: GPU phase times, exact F16, detile LDS record
+        // and heap hold-move. Off by default, nothing reaches
+        // the environment; on, exactly their flags (diag also
+        // gains the card-passes line); extra keeps the last
+        // word; no preset sets a switch or ships a flag.
+        let d = scratch("cpugpu412");
+        let layer = layer_in(&d, false, false);
+        let mut s = Settings::default();
+        for key in ["gpu_card_times", "shader_f16_native", "detile_joblist_lds", "heap_hold_move"] {
+            assert!(!s.on(key), "{key} must be off by default");
+        }
+        let flags = [
+            "CLANCY_CARD_TIMES", "CLANCY_F16_NATIVE",
+            "CLANCY_DETILE_JOBLIST_LDS", "CLANCY_HEAP_HOLD_MOVE",
+            "CLANCY_CARD_PASSES_LOG",
+        ];
+        let env = environment(&s, &layer, true, "0");
+        for flag in flags {
+            assert!(!env.iter().any(|(n, _)| n == flag), "{flag} leaked while off");
+        }
+        s.set("gpu_card_times", "on");
+        s.set("shader_f16_native", "on");
+        s.set("detile_joblist_lds", "on");
+        s.set("heap_hold_move", "on");
+        s.set("diag_counters", "on");
+        let env = environment(&s, &layer, true, "0");
+        let get = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+        for flag in flags {
+            assert_eq!(get(flag), Some("1"), "{flag}");
+        }
+        s.set("extra", "CLANCY_F16_NATIVE=0;CLANCY_CARD_TIMES=0");
+        let env = environment(&s, &layer, true, "0");
+        let get = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("CLANCY_F16_NATIVE"), Some("0"), "extra wins");
+        assert_eq!(get("CLANCY_CARD_TIMES"), Some("0"), "extra wins");
+        for preset in crate::profiles::IMAGE_PRESETS {
+            for (key, _) in preset.settings {
+                assert!(
+                    !["gpu_card_times", "shader_f16_native", "detile_joblist_lds", "heap_hold_move"].contains(key),
+                    "{} sets a V4.12 cell", preset.id
+                );
+            }
+        }
+        for preset in crate::profiles::ENGINE_PRESETS {
+            for flag in flags {
+                assert!(!preset.extra.contains(flag), "{} ships {flag}", preset.id);
+            }
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 

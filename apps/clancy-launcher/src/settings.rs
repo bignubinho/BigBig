@@ -124,6 +124,15 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("detile_joblist_small", "off"),
     ("heap_k2_shadow", "off"),
     ("pipeline_prebind_compute", "off"),
+    // V4.12 CPUxGPU cells (off by default in code; activated on
+    // Diego's install with the switch to turn off): GPU time by
+    // render phase (diagnostic), exact F16 shader narrowing,
+    // detile job-list record via groupshared, heap hold without
+    // the double clone.
+    ("gpu_card_times", "off"),
+    ("shader_f16_native", "off"),
+    ("detile_joblist_lds", "off"),
+    ("heap_hold_move", "off"),
 ];
 
 /// The keys a Reset puts back to their defaults: every choice of the pages (the game folder is
@@ -173,6 +182,7 @@ pub const PROFILE_KEYS: &[&str] = &[
     "paging_heartbeat_stats", "kept_trim_outside", "hosted_retry", "dynamic_chunk",
     "async_compute", "remake_stats", "copy_flush_stats", "root_stats",
     "detile_joblist_small", "heap_k2_shadow", "pipeline_prebind_compute",
+    "gpu_card_times", "shader_f16_native", "detile_joblist_lds", "heap_hold_move",
 ];
 
 /// The keys a profile never carries: folders, the launcher's language,
@@ -205,7 +215,8 @@ const CHOICE_KEYS: &[&str] = &[
     "pipeline_inworld_1", "recording_6", "paging_heartbeat_stats", "kept_trim_outside",
     "hosted_retry", "dynamic_chunk", "async_compute", "remake_stats", "copy_flush_stats",
     "root_stats", "detile_joblist_small", "heap_k2_shadow",
-    "pipeline_prebind_compute",
+    "pipeline_prebind_compute", "gpu_card_times", "shader_f16_native",
+    "detile_joblist_lds", "heap_hold_move",
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -257,6 +257,7 @@ The F10 unit tests set `CLANCY_TEST_F10_CONTROLS_CHILD` to the parent test proce
 | `CLANCY_DETILE_JOBLIST` | `1`/`on` | off | Opt-in, needs `CLANCY_GPU_DETILE`: job-list GPU detile dispatch per run segment (HLSL detile). |
 | `CLANCY_DETILE_JOBLIST_GROUP` | `1`/`on` | off | Opt-in, needs `CLANCY_DETILE_JOBLIST`: merge non-consecutive run segments sharing one arena pair into one job-list dispatch; fallback to segments, then per piece. |
 | `CLANCY_DETILE_JOBLIST_SMALL` | `1`/`on` | off | Opt-in, needs `CLANCY_DETILE_JOBLIST`: job-list floor drops from 4 pieces to 2 (segments of 2-3 record as one dispatch; 1 stays per piece); fallback log gains a too_small 1/2/3 histogram. Runtime-only. |
+| `CLANCY_DETILE_JOBLIST_LDS` | `1`/`on` | off | Opt-in, needs `CLANCY_DETILE_JOBLIST`: job-list kernel loads its 32-word record once per workgroup into groupshared instead of 64 threads repeating the search + ~22 uniform loads; same bytes, device gate byte-for-byte. Runtime-only. |
 | `CLANCY_DETILE_SMALL` | `1`/`on` | off | Opt-in, needs `CLANCY_GPU_DETILE` + `CLANCY_DETILE_WIDE`: lowers the GPU-detile floor to 4 KiB. |
 | `CLANCY_DETILE_STATS` | `1`/`on` | off | Opt-in: GPU detile refusal counters in the log (only counted while `CLANCY_GPU_DETILE` is on). |
 | `CLANCY_DETILE_TILE8` | `1`/`on` | off | Opt-in, needs `CLANCY_GPU_DETILE`: 8x8 GPU detile workgroups. |
@@ -275,6 +276,10 @@ The F10 unit tests set `CLANCY_TEST_F10_CONTROLS_CHILD` to the parent test proce
 | `CLANCY_HEAP_KERNEL` | `1`/`on` | off | Opt-in: heap-buffer C++ kernel shadow (counted against the Rust pass, emits nothing by itself). |
 | `CLANCY_HEAP_KERNEL_EMIT` | `1`/`on` | off | Opt-in (launcher cell K1), needs `CLANCY_HEAP_KERNEL`: candidates from the kernel watch index (no `by_watch` scan), refresh from bulk spans; every pass span-compares against Rust first, divergence falls back and disables the kernel; counter line (compares/emit/divergences) every 1,000 passes. |
 | `CLANCY_HEAP_K2_SHADOW` | `1`/`on` | off | Opt-in: K2 dirty/clean shadow counters with false-skip oracle (skips nothing; measures the would-skip population and its update cost). |
+| `CLANCY_HEAP_HOLD_MOVE` | `1`/`on` | off | Opt-in, needs `CLANCY_HEAP_KERNEL_EMIT`: K1 spans drain by value (plain-owned Arc moves into holds, no second clone) and kernel candidates skip the redundant sort/dedup. Runtime-only. |
+| `CLANCY_CARD_PASSES_LOG` | `1`/`on` | off | Opt-in counters only: hash/compare passes over copies in the card's memory said at info (CARD_FETCH volume judge). Runtime-only. |
+| `CLANCY_CARD_TIMES` | `1`/`on` | off | Opt-in diagnostic: GPU time summed by render phase/pipeline/upscaler/between lists in the log; timestamps perturb the measurement, judge on both sides of an A/B or neither. |
+| `CLANCY_F16_NATIVE` | `1`/`on` | off | Opt-in: exact native f32-to-f16 narrowing in translated shaders (same bits, fewer ops than emulation); shader identity, first open retranslates. |
 | `CLANCY_HEAP_PROBE` | `1`/`on` | off | Opt-in: heap-buffer pass split probe (timings in the log). |
 | `CLANCY_MIPS_COPY_QUEUE` | `1`/`on` | off | Opt-in: mip uploads over the byte gate go on the copy queue instead of the graphics list. |
 | `CLANCY_UPLOAD_LATENCY_STATS` | `1`/`on` | off | Opt-in counters: routed copy-queue fence latency (upper bound, polled per drain), eligible work left on the graphics list by the byte gate/partitioning, copy backlog and camera-speed distribution, one log line every 5 s. No behaviour change. Runtime-only. |

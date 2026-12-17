@@ -42,6 +42,7 @@ pub(crate) const FLAGS: &[&str] = &[
     "CLANCY_DETILE_JOBLIST",
     "CLANCY_DETILE_JOBLIST_GROUP",
     "CLANCY_DETILE_JOBLIST_SMALL",
+    "CLANCY_DETILE_JOBLIST_LDS",
     "CLANCY_UPLOAD_HEAP_RETAIN",
     "CLANCY_HEAP_GROW_ONE",
     "CLANCY_FILLED_LEVELS",
@@ -73,6 +74,8 @@ pub(crate) const FLAGS: &[&str] = &[
     "CLANCY_HEAP_KERNEL",
     "CLANCY_HEAP_KERNEL_EMIT",
     "CLANCY_HEAP_K2_SHADOW",
+    "CLANCY_HEAP_HOLD_MOVE",
+    "CLANCY_CARD_PASSES_LOG",
     // Clancy 1.9.2 piece (upstream f3a455a053), opt-in here.
     "CLANCY_MESH_WARM",
     "CLANCY_TEX_AGE",
@@ -784,6 +787,24 @@ pub(crate) fn detile_joblist_small() -> bool {
     env_flag(&ON, "CLANCY_DETILE_JOBLIST_SMALL", "perf: GPU detile job-list floor of 2 pieces (CLANCY_DETILE_JOBLIST_SMALL)", false)
 }
 
+/// Job-list record via groupshared (`CLANCY_DETILE_JOBLIST_LDS=1`,
+/// opt-in; inert without [`detile_joblist`]): the job-list kernel
+/// loads its 32-word job record once per workgroup into LDS
+/// (thread 0 finds the job, threads 0-31 load one word each, two
+/// barriers before any return) instead of every one of the 64
+/// threads repeating the same binary search and ~22 uniform
+/// `jobs.Load`s to move one element. Same dispatch, table and
+/// bytes written; the device gate runs the LDS source byte for
+/// byte against the CPU detile. If the AMD driver already
+/// scalarizes the uniform loads this can be neutral -- the
+/// toggle/A/B decides. Off: the current shader, exactly.
+/// Runtime-only in the warm manifest.
+#[inline]
+pub(crate) fn detile_joblist_lds() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_flag(&ON, "CLANCY_DETILE_JOBLIST_LDS", "perf: GPU detile job-list record via groupshared (CLANCY_DETILE_JOBLIST_LDS)", false)
+}
+
 /// Bounded upload heap reserve (`crate::heaps`), opt-in
 /// (`CLANCY_UPLOAD_HEAP_RETAIN=1` or `on`; ported from the vodka
 /// launcher, where it is on by default — here off until measured):
@@ -1138,6 +1159,32 @@ pub(crate) fn heap_kernel_emit() -> bool {
 pub(crate) fn heap_k2_shadow() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_flag(&ON, "CLANCY_HEAP_K2_SHADOW", "perf: heap K2 dirty/clean shadow (CLANCY_HEAP_K2_SHADOW)", false)
+}
+
+/// Hold without the double clone (`CLANCY_HEAP_HOLD_MOVE=1`,
+/// opt-in; inert without kernel emission): the K1 pass drains
+/// the kernel spans by value, so a plain-owned copy's `Arc`
+/// moves into the hold set instead of being cloned a second
+/// time (~5.9k clones + decrements a pass in the 17/12 log),
+/// and kernel candidates skip the sort/dedup the kernel
+/// already did. Same hold set, order and refreshes; judged by
+/// the probe's refresh_us and picked_ms on the same route.
+/// Off: clone + sort, as before. Runtime-only.
+#[inline]
+pub(crate) fn heap_hold_move() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_flag(&ON, "CLANCY_HEAP_HOLD_MOVE", "perf: heap hold moves spans, no double clone (CLANCY_HEAP_HOLD_MOVE)", false)
+}
+
+/// Card-passes line at info (`CLANCY_CARD_PASSES_LOG=1`,
+/// opt-in, counting only): the hash/compare passes over copies
+/// in the card's memory, today a debug line, said at info so
+/// the diagnostic set can judge the CARD_FETCH dispatch volume
+/// before any redesign. Runtime-only.
+#[inline]
+pub(crate) fn card_passes_log() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_flag(&ON, "CLANCY_CARD_PASSES_LOG", "perf: card hash/compare passes line at info (CLANCY_CARD_PASSES_LOG)", false)
 }
 
 /// Mesh pipeline warm-up (`CLANCY_MESH_WARM=1`, opt-in, default off;

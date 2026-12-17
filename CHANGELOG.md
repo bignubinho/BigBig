@@ -11,6 +11,24 @@ Base: Clancy oficial v1.8.3, fork lado a lado, oficial intacto como rollback.
 Hardware de medição: RX 9070 16 GB + Ryzen 5 5600 + 32 GB DDR4-3200,
 2560×1440. Meta: tudo no full, 35 fps nativos, sem gráfico feio.
 
+## V4.12 - CPUxGPU: tempos GPU por fase + F16 exato + detile LDS + hold sem clone
+
+- Avançado > Células A/B ganha quatro células (desligadas por
+  padrão no código, **ativadas na instalação do Diego para
+  testar, com interruptor para desligar**): **Tempo de GPU por
+  fase de render** (`CLANCY_CARD_TIMES`, diagnóstico: onde vão
+  os ms de GPU do frame; perturba a medição, julgar nos dois
+  lados do A/B), **F16 exato** (`CLANCY_F16_NATIVE`, mesmos bits,
+  menos instruções; primeira abertura retraduz shaders),
+  **Detile job-list via memória compartilhada**
+  (`CLANCY_DETILE_JOBLIST_LDS`, registro lido uma vez por
+  workgroup, mesmos bytes, gate byte a byte) e **Hold do heap
+  sem clone duplo** (`CLANCY_HEAP_HOLD_MOVE`, precisa do K1).
+  Contadores de diagnóstico ganham a linha de passes hash/
+  compare sobre cópias (só log). Suspeitos do crash de loading
+  (grupo/async/dynamic) seguem desligados. Nenhum ganho
+  declarado sem o Diego dirigir e o log ser lido.
+
 ## V4.11 - roadmap: detile piso 2 + K2 sombra + warm compute + TAA nativo
 
 - Avançado > Células A/B ganha três células (desligadas por

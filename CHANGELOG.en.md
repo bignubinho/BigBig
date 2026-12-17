@@ -12,6 +12,23 @@ rollback. Measurement hardware: RX 9070 16 GB + Ryzen 5 5600 + 32 GB
 DDR4-3200, 2560×1440. Goal: everything on full, 35 native fps, no ugly
 picture.
 
+## V4.12 - CPUxGPU: GPU phase times + exact F16 + detile LDS + hold without clone
+
+- Advanced > A/B cells gains four cells (off by default in
+  code, **activated on Diego's install to test, with the
+  switch to turn off**): **GPU time by render phase**
+  (`CLANCY_CARD_TIMES`, diagnostic: where the frame's GPU ms
+  go; perturbs the measurement, judge on both sides of an
+  A/B), **Exact F16** (`CLANCY_F16_NATIVE`, same bits, fewer
+  instructions; first open retranslates shaders), **Detile
+  job-list via shared memory** (`CLANCY_DETILE_JOBLIST_LDS`,
+  record loaded once per workgroup, same bytes, byte-for-byte
+  gate) and **Heap hold without the double clone**
+  (`CLANCY_HEAP_HOLD_MOVE`, needs K1). Diagnostic counters
+  gain the hash/compare passes line over copies (log only).
+  Loading-crash suspects (group/async/dynamic) stay off. No
+  gain declared without Diego driving and the log read.
+
 ## V4.11 - roadmap: detile floor of 2 + K2 shadow + warm compute + native TAA
 
 - Advanced > A/B cells gains three cells (off by default in

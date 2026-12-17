@@ -4347,6 +4347,10 @@ impl State {
         let mut slots = host.buffer_changes();
         let mut why = [0u64; 5];
         let mut kernel_candidates: Option<Vec<u32>> = None;
+        // Hold-move cell: kernel candidates arrive sorted and
+        // unique (the kernel sorts/dedups its scratch), so the
+        // Rust sort below is a redundant pass over them.
+        let mut slots_from_kernel = false;
         let all = match (picks.passes, changes, entries) {
             (1.., Some(changes), Some(entries)) => {
                 let written = slots.len();
@@ -4399,6 +4403,7 @@ impl State {
                 }
                 if let Some(kernel_slots) = kernel_slots {
                     slots = kernel_slots;
+                    slots_from_kernel = true;
                 } else {
                     for entry in entries {
                         slots.extend(picks.by_entry.range((entry, 0)..=(entry, u32::MAX)).map(|&(_, slot)| slot));
@@ -4430,8 +4435,10 @@ impl State {
                 true
             }
         };
-        slots.sort_unstable();
-        slots.dedup();
+        if !(slots_from_kernel && crate::perf_flags::heap_hold_move()) {
+            slots.sort_unstable();
+            slots.dedup();
+        }
         if let Some(candidates) = kernel_candidates.take() {
             crate::heap_kernel::record_candidate_compare();
             if candidates != slots {
@@ -4647,6 +4654,46 @@ impl State {
         // last-refreshed frame stamp (`Shadow::whole_due`) so an unwatched
         // copy is refreshed at most once per strictly newer frame without
         // keeping a map of past copy IDs.
+        // Hold-move cell: drain the kernel spans by value so a
+        // plain-owned copy's Arc moves into `holds` instead of
+        // being cloned a second time. Same set, order and
+        // refreshes as the borrowed loop below; the emptied
+        // scratch still returns through `restore_spans`.
+        if crate::perf_flags::heap_hold_move() && kernel_spans.is_some() {
+            let drained = kernel_spans.as_mut().expect("checked above");
+            for (shadow, from, to) in drained.drain(..) {
+                if shadow.unwatched() && !shadow.whole_due(frame) {
+                    if probe {
+                        sample.skip_unwatched += 1;
+                    }
+                    continue;
+                }
+                if shadow.plain_owned() {
+                    holds.push(shadow);
+                    if probe {
+                        sample.owned += 1;
+                        sample.bytes_owned += to - from;
+                    }
+                    continue;
+                }
+                let fresh = shadow.refresh(list, from, to - from, Ask::sized(Who::HeapViews, to - from));
+                if probe {
+                    if shadow.only_held() {
+                        sample.owned += 1;
+                        sample.bytes_owned += to - from;
+                        if fresh {
+                            sample.owned_first += 1;
+                        }
+                    } else {
+                        sample.defer += 1;
+                        sample.bytes_defer += to - from;
+                        if !fresh {
+                            sample.defer_dup += 1;
+                        }
+                    }
+                }
+            }
+        } else {
         let chosen: &[(std::sync::Arc<crate::shadow::Shadow>, u64, u64)] =
             kernel_spans.as_deref().unwrap_or(&spans);
         for (shadow, from, to) in chosen.iter() {
@@ -4686,6 +4733,7 @@ impl State {
                     }
                 }
             }
+        }
         }
         if !holds.is_empty() {
             // K2 shadow: the bulk hold's own clock, only with the
