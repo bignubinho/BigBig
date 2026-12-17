@@ -262,7 +262,7 @@ pub fn find_preset(id: &str) -> Option<&'static EnginePreset> {
 /// texture is the massinha), and none touches frame generation,
 /// output resolution, `extra`, folders or saves. The PS5 Pro (AMD)
 /// card is a diagnostic pixel cell -- FSR Balanced, ~58% per axis,
-/// ~1485x835 inside 1440p -- with no Ray Reconstruction and no
+/// ~1506x847 inside 1440p -- with no Ray Reconstruction and no
 /// equivalence promise; it is never a default and never suggested
 /// (`suggested_preset`/`recommendation` do not know it exists).
 /// "Active" is derived by comparing the current values, so editing

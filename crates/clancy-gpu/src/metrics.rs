@@ -123,6 +123,7 @@ fn out() -> Option<&'static Mutex<Out>> {
 /// The title's present `frame` was counted.
 pub(crate) fn presented(frame: u64) {
     session_presented();
+    census_presented();
     use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let Some(out) = out() else {
@@ -330,6 +331,29 @@ fn session_presented() {
     if now - s.last_emit_ms >= 60_000.0 {
         s.last_emit_ms = now;
         tracing::info!("{}", session_line(s, false));
+    }
+}
+
+/// V4.23 shader census: one `shader census v1` line a
+/// minute while `CLANCY_SHADER_CENSUS=1`, on the same
+/// present clock as the session report. Counting only.
+fn census_presented() {
+    if !crate::perf_flags::shader_census() {
+        return;
+    }
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    let now = std::time::Instant::now();
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let due = last.is_none_or(|at| now.duration_since(at).as_secs() >= 60);
+    if due {
+        *last = Some(now);
+        tracing::info!(
+            "{}",
+            crate::shader_replace::census_line(
+                crate::shader_replace::counts(),
+                crate::shader_replace::without_translation_count(),
+            )
+        );
     }
 }
 

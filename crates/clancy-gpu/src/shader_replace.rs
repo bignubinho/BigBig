@@ -1288,6 +1288,26 @@ pub fn counts() -> [u64; 3] {
     [REPLACED.load(Relaxed), REFUSED.load(Relaxed), UNTRANSLATED.load(Relaxed)]
 }
 
+/// Replaced programs with no translation of their own
+/// (the interface made from the console layout).
+pub(crate) fn without_translation_count() -> u64 {
+    WITHOUT.load(Relaxed)
+}
+
+/// V4.23 (`CLANCY_SHADER_CENSUS=1`): the one log line a
+/// minute naming how many programs our hand-written code
+/// replaced, how many replacement files were refused and
+/// how many name programs that do not translate -- the
+/// Mandy 2.1.0 headline (87 hand replacements to 0, none
+/// refused) measured on our set before touching the
+/// translator. Counting only. Pure.
+pub(crate) fn census_line(counts: [u64; 3], without_translation: u64) -> String {
+    format!(
+        "shader census v1 (CLANCY_SHADER_CENSUS) replaced={} without_translation={} refused={} untranslated={}",
+        counts[0], without_translation, counts[1], counts[2]
+    )
+}
+
 /// The diagnostics report's line.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn report() {
@@ -1307,6 +1327,14 @@ pub(crate) fn report() {
 #[cfg(test)]
 mod tests {
     use super::{NvidiaShadowPolicy, nvidia_shadow_policy};
+
+    #[test]
+    fn census_line_names_every_count() {
+        assert_eq!(
+            super::census_line([87, 0, 3], 5),
+            "shader census v1 (CLANCY_SHADER_CENSUS) replaced=87 without_translation=5 refused=0 untranslated=3"
+        );
+    }
 
     #[test]
     fn folder_identity_follows_file_contents_not_only_names() {

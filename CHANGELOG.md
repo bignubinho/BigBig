@@ -11,6 +11,35 @@ Base: Clancy oficial v1.8.3, fork lado a lado, oficial intacto como rollback.
 Hardware de medição: RX 9070 16 GB + Ryzen 5 5600 + 32 GB DDR4-3200,
 2560×1440. Meta: tudo no full, 35 fps nativos, sem gráfico feio.
 
+## V4.23 - auditoria do Mandy 2.1.0: censo de shaders, nitidez, cache e som
+
+- O Mandy 2.1.0 (Oreo) foi achado e auditado pela nota
+  pública: o salto deles é tradução de shader mais leve
+  em placa NVIDIA (AMD nem foi testada por eles), sem
+  baixar qualidade. Aqui entra o que é seguro e medível
+  na RX 9070, sem trocar a base e sem copiar código.
+- Contar shaders substituídos: uma linha por minuto no
+  registro com quantos programas o nosso código
+  substitui, recusados e sem tradução. Só conta; o
+  tradutor não muda até esse número dizer o tamanho do
+  trabalho manual.
+- Nitidez de textura em três níveis no mesmo seletor:
+  original, mais nítida (o nível já em uso) e muito
+  nítida, com o custo de cintilação nomeado.
+- Limite do cache em disco com seletor (8/16/32/64 GB):
+  dado decodificado pronto no disco, sempre sobrando
+  10 GB livres. O limite é nomeado no registro.
+- Som em threads próprias ganhou interruptor (já vinha
+  ligado com prioridade alta).
+- Card PS5 Pro (AMD) com número honesto: FSR Balanced
+  é 58,8% por eixo, ~1506x847 em 1440p.
+- Fora, com motivo: DLSS/Reflex/MFG são NVIDIA; o
+  preset PS5 Pro deles baixa para DLSS+FG, o nosso é
+  célula de medição; russo já existia; teto de 8 GB
+  de cache seria regressão com 44 GB já guardados e
+  disco folgado. Nenhum ganho de FPS declarado sem o
+  teste dirigindo na mesma área densa.
+
 ## V4.22 - tecnologia propria: sessao comparavel, rota, governador, censo
 
 - Sessao comparavel: arquivo irmao ao lado do CSV de

@@ -248,6 +248,15 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("detile_bytes", "off"),
     ("submit_coalesce", "off"),
     ("submit_ahead", "off"),
+    // V4.23 Mandy 2.1.0 audit cells: shader_census counts
+    // only and ds_cache_gb bounds the decoded-result store
+    // (both off by default in code, activated on Diego's
+    // install with the switch to turn off). audio_decode
+    // defaults ON in code like the engine (decoder threads
+    // at high priority since 1.7); off writes the =0.
+    ("shader_census", "off"),
+    ("audio_decode", "on"),
+    ("ds_cache_gb", "off"),
 ];
 
 /// The keys a Reset puts back to their defaults: every choice of the pages (the game folder is
@@ -313,6 +322,7 @@ pub const PROFILE_KEYS: &[&str] = &[
     "async_saves", "kept_mips", "pipeline_reuse_diag", "pipeline_cache_carry",
     "session_report", "route_index", "route_warm", "pressure_governor",
     "pass_submit_census", "detile_bytes", "submit_coalesce", "submit_ahead",
+    "shader_census", "audio_decode", "ds_cache_gb",
 ];
 
 /// The keys a profile never carries: folders, the launcher's language,
@@ -362,6 +372,7 @@ const CHOICE_KEYS: &[&str] = &[
     "async_saves", "kept_mips", "pipeline_reuse_diag", "pipeline_cache_carry",
     "session_report", "route_index", "route_warm", "pressure_governor",
     "pass_submit_census", "detile_bytes", "submit_coalesce", "submit_ahead",
+    "shader_census", "audio_decode", "ds_cache_gb",
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]

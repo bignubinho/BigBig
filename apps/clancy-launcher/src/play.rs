@@ -1471,6 +1471,21 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
     if matches!(s.get("pressure_governor"), "shadow" | "enforce") {
         set(&mut e, "CLANCY_PRESSURE_GOVERNOR", s.get("pressure_governor").into());
     }
+    // V4.23 Mandy 2.1.0 audit cells: a shader counter, an
+    // honest switch for the audio decoder threads (on in
+    // the engine since 1.7, so off writes the =0) and the
+    // decoded-result store bound in GB (the store always
+    // leaves 10 GB free on its drive). Extra last word,
+    // no preset sets them.
+    if s.on("shader_census") {
+        set(&mut e, "CLANCY_SHADER_CENSUS", "1".into());
+    }
+    if !s.on("audio_decode") {
+        set(&mut e, "CLANCY_AUDIO_DECODE_THREAD", "0".into());
+    }
+    if matches!(s.get("ds_cache_gb"), "8" | "16" | "32" | "64") {
+        set(&mut e, "CLANCY_DSTORAGE_CACHE_GB", s.get("ds_cache_gb").into());
+    }
     if s.on("heap_kernel_shadow") || s.on("heap_kernel_emit") {
         // C++ heap-buffer kernel K0: shadow-compare, Rust stays
         // synchronized. Cost: extra CPU per heap pass; it proves
@@ -1665,10 +1680,14 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
     if !s.on("compiler_guard") {
         set(&mut e, "CLANCY_COMPILER_GUARD", "0".into());
     }
-    if s.get("mip_bias") == "auto-soft" {
-        // Soft only: plain auto would sum the upscaler
-        // bias twice with the secondary bias on.
-        set(&mut e, "CLANCY_MIP_BIAS", "auto-soft".into());
+    // V4.23 texture sharpness, three levels (Mandy 2.1.0):
+    // off = original, auto-soft = sharper (the level Diego
+    // already runs), auto = very sharp. Plain auto sums
+    // the upscaler bias a second time with the secondary
+    // bias on -- named in the cell note, never silent, and
+    // extra keeps the last word.
+    if matches!(s.get("mip_bias"), "auto-soft" | "auto") {
+        set(&mut e, "CLANCY_MIP_BIAS", s.get("mip_bias").into());
     }
     if s.on("zlib_store") {
         set(&mut e, "CLANCY_ZLIB_STORE", "1".into());
@@ -3772,6 +3791,46 @@ mod tests {
         for preset in crate::profiles::ENGINE_PRESETS {
             assert!(!preset.extra.contains("CLANCY_RT_NO_HITS"), "{} ships no-hits", preset.id);
         }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn v423_mandy_cells_defaults_env_and_sharpness() {
+        // V4.23: shader_census/ds_cache_gb off by default in
+        // code, audio_decode on like the engine (off writes
+        // the =0); sharpness levels write exactly their
+        // value; extra keeps the last word.
+        let d = scratch("v423");
+        let layer = layer_in(&d, false, false);
+        let mut s = Settings::default();
+        assert!(!s.on("shader_census"));
+        assert!(s.on("audio_decode"), "engine default is on");
+        assert_eq!(s.get("ds_cache_gb"), "off");
+        assert_eq!(s.get("mip_bias"), "off");
+        let get = |e: &Vec<(String, String)>, k: &str| {
+            e.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone())
+        };
+        let env = environment(&s, &layer, true, "0");
+        assert_eq!(get(&env, "CLANCY_SHADER_CENSUS"), None);
+        assert_eq!(get(&env, "CLANCY_AUDIO_DECODE_THREAD"), None);
+        assert_eq!(get(&env, "CLANCY_DSTORAGE_CACHE_GB"), None);
+        assert_eq!(get(&env, "CLANCY_MIP_BIAS"), None);
+        s.set("shader_census", "on");
+        s.set("audio_decode", "off");
+        s.set("ds_cache_gb", "64");
+        s.set("mip_bias", "auto");
+        let env = environment(&s, &layer, true, "0");
+        assert_eq!(get(&env, "CLANCY_SHADER_CENSUS").as_deref(), Some("1"));
+        assert_eq!(get(&env, "CLANCY_AUDIO_DECODE_THREAD").as_deref(), Some("0"));
+        assert_eq!(get(&env, "CLANCY_DSTORAGE_CACHE_GB").as_deref(), Some("64"));
+        assert_eq!(get(&env, "CLANCY_MIP_BIAS").as_deref(), Some("auto"));
+        s.set("mip_bias", "auto-soft");
+        let env = environment(&s, &layer, true, "0");
+        assert_eq!(get(&env, "CLANCY_MIP_BIAS").as_deref(), Some("auto-soft"));
+        s.set("extra", "CLANCY_SHADER_CENSUS=0;CLANCY_DSTORAGE_CACHE_GB=8");
+        let env = environment(&s, &layer, true, "0");
+        assert_eq!(get(&env, "CLANCY_SHADER_CENSUS").as_deref(), Some("0"), "extra wins");
+        assert_eq!(get(&env, "CLANCY_DSTORAGE_CACHE_GB").as_deref(), Some("8"), "extra wins");
         let _ = std::fs::remove_dir_all(&d);
     }
 

@@ -12,6 +12,36 @@ rollback. Measurement hardware: RX 9070 16 GB + Ryzen 5 5600 + 32 GB
 DDR4-3200, 2560×1440. Goal: everything on full, 35 native fps, no ugly
 picture.
 
+## V4.23 - Mandy 2.1.0 audit: shader census, sharpness, cache and sound
+
+- Mandy 2.1.0 (Oreo) was found and audited from its
+  public notes: their jump is a lighter shader
+  translation on NVIDIA cards (AMD was not even tested
+  by them), with no picture setting lowered. What
+  enters here is what is safe and measurable on the
+  RX 9070, without swapping the base or copying code.
+- Count replaced shaders: one log line a minute with
+  how many programs our code replaces, refused and
+  untranslated. Counting only; the translator is
+  untouched until that number sizes the hand-written
+  set.
+- Texture sharpness in three levels on the same
+  picker: original, sharper (the level already in
+  use) and very sharp, shimmer cost named.
+- Disk cache limit picker (8/16/32/64 GB): decoded
+  data kept ready on disk, always leaving 10 GB free.
+  The bound is named in the log.
+- Sound on its own threads gained a switch (already
+  on at high priority).
+- PS5 Pro (AMD) card with honest numbers: FSR Balanced
+  is 58.8% per axis, ~1506x847 at 1440p.
+- Out, with reason: DLSS/Reflex/MFG are NVIDIA; their
+  PS5 Pro preset lowers to DLSS+FG, ours is a
+  measurement cell; Russian already existed; an 8 GB
+  cache cap would regress with 44 GB already kept and
+  disk to spare. No fps gain declared without the
+  driving test in the same dense area.
+
 ## V4.22 - own technology: comparable session, route, governor, census
 
 - Comparable session: a sibling file beside the metrics

@@ -261,6 +261,7 @@ const SEARCH_INDEX: &[(&str, usize)] = &[
     ("cell_session_report", 5), ("cell_route_index", 5), ("cell_route_warm", 5),
     ("cell_pressure_governor", 5), ("cell_pass_submit_census", 5),
     ("cell_detile_bytes", 5), ("cell_submit_coalesce", 5), ("cell_submit_ahead", 5),
+    ("cell_shader_census", 5), ("cell_audio_decode", 5), ("cell_ds_cache_gb", 5),
     ("mods_load", 6), ("store_ultimate", 6), ("store_vice_city", 6),
     ("spotify_title", 6), ("os_title", 6),
     ("t_ab", 7), ("t_zip", 7), ("t_logs", 7), ("t_cache", 7),
@@ -918,6 +919,9 @@ impl App {
             "CLANCY_QUEUE_RAM_STATS" => Some("cell_queue_ram_stats"),
             "CLANCY_HEAP_HOLD_VEC_SHADOW" => Some("cell_heap_hold_vec_shadow"),
             "CLANCY_TEX_TTV" => Some("cell_tex_time_to_visible"),
+            "CLANCY_SHADER_CENSUS" => Some("cell_shader_census"),
+            "CLANCY_AUDIO_DECODE_THREAD" => Some("cell_audio_decode"),
+            "CLANCY_DSTORAGE_CACHE_GB" => Some("cell_ds_cache_gb"),
             _ => None,
         };
         match key {
@@ -1732,7 +1736,20 @@ impl App {
             // V4.08 stepped cells: `off` = the engine/preset value.
             "ryzen_thin" => vec![("off".into(), t("v_off_f")), ("5".into(), "5".into()), ("4".into(), "4".into())],
             "ryzen_ds" => vec![("off".into(), t("v_off_f")), ("4".into(), "4".into()), ("3".into(), "3".into())],
-            "mip_bias" => vec![("off".into(), t("v_off_f")), ("auto-soft".into(), "auto-soft".into())],
+            // V4.23 texture sharpness: original / sharper /
+            // very sharp (the engine values stay in the ini).
+            "mip_bias" => vec![
+                ("off".into(), t("v_sharp_original")),
+                ("auto-soft".into(), t("v_sharp_sharper")),
+                ("auto".into(), t("v_sharp_very")),
+            ],
+            "ds_cache_gb" => vec![
+                ("off".into(), t("v_off_f")),
+                ("8".into(), "8 GB".into()),
+                ("16".into(), "16 GB".into()),
+                ("32".into(), "32 GB".into()),
+                ("64".into(), "64 GB".into()),
+            ],
             "kept_mips" => vec![
                 ("off".into(), t("v_off_f")),
                 ("2048".into(), "2048 MB".into()),
@@ -3907,7 +3924,7 @@ impl App {
                 "performance" => ("50%", "~1280\u{d7}720", 2, c::NEON_BLUE),
                 "balanced" => ("67%", "~1707\u{d7}960", 3, c::CYAN),
                 "detail" => ("100%", "2560\u{d7}1440", 4, c::NEON_PINK),
-                "ps5pro_amd" => ("58%", "~1485\u{d7}835", 3, c::NEON_ORANGE),
+                "ps5pro_amd" => ("58.8%", "~1506\u{d7}847", 3, c::NEON_ORANGE),
                 _ => ("100%", "2560\u{d7}1440", 5, c::GRAD_VIOLET),
             }
         };
@@ -4318,6 +4335,9 @@ impl App {
                 "route_warm" => "cell_route_warm",
                 "route_index" => "cell_route_index",
                 "session_report" => "cell_session_report",
+                "ds_cache_gb" => "cell_ds_cache_gb",
+                "audio_decode" => "cell_audio_decode",
+                "shader_census" => "cell_shader_census",
                 "pipeline_reuse_diag" => "cell_pipeline_reuse_diag",
                 "async_saves" => "cell_async_saves",
                 "fast_bcpack" => "cell_fast_bcpack",
@@ -5545,6 +5565,14 @@ impl App {
         self.toggle_card(ui, "detile_bytes", "cell_detile_bytes", "cell_detile_bytes_note", true);
         self.toggle_card(ui, "submit_coalesce", "cell_submit_coalesce", "cell_submit_coalesce_note", true);
         self.toggle_card(ui, "submit_ahead", "cell_submit_ahead", "cell_submit_ahead_note", true);
+        // V4.23 Mandy 2.1.0 audit cells: counter and store
+        // bound activated on Diego's install, audio decode
+        // on like the engine; all with the switch to turn
+        // off. Texture sharpness lives in the mip_bias
+        // picker above (original/sharper/very sharp).
+        self.toggle_card(ui, "shader_census", "cell_shader_census", "cell_shader_census_note", true);
+        self.toggle_card(ui, "audio_decode", "cell_audio_decode", "cell_audio_decode_note", true);
+        self.picker_card(ui, "ds_cache_gb", "cell_ds_cache_gb", "cell_ds_cache_gb_note", true);
         head(ui, self.t("grp_extra"), false);
         let mut extra = self.s.get("extra").to_owned();
         let mut extra_focused = false;

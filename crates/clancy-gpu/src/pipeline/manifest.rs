@@ -179,6 +179,9 @@ const RUNTIME_ONLY: &[&str] = &[
     "CLANCY_ROUTE_WARM",
     "CLANCY_PRESSURE_GOVERNOR",
     "CLANCY_PASS_SUBMIT_CENSUS",
+    // V4.23 Mandy-audit counter: logging only, never a
+    // pipeline description.
+    "CLANCY_SHADER_CENSUS",
     "CLANCY_POOL_ZEROS",
     // BIGBIG streaming/texture admission (the launcher's `extra`): they
     // change where bytes wait and which thread detiles them, never a

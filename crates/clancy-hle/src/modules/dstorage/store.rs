@@ -245,6 +245,14 @@ fn enqueue_entry(store: &Store, writing: &AtomicBool, entry: Entry) -> bool {
 /// store is read on a thread of its own; until it is, nothing is served.
 pub(crate) fn open(dir: PathBuf) {
     let cap = parse_cap_bytes(std::env::var("CLANCY_DSTORAGE_CACHE_GB").ok().as_deref());
+    // V4.23: name the bound in the log (the Mandy 2.1.0
+    // disk-cache audit): how much decoded data may be kept
+    // ready and how much free space is always left.
+    tracing::info!(
+        cap_gb = cap >> 30,
+        keep_free_gb = KEEP_FREE >> 30,
+        "dstorage store: decoded results kept ready up to the cap (CLANCY_DSTORAGE_CACHE_GB), always leaving the free-space floor"
+    );
     let store = Store::new(&dir, cap);
     if STORE.set(store).is_err() {
         return;

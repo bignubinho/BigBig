@@ -182,6 +182,9 @@ pub(crate) const FLAGS: &[&str] = &[
     "CLANCY_ROUTE_WARM",
     "CLANCY_PRESSURE_GOVERNOR",
     "CLANCY_PASS_SUBMIT_CENSUS",
+    // V4.23 Mandy-audit cells: a counter and honest
+    // switches, all runtime-only.
+    "CLANCY_SHADER_CENSUS",
 ];
 
 fn format_flag_log(var: &str, label: &str) -> String {
@@ -235,6 +238,12 @@ v418_flag!(session_report, "CLANCY_SESSION_REPORT", "summarize the session besid
 v418_flag!(route_index, "CLANCY_ROUTE_INDEX", "remember kept texture names of the route between sessions");
 v418_flag!(route_warm, "CLANCY_ROUTE_WARM", "protect route textures in the kept store");
 v418_flag!(pass_submit_census, "CLANCY_PASS_SUBMIT_CENSUS", "count zero-work passes and submission batching in shadow");
+// V4.23 Mandy 2.1.0 audit: their headline is a lighter
+// shader translation with zero hand replacements left;
+// ours still replaces a hand-written set, so the count
+// (replaced/refused/untranslated) is logged a minute
+// before any translation behaviour is touched.
+v418_flag!(shader_census, "CLANCY_SHADER_CENSUS", "count replaced, refused and untranslated shader programs");
 
 /// Each dispatch dimension clamped to the host limit of
 /// 65,535 groups (V4.18, Tequila audit): only ever changes
