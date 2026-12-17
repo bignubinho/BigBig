@@ -1233,10 +1233,22 @@ fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Te
     } else {
         (globals, textures)
     };
+    // V4.22 census (shadow) + exact texture-barrier dedup:
+    // a texture barrier repeated exactly in the same call
+    // (same texture, range, layouts, syncs, accesses, no
+    // flags, no split half) takes effect once -- a group's
+    // barriers take effect together. Behind the existing
+    // barrier_batch switch; any field different stays. The
+    // census counts the shadow either way.
+    let dup_shadow = exact_texture_dups(textures);
     if (textures.len() > 1 || globals.len() > 1) && batch_on() {
-        let (globals, textures) = (distinct_globals(globals), texture_runs(textures));
+        let distinct = distinct_textures(textures);
+        let deduped = textures.len() - distinct.len();
+        crate::census::barrier_call(globals.len(), textures.len(), dup_shadow, deduped);
+        let (globals, textures) = (distinct_globals(globals), texture_runs(&distinct));
         return record_groups(list7, &globals, &textures);
     }
+    crate::census::barrier_call(globals.len(), textures.len(), dup_shadow, 0);
     record_groups(list7, globals, textures);
 }
 
@@ -1320,6 +1332,47 @@ fn texture_runs(textures: &[Texture]) -> std::borrow::Cow<'_, [Texture]> {
         runs.push(next);
     }
     Cow::Owned(runs)
+}
+
+/// Whether `a` and `b` are the same texture barrier in every
+/// field and safe to give once: no flags (a discard stays)
+/// and neither half of a split barrier. Pure.
+fn same_texture_barrier(a: &Texture, b: &Texture) -> bool {
+    a.flags == 0
+        && b.flags == 0
+        && !a.sync.contains(&SYNC_SPLIT)
+        && !b.sync.contains(&SYNC_SPLIT)
+        && a.resource == b.resource
+        && a.sync == b.sync
+        && a.access == b.access
+        && a.layout == b.layout
+        && a.sub == b.sub
+}
+
+/// How many entries of `textures` repeat an earlier entry
+/// exactly ([`same_texture_barrier`]): the dedup shadow.
+fn exact_texture_dups(textures: &[Texture]) -> usize {
+    textures
+        .iter()
+        .enumerate()
+        .filter(|(i, t)| textures[..*i].iter().any(|o| same_texture_barrier(o, t)))
+        .count()
+}
+
+/// `textures` with each exact repeat given once, the first
+/// of each in its place (V4.22, behind `barrier_batch`).
+fn distinct_textures(textures: &[Texture]) -> std::borrow::Cow<'_, [Texture]> {
+    use std::borrow::Cow;
+    if exact_texture_dups(textures) == 0 {
+        return Cow::Borrowed(textures);
+    }
+    let mut once: Vec<Texture> = Vec::with_capacity(textures.len());
+    for t in textures {
+        if !once.iter().any(|o| same_texture_barrier(o, t)) {
+            once.push(*t);
+        }
+    }
+    Cow::Owned(once)
 }
 
 /// `globals` with each barrier once, the first of each in its place.

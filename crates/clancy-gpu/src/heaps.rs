@@ -569,7 +569,11 @@ pub(crate) fn second() {
     let vram_pressure = crate::host::host()
         .and_then(|h| h.video_memory())
         .is_some_and(|[_, _, budget, used]| budget > 0 && used > budget / 4 * 3);
-    let pressure = upload_pressure(vram_pressure, crate::pipeline::commit_headroom());
+    // V4.22 pressure enforce level 1: the plan's word is
+    // pressure here too (empty upload heaps go at once);
+    // shadow/off leave this exactly as it was.
+    let pressure = upload_pressure(vram_pressure, crate::pipeline::commit_headroom())
+        || crate::cardmem::plan_enforce_level1();
     PRESSURE.store(pressure, Ordering::Relaxed);
     if !crate::perf_flags::upload_heap_retain() {
         return;

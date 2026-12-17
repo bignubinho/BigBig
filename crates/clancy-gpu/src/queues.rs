@@ -403,6 +403,25 @@ pub fn ram_upload_idle(bytes: u64) {
     }
 }
 
+/// The last trim look's pinned/releasable kept bytes, the
+/// sampled upload-idle and shadow-held bytes, and the pager
+/// refusal streak: the pressure plan's inputs (V4.22),
+/// read from the gauges this counter already keeps. Zero
+/// where nobody fed the gauge yet, never invented.
+pub(crate) fn ram_plan_inputs() -> [u64; 5] {
+    let gauge = |c: &AtomicU64| match c.load(Relaxed) {
+        u64::MAX => 0,
+        v => v,
+    };
+    [
+        RAM_KEPT_PINNED.load(Relaxed),
+        RAM_KEPT_RELEASABLE.load(Relaxed),
+        gauge(&RAM_UPLOAD_IDLE_BYTES),
+        RAM_SHADOW_HELD_BYTES.load(Relaxed),
+        RAM_PAGER_STREAK.load(Relaxed),
+    ]
+}
+
 fn ram_mb(bytes: u64) -> f64 {
     bytes as f64 / 1_048_576.0
 }
@@ -419,7 +438,10 @@ fn ram_gauge(bytes: u64) -> String {
 /// while the flag is off. Window counters restart; gauges
 /// and the streak carry.
 pub(crate) fn ram_stats_line() {
-    if !ram_on() {
+    // V4.22: the pressure plan's fields ride at the end of
+    // this line, so the line also comes out with only the
+    // plan on (its other gauges then say na/0, as fed).
+    if !ram_on() && crate::perf_flags::pressure_governor() == 0 {
         return;
     }
     let pool = crate::pager::pool_minute();
@@ -451,7 +473,7 @@ pub(crate) fn ram_stats_line() {
          landing_inline_full={}/{}/{} ds_yields={} \
          staged_let_go={} staged_let_go_mb={:.1} staged_no_size={} \
          shadow_windows={} shadow_held_mb={:.1} upload_idle_mb={} \
-         dxgi_used_mb={} dxgi_budget_mb={} dxgi_shared_mb={}",
+         dxgi_used_mb={} dxgi_budget_mb={} dxgi_shared_mb={} {}",
         ram_mb(RAM_PAGER_REQUESTED.swap(0, Relaxed)),
         ram_mb(RAM_PAGER_ADMITTED.swap(0, Relaxed)),
         RAM_PAGER_ADMITTED_N.swap(0, Relaxed),
@@ -487,7 +509,31 @@ pub(crate) fn ram_stats_line() {
         used,
         budget,
         shared,
+        plan_text(),
     );
+}
+
+/// V4.22 pressure-plan fields for the end of the `queue ram
+/// v1` line: `plan_mode=off` alone while off; in shadow the
+/// amounts are `plan_would_*` (nothing was shed by the plan),
+/// in enforce `plan_*` (level 1 acts on upload/shadow idle;
+/// kept is planned, not shed, until its own step).
+fn plan_text() -> String {
+    let [mode, level, budget, upload, shadow, kept, pinned] = crate::cardmem::plan_fields();
+    if mode == 0 {
+        return "plan_mode=off".to_owned();
+    }
+    let (name, would) = if mode == 1 { ("shadow", "would_") } else { ("enforce", "") };
+    format!(
+        "plan_mode={name} plan_level={level} plan_budget_mb={:.1} \
+         plan_{would}upload_mb={:.1} plan_{would}shadow_mb={:.1} \
+         plan_{would}kept_mb={:.1} plan_pinned_skipped_mb={:.1}",
+        ram_mb(budget),
+        ram_mb(upload),
+        ram_mb(shadow),
+        ram_mb(kept),
+        ram_mb(pinned),
+    )
 }
 
 /// Diagnostics, since the last report, per host queue: the title's

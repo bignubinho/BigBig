@@ -122,6 +122,7 @@ fn out() -> Option<&'static Mutex<Out>> {
 
 /// The title's present `frame` was counted.
 pub(crate) fn presented(frame: u64) {
+    session_presented();
     use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let Some(out) = out() else {
@@ -177,5 +178,189 @@ pub(crate) fn presented(frame: u64) {
     // Whole lines on disk now and then: a run is often ended by force.
     if o.lines.is_multiple_of(60) {
         let _ = o.file.flush();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// V4.22 session report (`CLANCY_SESSION_REPORT=1`, opt-in,
+// runtime-only): one `session report v1` line a minute and a
+// final one on a clean exit, beside the CSV the launcher already
+// writes (the CSV itself is unchanged; the launcher writes the
+// `metrics-<stamp>.session.txt` sibling with build/driver/
+// resolution/upscaler/FG/cells). Gameplay frames only (the A/B
+// comparator's `draws >= 2000` filter, so the numbers agree),
+// frame times in 0.1 ms buckets to 100 ms plus overflow (a long
+// session is not a vector of every frame; the bucket error is
+// declared in the line). Counting only: one bucket increment a
+// present behind the flag. FG is what the environment asked for
+// (XeSS factor / frame-generation choice); FG switched inside
+// the title is not visible here and the sibling says the same.
+
+struct Session {
+    start: std::time::Instant,
+    last_ms: f64,
+    drawn: u64,
+    buckets: [u64; 1001],
+    frames: u64,
+    over_50ms: u64,
+    draws_sum: u64,
+    vram: [u64; 3],
+    vram_peak_used: u64,
+    last_emit_ms: f64,
+    presents: u64,
+}
+
+static SESSION: Mutex<Option<Session>> = Mutex::new(None);
+
+/// Percentile frame ms from the buckets (bucket midpoint;
+/// overflow reads as 100.0, counted apart in the line). Pure.
+fn session_percentile(buckets: &[u64; 1001], frames: u64, pct: f64) -> f64 {
+    if frames == 0 {
+        return 0.0;
+    }
+    let rank = ((pct / 100.0) * frames as f64).ceil().max(1.0) as u64;
+    let mut seen = 0u64;
+    for (at, &n) in buckets.iter().enumerate() {
+        seen += n;
+        if seen >= rank {
+            return if at >= 1000 { 100.0 } else { (at as f64 + 0.5) / 10.0 };
+        }
+    }
+    100.0
+}
+
+/// Mean frame ms of the worst `fraction` of frames, from the
+/// buckets (overflow at 100.0). Pure.
+fn session_tail_mean(buckets: &[u64; 1001], frames: u64, fraction: f64) -> f64 {
+    if frames == 0 {
+        return 0.0;
+    }
+    let want = ((frames as f64) * fraction).ceil().max(1.0) as u64;
+    let (mut taken, mut sum) = (0u64, 0.0f64);
+    for (at, &n) in buckets.iter().enumerate().rev() {
+        if taken >= want {
+            break;
+        }
+        let take = n.min(want - taken);
+        let ms = if at >= 1000 { 100.0 } else { (at as f64 + 0.5) / 10.0 };
+        sum += ms * take as f64;
+        taken += take;
+    }
+    if taken == 0 { 0.0 } else { sum / taken as f64 }
+}
+
+fn session_fg() -> String {
+    if let Ok(f) = std::env::var("CLANCY_XESS_FG") {
+        return format!("xess:{f}");
+    }
+    match std::env::var("CLANCY_FRAME_GENERATION") {
+        Ok(v) if !v.trim().is_empty() && v.trim() != "off" => v.trim().to_owned(),
+        _ => "off".to_owned(),
+    }
+}
+
+fn session_line(s: &Session, final_line: bool) -> String {
+    let mb = |b: u64| b >> 20;
+    let low1_ms = session_tail_mean(&s.buckets, s.frames, 0.01);
+    format!(
+        "session report v1 (CLANCY_SESSION_REPORT) final={} frames_gameplay={} \
+         median_ms={:.2} p95_ms={:.2} p99_ms={:.2} low1_fps={:.1} over_50ms={} \
+         overflow_100ms={} draws_avg={:.0} vram_used_mb={} vram_budget_mb={} \
+         shared_mb={} vram_peak_used_mb={} fg_env={} bucket_ms=0.1",
+        u8::from(final_line),
+        s.frames,
+        session_percentile(&s.buckets, s.frames, 50.0),
+        session_percentile(&s.buckets, s.frames, 95.0),
+        session_percentile(&s.buckets, s.frames, 99.0),
+        if low1_ms > 0.0 { 1000.0 / low1_ms } else { 0.0 },
+        s.over_50ms,
+        s.buckets[1000],
+        if s.frames > 0 { s.draws_sum as f64 / s.frames as f64 } else { 0.0 },
+        mb(s.vram[0]),
+        mb(s.vram[1]),
+        mb(s.vram[2]),
+        mb(s.vram_peak_used),
+        session_fg(),
+    )
+}
+
+/// One present for the session report: same clock and draws
+/// counter as the CSV, no second timer.
+fn session_presented() {
+    if !crate::perf_flags::session_report() {
+        return;
+    }
+    let drawn = crate::draw::drawn();
+    let mut guard = SESSION.lock().unwrap_or_else(|e| e.into_inner());
+    let s = guard.get_or_insert_with(|| Session {
+        start: std::time::Instant::now(),
+        last_ms: 0.0,
+        drawn,
+        buckets: [0; 1001],
+        frames: 0,
+        over_50ms: 0,
+        draws_sum: 0,
+        vram: [0; 3],
+        vram_peak_used: 0,
+        last_emit_ms: 0.0,
+        presents: 0,
+    });
+    let now = s.start.elapsed().as_secs_f64() * 1000.0;
+    let dt = now - s.last_ms;
+    s.last_ms = now;
+    let draws = drawn.saturating_sub(s.drawn);
+    s.drawn = drawn;
+    s.presents += 1;
+    if draws >= 2000 && dt > 0.0 {
+        let at = ((dt * 10.0) as usize).min(1000);
+        s.buckets[at] += 1;
+        s.frames += 1;
+        s.draws_sum += draws;
+        if dt > 50.0 {
+            s.over_50ms += 1;
+        }
+    }
+    if s.presents.is_multiple_of(60)
+        && let Some([budget, used, _, shared]) =
+            crate::host::host_if_initialized().and_then(|h| h.video_memory())
+    {
+        s.vram = [used, budget, shared];
+        s.vram_peak_used = s.vram_peak_used.max(used);
+    }
+    if now - s.last_emit_ms >= 60_000.0 {
+        s.last_emit_ms = now;
+        tracing::info!("{}", session_line(s, false));
+    }
+}
+
+/// The final session line on a clean exit (the run command's
+/// return). A crash/kill leaves the last minute line instead,
+/// declared in the cell note.
+pub fn session_final() {
+    if !crate::perf_flags::session_report() {
+        return;
+    }
+    if let Ok(guard) = SESSION.lock()
+        && let Some(s) = guard.as_ref()
+        && s.frames > 0
+    {
+        tracing::info!("{}", session_line(s, true));
+    }
+}
+
+#[cfg(test)]
+mod session_tests {
+    use super::{session_percentile, session_tail_mean};
+
+    #[test]
+    fn buckets_give_the_comparator_numbers() {
+        // 90 frames at 40.0 ms, 10 at 80.0 ms.
+        let mut buckets = [0u64; 1001];
+        buckets[400] = 90;
+        buckets[800] = 10;
+        assert!((session_percentile(&buckets, 100, 50.0) - 40.05).abs() < 0.001);
+        assert!((session_percentile(&buckets, 100, 95.0) - 80.05).abs() < 0.001);
+        assert!((session_tail_mean(&buckets, 100, 0.01) - 80.05).abs() < 0.001);
+        assert_eq!(session_percentile(&buckets, 0, 50.0), 0.0);
     }
 }

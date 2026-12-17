@@ -171,6 +171,14 @@ const RUNTIME_ONLY: &[&str] = &[
     "CLANCY_QUEUE_RAM_STATS",
     "CLANCY_PIPELINE_REUSE_DIAG",
     "CLANCY_PIPELINE_CACHE_CARRY",
+    // V4.22 own-technology cells: counters, a shadow plan,
+    // a route index and honest switches change no pipeline
+    // description; toggling one never cools the manifest.
+    "CLANCY_SESSION_REPORT",
+    "CLANCY_ROUTE_INDEX",
+    "CLANCY_ROUTE_WARM",
+    "CLANCY_PRESSURE_GOVERNOR",
+    "CLANCY_PASS_SUBMIT_CENSUS",
     "CLANCY_POOL_ZEROS",
     // BIGBIG streaming/texture admission (the launcher's `extra`): they
     // change where bytes wait and which thread detiles them, never a

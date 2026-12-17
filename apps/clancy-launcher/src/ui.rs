@@ -258,6 +258,9 @@ const SEARCH_INDEX: &[(&str, usize)] = &[
     ("cell_queue_ram_stats", 5), ("cell_fast_bcpack", 5),
     ("cell_async_saves", 5), ("cell_kept_mips", 5),
     ("cell_pipeline_reuse_diag", 5), ("cell_pipeline_cache_carry", 5),
+    ("cell_session_report", 5), ("cell_route_index", 5), ("cell_route_warm", 5),
+    ("cell_pressure_governor", 5), ("cell_pass_submit_census", 5),
+    ("cell_detile_bytes", 5), ("cell_submit_coalesce", 5), ("cell_submit_ahead", 5),
     ("mods_load", 6), ("store_ultimate", 6), ("store_vice_city", 6),
     ("spotify_title", 6), ("os_title", 6),
     ("t_ab", 7), ("t_zip", 7), ("t_logs", 7), ("t_cache", 7),
@@ -901,6 +904,14 @@ impl App {
             "CLANCY_CULL_SUSPECT_STATS" => Some("cell_cull_suspect_stats"),
             "CLANCY_KEPT_MIPS_MB" => Some("cell_kept_mips"),
             "CLANCY_PIPELINE_CACHE_CARRY" => Some("cell_pipeline_cache_carry"),
+            "CLANCY_PRESSURE_GOVERNOR" => Some("cell_pressure_governor"),
+            "CLANCY_SUBMIT_AHEAD" => Some("cell_submit_ahead"),
+            "CLANCY_OPT_SUBMIT_COALESCE" => Some("cell_submit_coalesce"),
+            "CLANCY_DETILE_STATS" => Some("cell_detile_bytes"),
+            "CLANCY_PASS_SUBMIT_CENSUS" => Some("cell_pass_submit_census"),
+            "CLANCY_ROUTE_WARM" => Some("cell_route_warm"),
+            "CLANCY_ROUTE_INDEX" => Some("cell_route_index"),
+            "CLANCY_SESSION_REPORT" => Some("cell_session_report"),
             "CLANCY_PIPELINE_REUSE_DIAG" => Some("cell_pipeline_reuse_diag"),
             "CLANCY_ASYNC_SAVES" => Some("cell_async_saves"),
             "CLANCY_FAST_BCPACK" => Some("cell_fast_bcpack"),
@@ -1729,6 +1740,11 @@ impl App {
                 ("1024".into(), "1024 MB".into()),
             ],
             "ryzen_early" => vec![("off".into(), t("v_off_f")), ("2".into(), "2".into()), ("3".into(), "3".into())],
+            "pressure_governor" => vec![
+                ("off".into(), t("v_off_f")),
+                ("shadow".into(), t("v_shadow")),
+                ("enforce".into(), t("v_enforce")),
+            ],
             _ => Vec::new(),
         };
         pairs.into_iter().unzip()
@@ -4294,6 +4310,14 @@ impl App {
                 "cull_suspect_stats" => "cell_cull_suspect_stats",
                 "kept_mips" => "cell_kept_mips",
                 "pipeline_cache_carry" => "cell_pipeline_cache_carry",
+                "pressure_governor" => "cell_pressure_governor",
+                "submit_ahead" => "cell_submit_ahead",
+                "submit_coalesce" => "cell_submit_coalesce",
+                "detile_bytes" => "cell_detile_bytes",
+                "pass_submit_census" => "cell_pass_submit_census",
+                "route_warm" => "cell_route_warm",
+                "route_index" => "cell_route_index",
+                "session_report" => "cell_session_report",
                 "pipeline_reuse_diag" => "cell_pipeline_reuse_diag",
                 "async_saves" => "cell_async_saves",
                 "fast_bcpack" => "cell_fast_bcpack",
@@ -5110,6 +5134,13 @@ impl App {
         if play::governor_shadow_wins(&self.s) {
             banner(ui, self.t("banner_governor_shadow"), true);
         }
+        // V4.22: name submit/pressure divergence the same way.
+        if play::submit_extra_wins(&self.s) {
+            banner(ui, self.t("banner_submit_extra"), true);
+        }
+        if play::pressure_holds_governor(&self.s) {
+            banner(ui, self.t("banner_pressure_governor"), true);
+        }
         head(ui, self.t("grp_memory"), false);
         self.picker_card(ui, "texture_detail", "texture", "texture_note", true);
         // V4.02 image options (Clancy 1.9.4 switches): off by default,
@@ -5502,6 +5533,18 @@ impl App {
         self.picker_card(ui, "kept_mips", "cell_kept_mips", "cell_kept_mips_note", true);
         self.toggle_card(ui, "pipeline_reuse_diag", "cell_pipeline_reuse_diag", "cell_pipeline_reuse_diag_note", true);
         self.toggle_card(ui, "pipeline_cache_carry", "cell_pipeline_cache_carry", "cell_pipeline_cache_carry_note", true);
+        // V4.22 own-technology cells. route_warm ships off
+        // and pressure_governor shadow on Diego's install
+        // (declared exceptions in their notes); route_warm
+        // needs the route index (disabled without it).
+        self.toggle_card(ui, "session_report", "cell_session_report", "cell_session_report_note", true);
+        self.toggle_card(ui, "route_index", "cell_route_index", "cell_route_index_note", true);
+        self.toggle_card(ui, "route_warm", "cell_route_warm", "cell_route_warm_note", self.s.on("route_index"));
+        self.picker_card(ui, "pressure_governor", "cell_pressure_governor", "cell_pressure_governor_note", true);
+        self.toggle_card(ui, "pass_submit_census", "cell_pass_submit_census", "cell_pass_submit_census_note", true);
+        self.toggle_card(ui, "detile_bytes", "cell_detile_bytes", "cell_detile_bytes_note", true);
+        self.toggle_card(ui, "submit_coalesce", "cell_submit_coalesce", "cell_submit_coalesce_note", true);
+        self.toggle_card(ui, "submit_ahead", "cell_submit_ahead", "cell_submit_ahead_note", true);
         head(ui, self.t("grp_extra"), false);
         let mut extra = self.s.get("extra").to_owned();
         let mut extra_focused = false;
@@ -6195,6 +6238,17 @@ impl App {
                     match (&self.ab_res_a, &self.ab_res_b) {
                         (Some(Ok(a)), Some(Ok(b))) => {
                             let d = ab_compare::compare(a, b);
+                            // V4.22: warn where the two sessions
+                            // differ in what the comparison
+                            // depends on (build/driver/FG/cells);
+                            // never blocks the comparison.
+                            let sib_a = pick_a.and_then(|i| self.ab_files.get(i)).and_then(|p| ab_compare::session_sibling(p));
+                            let sib_b = pick_b.and_then(|i| self.ab_files.get(i)).and_then(|p| ab_compare::session_sibling(p));
+                            let divergence = match (&sib_a, &sib_b) {
+                                (Some(x), Some(y)) => ab_compare::session_divergence(x, y),
+                                _ => Vec::new(),
+                            };
+                            let no_sibling = sib_a.is_none() || sib_b.is_none();
                             let delta_color = |val: f64, higher_is_better: bool| {
                                 if val.abs() < 0.05 {
                                     c::SUB
@@ -6231,6 +6285,14 @@ impl App {
                                     ui.end_row();
                                 }
                             });
+                            if no_sibling {
+                                ui.label(RichText::new(self.t("ab_no_session")).font(body()).color(c::SUB));
+                            } else if !divergence.is_empty() {
+                                ui.label(RichText::new(self.t("ab_divergence")).font(strong()).color(c::BAD));
+                                for line in divergence.iter().take(12) {
+                                    ui.label(RichText::new(line).font(body()).color(c::SUB));
+                                }
+                            }
                         }
                         (Some(Err(e)), _) | (_, Some(Err(e))) => {
                             ui.label(RichText::new(e).font(body()).color(c::BAD));

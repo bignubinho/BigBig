@@ -5236,6 +5236,11 @@ impl State {
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
         self.note_views(list, true, None);
+        if x == 0 || y == 0 || z == 0 {
+            crate::census::zero_work(crate::census::ZERO_DISPATCH);
+        } else {
+            crate::census::note_work();
+        }
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -6034,6 +6039,11 @@ impl State {
         };
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
+        if x == 0 {
+            crate::census::zero_work(crate::census::ZERO_MESH);
+        } else {
+            crate::census::note_work();
+        }
         let ran = self.prepare_for(list, false, true)
             && match list.list.cast::<ID3D12GraphicsCommandList6>() {
                 Ok(l6) => {
@@ -7518,6 +7528,11 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
+        if vertices == 0 || instances == 0 {
+            crate::census::zero_work(crate::census::ZERO_DRAW);
+        } else {
+            crate::census::note_work();
+        }
         if crate::hudless::wanted() {
             self.before_shown_target(list, vertices == 3 && instances == 1);
         }
@@ -7837,6 +7852,11 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         self.trace("indexed", indices, first);
+        if indices == 0 || instances == 0 {
+            crate::census::zero_work(crate::census::ZERO_INDEXED);
+        } else {
+            crate::census::note_work();
+        }
         // Indexed rectangles are drawn by the rectangle geometry stage
         // alone (nothing expands them on the CPU).
         let lost = self.topology == RECTANGLES && !self.completes_rects();

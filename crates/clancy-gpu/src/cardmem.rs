@@ -147,6 +147,279 @@ pub(crate) fn pressure_zone(used: u64, budget: u64, shared: u64) -> u8 {
 }
 
 // ---------------------------------------------------------------------------
+// V4.22 pressure governor (`CLANCY_PRESSURE_GOVERNOR=shadow|enforce`):
+// one pure decision over the pressure actuators that used to each
+// read pressure their own way (kept governor, pressure trim, shadow
+// idle, upload-heap trim). The plan is computed at the kept trim
+// look (`crate::mips`), published in atomics, and read by the 1 s
+// sweeps. Shadow: computed and logged, zero new shed. Enforce:
+// level 1 only (upload/shadow idle follow the plan); kept shed at
+// levels 2-3 is planned with the old governor's exact numbers but
+// not acted on yet, and the old governor is held to shadow while
+// this enforces, so shed never doubles. Off: nothing here runs.
+
+/// What one pressure look feeds the plan. All of it already
+/// measured elsewhere; pinned bytes never count as promised shed.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PlanInputs {
+    pub(crate) zone: u8,
+    pub(crate) streak: u32,
+    pub(crate) kept: u64,
+    pub(crate) limit: u64,
+    pub(crate) pinned: u64,
+    pub(crate) releasable: u64,
+    pub(crate) upload_idle: u64,
+    pub(crate) shadow_held: u64,
+    pub(crate) pager_streak: u64,
+    pub(crate) prev_level: u8,
+    pub(crate) low_streak: u32,
+    pub(crate) frames_since_shed: u64,
+}
+
+/// The plan for one look: level 0-3, the window's total shed
+/// budget and its split in reread-cost order (upload idle first,
+/// shadow idle second, kept releasable last), the pinned bytes
+/// left out of the promise, and the exit-hysteresis streak.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PressurePlan {
+    pub(crate) level: u8,
+    pub(crate) budget: u64,
+    pub(crate) upload: u64,
+    pub(crate) shadow: u64,
+    pub(crate) kept_shed: u64,
+    pub(crate) pinned_skipped: u64,
+    pub(crate) low_streak: u32,
+}
+
+/// The level a look asks for before hysteresis: level 1 in the
+/// orange zone held two looks (upload/shadow only), level 2 in
+/// the red zone or orange with the pager refusing in a streak,
+/// level 3 in a persistent red zone. Pure.
+fn plan_desired(zone: u8, streak: u32, pager_streak: u64) -> u8 {
+    if streak < 2 {
+        return 0;
+    }
+    match zone {
+        3 if streak >= 6 => 3,
+        3 => 2,
+        2 if pager_streak >= 8 => 2,
+        2 => 1,
+        _ => 0,
+    }
+}
+
+/// One look's plan. Pure, unit-tested: levels, budget, order,
+/// pinned out, the old governor's kept numbers at levels 2-3
+/// (75% of the limit, 128 MiB a look; 50%, 256 MiB), slow exit
+/// (five looks at zone <= 1 step down one level), and the global
+/// cooldown (30 frames after a planned shed the amounts are
+/// zero, so the actuators cannot all fire together).
+pub(crate) fn pressure_plan(i: PlanInputs) -> PressurePlan {
+    let desired = plan_desired(i.zone, i.streak, i.pager_streak);
+    let (level, low_streak) = if desired >= i.prev_level {
+        (desired, 0)
+    } else if i.zone <= 1 {
+        let low = i.low_streak + 1;
+        if low >= 5 {
+            (i.prev_level.saturating_sub(1).max(desired), 0)
+        } else {
+            (i.prev_level, low)
+        }
+    } else {
+        (i.prev_level, 0)
+    };
+    let mut plan = PressurePlan {
+        level,
+        budget: 0,
+        upload: 0,
+        shadow: 0,
+        kept_shed: 0,
+        pinned_skipped: 0,
+        low_streak,
+    };
+    if level == 0 || i.frames_since_shed < 30 {
+        return plan;
+    }
+    plan.budget = match level {
+        1 => 256 << 20,
+        2 => 384 << 20,
+        _ => 512 << 20,
+    };
+    let mut left = plan.budget;
+    plan.upload = i.upload_idle.min(left);
+    left -= plan.upload;
+    plan.shadow = i.shadow_held.min(left);
+    left -= plan.shadow;
+    if level >= 2 && i.limit > 0 {
+        let (target, cap) = if level == 2 {
+            (i.limit / 4 * 3, 128 << 20)
+        } else {
+            (i.limit / 2, 256 << 20)
+        };
+        let want = i.kept.saturating_sub(target).min(cap);
+        plan.kept_shed = want.min(i.releasable).min(left);
+        plan.pinned_skipped = i.pinned.min(want.saturating_sub(plan.kept_shed));
+    }
+    plan
+}
+
+/// The published plan: mode, level, budget, upload, shadow,
+/// kept, pinned skipped (bytes). Read by the sweeps and the
+/// `queue ram v1` line; written at the trim look.
+static PLAN: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+/// Plan state across looks: zone streak, level, low streak,
+/// frame of the last planned shed.
+static PLAN_STATE: Mutex<[u64; 4]> = Mutex::new([0; 4]);
+
+/// One pressure look at the trim: updates the streak, computes
+/// and publishes the plan, and returns the level transition
+/// `(from, to)` where it changed. Nothing with the mode off
+/// (the caller gates); shadow plans shed nothing new.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn pressure_look(
+    zone: u8,
+    kept: u64,
+    limit: u64,
+    pinned: u64,
+    releasable: u64,
+    upload_idle: u64,
+    shadow_held: u64,
+    pager_streak: u64,
+    frame: u64,
+) -> Option<(u8, u8)> {
+    let mode = crate::perf_flags::pressure_governor();
+    if mode == 0 {
+        return None;
+    }
+    let mut state = PLAN_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    state[0] = if zone >= 2 { state[0] + 1 } else { 0 };
+    let plan = pressure_plan(PlanInputs {
+        zone,
+        streak: state[0] as u32,
+        kept,
+        limit,
+        pinned,
+        releasable,
+        upload_idle,
+        shadow_held,
+        pager_streak,
+        prev_level: state[1] as u8,
+        low_streak: state[2] as u32,
+        frames_since_shed: frame.saturating_sub(state[3]),
+    });
+    let from = state[1] as u8;
+    state[1] = u64::from(plan.level);
+    state[2] = u64::from(plan.low_streak);
+    if plan.budget > 0 && (plan.upload + plan.shadow + plan.kept_shed) > 0 {
+        state[3] = frame;
+    }
+    drop(state);
+    for (at, v) in [
+        u64::from(mode),
+        u64::from(plan.level),
+        plan.budget,
+        plan.upload,
+        plan.shadow,
+        plan.kept_shed,
+        plan.pinned_skipped,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        PLAN[at].store(v, Relaxed);
+    }
+    (from != plan.level).then_some((from, plan.level))
+}
+
+/// The published plan for the counter line: mode, level, and
+/// budget/upload/shadow/kept/pinned-skipped bytes.
+pub(crate) fn plan_fields() -> [u64; 7] {
+    PLAN.each_ref().map(|c| c.load(Relaxed))
+}
+
+/// Whether the plan enforces at level 1 or past it: the only
+/// acting form for now (upload/shadow idle follow the plan).
+pub(crate) fn plan_enforce_level1() -> bool {
+    PLAN[0].load(Relaxed) == 2 && PLAN[1].load(Relaxed) >= 1
+}
+
+#[cfg(test)]
+mod pressure_plan_tests {
+    use super::{PlanInputs, pressure_plan};
+
+    fn inputs(zone: u8, streak: u32) -> PlanInputs {
+        PlanInputs {
+            zone,
+            streak,
+            kept: 2048 << 20,
+            limit: 2048 << 20,
+            pinned: 0,
+            releasable: 2048 << 20,
+            upload_idle: 64 << 20,
+            shadow_held: 64 << 20,
+            pager_streak: 0,
+            prev_level: 0,
+            low_streak: 0,
+            frames_since_shed: 100,
+        }
+    }
+
+    #[test]
+    fn levels_need_zone_and_streak() {
+        assert_eq!(pressure_plan(inputs(1, 9)).level, 0);
+        assert_eq!(pressure_plan(inputs(2, 1)).level, 0);
+        assert_eq!(pressure_plan(inputs(2, 2)).level, 1);
+        assert_eq!(pressure_plan(inputs(3, 2)).level, 2);
+        assert_eq!(pressure_plan(inputs(3, 6)).level, 3);
+        let mut i = inputs(2, 2);
+        i.pager_streak = 8;
+        assert_eq!(pressure_plan(i).level, 2);
+    }
+
+    #[test]
+    fn order_is_upload_shadow_kept_and_pinned_is_out() {
+        // Level 1 never touches kept.
+        let p = pressure_plan(inputs(2, 2));
+        assert_eq!((p.upload, p.shadow, p.kept_shed), (64 << 20, 64 << 20, 0));
+        // Level 2: the old governor's numbers (75% of 2048,
+        // 128 MiB cap), releasable only.
+        let mut i = inputs(3, 2);
+        i.releasable = 32 << 20;
+        i.pinned = 512 << 20;
+        let p = pressure_plan(i);
+        assert_eq!(p.kept_shed, 32 << 20);
+        assert_eq!(p.pinned_skipped, 96 << 20);
+        // Level 3 cap is 256 MiB toward 50%.
+        let p = pressure_plan(inputs(3, 6));
+        assert_eq!(p.kept_shed, 256 << 20);
+        // Budget bounds the whole window.
+        let mut i = inputs(3, 6);
+        i.upload_idle = 1 << 30;
+        i.shadow_held = 1 << 30;
+        let p = pressure_plan(i);
+        assert!(p.upload + p.shadow + p.kept_shed <= p.budget);
+        assert_eq!(p.kept_shed, 0, "upload/shadow spent the budget first");
+    }
+
+    #[test]
+    fn exit_is_slow_and_cooldown_zeroes_amounts() {
+        let mut i = inputs(1, 0);
+        i.prev_level = 2;
+        for low in 0..4 {
+            i.low_streak = low;
+            assert_eq!(pressure_plan(i).level, 2);
+        }
+        i.low_streak = 4;
+        assert_eq!(pressure_plan(i).level, 1);
+        let mut i = inputs(3, 6);
+        i.frames_since_shed = 29;
+        let p = pressure_plan(i);
+        assert_eq!(p.level, 3);
+        assert_eq!((p.budget, p.upload, p.shadow, p.kept_shed), (0, 0, 0, 0));
+    }
+}
+
+// ---------------------------------------------------------------------------
 // The minute's streaming figures (`CLANCY_STREAM_LOG=1`, opt-in, off by
 // default): the session watch's minute line (`crate::sessionwatch`) ends
 // with them, so one line tells whether textures wait for the pool's

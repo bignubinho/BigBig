@@ -12,6 +12,38 @@ rollback. Measurement hardware: RX 9070 16 GB + Ryzen 5 5600 + 32 GB
 DDR4-3200, 2560×1440. Goal: everything on full, 35 native fps, no ugly
 picture.
 
+## V4.22 - own technology: comparable session, route, governor, census
+
+- Comparable session: a sibling file beside the metrics
+  CSV (build, console, resolution, upscaler, frame
+  generation with factor, vsync, effective switches and
+  named overrides) and a summary log line each minute
+  and on clean exit. The A/B comparator warns where the
+  sessions differ in that, without blocking. The CSV is
+  unchanged.
+- Texture route: a local list of kept-texture codes of
+  your route only (no game file), counted each minute.
+  Protecting the route in kept memory exists but ships
+  off, waiting for the counter to show the route fits.
+- Single pressure governor: one decision coordinates
+  memory shedding under pressure, cheapest first. It
+  ships in shadow (only notes what it would do);
+  enforce acts only at the light level and holds the
+  old governor in shadow so nothing sheds twice.
+- Pass/submit census: shadow counters for zero-work
+  draws, repeated barriers and submission batching; an
+  exact repeated texture barrier in one call is given
+  once, behind the barrier batch already on. Honest
+  switches for submit coalesce/ahead, already on via
+  the preset, with a warning where the extra diverges.
+- Detile: byte counters by path and reason (including
+  the gates before the card), swapped labels fixed. A
+  bigger arena only with that number in hand; floor 1
+  and the group stay out.
+- No FPS gain declared: counters, a shadow, an index
+  and switches; the test is driving the same dense
+  area, saying done, and reading the new lines.
+
 ## V4.21 - three missions: textures, queues/memory, pipeline cache
 
 - Textures: a new counter for the time until a texture

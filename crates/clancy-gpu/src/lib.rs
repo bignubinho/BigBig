@@ -20,6 +20,12 @@ mod ab;
 mod metrics;
 mod hitch;
 pub mod mipgap;
+/// V4.22 pass/submit census counters (shadow, opt-in).
+pub(crate) mod census;
+/// V4.22 route index/protection for kept textures (opt-in).
+pub(crate) mod route;
+/// V4.22 session report final line (clean exit).
+pub use crate::metrics::session_final;
 mod drain_stats;
 mod vodka_stats;
 mod uploadqueue;

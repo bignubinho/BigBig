@@ -11,6 +11,40 @@ Base: Clancy oficial v1.8.3, fork lado a lado, oficial intacto como rollback.
 Hardware de medição: RX 9070 16 GB + Ryzen 5 5600 + 32 GB DDR4-3200,
 2560×1440. Meta: tudo no full, 35 fps nativos, sem gráfico feio.
 
+## V4.22 - tecnologia propria: sessao comparavel, rota, governador, censo
+
+- Sessao comparavel: arquivo irmao ao lado do CSV de
+  metricas (build, console, resolucao, upscaler, geracao
+  de quadros com fator, vsync, celulas efetivas e
+  divergencias nomeadas) e linha de resumo no registro a
+  cada minuto e no fechamento limpo. O comparador A/B
+  avisa quando as sessoes diferem nisso, sem bloquear.
+  O CSV nao muda.
+- Rota das texturas: lista local so com codigos das
+  texturas guardadas da sua rota (sem arquivo do jogo),
+  contada a cada minuto. Proteger a rota na memoria
+  guardada existe mas nasce desligado, esperando o
+  contador mostrar que a rota cabe.
+- Governador de pressao unico: uma decisao so coordena
+  os cortes de memoria sob pressao, do mais barato ao
+  mais caro. Nasce em sombra (so anota o que faria);
+  impor age so no nivel leve e segura o governador
+  antigo em sombra para nao cortar duas vezes.
+- Censo de passes e envios: contadores sombra de
+  desenho sem trabalho, barreiras repetidas e
+  agrupamento de envios; barreira de textura identica
+  repetida na mesma chamada sai uma vez, atras do lote
+  de barreiras ja ligado. Interruptores honestos para
+  juntar envios e enviar adiantado, que ja vinham
+  ligados pelo preset, com aviso se o extra divergir.
+- Detile: contador de bytes por caminho e por motivo
+  (inclusive os portoes antes da placa), rotulos
+  trocados corrigidos. Arena maior so com esse numero
+  na mao; piso 1 e grupo seguem fora.
+- Nenhum ganho de FPS declarado: contadores, sombra,
+  indice e interruptores; o teste e dirigir a mesma
+  area densa, avisar terminei e ler as linhas novas.
+
 ## V4.21 - tres missoes: textura, filas/memoria, cache de pipelines
 
 - Textura: contador novo do tempo ate a textura aparecer

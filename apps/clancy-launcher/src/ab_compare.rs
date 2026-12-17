@@ -157,6 +157,79 @@ pub fn summarize_str(file_name: &str, content: &str) -> Result<RunSummary, Strin
     })
 }
 
+/// The session sibling of a metrics CSV
+/// (`metrics-<stamp>.session.txt`, V4.22), parsed with the
+/// preflight snapshot reader. `None`: no sibling (an older
+/// CSV) -- said as such, never invented.
+pub fn session_sibling(csv: &Path) -> Option<crate::preflight::Snapshot> {
+    let name = csv.file_name()?.to_str()?;
+    let stem = name.strip_suffix(".csv")?;
+    let path = csv.with_file_name(format!("{stem}.session.txt"));
+    let text = std::fs::read_to_string(path).ok()?;
+    Some(crate::preflight::Snapshot::parse(&text))
+}
+
+/// Where two sessions differ in what a comparison depends
+/// on: build, driver, resolution, console, upscaler, FG,
+/// vsync and the effective flags. `na` and the stamp never
+/// count as a difference. Pure over the two snapshots;
+/// the comparison is warned, never blocked.
+pub fn session_divergence(
+    a: &crate::preflight::Snapshot,
+    b: &crate::preflight::Snapshot,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let keys = [
+        "meta.display_version",
+        "hw.driver_version",
+        "session.console",
+        "session.resolution",
+        "session.upscaler",
+        "session.upscaler_mode",
+        "session.frame_generation",
+        "session.vsync",
+        "session.texture_upgrades",
+        "session.rt_reduced",
+    ];
+    for key in keys {
+        let (va, vb) = (a.get(key), b.get(key));
+        if va != vb && va != Some("na") && vb != Some("na") {
+            out.push(format!(
+                "{key}: {} -> {}",
+                va.unwrap_or("(none)"),
+                vb.unwrap_or("(none)")
+            ));
+        }
+    }
+    let flags = |s: &crate::preflight::Snapshot| {
+        s.lines
+            .iter()
+            .filter(|(k, _)| k.starts_with("flags.CLANCY_"))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let (fa, fb) = (flags(a), flags(b));
+    let mut names: Vec<_> = fa.keys().chain(fb.keys()).collect();
+    names.sort();
+    names.dedup();
+    for name in names {
+        // The metrics path and cache folder differ by stamp/
+        // install, not by measurement: never a divergence.
+        if matches!(name.as_str(), "flags.CLANCY_METRICS" | "flags.CLANCY_CACHE_DIR" | "flags.CLANCY_DATA_DIR" | "flags.CLANCY_GAME_DIR") {
+            continue;
+        }
+        let (va, vb) = (fa.get(name), fb.get(name));
+        if va != vb {
+            out.push(format!(
+                "{name}: {} -> {}",
+                va.map_or("(off)", String::as_str),
+                vb.map_or("(off)", String::as_str)
+            ));
+        }
+    }
+    out
+}
+
 /// Computes `B - A` deltas between a baseline `a` and variant `b`.
 pub fn compare(a: &RunSummary, b: &RunSummary) -> Delta {
     Delta {
@@ -231,6 +304,25 @@ mod tests {
         assert!(d.low1_fps > 2.0);
         assert!(d.p99_ms < 0.0);
         assert_eq!(d.vram_max_mb, 500);
+    }
+
+    #[test]
+    fn session_divergence_names_fg_and_flags_not_stamp_or_na() {
+        let a = crate::preflight::Snapshot::parse(
+            "session.stamp = 1\nmeta.display_version = V4.22\nhw.driver_version = na\n\
+             session.frame_generation = xess 2x\nsession.resolution = 2560x1440\n\
+             flags.CLANCY_METRICS = logs\\metrics-1.csv\nflags.CLANCY_ROUTE_INDEX = 1\n",
+        );
+        let b = crate::preflight::Snapshot::parse(
+            "session.stamp = 2\nmeta.display_version = V4.22\nhw.driver_version = 25.1\n\
+             session.frame_generation = off\nsession.resolution = 2560x1440\n\
+             flags.CLANCY_METRICS = logs\\metrics-2.csv\n",
+        );
+        let d = session_divergence(&a, &b);
+        assert_eq!(d.len(), 2, "{d:?}");
+        assert!(d.iter().any(|l| l.contains("frame_generation")), "{d:?}");
+        assert!(d.iter().any(|l| l.contains("CLANCY_ROUTE_INDEX")), "{d:?}");
+        assert!(session_divergence(&a, &a).is_empty());
     }
 
     #[test]

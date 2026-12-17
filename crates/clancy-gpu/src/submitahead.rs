@@ -184,6 +184,7 @@ fn push(work: Work) {
 
 /// Enqueues a detached title submission (taken starting at `began`).
 pub(crate) fn push_lists(ahead: crate::queue::Ahead, began: Instant) {
+    crate::census::ahead_push(true);
     add(CALLS, 1);
     add(LISTS, ahead.lists() as u64);
     push(Work::Lists(ahead));
@@ -192,6 +193,7 @@ pub(crate) fn push_lists(ahead: crate::queue::Ahead, began: Instant) {
 
 /// Enqueues a queue `Signal` or `Wait` behind pending calls ([`busy`]).
 pub(crate) fn push_call(call: impl FnOnce() + Send + 'static) {
+    crate::census::ahead_push(false);
     add(OTHER, 1);
     push(Work::Call(Box::new(call)));
 }

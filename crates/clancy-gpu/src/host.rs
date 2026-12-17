@@ -9786,7 +9786,11 @@ impl Host {
                             emit_run(&list, r_idx, &mut local);
                         }
                         list.Close()?;
-                        self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                        crate::census::copy_run();
+                        crate::census::execute(crate::census::EXEC_COPY_RUNS, 1);
+                        crate::census::copy_run();
+                crate::census::execute(crate::census::EXEC_COPY_RUNS, 1);
+                self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                         Ok(())
                     })
                 };
@@ -10726,6 +10730,7 @@ impl Host {
                         }
                     }
                     list_copy.Close()?;
+                    crate::census::execute(crate::census::EXEC_COPY_OTHER, 1);
                     self.copy_queue.ExecuteCommandLists(&[Some(list_copy.cast()?)]);
                     Ok(())
                 })()
@@ -11191,6 +11196,7 @@ impl Host {
         // [`refresh_late`]).
         let copies = CARD_COPIES.with(|c| std::mem::take(&mut *c.borrow_mut()));
         if declared.is_empty() && dirty.is_empty() && copies.is_empty() {
+            crate::census::card_before(false, false);
             return None;
         }
         if lazy && (!dirty.is_empty() || !copies.is_empty()) && let Some((latest, _)) = air {
@@ -11232,6 +11238,7 @@ impl Host {
         }
         // The sends below behind the compute flights in the air, and
         // marked for the compute queue's lists ([`Host::sends_signal`]).
+        crate::census::card_before(!dirty.is_empty(), !copies.is_empty());
         if !dirty.is_empty() || !copies.is_empty() {
             self.sends_made.store(true, Ordering::Relaxed);
         }
@@ -11357,7 +11364,8 @@ impl Host {
                     crate::cardzones::layer_close(list);
                     crate::submitzones::host(|| -> windows::core::Result<()> {
                         list.Close()?;
-                        self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                        crate::census::execute(crate::census::EXEC_LAYER_OTHER, 1);
+            self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
                         Ok(())
                     })?;
                     Ok(())
@@ -11647,6 +11655,7 @@ impl Host {
                 }
                 list.Close()?;
                 let graphics = &self.queues[crate::queues::GRAPHICS];
+                crate::census::execute(crate::census::EXEC_LAYER_OTHER, 1);
                 graphics.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>()?)]);
                 graphics.Signal(fence, sent)?;
                 self.card_sent(crate::queues::GRAPHICS);
@@ -11796,6 +11805,7 @@ impl Host {
                     self.signalled[crate::queues::COMPUTE].load(Ordering::Acquire),
                     crate::queues::WHY_SEND,
                 );
+                crate::census::execute(crate::census::EXEC_LAYER_OTHER, lists.len());
                 graphics.ExecuteCommandLists(&lists);
                 graphics.Signal(&fence, sent)?;
                 {
@@ -12595,6 +12605,7 @@ impl Host {
         crate::submitzones::host(|| {
             // SAFETY: closed lists, kept by their senders until this
             // submission has finished, and our queue.
+            crate::census::execute(crate::census::EXEC_PRESEND_FLUSH, lists.len());
             unsafe { self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&lists) };
         });
         self.card_sent(crate::queues::GRAPHICS);
@@ -17824,6 +17835,9 @@ impl Meter {
         late_line(frames);
         crate::queues::why_stats_line(frames);
         crate::queues::ram_stats_line();
+        // V4.22 census + route minute, same cadence.
+        crate::census::lines(frames);
+        crate::route::second();
         #[cfg(feature = "diagnostics")]
         crate::queues::line(frames);
         #[cfg(feature = "diagnostics")]

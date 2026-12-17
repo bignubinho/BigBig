@@ -173,6 +173,15 @@ pub(crate) const FLAGS: &[&str] = &[
     "CLANCY_QUEUE_RAM_STATS",
     "CLANCY_PIPELINE_REUSE_DIAG",
     "CLANCY_PIPELINE_CACHE_CARRY",
+    // V4.22 own-technology cells: counters, a shadow plan,
+    // a local route index and honest switches; opt-in,
+    // runtime-only. Route warm and pressure enforce ship
+    // off/shadow on Diego's install (declared exceptions).
+    "CLANCY_SESSION_REPORT",
+    "CLANCY_ROUTE_INDEX",
+    "CLANCY_ROUTE_WARM",
+    "CLANCY_PRESSURE_GOVERNOR",
+    "CLANCY_PASS_SUBMIT_CENSUS",
 ];
 
 fn format_flag_log(var: &str, label: &str) -> String {
@@ -215,6 +224,17 @@ v418_flag!(heap_hold_vec_shadow, "CLANCY_HEAP_HOLD_VEC_SHADOW", "shadow-compare 
 v418_flag!(queue_ram_stats, "CLANCY_QUEUE_RAM_STATS", "count queue and memory pressure in one line");
 v418_flag!(pipeline_reuse_diag, "CLANCY_PIPELINE_REUSE_DIAG", "count pipeline cache reuse and misses by reason");
 v418_flag!(pipeline_cache_carry, "CLANCY_PIPELINE_CACHE_CARRY", "carry the pipeline cache across a driver folder change");
+// V4.22 own-technology flags, same rules: opt-in (=1 on),
+// runtime-only. session_report/route_index/pass_submit_census
+// count or record metadata only; route_warm changes kept
+// protection order and ships OFF on Diego's install until
+// the route counter shows the route fits (declared
+// exception). detile_bytes reuses CLANCY_DETILE_STATS;
+// submit_coalesce/submit_ahead reuse their existing flags.
+v418_flag!(session_report, "CLANCY_SESSION_REPORT", "summarize the session beside the metrics csv");
+v418_flag!(route_index, "CLANCY_ROUTE_INDEX", "remember kept texture names of the route between sessions");
+v418_flag!(route_warm, "CLANCY_ROUTE_WARM", "protect route textures in the kept store");
+v418_flag!(pass_submit_census, "CLANCY_PASS_SUBMIT_CENSUS", "count zero-work passes and submission batching in shadow");
 
 /// Each dispatch dimension clamped to the host limit of
 /// 65,535 groups (V4.18, Tequila audit): only ever changes
@@ -310,6 +330,34 @@ fn parse_vram_governor(value: Option<&str>) -> (u8, bool) {
         Some("enforce" | "2") => (2, false),
         Some("on" | "true" | "yes") => (2, true),
         _ => (1, false),
+    }
+}
+
+/// V4.22 pressure governor mode (`CLANCY_PRESSURE_GOVERNOR`):
+/// 0 off, 1 shadow (the plan is computed and logged, zero new
+/// shed), 2 enforce (level 1 only for now: upload/shadow idle
+/// follow the plan; kept shed stays the old governor's, which
+/// is held to shadow while this enforces so shed never
+/// doubles). Ships shadow on Diego's install (declared
+/// diagnostic exception); off by default in code.
+#[inline]
+pub(crate) fn pressure_governor() -> u8 {
+    static MODE: OnceLock<u8> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let value = std::env::var("CLANCY_PRESSURE_GOVERNOR").ok();
+        let mode = parse_pressure_governor(value.as_deref());
+        tracing::info!(mode, "perf: pressure governor (CLANCY_PRESSURE_GOVERNOR: 0 off, 1 shadow, 2 enforce level 1)");
+        mode
+    })
+}
+
+/// `CLANCY_PRESSURE_GOVERNOR`'s value. Pure: only the named
+/// modes act; `1` is shadow, never enforce by accident.
+fn parse_pressure_governor(value: Option<&str>) -> u8 {
+    match value.map(str::trim) {
+        Some("shadow" | "1") => 1,
+        Some("enforce" | "2") => 2,
+        _ => 0,
     }
 }
 

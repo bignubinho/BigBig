@@ -234,6 +234,20 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("kept_mips", "off"),
     ("pipeline_reuse_diag", "off"),
     ("pipeline_cache_carry", "off"),
+    // V4.22 own-technology cells: off by default in code;
+    // the safe counters/index/switches activated on
+    // Diego's install with the switch to turn off.
+    // route_warm stays OFF and pressure_governor ships
+    // shadow there (declared exceptions: protection and
+    // shed behaviour wait for their counters to be read).
+    ("session_report", "off"),
+    ("route_index", "off"),
+    ("route_warm", "off"),
+    ("pressure_governor", "off"),
+    ("pass_submit_census", "off"),
+    ("detile_bytes", "off"),
+    ("submit_coalesce", "off"),
+    ("submit_ahead", "off"),
 ];
 
 /// The keys a Reset puts back to their defaults: every choice of the pages (the game folder is
@@ -297,6 +311,8 @@ pub const PROFILE_KEYS: &[&str] = &[
     "texture_distance_high_mat", "ds_yield", "inflate_libdeflate", "ds_tex_prio", "landing_prio", "queue_why_stats", "cull_suspect_stats",
     "tex_time_to_visible", "heap_hold_vec_shadow", "queue_ram_stats", "fast_bcpack",
     "async_saves", "kept_mips", "pipeline_reuse_diag", "pipeline_cache_carry",
+    "session_report", "route_index", "route_warm", "pressure_governor",
+    "pass_submit_census", "detile_bytes", "submit_coalesce", "submit_ahead",
 ];
 
 /// The keys a profile never carries: folders, the launcher's language,
@@ -344,6 +360,8 @@ const CHOICE_KEYS: &[&str] = &[
     "texture_distance_high_mat", "ds_yield", "inflate_libdeflate", "ds_tex_prio", "landing_prio", "queue_why_stats", "cull_suspect_stats",
     "tex_time_to_visible", "heap_hold_vec_shadow", "queue_ram_stats", "fast_bcpack",
     "async_saves", "kept_mips", "pipeline_reuse_diag", "pipeline_cache_carry",
+    "session_report", "route_index", "route_warm", "pressure_governor",
+    "pass_submit_census", "detile_bytes", "submit_coalesce", "submit_ahead",
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -572,7 +572,7 @@ fn main() -> Result<()> {
                 advisor::check(read.and_then(|(mb, same_profile)| same_profile.then_some(mb)));
                 mods::load_all(host);
             }
-            run::run(
+            let ran = run::run(
                 &exe,
                 unimplemented,
                 strict,
@@ -581,7 +581,11 @@ fn main() -> Result<()> {
                 stream_budget,
                 card_budget,
                 &title_args,
-            )
+            );
+            // V4.22 session report: the final line on a clean
+            // exit (a crash leaves the last minute line).
+            clancy_gpu::session_final();
+            ran
         }
         Command::PreparePipelines { exe, console } => run::prepare_pipelines(&exe, console),
         Command::Config => show_config(),

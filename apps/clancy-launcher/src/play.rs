@@ -240,6 +240,28 @@ pub fn governor_shadow_wins(s: &Settings) -> bool {
         && extra_value(s, "CLANCY_VRAM_GOVERNOR").as_deref() == Some("shadow")
 }
 
+/// V4.22 submit honesty: a submit cell and the extra
+/// disagree, and extra is the last word -- named in a
+/// banner instead of the switch looking like the truth
+/// (the governor pattern). Pure.
+pub fn submit_extra_wins(s: &Settings) -> bool {
+    [("submit_coalesce", "CLANCY_OPT_SUBMIT_COALESCE"), ("submit_ahead", "CLANCY_SUBMIT_AHEAD")]
+        .iter()
+        .any(|(key, flag)| match extra_value(s, flag).as_deref() {
+            Some("1") => !s.on(key),
+            Some("0") => s.on(key),
+            _ => false,
+        })
+}
+
+/// V4.22 pressure honesty: the pressure governor enforces
+/// (level 1) while the old VRAM governor cell asks to
+/// enforce too -- the old one is held to shadow so shed
+/// never doubles. Named, never silent. Pure.
+pub fn pressure_holds_governor(s: &Settings) -> bool {
+    s.get("pressure_governor") == "enforce" && s.get("vram_governor_enforce") == "on"
+}
+
 pub fn extra_value(s: &Settings, name: &str) -> Option<String> {
     let (vars, _) = parse_extra(s.get("extra"));
     vars.iter().rev().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, v)| v.clone())
@@ -1414,6 +1436,41 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
     if s.on("root_stats") {
         set(&mut e, "CLANCY_ROOT_STATS", "1".into());
     }
+    // V4.22 own-technology cells: counters, a local route
+    // index, a shadow pressure plan and honest switches,
+    // off by default in code, the safe ones activated on
+    // Diego's install with the switch to turn off; extra
+    // keeps the last word and no preset sets them.
+    // route_warm stays OFF there and pressure_governor
+    // ships shadow (declared exceptions). detile_bytes
+    // writes only CLANCY_DETILE_STATS (diag_counters also
+    // writes it; either on counts). submit_coalesce and
+    // submit_ahead were already on via the preset extra;
+    // the cells make them honest, effective unchanged.
+    if s.on("session_report") {
+        set(&mut e, "CLANCY_SESSION_REPORT", "1".into());
+    }
+    if s.on("route_index") {
+        set(&mut e, "CLANCY_ROUTE_INDEX", "1".into());
+    }
+    if s.on("route_warm") {
+        set(&mut e, "CLANCY_ROUTE_WARM", "1".into());
+    }
+    if s.on("pass_submit_census") {
+        set(&mut e, "CLANCY_PASS_SUBMIT_CENSUS", "1".into());
+    }
+    if s.on("detile_bytes") {
+        set(&mut e, "CLANCY_DETILE_STATS", "1".into());
+    }
+    if s.on("submit_coalesce") {
+        set(&mut e, "CLANCY_OPT_SUBMIT_COALESCE", "1".into());
+    }
+    if s.on("submit_ahead") {
+        set(&mut e, "CLANCY_SUBMIT_AHEAD", "1".into());
+    }
+    if matches!(s.get("pressure_governor"), "shadow" | "enforce") {
+        set(&mut e, "CLANCY_PRESSURE_GOVERNOR", s.get("pressure_governor").into());
+    }
     if s.on("heap_kernel_shadow") || s.on("heap_kernel_emit") {
         // C++ heap-buffer kernel K0: shadow-compare, Rust stays
         // synchronized. Cost: extra CPU per heap pass; it proves
@@ -1935,7 +1992,17 @@ pub fn start(s: &Settings, layer: &Layer) -> anyhow::Result<Vec<String>> {
         }
         unwritten = write_title_inis(s, layer, id)?;
     }
-    let env = environment(s, layer, id.is_some(), &crate::paths::stamp_now());
+    let stamp = crate::paths::stamp_now();
+    let env = environment(s, layer, id.is_some(), &stamp);
+    // V4.22 session report: the sibling beside the metrics
+    // CSV, same stamp, written before the spawn so the
+    // session is comparable from its first frame. A write
+    // failure never blocks the start.
+    if s.on("session_report")
+        && let Err(e) = write_session_sibling(s, layer, &env, &stamp)
+    {
+        eprintln!("session report sibling not written: {e}");
+    }
     let logs = layer.home.join("logs");
     // The previous session's logs are the crash's evidence: rotate
     // them aside before truncating, so a spawn that then fails (or a
@@ -1958,6 +2025,69 @@ pub fn start(s: &Settings, layer: &Layer) -> anyhow::Result<Vec<String>> {
     }
     cmd.spawn()?;
     Ok(unwritten)
+}
+
+/// V4.22 session sibling (`metrics-<stamp>.session.txt`):
+/// what a frame-time comparison depends on, in the
+/// preflight snapshot format (`key = value`, same keys
+/// where they overlap) without the preflight's heavy
+/// collect at launch (no exe hashing, no adapter child
+/// process): build, console, resolution, upscaler, FG
+/// effective with its factor, vsync, texture upgrades,
+/// the effective flags sorted (extra last word already
+/// resolved) and the named overrides. GPU/driver are
+/// `na` here by design -- the preflight and the engine
+/// log carry them; a comparison skips `na`, never
+/// invents. Profile paths are redacted as the preflight
+/// redacts them. The CSV is unchanged.
+pub fn write_session_sibling(
+    s: &Settings,
+    layer: &Layer,
+    env: &[(String, String)],
+    stamp: &str,
+) -> std::io::Result<std::path::PathBuf> {
+    let root = crate::paths::Root::find();
+    let fg = match xess_factor(s.get("frame_generation")) {
+        Some(factor) if has_xess(Some(layer)) => format!("xess {factor}x"),
+        _ => s.get("frame_generation").to_owned(),
+    };
+    let mut lines: Vec<(String, String)> = vec![
+        ("session.version".into(), "1".into()),
+        ("session.stamp".into(), stamp.to_owned()),
+        ("meta.version".into(), root.version.clone()),
+        ("meta.display_version".into(), root.display_version.clone()),
+        ("hw.gpu".into(), "na".into()),
+        ("hw.driver_version".into(), "na".into()),
+        ("session.console".into(), s.get("console").to_owned()),
+        ("session.resolution".into(), s.get("resolution").to_owned()),
+        ("session.upscaler".into(), s.get("upscaler").to_owned()),
+        ("session.upscaler_mode".into(), s.get("upscaler_mode").to_owned()),
+        ("session.frame_generation".into(), fg),
+        ("session.vsync".into(), s.get("vsync").to_owned()),
+        ("session.texture_upgrades".into(), s.get("texture_upgrades").to_owned()),
+        ("session.rt_reduced".into(), s.get("rt_reduced").to_owned()),
+    ];
+    let mut flags: Vec<_> = env.iter().collect();
+    flags.sort();
+    for (name, value) in flags {
+        lines.push((format!("flags.{name}"), value.clone()));
+    }
+    for (name, screen, extra) in extra_overrides(s, layer) {
+        lines.push((format!("warn.extra_override.{name}"), format!("screen {screen} -> extra {extra}")));
+    }
+    for (name, preset, cell) in cell_overrides(s) {
+        lines.push((format!("warn.cell_override.{name}"), format!("preset {preset} -> cell {cell}")));
+    }
+    let snap = crate::preflight::Snapshot { lines };
+    let text = crate::preflight::redact_profile(
+        &snap.render(),
+        &std::env::var("USERPROFILE").unwrap_or_default(),
+    );
+    let logs = layer.home.join("logs");
+    std::fs::create_dir_all(&logs)?;
+    let path = logs.join(format!("metrics-{stamp}.session.txt"));
+    std::fs::write(&path, text)?;
+    Ok(path)
 }
 
 /// How many `metrics-<stamp>.csv` a start keeps (the newest, by the
@@ -1997,7 +2127,9 @@ fn prune_logs(logs: &Path) {
         }
         let name = e.file_name().to_string_lossy().into_owned();
         let lower = name.to_ascii_lowercase();
-        if lower.starts_with("metrics-") && lower.ends_with(".csv") {
+        if lower.starts_with("metrics-")
+            && (lower.ends_with(".csv") || lower.ends_with(".session.txt"))
+        {
             metrics.push(e.path());
         } else if lower.ends_with(".log")
             && !matches!(
@@ -3640,6 +3772,68 @@ mod tests {
         for preset in crate::profiles::ENGINE_PRESETS {
             assert!(!preset.extra.contains("CLANCY_RT_NO_HITS"), "{} ships no-hits", preset.id);
         }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn v422_cells_defaults_env_extra_and_banners() {
+        // V4.22: seven toggles + pressure picker off by
+        // default in code; on writes exactly its flag;
+        // extra keeps the last word; submit/pressure
+        // divergence is named, never silent.
+        let d = scratch("v422");
+        let layer = layer_in(&d, false, false);
+        let mut s = Settings::default();
+        let cells = [
+            ("session_report", "CLANCY_SESSION_REPORT"),
+            ("route_index", "CLANCY_ROUTE_INDEX"),
+            ("route_warm", "CLANCY_ROUTE_WARM"),
+            ("pass_submit_census", "CLANCY_PASS_SUBMIT_CENSUS"),
+            ("detile_bytes", "CLANCY_DETILE_STATS"),
+            ("submit_coalesce", "CLANCY_OPT_SUBMIT_COALESCE"),
+            ("submit_ahead", "CLANCY_SUBMIT_AHEAD"),
+        ];
+        for (key, _) in cells {
+            assert!(!s.on(key), "{key} must be off by default");
+        }
+        assert_eq!(s.get("pressure_governor"), "off");
+        let get = |e: &Vec<(String, String)>, k: &str| {
+            e.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone())
+        };
+        let env = environment(&s, &layer, true, "0");
+        for (_, flag) in cells {
+            assert_eq!(get(&env, flag), None, "{flag} leaked while off");
+        }
+        assert_eq!(get(&env, "CLANCY_PRESSURE_GOVERNOR"), None);
+        for (key, flag) in cells {
+            s.set(key, "on");
+            let env = environment(&s, &layer, true, "0");
+            assert_eq!(get(&env, flag).as_deref(), Some("1"), "{flag}");
+            s.set("extra", &format!("{flag}=0"));
+            let env = environment(&s, &layer, true, "0");
+            assert_eq!(get(&env, flag).as_deref(), Some("0"), "extra wins {flag}");
+            s.set("extra", "");
+            s.set(key, "off");
+        }
+        s.set("pressure_governor", "shadow");
+        let env = environment(&s, &layer, true, "0");
+        assert_eq!(get(&env, "CLANCY_PRESSURE_GOVERNOR").as_deref(), Some("shadow"));
+        s.set("extra", "CLANCY_PRESSURE_GOVERNOR=off");
+        let env = environment(&s, &layer, true, "0");
+        assert_eq!(get(&env, "CLANCY_PRESSURE_GOVERNOR").as_deref(), Some("off"));
+        s.set("extra", "");
+        s.set("pressure_governor", "enforce");
+        s.set("vram_governor_enforce", "on");
+        assert!(pressure_holds_governor(&s));
+        s.set("pressure_governor", "shadow");
+        assert!(!pressure_holds_governor(&s));
+        assert!(!submit_extra_wins(&s));
+        s.set("extra", "CLANCY_SUBMIT_AHEAD=1");
+        assert!(submit_extra_wins(&s), "extra on over cell off is named");
+        s.set("submit_ahead", "on");
+        assert!(!submit_extra_wins(&s));
+        s.set("extra", "CLANCY_SUBMIT_AHEAD=0");
+        assert!(submit_extra_wins(&s), "extra off over cell on is named");
         let _ = std::fs::remove_dir_all(&d);
     }
 

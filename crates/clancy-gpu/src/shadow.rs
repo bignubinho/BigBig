@@ -1917,7 +1917,13 @@ pub(crate) fn let_go_idle() {
         if map.is_empty() {
             return;
         }
-        let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+        // V4.22 pressure enforce level 1: shadow windows go
+        // after the shortest wait, as under VRAM pressure.
+        let idle_ms = if crate::cardmem::plan_enforce_level1() {
+            crate::host::ram_idle_ms(crate::host::available_physical_ram()).min(2_000)
+        } else {
+            crate::host::ram_idle_ms(crate::host::available_physical_ram())
+        };
         // With the card's memory at its target, a window whose copy is in
         // it goes after the shortest wait, whatever the PC's memory says.
         let vram_tight = crate::cardmem::figures().is_some_and(|f| f.used + f.reserve() >= f.target());

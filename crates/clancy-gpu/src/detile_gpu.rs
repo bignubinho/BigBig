@@ -676,7 +676,7 @@ pub(crate) unsafe fn record_dispatches<'a>(
                 match try_joblist(list, &pieces) {
                     Ok((table, jobs, dispatches)) => {
                         note_joblist_group(segments.len(), pieces.len(), Ok(()));
-                        note_joblist_segment(pieces.len(), Ok((jobs, dispatches)));
+                        note_joblist_segment(pieces.len(), pieces.iter().map(|p| p.output_bytes).sum(), pieces.iter().map(|p| p.output_bytes).max().unwrap_or(0), Ok((jobs, dispatches)));
                         holds.push(table);
                         continue;
                     }
@@ -764,11 +764,11 @@ unsafe fn record_unit(
     // SAFETY: the caller's contract above.
     match unsafe { try_joblist(list, pieces) } {
         Ok((table, jobs, dispatches)) => {
-            note_joblist_segment(pieces.len(), Ok((jobs, dispatches)));
+            note_joblist_segment(pieces.len(), pieces.iter().map(|p| p.output_bytes).sum(), pieces.iter().map(|p| p.output_bytes).max().unwrap_or(0), Ok((jobs, dispatches)));
             holds.push(table);
         }
         Err(reason) => {
-            note_joblist_segment(pieces.len(), Err(reason));
+            note_joblist_segment(pieces.len(), pieces.iter().map(|p| p.output_bytes).sum(), pieces.iter().map(|p| p.output_bytes).max().unwrap_or(0), Err(reason));
             // SAFETY: the caller's contract above.
             unsafe {
                 if crate::perf_flags::detile_batch_state() {
@@ -1001,6 +1001,15 @@ static JOBLIST_FALLBACK_PIECES_BY_REASON: [AtomicU64; 4] = [const { AtomicU64::n
 /// the floor of 4 refused into what the small cell captures
 /// (2-3) and what stays per piece either way (1).
 static JOBLIST_TOO_SMALL_SIZES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// V4.22 detile bytes (behind `CLANCY_DETILE_STATS`, the
+/// detile_bytes cell): output bytes by path -- job-list,
+/// fallback, singleton fallback -- and the largest fallback
+/// piece, so a singleton of 8 MiB no longer weighs the same
+/// as one of 4 KiB in the line. Counters only.
+static JOBLIST_BYTES: AtomicU64 = AtomicU64::new(0);
+static JOBLIST_FALLBACK_BYTES: AtomicU64 = AtomicU64::new(0);
+static JOBLIST_SINGLETON_BYTES: AtomicU64 = AtomicU64::new(0);
+static JOBLIST_FALLBACK_LARGEST: AtomicU64 = AtomicU64::new(0);
 static JOBLIST_NO_PERPIECE_RUNS: AtomicU64 = AtomicU64::new(0);
 static JOBLIST_NO_PERPIECE_PIECES: AtomicU64 = AtomicU64::new(0);
 /// Grouping accounting (`CLANCY_DETILE_JOBLIST_GROUP`): attempts are
@@ -1055,7 +1064,7 @@ fn joblist_log_line() {
         ]
     };
     tracing::info!(
-        "gpu detile job list (CLANCY_DETILE_JOBLIST): {} segments ({} pieces),          {} job-list segments, {} dispatches for {} jobs,          {} fallback segments ({} pieces) by reason too_small/no_pass/plan_declined/no_table          segments {:?} pieces {:?}, too_small sizes 1/2/3 {:?}, no per-piece pass {} runs ({} pieces),          group (CLANCY_DETILE_JOBLIST_GROUP): {} attempts, {} grouped          ({} source segments, {} merged, {} pieces),          group fallback by reason {:?}",
+        "gpu detile job list (CLANCY_DETILE_JOBLIST): {} segments ({} pieces),          {} job-list segments, {} dispatches for {} jobs,          {} fallback segments ({} pieces) by reason too_small/no_pass/plan_declined/no_table          segments {:?} pieces {:?}, too_small sizes 1/2/3 {:?}, no per-piece pass {} runs ({} pieces),          group (CLANCY_DETILE_JOBLIST_GROUP): {} attempts, {} grouped          ({} source segments, {} merged, {} pieces),          group fallback by reason {:?}, bytes job-list {:.2} MiB fallback {:.2} MiB singleton {:.2} MiB largest fallback piece {:.2} MiB",
         JOBLIST_SEGMENTS.load(Ordering::Relaxed),
         JOBLIST_PIECES.load(Ordering::Relaxed),
         JOBLIST_SUCCESS_SEGMENTS.load(Ordering::Relaxed),
@@ -1064,12 +1073,12 @@ fn joblist_log_line() {
         JOBLIST_FALLBACK_SEGMENTS.load(Ordering::Relaxed),
         JOBLIST_FALLBACK_PIECES.load(Ordering::Relaxed),
         by_reason(&JOBLIST_FALLBACK_BY_REASON),
+        by_reason(&JOBLIST_FALLBACK_PIECES_BY_REASON),
         [
             JOBLIST_TOO_SMALL_SIZES[0].load(Ordering::Relaxed),
             JOBLIST_TOO_SMALL_SIZES[1].load(Ordering::Relaxed),
             JOBLIST_TOO_SMALL_SIZES[2].load(Ordering::Relaxed),
         ],
-        by_reason(&JOBLIST_FALLBACK_PIECES_BY_REASON),
         JOBLIST_NO_PERPIECE_RUNS.load(Ordering::Relaxed),
         JOBLIST_NO_PERPIECE_PIECES.load(Ordering::Relaxed),
         JOBLIST_GROUP_ATTEMPTS.load(Ordering::Relaxed),
@@ -1078,13 +1087,36 @@ fn joblist_log_line() {
         JOBLIST_GROUP_MERGED_SEGMENTS.load(Ordering::Relaxed),
         JOBLIST_GROUP_PIECES.load(Ordering::Relaxed),
         by_reason(&JOBLIST_GROUP_FALLBACK_BY_REASON),
+        JOBLIST_BYTES.load(Ordering::Relaxed) as f64 / 1_048_576.0,
+        JOBLIST_FALLBACK_BYTES.load(Ordering::Relaxed) as f64 / 1_048_576.0,
+        JOBLIST_SINGLETON_BYTES.load(Ordering::Relaxed) as f64 / 1_048_576.0,
+        JOBLIST_FALLBACK_LARGEST.load(Ordering::Relaxed) as f64 / 1_048_576.0,
     );
 }
 
 /// One segment processed: `Ok((jobs, dispatches))` recorded as a
 /// job list, `Err(reason)` recorded per piece.
-fn note_joblist_segment(pieces: usize, outcome: Result<(usize, usize), JoblistFallback>) {
+fn note_joblist_segment(
+    pieces: usize,
+    bytes: u64,
+    largest: u64,
+    outcome: Result<(usize, usize), JoblistFallback>,
+) {
     JOBLIST_PIECES.fetch_add(pieces as u64, Ordering::Relaxed);
+    if crate::perf_flags::detile_stats() {
+        match outcome {
+            Ok(_) => {
+                JOBLIST_BYTES.fetch_add(bytes, Ordering::Relaxed);
+            }
+            Err(_) => {
+                JOBLIST_FALLBACK_BYTES.fetch_add(bytes, Ordering::Relaxed);
+                if pieces == 1 {
+                    JOBLIST_SINGLETON_BYTES.fetch_add(bytes, Ordering::Relaxed);
+                }
+                JOBLIST_FALLBACK_LARGEST.fetch_max(largest, Ordering::Relaxed);
+            }
+        }
+    }
     match outcome {
         Ok((jobs, dispatches)) => {
             JOBLIST_SUCCESS_SEGMENTS.fetch_add(1, Ordering::Relaxed);
@@ -1603,6 +1635,15 @@ fn summary(
             ));
         }
     }
+    for (at, label) in PRE_GATE_LABELS.iter().enumerate() {
+        let count = PRE_GATE[at].load(Ordering::Relaxed);
+        if count > 0 {
+            line.push_str(&format!(
+                "; pre-gate {label} {count} ({:.2} MiB)",
+                PRE_GATE_BYTES[at].load(Ordering::Relaxed) as f64 / (1024.0 * 1024.0)
+            ));
+        }
+    }
     if prepared_source_bytes > 0 || prepared_output_bytes > 0 {
         line.push_str(&format!(
             "; prepared-bytes source {:.2} MiB, output {:.2} MiB",
@@ -1611,6 +1652,22 @@ fn summary(
         ));
     }
     line
+}
+
+/// V4.22 pre-prepare gates (behind `CLANCY_DETILE_STATS`):
+/// pieces that never reach `prepare`, by reason with bytes
+/// -- loaded whole, cpu-read, hashes, footprint mismatch,
+/// out of range. Closes GPU-vs-CPU coverage in bytes.
+static PRE_GATE: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+static PRE_GATE_BYTES: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+const PRE_GATE_LABELS: [&str; 5] =
+    ["loaded", "cpu-read", "hashes", "footprint-mismatch", "out-of-range"];
+
+pub(crate) fn note_pre_gate(reason: usize, bytes: u64) {
+    if crate::perf_flags::detile_stats() && reason < 5 {
+        PRE_GATE[reason].fetch_add(1, Ordering::Relaxed);
+        PRE_GATE_BYTES[reason].fetch_add(bytes, Ordering::Relaxed);
+    }
 }
 
 /// The small-mip floor in force now ([`min_bytes`] of the wide/small

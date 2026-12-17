@@ -2399,17 +2399,30 @@ fn detile(
     for (at, (level, slice, sub, f, rows, row_bytes, n)) in parts.into_iter().enumerate() {
         let in_lot = batch_small.get(at).copied().unwrap_or(false);
         let source = (|| {
-            if !gpu || cpu || hashes { return None; }
+            // V4.22 detile bytes: the gates before prepare
+            // counted by reason with bytes, behind
+            // CLANCY_DETILE_STATS (the detile_bytes cell).
+            if !gpu || cpu || hashes {
+                crate::detile_gpu::note_pre_gate(
+                    if !gpu { 0 } else if cpu { 1 } else { 2 },
+                    n,
+                );
+                return None;
+            }
             let m = &layout.mips[(level - shift) as usize];
             if rows != m.height || row_bytes != u64::from(m.width) * u64::from(layout.desc.element_bytes)
                 || f.Footprint.Depth != 1
             {
+                crate::detile_gpu::note_pre_gate(3, n);
                 return None;
             }
             let (start, end) = place(layout, level - shift, slice);
             let start = usize::try_from(start.checked_sub(offset)?).ok()?;
             let end = usize::try_from(end.checked_sub(offset)?).ok()?;
-            let source = bytes.get(start..end)?;
+            let Some(source) = bytes.get(start..end) else {
+                crate::detile_gpu::note_pre_gate(4, n);
+                return None;
+            };
             if in_lot {
                 crate::detile_gpu::prepare_batch_small(layout, level - shift, source, f, n)
             } else {
@@ -2939,6 +2952,12 @@ struct Stored {
     hits: u32,
     shown_since: u64,
     segment: u8,
+    /// V4.22 route protection (`CLANCY_ROUTE_WARM`): kept in
+    /// the protected segment because the route index named
+    /// it, within half the limit. Counted apart so the
+    /// budget is exact; pressure still drops it by the
+    /// segment rule (preference, never a pin).
+    route_protected: bool,
     /// With [`kept_check`]: its pieces' hashes.
     hashes: Option<Arc<Hashes>>,
 }
@@ -2956,6 +2975,8 @@ struct Store {
     kept_bytes: u64,
     /// Kept bytes in the protected segment (segment 1).
     protected_bytes: u64,
+    /// Of those, route-protected bytes (V4.22 budget).
+    route_protected_bytes: u64,
     /// Bytes dropped that the system may count still: submissions started
     /// and the frame at the drop, the bytes.
     going: VecDeque<(u64, u64, u64)>,
@@ -3010,6 +3031,12 @@ impl Store {
             if s.segment == 1 {
                 self.protected_bytes = self.protected_bytes.saturating_sub(s.bytes);
             }
+            if s.route_protected {
+                self.route_protected_bytes =
+                    self.route_protected_bytes.saturating_sub(s.bytes);
+                s.route_protected = false;
+            }
+            crate::route::note_hit((name.path, name.index, name.first), s.bytes);
             s.segment = 0;
             if crate::perf_flags::kept_lru2() {
                 s.hits = s.hits.saturating_add(1);
@@ -3039,6 +3066,11 @@ impl Store {
             if s.segment == 1 {
                 self.protected_bytes = self.protected_bytes.saturating_sub(s.bytes);
             }
+            if s.route_protected {
+                self.route_protected_bytes =
+                    self.route_protected_bytes.saturating_sub(s.bytes);
+            }
+            crate::route::note_left_kept((name.path, name.index, name.first), s.bytes);
             if Arc::strong_count(&s.hosted) > 1 {
                 crate::cardmem::add(crate::cardmem::KEPT_DROPPED_PINNED, 1);
                 crate::cardmem::add(crate::cardmem::KEPT_DROPPED_PINNED_BYTES, s.bytes);
@@ -3048,7 +3080,7 @@ impl Store {
         let shown_since = if crate::perf_flags::kept_lru2() { crate::frame::current() } else { 0 };
         self.by_name.insert(
             name,
-            Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hits: 0, shown_since, segment: 0, hashes },
+            Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hits: 0, shown_since, segment: 0, route_protected: false, hashes },
         );
         true
     }
@@ -3074,9 +3106,26 @@ impl Store {
             0
         };
         s.segment = lru2_segment(lru2, s.hits, shown_frames);
+        // V4.22 route warm: a route name enters protected
+        // within half the limit of route-protected bytes;
+        // past the budget, or warm/index off, the plain
+        // segment above stands. The index notes every kept
+        // name either way (counting only while warm is off).
+        s.route_protected = crate::route::warm_on()
+            && crate::route::is_route((name.path, name.index, name.first))
+            && crate::route::protection_fits(
+                self.route_protected_bytes,
+                bytes,
+                self.limit.max(kept_cap().unwrap_or(0)),
+            );
+        if s.route_protected {
+            s.segment = 1;
+            self.route_protected_bytes += bytes;
+        }
         (s.since, s.bytes) = (self.tick, bytes);
         self.kept.insert((s.segment, self.tick), name);
         self.kept_bytes += bytes;
+        crate::route::note_kept((name.path, name.index, name.first), bytes);
         if s.segment == 1 {
             self.protected_bytes += bytes;
             add(KEPT_PROTECTED, 1);
@@ -3193,7 +3242,11 @@ impl Store {
             if let Some((target, max_shed)) =
                 governor_shed(zone, self.gov_streak, frames_since, self.limit, self.kept_bytes)
             {
-                if governor == 2 {
+                // V4.22: while the pressure governor enforces
+                // (level 1), this governor stays shadow: the
+                // plan already names the kept shed, and two
+                // enforcers would shed twice.
+                if governor == 2 && crate::perf_flags::pressure_governor() != 2 {
                     let kept_before = self.kept_bytes;
                     let (mut shed, mut dropped, mut pinned) = (0u64, 0usize, 0u64);
                     while self.kept_bytes > target && shed < max_shed {
@@ -3241,6 +3294,37 @@ impl Store {
                         "VRAM governor: shadow, enforce would shed (CLANCY_VRAM_GOVERNOR)"
                     );
                 }
+            }
+        }
+        // V4.22 pressure plan at the same look: computed and
+        // published here, where figures/kept/frame are in
+        // hand once a frame. Shadow sheds nothing new;
+        // enforce acts only at level 1 in the sweeps.
+        if crate::perf_flags::pressure_governor() > 0 {
+            let zone = crate::cardmem::pressure_zone(f.used, f.budget, f.shared);
+            let [pinned, releasable, upload_idle, shadow_held, pager_streak] =
+                crate::queues::ram_plan_inputs();
+            if let Some((from, to)) = crate::cardmem::pressure_look(
+                zone,
+                self.kept_bytes,
+                self.limit,
+                pinned,
+                releasable,
+                upload_idle,
+                shadow_held,
+                pager_streak,
+                frame,
+            ) {
+                tracing::info!(
+                    from,
+                    to,
+                    zone,
+                    used_mb = f.used >> 20,
+                    budget_mb = f.budget >> 20,
+                    shared_mb = f.shared >> 20,
+                    kept_mb = self.kept_bytes >> 20,
+                    "pressure governor: plan level changed (CLANCY_PRESSURE_GOVERNOR)"
+                );
             }
         }
         let going: u64 = self.going.iter().map(|g| g.2).sum();
@@ -3301,7 +3385,7 @@ impl Store {
         // probation and this is the old pop_first order.
         let first_segment = self.kept.first_key_value().map(|(&(segment, _), _)| segment)?;
         let segment = lru2_drop_segment(
-            crate::perf_flags::kept_lru2(),
+            crate::perf_flags::kept_lru2() || crate::route::warm_on(),
             first_segment,
             self.protected_bytes,
             self.limit,
@@ -3332,6 +3416,11 @@ impl Store {
             0
         };
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
+        if s.route_protected {
+            self.route_protected_bytes =
+                self.route_protected_bytes.saturating_sub(s.bytes);
+        }
+        crate::route::note_left_kept((name.path, name.index, name.first), s.bytes);
         if s.segment == 1 {
             self.protected_bytes = self.protected_bytes.saturating_sub(s.bytes);
             add(DROPPED_PROTECTED, 1);
