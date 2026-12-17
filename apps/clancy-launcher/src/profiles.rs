@@ -253,6 +253,135 @@ pub fn find_preset(id: &str) -> Option<&'static EnginePreset> {
     ENGINE_PRESETS.iter().find(|p| p.id == id)
 }
 
+/// V4.04 image presets: the comparable Inicio cards (Performance /
+/// Balanced / PS5 Pro (AMD) / Detail / Max), a separate type from
+/// [`ENGINE_PRESETS`] on purpose -- an engine preset never lowers
+/// visual quality, an image preset is the player's explicit choice
+/// of internal render scale, said on the card with its cost. Every
+/// card keeps `texture_detail = full` (a lower render with lower
+/// texture is the massinha), and none touches frame generation,
+/// output resolution, `extra`, folders or saves. The PS5 Pro (AMD)
+/// card is a diagnostic pixel cell -- FSR Balanced, ~58% per axis,
+/// ~1485x835 inside 1440p -- with no Ray Reconstruction and no
+/// equivalence promise; it is never a default and never suggested
+/// (`suggested_preset`/`recommendation` do not know it exists).
+/// "Active" is derived by comparing the current values, so editing
+/// any of them afterwards unseals the card with no extra state.
+pub struct ImagePreset {
+    pub id: &'static str,
+    pub label_key: &'static str,
+    pub note_key: &'static str,
+    pub settings: &'static [(&'static str, &'static str)],
+}
+
+pub const IMAGE_PRESETS: &[ImagePreset] = &[
+    ImagePreset {
+        id: "performance",
+        label_key: "img_performance",
+        note_key: "img_performance_note",
+        settings: &[
+            ("upscaler", "fsr performance"),
+            ("fsr_version", "newest"),
+            ("sharpening", "default"),
+            ("texture_detail", "full"),
+            ("vsync", "off"),
+        ],
+    },
+    ImagePreset {
+        id: "balanced",
+        label_key: "img_balanced",
+        note_key: "img_balanced_note",
+        settings: &[
+            ("upscaler", "fsr quality"),
+            ("fsr_version", "newest"),
+            ("sharpening", "default"),
+            ("texture_detail", "full"),
+            ("vsync", "off"),
+        ],
+    },
+    ImagePreset {
+        id: "ps5pro_amd",
+        label_key: "img_ps5pro",
+        note_key: "img_ps5pro_note",
+        settings: &[
+            ("upscaler", "fsr balanced"),
+            ("fsr_version", "newest"),
+            ("sharpening", "default"),
+            ("texture_detail", "full"),
+            ("vsync", "off"),
+        ],
+    },
+    ImagePreset {
+        id: "detail",
+        label_key: "img_detail",
+        note_key: "img_detail_note",
+        settings: &[
+            ("upscaler", "fsr native"),
+            ("fsr_version", "newest"),
+            ("sharpening", "default"),
+            ("texture_detail", "full"),
+            ("vsync", "off"),
+        ],
+    },
+    ImagePreset {
+        id: "max",
+        label_key: "img_max",
+        note_key: "img_max_note",
+        settings: &[
+            ("upscaler", "fsr native"),
+            ("fsr_version", "newest"),
+            ("sharpening", "default"),
+            ("texture_detail", "full"),
+            ("anisotropy_16x", "on"),
+            ("amd_texture_distance", "on"),
+            ("vsync", "off"),
+        ],
+    },
+];
+
+pub fn find_image_preset(id: &str) -> Option<&'static ImagePreset> {
+    IMAGE_PRESETS.iter().find(|p| p.id == id)
+}
+
+/// Whether every value of `preset` is already the current choice:
+/// the card's ATIVO seal, derived, never stored.
+pub fn image_preset_active(settings: &Settings, preset: &ImagePreset) -> bool {
+    preset.settings.iter().all(|(key, value)| settings.get(key) == *value)
+}
+
+/// What applying `preset` would change: (key, before, after), only
+/// where they differ -- exactly the keys the apply writes.
+pub fn image_preset_diff(settings: &Settings, preset: &ImagePreset) -> Vec<(&'static str, String, &'static str)> {
+    preset
+        .settings
+        .iter()
+        .filter(|(key, value)| settings.get(key) != *value)
+        .map(|(key, value)| (*key, settings.get(key).to_owned(), *value))
+        .collect()
+}
+
+/// Applies image preset `preset_id` after backing up `launcher.ini`
+/// (the same backup/undo as engine presets): only the preset's own
+/// keys are written, through `Settings`, so the Play write and the
+/// F10 read the same source. A real change to a profile key clears
+/// the engine-preset marker, honestly: the seal becomes custom.
+pub fn apply_image_preset(
+    ini: &Path,
+    settings: &mut Settings,
+    preset_id: &str,
+    stamp: &str,
+) -> std::io::Result<(PathBuf, &'static ImagePreset)> {
+    let preset = find_image_preset(preset_id).ok_or_else(|| bad_name(preset_id))?;
+    let backup = backup_ini(ini, stamp)?;
+    let mut next = settings.clone();
+    for (key, value) in preset.settings {
+        next.set(key, *value);
+    }
+    next.save(ini)?;
+    *settings = next;
+    Ok((backup, preset))
+}
+
 /// The `profiles` folder beside `launcher.ini`.
 pub fn dir(ini: &Path) -> PathBuf {
     ini.parent().map_or_else(|| PathBuf::from("profiles"), |p| p.join("profiles"))
@@ -673,6 +802,58 @@ mod tests {
         assert_eq!(s.get("cache_dir"), "D:\\cache");
         assert_eq!(s.get("ui_language"), "pt");
         assert_eq!(s.get("profile"), "@preset:turbo_rdna4");
+        let _ = std::fs::remove_dir_all(ini.parent().unwrap());
+    }
+
+    #[test]
+    fn image_presets_never_lower_texture_or_touch_fg_resolution_extra() {
+        for preset in IMAGE_PRESETS {
+            let get = |k: &str| preset.settings.iter().find(|(key, _)| *key == k).map(|(_, v)| *v);
+            assert_eq!(get("texture_detail"), Some("full"), "{}", preset.id);
+            assert_eq!(get("vsync"), Some("off"), "{}", preset.id);
+            for forbidden in ["frame_generation", "resolution", "extra", "game_dir", "console"] {
+                assert_eq!(get(forbidden), None, "{} touches {forbidden}", preset.id);
+            }
+        }
+        // The PS5 Pro (AMD) cell is FSR Balanced and nothing else
+        // claims it; no card is the default configuration either
+        // (defaults are fsr native + vsync off, so Detail/Max would
+        // read active on a fresh install only if every other value
+        // also matched -- sharpening/fsr_version defaults do, so
+        // Detail sealing on a fresh install is the truth, not a
+        // suggestion; the diagnostic cell never seals by default).
+        let ps5 = find_image_preset("ps5pro_amd").unwrap();
+        assert!(ps5.settings.contains(&("upscaler", "fsr balanced")));
+        assert!(!image_preset_active(&Settings::default(), ps5));
+        assert!(!image_preset_active(&Settings::default(), find_image_preset("performance").unwrap()));
+    }
+
+    #[test]
+    fn image_preset_active_is_derived_and_apply_preserves_the_rest() {
+        let ini = scratch("image-preset");
+        let mut s = Settings::default();
+        s.set("frame_generation", "xess 2x");
+        s.set("resolution", "2560x1440");
+        s.set("extra", "CLANCY_FOO=1");
+        s.set("profile", "@preset:streaming16");
+        s.save(&ini).unwrap();
+        let ps5 = find_image_preset("ps5pro_amd").unwrap();
+        assert!(!image_preset_active(&s, ps5));
+        let diff = image_preset_diff(&s, ps5);
+        assert!(diff.iter().any(|(k, _, v)| *k == "upscaler" && *v == "fsr balanced"));
+        assert!(diff.iter().all(|(k, _, _)| ps5.settings.iter().any(|(key, _)| key == k)));
+        let (backup, _) = apply_image_preset(&ini, &mut s, "ps5pro_amd", "20261216-233000").unwrap();
+        assert!(backup.is_file());
+        assert!(image_preset_active(&s, ps5));
+        assert_eq!(s.get("texture_detail"), "full");
+        assert_eq!(s.get("frame_generation"), "xess 2x", "FG is the player's, never the card's");
+        assert_eq!(s.get("resolution"), "2560x1440");
+        assert_eq!(s.get("extra"), "CLANCY_FOO=1");
+        assert_eq!(s.get("profile"), "", "editing image keys unseals the engine preset honestly");
+        // Editing one value afterwards unseals the card, no state to clear.
+        s.set("upscaler", "fsr quality");
+        assert!(!image_preset_active(&s, ps5));
+        assert!(image_preset_active(&s, find_image_preset("balanced").unwrap()));
         let _ = std::fs::remove_dir_all(ini.parent().unwrap());
     }
 }

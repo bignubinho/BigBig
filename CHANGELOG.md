@@ -11,7 +11,27 @@ Base: Clancy oficial v1.8.3, fork lado a lado, oficial intacto como rollback.
 Hardware de medição: RX 9070 16 GB + Ryzen 5 5600 + 32 GB DDR4-3200,
 2560×1440. Meta: tudo no full, 35 fps nativos, sem gráfico feio.
 
-## V4.04 - textura visivel nao espera o teto do drain (opt-in)
+## V4.04 - launcher hero + presets de imagem; textura visivel nao espera o teto do drain (opt-in)
+
+- Inicio vira tela de largada de verdade, no padrao visual do
+  larp-more-better universal mas com arte e identidade nossas:
+  hero procedural de por-do-sol (cidade, ponte, sol listrado) na
+  paleta grafite/rosa/laranja/azul, titulo BIGBIG grande, JOGAR
+  dominante no hero (a doca mantem o dela em toda area), estado
+  "Salvo automaticamente" visivel, chips de prontidao e busca
+  logo abaixo. Sem asset de imagem, sem arte emprestada.
+- Cards de preset de imagem comparaveis no Inicio: Performance
+  (FSR Performance ~50%/eixo), Equilibrado (FSR Quality ~67%),
+  PS5 Pro (AMD) (FSR Balanced ~58%, ~1485x835 em 1440p), Detalhe
+  (FSR Native 100%) e Maximo (Native + AF 16x + textura distante
+  AMD). Textura sempre cheia; frame generation, resolucao de
+  saida, extra e pastas intocados. Aplicar mostra o diff antes,
+  salva backup e tem Desfazer; selo ATIVO derivado dos valores
+  atuais. O PS5 Pro (AMD) e celula de diagnostico de pixels, sem
+  Ray Reconstruction e sem promessa de equivalencia, nunca
+  padrao nem sugestao, e so aparece onde FSR e o caminho.
+- Persistencia da V4.03 mantida (launcher.ini fonte da verdade,
+  sem sync do F10 na abertura); F9 e F10 nossos intocados.
 
 - Relato urgente de massinha com delay grande; log da sessao de
   16/12/2026 (10 min dirigindo, V4.03) medido: upload depois de

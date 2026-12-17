@@ -12,7 +12,28 @@ rollback. Measurement hardware: RX 9070 16 GB + Ryzen 5 5600 + 32 GB
 DDR4-3200, 2560×1440. Goal: everything on full, 35 native fps, no ugly
 picture.
 
-## V4.04 - visible textures do not wait for the drain cap (opt-in)
+## V4.04 - launcher hero + image presets; visible texture does not wait for the drain cap (opt-in)
+
+- Home becomes a real launch screen, in the larp-more-better
+  universal layout pattern but with our own art and identity:
+  a procedural sunset hero (city, bridge, striped sun) in the
+  graphite/pink/orange/blue palette, a big BIGBIG title, a
+  dominant PLAY on the hero (the dock keeps its own on every
+  area), a visible "Saved automatically" state, readiness chips
+  and search right below. No image asset, no borrowed art.
+- Comparable image preset cards on Home: Performance (FSR
+  Performance ~50%/axis), Balanced (FSR Quality ~67%), PS5 Pro
+  (AMD) (FSR Balanced ~58%, ~1485x835 at 1440p), Detail (FSR
+  Native 100%) and Max (Native + AF 16x + AMD distant texture).
+  Texture always full; frame generation, output resolution,
+  extra and folders untouched. Applying shows the diff first,
+  saves a backup and can be undone; the ACTIVE seal is derived
+  from the current values. PS5 Pro (AMD) is a diagnostic pixel
+  cell, with no Ray Reconstruction and no equivalence promise,
+  never a default or a suggestion, and only shown where FSR is
+  the path.
+- V4.03 persistence kept (launcher.ini is the source of truth,
+  no F10 sync on open); our F9 and F10 untouched.
 
 - Urgent report of long-delayed placeholder textures; the
   16/12/2026 session log (10 min driving, V4.03) measured: once
