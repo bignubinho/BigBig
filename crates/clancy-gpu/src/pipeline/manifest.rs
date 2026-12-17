@@ -93,6 +93,20 @@ const RUNTIME_ONLY: &[&str] = &[
     // The title's recording-thread count (`apps/clancy` `subrender`): it does
     // not reach a pipeline's description, so a live A/B of it keeps the manifest.
     "CLANCY_SUBRENDER_WORKERS",
+    // The order the recording threads take the title's render phases in, and
+    // the priority of its two longest (`apps/clancy` `phase_order`): when a
+    // phase is recorded, not how a pipeline is made.
+    "CLANCY_SUBRENDER_ORDER",
+    "CLANCY_SUBRENDER_BOOST",
+    // Whether the XMA decoders' inverse transform runs with AVX2
+    // (`clancy_formats`' `xma`): the same samples, no pipeline.
+    "CLANCY_XMA_SIMD",
+    // Whether a commit Windows refuses for its limit is asked again
+    // (`clancy_hle` xmem): the title's memory, not how a pipeline is made.
+    "CLANCY_COMMIT_RETRY",
+    // Whether the streamed pool budget is raised on a big card
+    // (`crate::pager`): which loads are admitted, not a pipeline.
+    "CLANCY_STREAM_POOL_12G",
     // The input mapping and button prompts, and the mouse and driving knobs
     // with them: the play launchers set different values of the first four
     // (mnk/pad, keys/xbox/playstation) and of the last two between them, and
@@ -332,6 +346,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "CLANCY_HEAP_K2_SHADOW",
     "CLANCY_HEAP_HOLD_MOVE",
     "CLANCY_CARD_PASSES_LOG",
+    "CLANCY_HYBRID_UM_SHADOW",
     "CLANCY_HEAP_RESOLVE_NO_CLONE",
     "CLANCY_HEAP_CHECKSUM_ONCE",
     "CLANCY_WIDE_LEFT_ATOMIC",

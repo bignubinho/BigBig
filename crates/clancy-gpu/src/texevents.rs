@@ -1695,25 +1695,42 @@ fn read_late(late: &Late, by_drain: bool) {
 
     {
         let mut state = late.state();
-        if by_drain && matches!(*state, Bytes::Reading) && crate::perf_flags::paging_heartbeat() {
-            // V4.08 counter only: same wait, in 50 ms slices,
-            // counting how long the drain waited on the texture
-            // thread. Nothing is released by waking.
+        if by_drain && matches!(*state, Bytes::Reading) {
+            // The drain holds the submissions' lock: it waits for the worker in
+            // beats and says a long wait, instead of waiting with no end
+            // (Clancy 1.9.6). With the paging heartbeat counter on, the beats
+            // are its 50 ms slices and the wait is counted (V4.08, counter
+            // only: nothing is released by waking).
             let began = std::time::Instant::now();
+            let mut said = false;
+            let heartbeat = crate::perf_flags::paging_heartbeat();
             while matches!(*state, Bytes::Reading) {
-                let (next, _) = late
-                    .settled
-                    .wait_timeout(state, std::time::Duration::from_millis(clancy_core::switch::HEARTBEAT_SLICE_MS))
-                    .unwrap_or_else(|e| e.into_inner());
+                let slice = if heartbeat {
+                    std::time::Duration::from_millis(clancy_core::switch::HEARTBEAT_SLICE_MS)
+                } else {
+                    std::time::Duration::from_secs(1)
+                };
+                let (next, _) = late.settled.wait_timeout(state, slice).unwrap_or_else(|e| e.into_inner());
                 state = next;
-                if !clancy_core::switch::heartbeat_step(
-                    began.elapsed().as_millis() as u64,
-                    !matches!(*state, Bytes::Reading),
-                ) {
+                if !said && matches!(*state, Bytes::Reading) && began.elapsed() >= std::time::Duration::from_secs(2) {
+                    said = true;
+                    tracing::warn!(
+                        address = format_args!("{:#x}", late.address),
+                        "texture events: a drain still waits for a texture worker's read after 2 s"
+                    );
+                }
+                if heartbeat
+                    && !clancy_core::switch::heartbeat_step(
+                        began.elapsed().as_millis() as u64,
+                        !matches!(*state, Bytes::Reading),
+                    )
+                {
                     break;
                 }
             }
-            note_paging_heartbeat(began.elapsed().as_millis() as u64);
+            if heartbeat {
+                note_paging_heartbeat(began.elapsed().as_millis() as u64);
+            }
         } else {
             while by_drain && matches!(*state, Bytes::Reading) {
                 state = late.settled.wait(state).unwrap_or_else(|e| e.into_inner());
@@ -1865,6 +1882,33 @@ fn read_late(late: &Late, by_drain: bool) {
     }
 }
 
+/// A worker's [`read_late`] that survives a panic in it. Without this the
+/// worker thread ended, its entry stayed `Reading`, and the next drain to
+/// need it (under the submissions' lock) waited forever. Now the entry is
+/// read with no copy (as when upload memory runs out): the drain goes
+/// without it and nothing is read twice.
+fn read_texture_kept(late: &Late) {
+    let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| read_late(late, false)));
+    if read.is_err() {
+        abandon_read(&mut late.state());
+        late.settled.notify_all();
+        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            tracing::error!(
+                address = format_args!("{:#x}", late.address),
+                "texture events: a texture worker's read panicked; that texture goes without its copy (said once)"
+            );
+        }
+    }
+}
+
+/// After a read panicked: a read still marked `Reading` is done, with no copy.
+fn abandon_read(state: &mut Bytes) {
+    if matches!(*state, Bytes::Reading) {
+        *state = Bytes::Read(None, 0);
+    }
+}
+
 /// Hands `late` to the texture thread, started at the first one. Without
 /// the thread the drain reads it.
 fn send_late(late: &Arc<Late>) {
@@ -1874,9 +1918,7 @@ fn send_late(late: &Arc<Late>) {
         let work = move || {
             crate::host::frame_thread();
             for late in receive {
-                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| read_late(&late, false))).is_err() {
-                    tracing::error!("texture events: clancy-textures panicked on an upload; recovered and continuing");
-                }
+                read_texture_kept(&late);
             }
         };
         match std::thread::Builder::new().name("clancy-textures".into()).spawn(work) {
@@ -6943,6 +6985,24 @@ pub mod mips {
                  levels; last events (+n load to n levels, -n drop, =n no change, ?n asked, @frame) {history}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod abandon_read_tests {
+    use super::{Bytes, abandon_read};
+
+    #[test]
+    fn a_panicked_read_is_done_with_no_copy_and_nothing_else_changes() {
+        let mut reading = Bytes::Reading;
+        abandon_read(&mut reading);
+        assert!(matches!(reading, Bytes::Read(None, 0)));
+        let mut dropped = Bytes::Dropped;
+        abandon_read(&mut dropped);
+        assert!(matches!(dropped, Bytes::Dropped));
+        let mut waiting = Bytes::Waiting;
+        abandon_read(&mut waiting);
+        assert!(matches!(waiting, Bytes::Waiting));
     }
 }
 

@@ -243,6 +243,9 @@ const SEARCH_INDEX: &[(&str, usize)] = &[
     ("cell_wide_left_atomic", 5), ("cell_card_compare_tree", 5),
     ("cell_card_fetch_one_barrier", 5), ("cell_card_state_hoist", 5),
     ("cell_shader_opt_scan", 5), ("cell_shader_licm_probe", 5),
+    ("cell_recording_order", 5), ("cell_recording_boost", 5),
+    ("cell_lens_prepass_skip", 5), ("cell_stream_pool_12g", 5),
+    ("cell_xma_simd", 5), ("cell_hybrid_um_shadow", 5),
     ("mods_load", 6), ("store_ultimate", 6), ("store_vice_city", 6),
     ("spotify_title", 6), ("os_title", 6),
     ("t_ab", 7), ("t_zip", 7), ("t_logs", 7), ("t_cache", 7),
@@ -843,6 +846,12 @@ impl App {
             "CLANCY_DETILE_JOBLIST_SMALL" => Some("cell_detile_small"),
             "CLANCY_ASYNC_COMPUTE" => Some("cell_async_compute"),
             "CLANCY_DYNAMIC_CHUNK" => Some("cell_dynamic_chunk"),
+            "CLANCY_SUBRENDER_ORDER" => Some("cell_recording_order"),
+            "CLANCY_SUBRENDER_BOOST" => Some("cell_recording_boost"),
+            "CLANCY_AMD_SKIP_LENS_PREPASS" => Some("cell_lens_prepass_skip"),
+            "CLANCY_STREAM_POOL_12G" => Some("cell_stream_pool_12g"),
+            "CLANCY_XMA_SIMD" => Some("cell_xma_simd"),
+            "CLANCY_HYBRID_UM_SHADOW" => Some("cell_hybrid_um_shadow"),
             _ => None,
         };
         match key {
@@ -4187,6 +4196,12 @@ impl App {
                 "card_state_hoist" => "cell_card_state_hoist",
                 "shader_opt_scan" => "cell_shader_opt_scan",
                 "shader_licm_probe" => "cell_shader_licm_probe",
+                "recording_order" => "cell_recording_order",
+                "recording_boost" => "cell_recording_boost",
+                "lens_prepass_skip" => "cell_lens_prepass_skip",
+                "stream_pool_12g" => "cell_stream_pool_12g",
+                "xma_simd" => "cell_xma_simd",
+                "hybrid_um_shadow" => "cell_hybrid_um_shadow",
                 "pipeline_wait" => "wait",
                 "priority" => "prio",
                 "mods" => "mods_load",
@@ -5210,6 +5225,15 @@ impl App {
         self.toggle_card(ui, "card_state_hoist", "cell_card_state_hoist", "cell_card_state_hoist_note", true);
         self.toggle_card(ui, "shader_opt_scan", "cell_shader_opt_scan", "cell_shader_opt_scan_note", true);
         self.toggle_card(ui, "shader_licm_probe", "cell_shader_licm_probe", "cell_shader_licm_probe_note", true);
+        // V4.14 upstream cells, same rules. Order and lens
+        // skip start on (engine default); boost needs order.
+        self.toggle_card(ui, "recording_order", "cell_recording_order", "cell_recording_order_note", true);
+        let order_on = self.s.on("recording_order");
+        self.toggle_card(ui, "recording_boost", "cell_recording_boost", "cell_recording_boost_note", order_on);
+        self.toggle_card(ui, "lens_prepass_skip", "cell_lens_prepass_skip", "cell_lens_prepass_skip_note", true);
+        self.toggle_card(ui, "stream_pool_12g", "cell_stream_pool_12g", "cell_stream_pool_12g_note", true);
+        self.toggle_card(ui, "xma_simd", "cell_xma_simd", "cell_xma_simd_note", true);
+        self.toggle_card(ui, "hybrid_um_shadow", "cell_hybrid_um_shadow", "cell_hybrid_um_shadow_note", true);
         head(ui, self.t("grp_extra"), false);
         let mut extra = self.s.get("extra").to_owned();
         let mut extra_focused = false;

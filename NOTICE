@@ -57,7 +57,40 @@ code came from:
   ported by boludoz), FIocker's single-hook form, and sov87's larp-weather-fix
   (GPL-3.0-or-later, ported by maxdoorman); the story flags and their seasons
   from VI-Patch's Weather fix (ZiZc3, TaPiOn-, idarius).
-- The trees named in the NOTICE of the earlier Clancy (branch
+- larp-more-better (https://git.gtahub.st/larp-more-better/larp-more-better,
+  commit af6892c, a branch of larp-frontier by CuddlyBlanket,
+  https://git.gtahub.st/cuddlyblanket/larp-frontier), GPL-3.0-or-later,
+  carried from Clancy 1.9.6: the recording threads' order of the render
+  phases, longest ready first with two threads in the title's order
+  (CLANCY_SUBRENDER_ORDER), and the priority of the lighting and
+  ray-tracing structures' phases (CLANCY_SUBRENDER_BOOST).
+- vodka-rdna (https://github.com/VGLALALA/vodka-rdna), commit 5db08082f by
+  Sting Zhang (#213), GPL-3.0-or-later, carried from Clancy 1.9.6: a texture
+  worker's read that panics leaves its texture with no copy instead of marked
+  as read for ever, and a drain waits for a worker's read in one-second beats
+  and says a wait past 2 s (crates/clancy-gpu/src/texevents.rs).
+- Idea from ravana (https://github.com/iamsandakelum/ravana),
+  commit 5d9051a4e by Sandakelum Senevirathna, GPL-3.0-or-later, carried
+  from Clancy 1.9.6: a commit of the title's memory that Windows refuses for
+  its commit limit is asked again, up to 12 times within 10 s, 20 ms apart
+  doubling to 500 ms (crates/clancy-hle/src/modules/xmem.rs,
+  CLANCY_COMMIT_RETRY); without its giving back of memory before each ask;
+  written anew, no code taken.
+- Idea from larp (https://git.larpcity.xyz/larpcity/larp), commit 82638cdb
+  by ExzoTikStyle (#6889), GPL-3.0-or-later, carried from Clancy 1.9.6: a copy
+  into a texture's readback buffer holds the host texture it reads until its
+  submission has run, and a released texture's waiting first copy goes
+  before its host copy is retired (crates/clancy-gpu/src/copyback.rs and
+  resource.rs); written anew, no code taken.
+- Idea from larp (https://git.larpcity.xyz/larpcity/larp), commit 78bfffd1
+  by ExzoTikStyle (#6855), GPL-3.0-or-later, carried from Clancy 1.9.6: a
+  streamed piece's copy given up wakes the makings waiting for upload room,
+  which slept out a whole second, and a submission takes off only the bytes
+  of the copies it takes, not those still being read
+  ray-tracing structures' phases (CLANCY_SUBRENDER_BOOST); the XMA
+  inverse transform with AVX2 chosen at run time, in double precision
+  without fused multiply-add so it gives the plain transform's bits
+  (CLANCY_XMA_SIMD).
   perf/optimization of this repository), for the work brought over from it.
 
 XCL (GPL-2.0-only) was read for behaviour by earlier trees in this chain; no

@@ -540,3 +540,19 @@ fn seqlock_concurrent_land_and_upload_never_produce_false_different() {
     );
     assert!(equal_count.load(Relaxed) > 0);
 }
+
+#[test]
+fn hybrid_um_chunks_split_unchanged_changed_and_short_tail() {
+    // 600 bytes in 256B chunks: [0..256) equal, [256..512)
+    // one byte differs, [512..600) short tail equal.
+    let mut incoming = vec![7u8; 600];
+    let current = vec![7u8; 600];
+    incoming[300] = 9;
+    assert_eq!(classify_chunks(&incoming, &current, 256), (2, 1, 344, 256));
+    // All changed, all unchanged, empty, and a chunk bigger
+    // than the range.
+    assert_eq!(classify_chunks(&[1, 2, 3], &[4, 5, 6], 256), (0, 1, 0, 3));
+    assert_eq!(classify_chunks(&[1, 2, 3], &[1, 2, 3], 256), (1, 0, 3, 0));
+    assert_eq!(classify_chunks(&[], &[], 256), (0, 0, 0, 0));
+    assert_eq!(classify_chunks(&[1, 1, 1, 1], &[1, 1, 1, 2], 2), (1, 1, 2, 2));
+}

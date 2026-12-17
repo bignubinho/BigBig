@@ -548,6 +548,142 @@ fn title_hash(rb: &Readback) -> Option<[u8; 32]> {
     })
 }
 
+// ----- Hybrid UM shadow counter (log only) -----
+//
+// `CLANCY_HYBRID_UM_SHADOW=1` (`crate::perf_flags`): before a
+// landing writes its ranges, classify them in 256-byte chunks
+// against title memory as it stands, timing the ownership
+// verification a send-only-changed-ranges piece would need
+// (the object alive under its lock, `seq` even and unchanged
+// across the compare). Every range is then written exactly
+// as without the counter: nothing skipped, reused or
+// reordered. The line (`hybrid_um_line`, info, per report)
+// says the readback bytes landed, the unchanged/changed
+// chunks and bytes, and the verification cost, so the piece
+// is judged by waste measured here, not by another port's
+// claim. Off: no compare, no clock.
+const HYBRID_CHUNK: usize = 256;
+const H_LANDINGS: usize = 0;
+const H_RANGES: usize = 1;
+const H_BYTES: usize = 2;
+const H_UNCHANGED_RANGES: usize = 3;
+const H_CHANGED_RANGES: usize = 4;
+const H_UNCHANGED_BYTES: usize = 5;
+const H_CHANGED_BYTES: usize = 6;
+const H_OWNERSHIP_US: usize = 7;
+const H_NOT_VERIFIABLE: usize = 8;
+const H_UNREADABLE_BYTES: usize = 9;
+const H_N: usize = 10;
+static HYBRID: [AtomicU64; H_N] = [const { AtomicU64::new(0) }; H_N];
+
+fn hybrid_add(i: usize, n: u64) {
+    HYBRID[i].fetch_add(n, Relaxed);
+}
+
+/// Chunks of `incoming` against `current`, `chunk` bytes each
+/// (the last may be short): (unchanged chunks, changed
+/// chunks, unchanged bytes, changed bytes). Pure; the unit
+/// test pins the split, including a short tail.
+fn classify_chunks(incoming: &[u8], current: &[u8], chunk: usize) -> (u64, u64, u64, u64) {
+    let (mut ur, mut cr, mut ub, mut cb) = (0u64, 0u64, 0u64, 0u64);
+    let n = incoming.len().min(current.len());
+    let mut at = 0;
+    while at < n {
+        let end = (at + chunk.max(1)).min(n);
+        if incoming[at..end] == current[at..end] {
+            ur += 1;
+            ub += (end - at) as u64;
+        } else {
+            cr += 1;
+            cb += (end - at) as u64;
+        }
+        at = end;
+    }
+    (ur, cr, ub, cb)
+}
+
+/// The shadow classification of one landing about to write
+/// `ranges` of `rb` from the mapped read-back buffer at
+/// `data`. Counts only; the caller writes as before. The
+/// ownership verdict: `seq` even before the compare and the
+/// same after it (the caller holds the alive lock); anything
+/// else, or title memory unreadable, is counted not
+/// verifiable/unreadable and its chunks are not classified.
+fn hybrid_shadow(rb: &Readback, ranges: &[(usize, usize)], data: *mut std::ffi::c_void) {
+    let started = std::time::Instant::now();
+    let seq = rb.seq.load(Ordering::Acquire);
+    hybrid_add(H_LANDINGS, 1);
+    hybrid_add(H_RANGES, ranges.len() as u64);
+    hybrid_add(H_BYTES, ranges.iter().map(|&(f, t)| (t - f) as u64).sum());
+    if !seq.is_multiple_of(2) {
+        hybrid_add(H_NOT_VERIFIABLE, 1);
+        hybrid_add(H_OWNERSHIP_US, started.elapsed().as_micros() as u64);
+        return;
+    }
+    thread_local! {
+        static SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let (mut ur, mut cr, mut ub, mut cb, mut unreadable) = (0u64, 0u64, 0u64, 0u64, 0u64);
+    for &(from, to) in ranges {
+        let len = to - from;
+        // SAFETY: the mapped read-back buffer holds this range
+        // (the copy that ran wrote it); `from + len` lies in it.
+        let incoming = unsafe { std::slice::from_raw_parts(data.cast::<u8>().add(from), len) };
+        SCRATCH.with(|s| {
+            let mut s = s.borrow_mut();
+            s.resize(len, 0);
+            if crate::host::read_title((rb.start + from) as *const u8, &mut s) {
+                let (a, b, c, d) = classify_chunks(incoming, &s, HYBRID_CHUNK);
+                ur += a;
+                cr += b;
+                ub += c;
+                cb += d;
+            } else {
+                unreadable += len as u64;
+            }
+        });
+    }
+    std::sync::atomic::fence(Ordering::Acquire);
+    if rb.seq.load(Ordering::Acquire) != seq {
+        hybrid_add(H_NOT_VERIFIABLE, 1);
+    } else {
+        hybrid_add(H_UNCHANGED_RANGES, ur);
+        hybrid_add(H_CHANGED_RANGES, cr);
+        hybrid_add(H_UNCHANGED_BYTES, ub);
+        hybrid_add(H_CHANGED_BYTES, cb);
+    }
+    hybrid_add(H_UNREADABLE_BYTES, unreadable);
+    hybrid_add(H_OWNERSHIP_US, started.elapsed().as_micros() as u64);
+}
+
+/// The Hybrid UM shadow line (info, only while the counter
+/// is on and something landed since the last line), per
+/// frame over `frames`. Swaps the counters either way so a
+/// later line never re-reads an old window.
+pub(crate) fn hybrid_um_line(frames: f64) {
+    let c: [u64; H_N] = std::array::from_fn(|i| HYBRID[i].swap(0, Relaxed));
+    if !crate::perf_flags::hybrid_um_shadow() || c[H_LANDINGS] == 0 || frames <= 0.0 {
+        return;
+    }
+    let per = |i: usize| c[i] as f64 / frames;
+    let classified = c[H_UNCHANGED_BYTES] + c[H_CHANGED_BYTES];
+    tracing::info!(
+        "hybrid_um_shadow (log only, nothing skipped): readback objects landed {:.1}/frame, {:.1} ranges,          {:.3} MB readback/frame; 256B chunks unchanged {:.1} ({:.3} MB, {:.1}% of classified bytes),          changed {:.1} ({:.3} MB); ownership verification {:.3} ms/frame ({:.1} us/landing),          not verifiable {:.2}/frame, unreadable {:.3} MB/frame",
+        per(H_LANDINGS),
+        per(H_RANGES),
+        per(H_BYTES) / 1e6,
+        per(H_UNCHANGED_RANGES),
+        per(H_UNCHANGED_BYTES) / 1e6,
+        if classified > 0 { 100.0 * c[H_UNCHANGED_BYTES] as f64 / classified as f64 } else { 0.0 },
+        per(H_CHANGED_RANGES),
+        per(H_CHANGED_BYTES) / 1e6,
+        per(H_OWNERSHIP_US) / 1e3,
+        c[H_OWNERSHIP_US] as f64 / c[H_LANDINGS].max(1) as f64,
+        per(H_NOT_VERIFIABLE),
+        per(H_UNREADABLE_BYTES) / 1e6,
+    );
+}
+
 /// The copies of a submission that has run: each range written at the
 /// title's address as the layer's own write.
 pub(crate) fn land(backs: Vec<Back>) {
@@ -578,6 +714,11 @@ pub(crate) fn land(backs: Vec<Back>) {
             add(NOT_MAPPED, 1);
             once!("a readback object's read-back buffer could not be mapped: not written");
             continue;
+        }
+        if crate::perf_flags::hybrid_um_shadow() {
+            // Log only: classify, then write every range below
+            // exactly as without the counter.
+            hybrid_shadow(rb, &c.ranges, data);
         }
         rb.begin_land();
         for &(from, to) in &c.ranges {

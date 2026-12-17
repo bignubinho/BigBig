@@ -17562,6 +17562,7 @@ impl Meter {
         copy_line(frames);
         presents_ahead_line();
         crate::shadow::back_line(frames);
+        crate::copyback::hybrid_um_line(frames);
         {
             let [passes, pieces, compares, fetch_groups] =
                 [0, 1, 2, 3].map(|i| CARD_PASSES[i].swap(0, Ordering::Relaxed) as f64 / frames);

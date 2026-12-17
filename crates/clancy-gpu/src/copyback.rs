@@ -54,6 +54,13 @@ use crate::resource::HostTexture;
 pub mod buffers;
 pub(crate) mod readbacks;
 
+/// The Hybrid UM shadow counter's info line (log only;
+/// `readbacks::hybrid_um_line`), said with the other
+/// per-report lines in any build while its flag is on.
+pub(crate) fn hybrid_um_line(frames: f64) {
+    readbacks::hybrid_um_line(frames);
+}
+
 macro_rules! once {
     ($($arg:tt)*) => {{
         static ONCE: std::sync::Once = std::sync::Once::new();
@@ -68,9 +75,13 @@ pub(crate) fn writes(state: u32) -> bool {
     state & WRITE_STATES != 0
 }
 
-/// A copy into a texture's readback buffer recorded behind a submission,
-/// sent in that frame: counted once the submission has run ([`ran`]).
-pub(crate) struct Back(Arc<buffers::Kept>, u64);
+/// A copy into a texture's readback buffer recorded behind a submission:
+/// the buffer, the host texture the copy reads, and the frame it was sent
+/// in. Counted once the submission has run ([`ran`]). It holds the texture
+/// until then: a texture the title released while its first copy waited
+/// was held by that wait alone, and its last hold went when the copy was
+/// recorded, before the card ran it.
+pub(crate) struct Back(Arc<buffers::Kept>, Arc<HostTexture>, u64);
 
 // ----- Counts -----
 
@@ -269,15 +280,15 @@ pub(crate) fn behind(
     readbacks::recorded(last, buffer_copies, frame);
     buffers::sent(&kept, frame);
     if !kept.is_empty() {
-        last.defer_texture_backs(kept.into_iter().map(|(k, _)| Back(k, frame)).collect());
+        last.defer_texture_backs(kept.into_iter().map(|(k, copy)| Back(k, copy, frame)).collect());
     }
     Some(list)
 }
 
 /// The copies into textures' readback buffers of a submission that has
-/// run: counted (`buffers::ran`); nothing else is done with them.
+/// run: counted (`buffers::ran`), and the textures they read let go.
 pub(crate) fn ran(backs: Vec<Back>) {
-    for Back(k, sent) in backs {
+    for Back(k, _read, sent) in backs {
         buffers::ran(&k, sent);
     }
 }

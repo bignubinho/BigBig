@@ -12,6 +12,56 @@ rollback. Measurement hardware: RX 9070 16 GB + Ryzen 5 5600 + 32 GB
 DDR4-3200, 2560×1440. Goal: everything on full, 35 native fps, no ugly
 picture.
 
+## V4.14 - heavy phases first + 1.9.6/1.9.7 cells
+
+- **Heavy phases first** (Clancy 1.9.6 piece, on by
+  default there and here, with the switch to turn off):
+  the recording threads take the heaviest render phases
+  before the light ones, so a long phase does not hold
+  the whole frame. Lists are submitted in the game's
+  order: same picture. Their test on a six-core processor
+  saw +13-20% FPS when CPU-bound; here no gain is claimed
+  without a driving test.
+- **Top priority for the heavy phases** (off by default
+  in code, activated on Diego's install to test, with the
+  switch): the two heaviest phases jump ahead of
+  everything while they run. May affect sound and input
+  on few-core processors.
+- **Headlamp without the broken sparkle on AMD** (on by
+  default, with the switch): removes the TV-static
+  sparkle from lamp lenses; the lens stays drawn.
+- **More memory for textures on a 16 GB card** (off by
+  default in code, activated on Diego's install to test,
+  with the switch): the streamed pool budget rises from
+  the Series X value to up to 12 GB within the card's
+  limits, against blurry textures. Uses more video
+  memory; the log says whether it rose.
+- **Lighter sound for the processor** (off by default in
+  code, activated on Diego's install to test, with the
+  switch): AVX2 sound decoding, same samples.
+- Corrections with no switch, from 1.9.6: a commit
+  Windows refuses for its limit is asked again for a few
+  seconds before failing; an upload that gives up wakes
+  its waiters; copy-back holds its source; a panicking
+  texture read does not stall the drain.
+- **Measure card readback** (shadow counter, log only,
+  off by default in code, activated on Diego's install
+  with the switch): logs how much data comes back from
+  the card to the processor, how much of it is unchanged
+  (in 256-byte chunks) and what verifying ownership
+  costs. It skips nothing, reuses nothing and changes
+  nothing in the game; it exists to decide, with our own
+  numbers, whether sending only what changed could ever
+  pay here. No gain is claimed.
+- Out of this version, with reasons: background residency
+  and the spill guard from 1.9.6 conflict with our
+  already-modified residency code and wait for a measured
+  redesign; barrier batching, slab reuse, small heaps and
+  async log stay out (AMD risk or small cards); shader
+  cleanup passes only one at a time with visual proof,
+  the F16 lesson. No FPS or texture gain is claimed
+  without a driving measurement.
+
 ## V4.13 - exact cells + shadow counters + simple texts
 
 - Advanced > Test settings gains six exact cells (off by

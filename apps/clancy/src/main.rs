@@ -20,6 +20,7 @@ mod mips;
 mod mods;
 #[cfg(windows)]
 mod nvprofile;
+mod phase_order;
 mod pieces;
 mod run;
 mod shader;

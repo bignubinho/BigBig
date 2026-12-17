@@ -1265,6 +1265,27 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
     if s.on("card_state_hoist") {
         set(&mut e, "CLANCY_CARD_STATE_HOIST", "1".into());
     }
+    // V4.14 upstream 1.9.6/1.9.7 cells. Order and lens skip
+    // are on by default in the engine, so off here must say
+    // so in the environment; extra keeps the last word and
+    // no preset sets them.
+    set(&mut e, "CLANCY_SUBRENDER_ORDER", if s.on("recording_order") { "1" } else { "0" }.into());
+    if s.on("recording_boost") {
+        set(&mut e, "CLANCY_SUBRENDER_BOOST", "time_critical".into());
+    }
+    set(&mut e, "CLANCY_AMD_SKIP_LENS_PREPASS", if s.on("lens_prepass_skip") { "1" } else { "0" }.into());
+    if s.on("stream_pool_12g") {
+        set(&mut e, "CLANCY_STREAM_POOL_12G", "1".into());
+    }
+    if s.on("xma_simd") {
+        set(&mut e, "CLANCY_XMA_SIMD", "1".into());
+    }
+    if s.on("hybrid_um_shadow") {
+        // Log only: counts readback bytes, unchanged/changed
+        // 256B chunks and the ownership-verification cost at
+        // each landing; writes everything as before.
+        set(&mut e, "CLANCY_HYBRID_UM_SHADOW", "1".into());
+    }
     if s.on("heap_kernel_emit") {
         // K1 emission: candidates from the kernel watch index
         // (no by_watch scan), refresh from its bulk spans, plain
@@ -2767,6 +2788,60 @@ mod tests {
                     !["gpu_card_times", "shader_f16_native", "detile_joblist_lds", "heap_hold_move"].contains(key),
                     "{} sets a V4.12 cell", preset.id
                 );
+            }
+        }
+        for preset in crate::profiles::ENGINE_PRESETS {
+            for flag in flags {
+                assert!(!preset.extra.contains(flag), "{} ships {flag}", preset.id);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn upstream414_cells_defaults_extra_and_presets() {
+        // V4.14: order + lens skip on by default (engine
+        // default too, off says 0); boost/pool/XMA off by
+        // default, on sets exactly their flags; extra wins;
+        // no preset sets a switch or ships a flag.
+        let d = scratch("upstream414");
+        let layer = layer_in(&d, false, false);
+        let keys = ["recording_order", "recording_boost", "lens_prepass_skip", "stream_pool_12g", "xma_simd", "hybrid_um_shadow"];
+        let flags = ["CLANCY_SUBRENDER_ORDER", "CLANCY_SUBRENDER_BOOST", "CLANCY_AMD_SKIP_LENS_PREPASS", "CLANCY_STREAM_POOL_12G", "CLANCY_XMA_SIMD", "CLANCY_HYBRID_UM_SHADOW"];
+        let mut s = Settings::default();
+        assert!(s.on("recording_order") && s.on("lens_prepass_skip"));
+        for key in ["recording_boost", "stream_pool_12g", "xma_simd", "hybrid_um_shadow"] {
+            assert!(!s.on(key), "{key} must be off by default");
+        }
+        let env = environment(&s, &layer, true, "0");
+        let get = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("CLANCY_SUBRENDER_ORDER"), Some("1"));
+        assert_eq!(get("CLANCY_AMD_SKIP_LENS_PREPASS"), Some("1"));
+        for flag in ["CLANCY_SUBRENDER_BOOST", "CLANCY_STREAM_POOL_12G", "CLANCY_XMA_SIMD", "CLANCY_HYBRID_UM_SHADOW"] {
+            assert_eq!(get(flag), None, "{flag} leaked while off");
+        }
+        s.set("recording_order", "off");
+        s.set("lens_prepass_skip", "off");
+        s.set("recording_boost", "on");
+        s.set("stream_pool_12g", "on");
+        s.set("xma_simd", "on");
+        s.set("hybrid_um_shadow", "on");
+        let env = environment(&s, &layer, true, "0");
+        let get = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("CLANCY_SUBRENDER_ORDER"), Some("0"));
+        assert_eq!(get("CLANCY_AMD_SKIP_LENS_PREPASS"), Some("0"));
+        assert_eq!(get("CLANCY_SUBRENDER_BOOST"), Some("time_critical"));
+        assert_eq!(get("CLANCY_STREAM_POOL_12G"), Some("1"));
+        assert_eq!(get("CLANCY_XMA_SIMD"), Some("1"));
+        assert_eq!(get("CLANCY_HYBRID_UM_SHADOW"), Some("1"));
+        s.set("extra", "CLANCY_SUBRENDER_ORDER=1;CLANCY_STREAM_POOL_12G=0");
+        let env = environment(&s, &layer, true, "0");
+        let get = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("CLANCY_SUBRENDER_ORDER"), Some("1"), "extra wins");
+        assert_eq!(get("CLANCY_STREAM_POOL_12G"), Some("0"), "extra wins");
+        for preset in crate::profiles::IMAGE_PRESETS {
+            for (key, _) in preset.settings {
+                assert!(!keys.contains(key), "{} sets a V4.14 cell", preset.id);
             }
         }
         for preset in crate::profiles::ENGINE_PRESETS {

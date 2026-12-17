@@ -11,6 +11,57 @@ Base: Clancy oficial v1.8.3, fork lado a lado, oficial intacto como rollback.
 Hardware de medição: RX 9070 16 GB + Ryzen 5 5600 + 32 GB DDR4-3200,
 2560×1440. Meta: tudo no full, 35 fps nativos, sem gráfico feio.
 
+## V4.14 - fases pesadas primeiro + c?lulas do 1.9.6/1.9.7
+
+- **Fases pesadas primeiro** (pe?a do Clancy 1.9.6, ligada
+  por padr?o l? e aqui, com interruptor para desligar): as
+  threads que preparam a imagem pegam as fases mais pesadas
+  antes das leves, para a fase longa n?o segurar o quadro
+  inteiro. As listas s?o enviadas na ordem do jogo: a
+  imagem n?o muda. No teste deles, em processador de seis
+  n?cleos, +13-20% de FPS quando o limite ? o processador;
+  aqui nenhum ganho ? declarado sem o teste dirigindo.
+- **Prioridade m?xima nas fases pesadas** (desligada por
+  padr?o no c?digo, ativada na instala??o do Diego para
+  testar, com interruptor): as duas fases mais pesadas
+  passam na frente de tudo enquanto rodam. Pode afetar som
+  e comandos em processador de poucos n?cleos.
+- **Farol sem o brilho quebrado na AMD** (ligado por
+  padr?o, com interruptor): tira o brilho tipo TV fora do
+  ar da lente do farol; a lente continua desenhada.
+- **Mais mem?ria para textura em placa de 16 GB**
+  (desligado por padr?o no c?digo, ativado na instala??o
+  do Diego para testar, com interruptor): o or?amento de
+  textura sobe do valor do Series X para at? 12 GB dentro
+  dos limites da placa, contra a massinha. Usa mais
+  mem?ria de v?deo; o log diz se subiu ou n?o.
+- **Som mais leve para o processador** (desligado por
+  padr?o no c?digo, ativado na instala??o do Diego para
+  testar, com interruptor): decodifica??o do som com
+  AVX2, mesmos samples.
+- Corre??es sem interruptor, do 1.9.6: mem?ria recusada
+  pelo limite do Windows ? pedida de novo por alguns
+  segundos antes de falhar; upload que desiste acorda quem
+  espera; c?pia de volta segura a fonte; leitura de
+  textura que entra em p?nico n?o trava a fila.
+- **Medir retorno da placa** (contador sombra, s? log,
+  desligado por padr?o no c?digo, ativado na instala??o
+  do Diego com interruptor): anota quantos dados voltam
+  da placa para o processador, quanto disso n?o mudou
+  (em peda?os de 256 bytes) e quanto custa conferir de
+  quem ? cada peda?o. N?o pula, n?o reaproveita e n?o
+  muda nada no jogo; serve para decidir, com n?mero
+  nosso, se vale trazer a ideia de enviar s? o que
+  mudou. Nenhum ganho ? declarado.
+- Fora desta vers?o, com motivo: resid?ncia em segundo
+  plano e guarda de or?amento do 1.9.6 conflitam com o
+  nosso c?digo de resid?ncia j? modificado e ficam para
+  redesenho medido; lote de barreiras, reaproveitar laje,
+  heaps pequenos e log ass?ncrono seguem fora (risco na
+  AMD ou placa pequena); passes de shader de limpeza s?
+  um a um com prova visual, li??o do F16. Nenhum ganho de
+  FPS ou textura ? declarado sem medi??o dirigindo.
+
 ## V4.13 - células exatas + contadores sombra + textos simples
 
 - Avançado > Ajustes de teste ganha seis células exatas

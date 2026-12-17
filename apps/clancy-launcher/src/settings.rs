@@ -146,6 +146,20 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("card_state_hoist", "off"),
     ("shader_opt_scan", "off"),
     ("shader_licm_probe", "off"),
+    // V4.14 upstream 1.9.6/1.9.7 cells. Recording order and
+    // the AMD lens-prepass skip are on by default in the
+    // engine (and here, so the switch can turn them off);
+    // boost, the raised stream pool and XMA SIMD are off by
+    // default in code and activated on Diego's install with
+    // the switch to turn off.
+    ("recording_order", "on"),
+    ("recording_boost", "off"),
+    ("lens_prepass_skip", "on"),
+    ("stream_pool_12g", "off"),
+    ("xma_simd", "off"),
+    // V4.14 Hybrid UM shadow counter: log only, off by
+    // default in code, activated on Diego's install.
+    ("hybrid_um_shadow", "off"),
 ];
 
 /// The keys a Reset puts back to their defaults: every choice of the pages (the game folder is
@@ -199,6 +213,8 @@ pub const PROFILE_KEYS: &[&str] = &[
     "heap_resolve_no_clone", "heap_checksum_once", "wide_left_atomic",
     "card_compare_tree", "card_fetch_one_barrier", "card_state_hoist",
     "shader_opt_scan", "shader_licm_probe",
+    "recording_order", "recording_boost", "lens_prepass_skip",
+    "stream_pool_12g", "xma_simd", "hybrid_um_shadow",
 ];
 
 /// The keys a profile never carries: folders, the launcher's language,
@@ -235,7 +251,9 @@ const CHOICE_KEYS: &[&str] = &[
     "detile_joblist_lds", "heap_hold_move", "heap_resolve_no_clone",
     "heap_checksum_once", "wide_left_atomic", "card_compare_tree",
     "card_fetch_one_barrier", "card_state_hoist", "shader_opt_scan",
-    "shader_licm_probe",
+    "shader_licm_probe", "recording_order", "recording_boost",
+    "lens_prepass_skip", "stream_pool_12g", "xma_simd",
+    "hybrid_um_shadow",
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
