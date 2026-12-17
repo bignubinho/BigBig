@@ -713,14 +713,19 @@ impl App {
             ab_loaded: false,
             root,
         };
-        app.take_f10_changes();
-        // The session baseline is what the window opened showing, F10 sync included.
+        // V4.03 persistence: launcher.ini is the source of truth on
+        // open. The F10 sync used to overwrite the saved choices
+        // with whatever settings.ini held (the game rewrites it), so
+        // choices had to be re-set at every opening. Play still
+        // writes the launcher choices to the title INIs.
+        // The session baseline is what the window opened showing.
         app.session_start = app.s.clone();
         app
     }
 
     /// The launcher's choices that F10 changed since the last Play ([`play::f10_changes`]), taken
     /// where the launcher's pages offer the value, so that they show what the game will use.
+    #[allow(dead_code)] // kept for a future opt-in sync; not run on open (V4.03)
     fn take_f10_changes(&mut self) {
         let Some(layer) = self.root.layer.clone() else { return };
         let dlss = self.has_nvidia && play::has_dlss(Some(&layer));
@@ -763,12 +768,17 @@ impl App {
     fn save_choices(&mut self) {
         static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         let ini = self.root.ini();
-        if let Err(e) = self.s.save(&ini)
-            && !SAID.swap(true, std::sync::atomic::Ordering::Relaxed)
-        {
-            self.say(fmt(self.t("m_choices_not_saved"), &[&ini.display().to_string(), &e.to_string()]), Kind::Warning);
+        match self.s.save(&ini) {
+            Ok(()) => self.saved = self.s.clone(),
+            Err(e) => {
+                // Stay dirty: the next frame retries instead of the
+                // choice being silently lost at the next start. The
+                // warning is still said once a session.
+                if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    self.say(fmt(self.t("m_choices_not_saved"), &[&ini.display().to_string(), &e.to_string()]), Kind::Warning);
+                }
+            }
         }
-        self.saved = self.s.clone();
     }
 
     /// A note (OK) shown after the ones before it.
@@ -2509,6 +2519,73 @@ fn banner(ui: &mut egui::Ui, s: &str, warn: bool) {
     ui.add_space(10.0);
 }
 
+/// V4.03 readiness chips: three states, and only what already blocks
+/// PLAY blocks (no game folder, game already running). A warning
+/// chip never blocks. Pure, for the tests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChipState {
+    Ok,
+    Warn,
+    Blocked,
+}
+
+/// The chip states in row order: game, profile/extra, update,
+/// shaders, running. Every input is a real state the launcher
+/// already holds; a chip with no real source does not exist.
+fn chip_states(
+    game_ok: bool,
+    game_running: bool,
+    extra_overrides: usize,
+    update_available: bool,
+    shaders_seen_current: bool,
+) -> [ChipState; 5] {
+    [
+        if game_ok { ChipState::Ok } else { ChipState::Blocked },
+        if extra_overrides > 0 { ChipState::Warn } else { ChipState::Ok },
+        if update_available { ChipState::Warn } else { ChipState::Ok },
+        if shaders_seen_current { ChipState::Ok } else { ChipState::Warn },
+        if game_running { ChipState::Blocked } else { ChipState::Ok },
+    ]
+}
+
+fn chips_block_play(states: &[ChipState; 5]) -> bool {
+    states.iter().any(|s| *s == ChipState::Blocked)
+}
+
+/// What the profile marker says, for the preset cards' seal and the
+/// Quality summary: an active engine preset, a named profile, or
+/// custom (the marker was cleared by editing a profile key, the
+/// V4.00 behaviour -- not duplicated here).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PresetSummary {
+    Active(String),
+    Named(String),
+    Custom,
+}
+
+fn preset_summary(profile: &str) -> PresetSummary {
+    if let Some(id) = profile.strip_prefix(profiles::PRESET_PREFIX) {
+        PresetSummary::Active(id.to_owned())
+    } else if profile.is_empty() {
+        PresetSummary::Custom
+    } else {
+        PresetSummary::Named(profile.to_owned())
+    }
+}
+
+/// The preset suggested for this machine, by VRAM only: the streaming
+/// preset on an 11 GB+ card, the baseline below it. Never the
+/// experimental turbo, and never a degraded picture: no engine
+/// preset lowers texture detail or the upscaler (their contract in
+/// `profiles`), so the 16 GB suggestion cannot be the massinha
+/// config. A suggestion label only; nothing is applied by itself.
+fn suggested_preset(vram_gb: Option<f64>) -> &'static str {
+    match vram_gb {
+        Some(gb) if gb >= 11.0 => "streaming16",
+        _ => "default",
+    }
+}
+
 impl App {
     fn toggle_card(&mut self, ui: &mut egui::Ui, key: &str, title: &str, note: &str, enabled: bool) {
         let (on, off) = (self.t("on"), self.t("off"));
@@ -2520,17 +2597,21 @@ impl App {
     }
 
     fn picker_card(&mut self, ui: &mut egui::Ui, key: &str, title: &str, note: &str, enabled: bool) -> bool {
-        let (values, labels) = self.choices(key);
+        let (mut values, mut labels) = self.choices(key);
+        // A saved value this picker does not offer (a profile/F10
+        // value, a backend whose files are absent) is kept and
+        // shown, never silently reset to the first choice.
+        let saved_value = self.s.get(key).to_owned();
+        if !values.is_empty() && !values.contains(&saved_value) {
+            values.push(saved_value.clone());
+            labels.push(saved_value);
+        }
         let mut cur = self.s.get(key).to_owned();
         let mut changed = false;
         card(ui, self.t(title), if note.is_empty() { "" } else { self.t(note) }, enabled, |ui| {
             changed = picker(ui, key, &values, &labels, &mut cur, 300.0);
         });
-        if changed || !values.contains(&cur) {
-            // An unknown value (an older one, a DLSS choice on another card) is the first.
-            if !values.contains(&cur) && !values.is_empty() {
-                cur = values[0].clone();
-            }
+        if changed {
             self.s.set(key, cur);
         }
         changed
@@ -2557,8 +2638,11 @@ impl App {
             neon_slider(ui, &mut index, 0.0, (values.len() - 1) as f32, 1.0, 210.0);
         });
         let picked = (index.round() as usize).min(values.len() - 1);
-        let changed = values[picked] != cur;
-        if changed || !values.contains(&cur) {
+        // An unknown saved value stands until the slider is moved:
+        // visiting the page must not reset it to the first step.
+        let known = values.contains(&cur);
+        let changed = known && values[picked] != cur;
+        if changed {
             self.s.set(key, values[picked].clone());
         }
         changed
@@ -3204,8 +3288,190 @@ impl App {
         }
     }
 
+    /// Ask before applying an engine preset, with the diff shown
+    /// first (what joins, changes, is kept, is removed, and the
+    /// cache-epoch warning). Shared by the Suporte/Apoio chips and
+    /// the Inicio preset cards: one path, one diff, one undo.
+    fn ask_preset(&mut self, id: &str) {
+        if let Some(info) = paths::game_running_info() {
+            self.say(format!("{} {}", self.t("m_close_game"), info.describe()), Kind::Warning);
+        } else if let Some(preset) = profiles::find_preset(id) {
+            let diff = profiles::preset_diff(&self.s, preset);
+            let label = self.t(preset.label_key).to_owned();
+            let prepare = preset.needs_prepare || diff.identity_changed;
+            let mut ask = fmt(
+                self.t(if prepare { "m_preset_apply_prepare_ask" } else { "m_preset_apply_ask" }),
+                &[&label],
+            );
+            ask.push_str("\n\n");
+            ask.push_str(&self.preset_diff_text(&diff));
+            if diff.identity_changed {
+                ask.push_str("\n\n");
+                ask.push_str(self.t("m_preset_identity"));
+            }
+            self.ask(ask, Kind::Question, Then::ApplyPreset(id.to_owned()));
+        }
+    }
+
+    /// V4.03 Inicio preset cards: the existing engine presets as
+    /// comparable cards in BIGBIG's palette. The active one carries
+    /// a pink border and an ATIVO seal (never colour alone); a
+    /// custom configuration seals as personalizado and no card is
+    /// active. Applying is the same diff dialog as Suporte/Apoio,
+    /// with the same undo. Nothing is applied by opening the page.
+    fn preset_cards(&mut self, ui: &mut egui::Ui) {
+        head(ui, self.t("grp_presets_home"), false);
+        ui.add(egui::Label::new(RichText::new(self.t("preset_home_note")).font(desc()).color(c::SUB)).wrap());
+        ui.add_space(8.0);
+        let summary = preset_summary(self.s.get("profile"));
+        let suggested = suggested_preset(self.hw.as_ref().map(|h| h.vram_gb));
+        let (active_label, custom_label, suggested_label, apply_label, undo_label) = (
+            self.t("preset_active").to_owned(),
+            self.t("preset_custom").to_owned(),
+            self.t("preset_suggested").to_owned(),
+            self.t("preset_apply").to_owned(),
+            self.t("b_preset_undo").to_owned(),
+        );
+        let cards: Vec<(&'static str, String, String, bool, bool)> = profiles::ENGINE_PRESETS
+            .iter()
+            .map(|preset| {
+                (
+                    preset.id,
+                    self.t(preset.label_key).to_owned(),
+                    self.t(preset.note_key).to_owned(),
+                    summary == PresetSummary::Active(preset.id.to_owned()),
+                    preset.id == suggested,
+                )
+            })
+            .collect();
+        let can_undo = self.last_preset_backup.as_ref().is_some_and(|b| b.is_file());
+        let mut act: Option<String> = None;
+        let mut undo = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(10.0, 10.0);
+            for (id, label, note, active, is_suggested) in &cards {
+                let w = ((ui.available_width() - 20.0) / 3.0).clamp(200.0, 320.0);
+                egui::Frame::new()
+                    .fill(c::CARD)
+                    .stroke(Stroke::new(if *active { 1.5 } else { 1.0 }, if *active { c::ACCENT } else { c::BORDER }))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(egui::Margin::same(14))
+                    .show(ui, |ui| {
+                        ui.set_width(w - 28.0);
+                        ui.vertical(|ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new(label).font(strong()).color(c::TEXT));
+                                if *active {
+                                    ui.label(RichText::new(&active_label).font(strong()).color(c::ACCENT));
+                                }
+                                if *is_suggested {
+                                    ui.label(RichText::new(&suggested_label).font(desc()).color(c::NEON_BLUE));
+                                }
+                            });
+                            ui.add_space(4.0);
+                            ui.add(egui::Label::new(RichText::new(note).font(desc()).color(c::SUB)).wrap());
+                            ui.add_space(8.0);
+                            if button(ui, &apply_label, *active, 110.0, 34.0).clicked() {
+                                act = Some((*id).to_owned());
+                            }
+                        });
+                    });
+            }
+        });
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            if summary == PresetSummary::Custom {
+                ui.label(RichText::new(&custom_label).font(strong()).color(c::NEON_ORANGE));
+            }
+            if can_undo && button(ui, &undo_label, false, 150.0, 32.0).clicked() {
+                undo = true;
+            }
+        });
+        ui.add_space(8.0);
+        if let Some(id) = act {
+            self.ask_preset(&id);
+        }
+        if undo {
+            if let Some(info) = paths::game_running_info() {
+                self.say(format!("{} {}", self.t("m_close_game"), info.describe()), Kind::Warning);
+            } else if let Some(backup) = self.last_preset_backup.clone() {
+                let ask = fmt(self.t("m_preset_undo_ask"), &[&backup.display().to_string()]);
+                self.ask(ask, Kind::Question, Then::UndoPreset(backup));
+            }
+        }
+    }
+
+    /// V4.03 readiness chips on Inicio: real state or no chip. Game
+    /// folder, profile/extra, update, shaders, game running; only
+    /// the already-blocking states block, warnings never do.
+    fn readiness_chips(&mut self, ui: &mut egui::Ui) {
+        let game_ok = self.game_state() == GameExe::Ok;
+        let running = !self.running.1.is_empty();
+        let overrides = self
+            .root
+            .layer
+            .as_ref()
+            .map(|layer| play::extra_overrides(&self.s, layer).len())
+            .unwrap_or(0);
+        let update = self.upd.as_ref().map(|rel| rel.tag.clone());
+        let shaders_current = self.s.get("shaders_seen") == self.root.display_version;
+        let states = chip_states(game_ok, running, overrides, update.is_some(), shaders_current);
+        let profile_text = match preset_summary(self.s.get("profile")) {
+            PresetSummary::Active(id) => {
+                let label = profiles::find_preset(&id).map(|p| self.t(p.label_key)).unwrap_or(&id);
+                fmt(self.t("chip_profile_named"), &[label])
+            }
+            PresetSummary::Named(name) => fmt(self.t("chip_profile_named"), &[&name]),
+            PresetSummary::Custom => self.t("chip_profile_custom").to_owned(),
+        };
+        let chips: Vec<(ChipState, String)> = vec![
+            (states[0], self.t(if game_ok { "chip_game_ok" } else { "chip_game_missing" }).to_owned()),
+            (
+                states[1],
+                if overrides > 0 {
+                    fmt(self.t("chip_extra"), &[&overrides.to_string()])
+                } else {
+                    profile_text
+                },
+            ),
+            (
+                states[2],
+                match &update {
+                    Some(tag) => fmt(self.t("chip_update"), &[tag]),
+                    None => self.t("chip_update_none").to_owned(),
+                },
+            ),
+            (states[3], self.t(if shaders_current { "chip_shaders_ok" } else { "chip_shaders_first" }).to_owned()),
+            (states[4], self.t(if running { "chip_running" } else { "chip_not_running" }).to_owned()),
+        ];
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+            for (state, text) in &chips {
+                let color = match state {
+                    ChipState::Ok => c::GOOD,
+                    ChipState::Warn | ChipState::Blocked => c::WARN,
+                };
+                egui::Frame::new()
+                    .fill(c::ELEVATED)
+                    .stroke(Stroke::new(1.0, if *state == ChipState::Blocked { c::NEON_ORANGE } else { c::BORDER }))
+                    .corner_radius(CornerRadius::same(16))
+                    .inner_margin(egui::Margin::symmetric(12, 7))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let (r, _) = ui.allocate_exact_size(vec2(12.0, 18.0), Sense::hover());
+                            ui.painter().circle_filled(r.center(), 4.5, color);
+                            ui.label(RichText::new(text).font(desc()).color(c::TEXT));
+                        });
+                    });
+            }
+        });
+        ui.add_space(10.0);
+    }
+
     fn page_game(&mut self, ui: &mut egui::Ui) {
         self.this_pc(ui);
+        self.readiness_chips(ui);
+        self.preset_cards(ui);
         // A driver of the card older than half a year: said, with the maker's page, until the
         // player dismisses it for that driver (a laptop maker's driver may be all there is).
         if let Some(d) = self.hw.as_ref().and_then(|h| h.driver.clone())
@@ -3565,6 +3831,17 @@ impl App {
     }
 
     fn page_quality(&mut self, ui: &mut egui::Ui) {
+        // V4.03: the same preset truth as Inicio, at the top of
+        // Grafico -- active preset, named profile, or custom.
+        let summary = match preset_summary(self.s.get("profile")) {
+            PresetSummary::Active(id) => {
+                let label = profiles::find_preset(&id).map(|p| self.t(p.label_key)).unwrap_or(&id);
+                fmt(self.t("preset_summary"), &[label])
+            }
+            PresetSummary::Named(name) => fmt(self.t("preset_summary"), &[&name]),
+            PresetSummary::Custom => self.t("preset_summary_custom").to_owned(),
+        };
+        banner(ui, &summary, false);
         let fsr = play::has_fsr(self.root.layer.as_ref());
         // Title left, presets right; in the minimum window's column they
         // stack instead of painting over each other.
@@ -4412,30 +4689,7 @@ impl App {
         });
         self.profile_name = name_field;
         match act {
-            Some(("preset", id)) => {
-                if let Some(info) = paths::game_running_info() {
-                    self.say(format!("{} {}", self.t("m_close_game"), info.describe()), Kind::Warning);
-                } else if let Some(preset) = profiles::find_preset(&id) {
-                    // The diff is shown BEFORE anything is written: what
-                    // joins, what changes, which manual flags are kept
-                    // and the (only) removals, plus the cache-epoch
-                    // warning when the shader identity moves.
-                    let diff = profiles::preset_diff(&self.s, preset);
-                    let label = self.t(preset.label_key).to_owned();
-                    let prepare = preset.needs_prepare || diff.identity_changed;
-                    let mut ask = fmt(
-                        self.t(if prepare { "m_preset_apply_prepare_ask" } else { "m_preset_apply_ask" }),
-                        &[&label],
-                    );
-                    ask.push_str("\n\n");
-                    ask.push_str(&self.preset_diff_text(&diff));
-                    if diff.identity_changed {
-                        ask.push_str("\n\n");
-                        ask.push_str(self.t("m_preset_identity"));
-                    }
-                    self.ask(ask, Kind::Question, Then::ApplyPreset(id));
-                }
-            }
+            Some(("preset", id)) => self.ask_preset(&id),
             Some(("undo", _)) => {
                 if let Some(info) = paths::game_running_info() {
                     self.say(format!("{} {}", self.t("m_close_game"), info.describe()), Kind::Warning);
@@ -5184,6 +5438,40 @@ mod ui_tests {
         assert!(!top3_fits(rows_end, height, 0), "no donors, no block");
         assert_eq!(top3_height(1), 52.0);
         assert_eq!(top3_height(9), top3_height(3));
+    }
+
+    #[test]
+    #[test]
+    fn readiness_chips_block_only_what_already_blocks() {
+        // All good: nothing blocks.
+        let ok = chip_states(true, false, 0, false, true);
+        assert!(!chips_block_play(&ok));
+        // Warnings (extra, update, first shaders) never block.
+        let warn = chip_states(true, false, 3, true, false);
+        assert_eq!(warn[1], ChipState::Warn);
+        assert!(!chips_block_play(&warn));
+        // No game folder and game running block, as today.
+        assert!(chips_block_play(&chip_states(false, false, 0, false, true)));
+        assert!(chips_block_play(&chip_states(true, true, 0, false, true)));
+    }
+
+    #[test]
+    fn preset_summary_and_suggestion_are_honest() {
+        assert_eq!(preset_summary("@preset:streaming16"), PresetSummary::Active("streaming16".into()));
+        assert_eq!(preset_summary("V402"), PresetSummary::Named("V402".into()));
+        assert_eq!(preset_summary(""), PresetSummary::Custom);
+        // 16 GB class: streaming suggestion, never turbo/experimental,
+        // and no preset lowers texture/upscaler (no massinha config).
+        assert_eq!(suggested_preset(Some(16.0)), "streaming16");
+        assert_eq!(suggested_preset(Some(8.0)), "default");
+        assert_eq!(suggested_preset(None), "default");
+        for preset in profiles::ENGINE_PRESETS {
+            assert!(!preset.extra.contains("TEXTURE_DETAIL"), "{}", preset.id);
+            assert!(!preset.extra.contains("UPSCALER"), "{}", preset.id);
+            if preset.id == suggested_preset(Some(16.0)) {
+                assert!(!preset.experimental);
+            }
+        }
     }
 
     #[test]

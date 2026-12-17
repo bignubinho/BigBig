@@ -11,6 +11,37 @@ Base: Clancy oficial v1.8.3, fork lado a lado, oficial intacto como rollback.
 Hardware de medição: RX 9070 16 GB + Ryzen 5 5600 + 32 GB DDR4-3200,
 2560×1440. Meta: tudo no full, 35 fps nativos, sem gráfico feio.
 
+## V4.03 - launcher tunado: cards de preset e chips de prontidao
+
+- Inicio vira tela de largada: os presets de motor existentes
+  (Padrao/Streaming/Turbo experimental) como cards comparaveis na
+  paleta do BIGBIG (grafite/rosa/laranja/azul), selo ATIVO no
+  preset ativo, selo personalizado quando a configuracao foi
+  mexida fora do preset, sugestao para esta maquina por VRAM
+  (16 GB: Streaming; nunca o experimental, nunca config degradada
+  de textura/upscaler). Aplicar usa o mesmo dialogo de diff e o
+  mesmo Desfazer de Suporte/Apoio; nada e aplicado so por abrir a
+  tela, nenhum numero de FPS no card.
+- Chips de prontidao no Inicio, so com estado real: pasta do jogo,
+  perfil/extra sobrescrevendo, atualizacao conhecida, shaders
+  (primeira abertura compila) e jogo ja aberto. So bloqueia o que
+  ja bloqueava (sem pasta do jogo, jogo aberto); atencao nunca
+  trava o JOGAR.
+- Persistencia corrigida (relato urgente: configuracoes nao
+  salvavam e precisavam ser refeitas a cada abertura): o
+  launcher.ini e a fonte da verdade na abertura -- o sync do F10
+  nao sobrescreve mais as escolhas salvas com o que o jogo gravou
+  nas settings dele; picker/slider preservam valor salvo que nao
+  oferecem em vez de resetar para a primeira opcao ao visitar a
+  pagina; save que falha continua pendente e tenta de novo (antes
+  era dado como salvo e a escolha se perdia em silencio), com
+  fsync antes do rename atomico.
+- Grafico abre com o resumo do preset/personalizado, mesma fonte
+  de verdade do Inicio. Sem F10 novo (o nosso fica), F9 intocado
+  com gate de diff, LivePix fora do caminho da largada. Captura
+  real para julgamento do Diego fica pendente da abertura que ele
+  autorizar; nenhum ganho de FPS declarado.
+
 ## V4.02 - opcoes de imagem no launcher + RT hold 1.9.5 opt-in OFF
 
 - Interruptores novos na pagina Qualidade/Grafico, desligados por

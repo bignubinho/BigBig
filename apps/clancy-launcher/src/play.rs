@@ -353,6 +353,7 @@ const WRITTEN: &str = "launcher_written.ini";
 /// differs from what the launcher wrote at the last one (`before`, [`WRITTEN`]'s text), or that
 /// the file (`now`, its text) has no line for. A value the launcher's pages did not change is
 /// left as the file has it, so that a change made in F10 since stays.
+#[allow(dead_code)] // V4.03: Play writes every choice; kept for its tests
 fn to_write(name: &str, values: &Values, before: &str, now: &str) -> Values {
     values
         .iter()
@@ -1071,7 +1072,11 @@ fn write_title_inis(s: &Settings, layer: &Layer, id: &str) -> anyhow::Result<Vec
     // `sl.interposer.dll`. An F10 change to a value that can run here
     // still stays; only the impossible one is put back.
     let menu_text = read(&menu_ini);
-    let mut menu_write = to_write("menu", &menu, &before, &menu_text);
+    // V4.03 persistence: every launcher choice is written at Play.
+    // Writing only what changed since the last Play let a value the
+    // game rewrote in settings.ini win over the saved choice.
+    let mut menu_write = menu.clone();
+    let _ = &before;
     if let Some((_, effective)) = menu.iter().find(|(k, _)| *k == "fg_backend")
         && effective == "ngx"
         && crate::options::value_in(&menu_text, "fg_backend").is_some_and(|v| !v.eq_ignore_ascii_case("ngx"))
@@ -1080,11 +1085,11 @@ fn write_title_inis(s: &Settings, layer: &Layer, id: &str) -> anyhow::Result<Vec
         menu_write.push(("fg_backend", effective.clone()));
     }
     let wrote = [
-        ("settings.ini", set_ini_values(&ini, &to_write("settings", &file, &before, &read(&ini)))),
+        ("settings.ini", set_ini_values(&ini, &file)),
         ("menu_style.ini", set_ini_values(&menu_ini, &menu_write)),
         (
             "controls.ini",
-            crate::options::set_values(&controls_ini, &to_write("controls", &controls, &before, &crate::options::read_text(&controls_ini))),
+            crate::options::set_values(&controls_ini, &controls),
         ),
     ];
     for (name, r) in wrote {

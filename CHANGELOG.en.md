@@ -12,6 +12,36 @@ rollback. Measurement hardware: RX 9070 16 GB + Ryzen 5 5600 + 32 GB
 DDR4-3200, 2560×1440. Goal: everything on full, 35 native fps, no ugly
 picture.
 
+## V4.03 - tuned launcher: preset cards and readiness chips
+
+- Inicio becomes the start screen: the existing engine presets
+  (Default/Streaming/experimental Turbo) as comparable cards in
+  BIGBIG's palette (graphite/pink/orange/blue), an ACTIVE seal on
+  the active preset, a custom seal when the configuration was
+  edited outside the preset, a suggestion for this machine by VRAM
+  (16 GB: Streaming; never the experimental one, never a degraded
+  texture/upscaler config). Applying uses the same diff dialog and
+  the same Undo as Support; nothing is applied just by opening the
+  page, no FPS number on a card.
+- Readiness chips on Inicio, real state only: game folder,
+  profile/extra overriding, known update, shaders (first start
+  compiles) and game already running. Only what already blocked
+  blocks (no game folder, game running); a warning never stops
+  PLAY.
+- Persistence fixed (urgent report: settings did not save and
+  had to be re-set at every opening): launcher.ini is the source
+  of truth on open -- the F10 sync no longer overwrites the saved
+  choices with what the game wrote in its settings; picker/slider
+  keep a saved value they do not offer instead of resetting it to
+  the first choice on a page visit; a failed save stays pending
+  and retries (before it was marked saved and the choice was
+  silently lost), with an fsync before the atomic rename.
+- Quality opens with the preset/custom summary, the same source of
+  truth as Inicio. No new F10 (ours stays), F9 untouched with a
+  diff gate, LivePix out of the start path. A real capture for
+  Diego to judge waits for the opening he authorizes; no FPS gain
+  claimed.
+
 ## V4.02 - image options in the launcher + RT hold 1.9.5 opt-in OFF
 
 - New switches on the Quality page, off by default, cost visible in

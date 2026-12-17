@@ -282,7 +282,12 @@ impl Settings {
         let mut tmp = path.as_os_str().to_owned();
         tmp.push(format!(".tmp-{}", std::process::id()));
         let tmp = std::path::PathBuf::from(tmp);
-        std::fs::write(&tmp, self.text())?;
+        {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(self.text().as_bytes())?;
+            f.sync_all()?;
+        }
         std::fs::rename(&tmp, path)
     }
 
