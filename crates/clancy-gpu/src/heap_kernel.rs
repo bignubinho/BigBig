@@ -126,6 +126,54 @@ unsafe extern "C" {
 /// synchronized, so the fallback needs no complete pass).
 static DISABLED: AtomicBool = AtomicBool::new(false);
 static DIVERGENCES: AtomicU64 = AtomicU64::new(0);
+// Divergence-counter evidence (V4.10): how many passes actually
+// compared, so a clean log line proves the gate ran instead of
+// merely never having fired. Candidate compares happen in K0
+// (shadow); span compares happen every kernel pass in K0 and K1
+// (count + checksum, before any K1 span is used), and `emit`
+// counts the passes whose refresh really came from the kernel.
+static CANDIDATE_COMPARES: AtomicU64 = AtomicU64::new(0);
+static SPAN_COMPARES: AtomicU64 = AtomicU64::new(0);
+static EMIT_PASSES: AtomicU64 = AtomicU64::new(0);
+
+/// One K0 candidate-set comparison against the Rust collect.
+pub(crate) fn record_candidate_compare() {
+    CANDIDATE_COMPARES.fetch_add(1, Ordering::Relaxed);
+}
+
+/// One span comparison (every kernel pass); `emit` when the K1
+/// spans matched and are the ones this pass refreshes from.
+/// Logs the counters every 1,000 span compares: divergences 0
+/// with compares climbing is the gate evidence; a divergence
+/// disables the kernel and is also said at once by
+/// [`disable_kernel`].
+pub(crate) fn record_span_compare(emit: bool) {
+    if emit {
+        EMIT_PASSES.fetch_add(1, Ordering::Relaxed);
+    }
+    let spans = SPAN_COMPARES.fetch_add(1, Ordering::Relaxed) + 1;
+    if spans % 1000 == 0 {
+        tracing::info!(
+            "{}",
+            stats_line(
+                CANDIDATE_COMPARES.load(Ordering::Relaxed),
+                spans,
+                EMIT_PASSES.load(Ordering::Relaxed),
+                DIVERGENCES.load(Ordering::Relaxed),
+                kernel_disabled(),
+            )
+        );
+    }
+}
+
+/// The periodic counter line, pure so the wording is testable.
+fn stats_line(candidates: u64, spans: u64, emit: u64, divergences: u64, disabled: bool) -> String {
+    format!(
+        "heap kernel (CLANCY_HEAP_KERNEL): candidate compares {candidates}, \
+         span compares {spans}, emit passes {emit}, divergences {divergences}, \
+         disabled {disabled}"
+    )
+}
 
 pub(crate) fn kernel_disabled() -> bool {
     DISABLED.load(Ordering::Relaxed)
@@ -885,5 +933,21 @@ mod tests {
             counters.index_nodes,
             counters.pending_scanned,
         );
+    }
+
+    #[test]
+    fn stats_line_names_compares_emit_and_divergences() {
+        // The gate evidence line: compares climbing with
+        // divergences 0 is a clean shadow/emit run; the counts
+        // must all be named, never a bare "ok".
+        let line = stats_line(1200, 3000, 2500, 0, false);
+        assert!(line.contains("candidate compares 1200"), "{line}");
+        assert!(line.contains("span compares 3000"), "{line}");
+        assert!(line.contains("emit passes 2500"), "{line}");
+        assert!(line.contains("divergences 0"), "{line}");
+        assert!(line.contains("disabled false"), "{line}");
+        let bad = stats_line(10, 10, 0, 1, true);
+        assert!(bad.contains("divergences 1"), "{bad}");
+        assert!(bad.contains("disabled true"), "{bad}");
     }
 }

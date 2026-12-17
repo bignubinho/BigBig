@@ -91,6 +91,11 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("detile_joblist", "off"),
     ("detile_joblist_group", "off"),
     ("heap_kernel_shadow", "off"),
+    // V4.10 heap K1 emission (opt-in, off by default): the C++
+    // kernel emits candidates/spans; shadow compare + Rust
+    // fallback stay. Activated for Diego after deploy, always
+    // with this switch to turn it off.
+    ("heap_kernel_emit", "off"),
     // V4.08 Ryzen/paging/bindless cells (opt-in, off by default):
     // choices default `off` = absent from the environment (the
     // engine/preset value stands); toggles as the V4.06 cells.
@@ -106,8 +111,7 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("hosted_retry", "off"),
     // V4.09 descriptor/CopyBatch/C++ cells (opt-in, off by
     // default): two behaviour toggles for engines that already
-    // exist OFF, three shadow counters. K1/K2 emission is
-    // never set here.
+    // exist OFF, three shadow counters.
     ("dynamic_chunk", "off"),
     ("async_compute", "off"),
     ("remake_stats", "off"),
@@ -156,7 +160,8 @@ pub const PROFILE_KEYS: &[&str] = &[
     "weather_fix", "rt_omm", "quality_ultra", "metrics", "pipeline_wait", "priority", "mmcss",
     "mods", "store_ultimate", "store_vice_city", "extra", "save_backup", "memory_check",
     "close_on_play", "drain_visible_extra", "diag_counters", "detile_joblist",
-    "detile_joblist_group", "heap_kernel_shadow", "ryzen_thin", "thin_priority_demand",
+    "detile_joblist_group", "heap_kernel_shadow", "heap_kernel_emit", "ryzen_thin",
+    "thin_priority_demand",
     "ryzen_ds", "ryzen_early", "cores_reserve1", "pipeline_inworld_1", "recording_6",
     "paging_heartbeat_stats", "kept_trim_outside", "hosted_retry", "dynamic_chunk",
     "async_compute", "remake_stats", "copy_flush_stats", "root_stats",
@@ -186,7 +191,8 @@ const CHOICE_KEYS: &[&str] = &[
     "metrics", "pipeline_wait", "priority", "mmcss", "mods", "store_ultimate", "store_vice_city",
     "save_backup", "memory_check", "close_on_play", "last_tab", "nv_heap", "saves_import",
     "check_updates", "crash_minidump", "drain_visible_extra", "diag_counters",
-    "detile_joblist", "detile_joblist_group", "heap_kernel_shadow", "ryzen_thin",
+    "detile_joblist", "detile_joblist_group", "heap_kernel_shadow", "heap_kernel_emit",
+    "ryzen_thin",
     "thin_priority_demand", "ryzen_ds", "ryzen_early", "cores_reserve1",
     "pipeline_inworld_1", "recording_6", "paging_heartbeat_stats", "kept_trim_outside",
     "hosted_retry", "dynamic_chunk", "async_compute", "remake_stats", "copy_flush_stats",

@@ -235,7 +235,7 @@ const SEARCH_INDEX: &[(&str, usize)] = &[
     ("perf", 5), ("metrics", 5), ("audio_lock", 5), ("weather", 5),
     ("rt_omm", 5), ("wait", 5), ("prio", 5), ("mmcss", 5), ("extra_title", 5),
     ("cell_drain_extra", 5), ("cell_diag", 5), ("cell_detile_joblist", 5),
-    ("cell_detile_group", 5), ("cell_heap_kernel", 5),
+    ("cell_detile_group", 5), ("cell_heap_kernel", 5), ("cell_heap_kernel_emit", 5),
     ("mods_load", 6), ("store_ultimate", 6), ("store_vice_city", 6),
     ("spotify_title", 6), ("os_title", 6),
     ("t_ab", 7), ("t_zip", 7), ("t_logs", 7), ("t_cache", 7),
@@ -4105,6 +4105,7 @@ impl App {
                 "detile_joblist" => "cell_detile_joblist",
                 "detile_joblist_group" => "cell_detile_group",
                 "heap_kernel_shadow" => "cell_heap_kernel",
+                "heap_kernel_emit" => "cell_heap_kernel_emit",
                 "ryzen_thin" => "cell_ryzen_thin",
                 "thin_priority_demand" => "cell_thin_demand",
                 "ryzen_ds" => "cell_ryzen_ds",
@@ -5087,6 +5088,10 @@ impl App {
         let joblist_on = self.s.on("detile_joblist");
         self.toggle_card(ui, "detile_joblist_group", "cell_detile_group", "cell_detile_group_note", joblist_on);
         self.toggle_card(ui, "heap_kernel_shadow", "cell_heap_kernel", "cell_heap_kernel_note", true);
+        // K1 emission needs the shadow kernel: disabled until
+        // the shadow switch is on, never a dead button.
+        let shadow_on = self.s.on("heap_kernel_shadow");
+        self.toggle_card(ui, "heap_kernel_emit", "cell_heap_kernel_emit", "cell_heap_kernel_emit_note", shadow_on);
         // V4.08 Ryzen/paging/bindless cells, same rules: off by
         // default, cost in each note, one factor at a time.
         self.picker_card(ui, "ryzen_thin", "cell_ryzen_thin", "cell_ryzen_thin_note", true);

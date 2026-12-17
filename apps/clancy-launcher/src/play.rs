@@ -1107,11 +1107,20 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
     if s.on("root_stats") {
         set(&mut e, "CLANCY_ROOT_STATS", "1".into());
     }
-    if s.on("heap_kernel_shadow") {
-        // C++ heap-buffer kernel K0: shadow-compare only,
-        // emission stays Rust. Cost: extra CPU per heap pass;
-        // it proves divergence zero, it is not a speedup switch.
+    if s.on("heap_kernel_shadow") || s.on("heap_kernel_emit") {
+        // C++ heap-buffer kernel K0: shadow-compare, Rust stays
+        // synchronized. Cost: extra CPU per heap pass; it proves
+        // divergence zero (counter line every 1,000 passes).
         set(&mut e, "CLANCY_HEAP_KERNEL", "1".into());
+    }
+    if s.on("heap_kernel_emit") {
+        // K1 emission: candidates from the kernel watch index
+        // (no by_watch scan), refresh from its bulk spans, plain
+        // owned copies held under one lock. Every pass still
+        // span-compares against Rust first; a divergence falls
+        // back that same pass and disables the kernel. Implies
+        // the shadow switch above; extra keeps the last word.
+        set(&mut e, "CLANCY_HEAP_KERNEL_EMIT", "1".into());
     }
     // The extra variables last, so they replace earlier ones; a piece
     // that is not CLANCY_NAME=value is said, not silently dropped (the
@@ -2363,7 +2372,8 @@ mod tests {
         assert_eq!(get("CLANCY_DETILE_JOBLIST"), Some("1"));
         assert_eq!(get("CLANCY_DETILE_JOBLIST_GROUP"), Some("1"));
         assert_eq!(get("CLANCY_HEAP_KERNEL"), Some("1"));
-        // Emission is a different cell and is never set here.
+        // Emission is its own cell (V4.10): shadow alone never
+        // sets it.
         assert_eq!(get("CLANCY_HEAP_KERNEL_EMIT"), None);
         // extra keeps the last word, and the override is listed.
         s.set("extra", "CLANCY_DRAIN_VISIBLE_EXTRA_MB=0;CLANCY_MIP_GAP=0;CLANCY_DS_STATS=0");
@@ -2407,6 +2417,40 @@ mod tests {
             .iter()
             .any(|(n, v)| n == "CLANCY_DRAIN_VISIBLE_EXTRA_MB" && v == "12"));
         assert!(env.iter().any(|(n, v)| n == "CLANCY_HEAP_KERNEL" && v == "1"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn heap_kernel_emit_is_off_by_default_and_extra_still_wins() {
+        // V4.10 K1: off by default and nothing reaches the
+        // environment; on, it sets EMIT and implies the shadow
+        // kernel flag; extra keeps the last word (the rollback
+        // Diego can also flip in the launcher); no preset sets
+        // the switch or ships the flag.
+        let d = scratch("heap-k1");
+        let layer = layer_in(&d, false, false);
+        let mut s = Settings::default();
+        assert!(!s.on("heap_kernel_emit"), "K1 must be off by default");
+        let env = environment(&s, &layer, true, "0");
+        assert!(!env.iter().any(|(n, _)| n == "CLANCY_HEAP_KERNEL_EMIT"));
+        assert!(!env.iter().any(|(n, _)| n == "CLANCY_HEAP_KERNEL"));
+        s.set("heap_kernel_emit", "on");
+        let env = environment(&s, &layer, true, "0");
+        let get = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("CLANCY_HEAP_KERNEL_EMIT"), Some("1"));
+        assert_eq!(get("CLANCY_HEAP_KERNEL"), Some("1"), "emit implies shadow");
+        s.set("extra", "CLANCY_HEAP_KERNEL_EMIT=0");
+        let env = environment(&s, &layer, true, "0");
+        let get = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("CLANCY_HEAP_KERNEL_EMIT"), Some("0"), "extra wins");
+        for preset in crate::profiles::IMAGE_PRESETS {
+            for (key, _) in preset.settings {
+                assert_ne!(*key, "heap_kernel_emit", "{} sets K1", preset.id);
+            }
+        }
+        for preset in crate::profiles::ENGINE_PRESETS {
+            assert!(!preset.extra.contains("CLANCY_HEAP_KERNEL"), "{} ships K1", preset.id);
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -2518,7 +2562,8 @@ mod tests {
         // three shadow counters, all off by default; off
         // writes nothing, on writes exactly the engine flags,
         // extra keeps the last word, no preset sets a switch
-        // or ships a flag. K1/K2 emission is never set here.
+        // or ships a flag. K1 emission is its own cell and is
+        // not set by any of these.
         let d = scratch("descriptor-cells");
         let layer = layer_in(&d, false, false);
         let keys = ["dynamic_chunk", "async_compute", "remake_stats", "copy_flush_stats", "root_stats"];

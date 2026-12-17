@@ -12,6 +12,25 @@ rollback. Measurement hardware: RX 9070 16 GB + Ryzen 5 5600 + 32 GB
 DDR4-3200, 2560×1440. Goal: everything on full, 35 native fps, no ugly
 picture.
 
+## V4.10 - heap K1: C++ kernel emission + divergence counter
+
+- Advanced > A/B cells gains **Heap kernel C++ emission
+  (K1)** (`CLANCY_HEAP_KERNEL_EMIT`, needs the K0 shadow;
+  off by default in code, **activated on Diego's install to
+  test, with the switch to turn it off**): candidates from
+  the C++ watch index with no `by_watch` scan, refresh from
+  bulk spans, plain owned copies under one lock - the heap
+  pass at a 7.36 ms median in the 17/12 log. Every pass
+  still span-compares against Rust before use; a divergence
+  falls back that same pass and disables the kernel.
+- Divergence counter in the log every 1,000 passes
+  (candidate compares, span compares, emit passes,
+  divergences, disabled): divergences 0 with compares
+  climbing is the gate evidence, not silence.
+- pt/en texts, other languages in English; extra keeps the
+  last word, no preset enables it. No gain declared without
+  Diego driving and the log read afterwards.
+
 ## V4.09 - descriptors/CopyBatch/C++: toggles + shadow counters (opt-in OFF)
 
 - Advanced > A/B cells gains: dynamic chunk 1024

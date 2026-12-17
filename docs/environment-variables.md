@@ -272,7 +272,7 @@ The F10 unit tests set `CLANCY_TEST_F10_CONTROLS_CHILD` to the parent test proce
 | `CLANCY_HEAP_COALESCE` | `0`/`off` | on | Fed graphics heap staging copy coalescing; `0` is the A/B rollback. |
 | `CLANCY_HEAP_GROW_ONE` | `1`/`on` | off | Opt-in: one heap creation per kind at a time, upload heaps made ahead. |
 | `CLANCY_HEAP_KERNEL` | `1`/`on` | off | Opt-in: heap-buffer C++ kernel shadow (counted against the Rust pass, emits nothing by itself). |
-| `CLANCY_HEAP_KERNEL_EMIT` | `1`/`on` | off | Opt-in, needs `CLANCY_HEAP_KERNEL`: heap-buffer candidates are emitted from the kernel's output. |
+| `CLANCY_HEAP_KERNEL_EMIT` | `1`/`on` | off | Opt-in (launcher cell K1), needs `CLANCY_HEAP_KERNEL`: candidates from the kernel watch index (no `by_watch` scan), refresh from bulk spans; every pass span-compares against Rust first, divergence falls back and disables the kernel; counter line (compares/emit/divergences) every 1,000 passes. |
 | `CLANCY_HEAP_K2_SHADOW` | `1`/`on` | off | Opt-in: K2 dirty/clean shadow counters with false-skip oracle (skips nothing; measures the would-skip population and its update cost). |
 | `CLANCY_HEAP_PROBE` | `1`/`on` | off | Opt-in: heap-buffer pass split probe (timings in the log). |
 | `CLANCY_MIPS_COPY_QUEUE` | `1`/`on` | off | Opt-in: mip uploads over the byte gate go on the copy queue instead of the graphics list. |

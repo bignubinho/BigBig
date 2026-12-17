@@ -4433,6 +4433,7 @@ impl State {
         slots.sort_unstable();
         slots.dedup();
         if let Some(candidates) = kernel_candidates.take() {
+            crate::heap_kernel::record_candidate_compare();
             if candidates != slots {
                 crate::heap_kernel::disable_kernel("K0 candidate divergence");
                 kernel_on = false;
@@ -4608,11 +4609,15 @@ impl State {
                     if kernel.spans().len() != spans.len()
                         || kernel_checksum != rust_checksum
                     {
+                        crate::heap_kernel::record_span_compare(false);
                         crate::heap_kernel::disable_kernel("span divergence");
                         kernel_on = false;
                     } else if emit_on {
+                        crate::heap_kernel::record_span_compare(true);
                         holds = kernel.take_holds();
                         kernel_spans = Some(kernel.take_spans());
+                    } else {
+                        crate::heap_kernel::record_span_compare(false);
                     }
                 }
                 Err(status) => {

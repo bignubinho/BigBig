@@ -11,6 +11,25 @@ Base: Clancy oficial v1.8.3, fork lado a lado, oficial intacto como rollback.
 Hardware de medição: RX 9070 16 GB + Ryzen 5 5600 + 32 GB DDR4-3200,
 2560×1440. Meta: tudo no full, 35 fps nativos, sem gráfico feio.
 
+## V4.10 - heap K1: emissão do kernel C++ + contador de divergência
+
+- Avançado > Células A/B ganha **Kernel heap C++ emissão
+  (K1)** (`CLANCY_HEAP_KERNEL_EMIT`, precisa da sombra K0;
+  desligado por padrão no código, **ativado na instalação do
+  Diego para testar, com o interruptor para desligar**):
+  candidatos pelo índice C++ sem varrer o `by_watch`, refresh
+  pelos spans em lote, cópias owned sob um lock só - o passe
+  de heap de 7,36 ms de mediana do log de 17/12. Todo passe
+  ainda compara spans com o Rust antes de usar; divergência
+  volta ao Rust no mesmo passe e desliga o kernel.
+- Contador de divergência no log a cada 1.000 passes
+  (candidate compares, span compares, emit passes,
+  divergences, disabled): divergência 0 com compares subindo
+  é a prova do gate, não silêncio.
+- Textos pt/en, demais idiomas em inglês; extra com a
+  última palavra, nenhum preset liga. Nenhum ganho declarado
+  sem o teste do Diego dirigindo e o log lido depois.
+
 ## V4.09 - descritores/CopyBatch/C++: toggles + contadores sombra (opt-in OFF)
 
 - Avançado > Células A/B ganha: dynamic chunk 1024
