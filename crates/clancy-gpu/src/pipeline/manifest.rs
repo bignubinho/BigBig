@@ -483,6 +483,10 @@ const RUNTIME_ONLY: &[&str] = &[
     "CLANCY_ALLOCATOR_RESETS",
     "CLANCY_FSR_MASKS",
     "CLANCY_TEST_REMOVE_DEVICE",
+    "CLANCY_ASYNC_LOG",
+    "CLANCY_SLAB_REUSE",
+    "CLANCY_SMALL_HEAPS",
+    "CLANCY_BARRIER_BATCH",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["CLANCY_PRELOAD_", "CLANCY_LOG_"];
