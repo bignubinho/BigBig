@@ -487,6 +487,13 @@ const RUNTIME_ONLY: &[&str] = &[
     "CLANCY_SLAB_REUSE",
     "CLANCY_SMALL_HEAPS",
     "CLANCY_BARRIER_BATCH",
+    // V4.16 big pack: when work runs / how it is counted,
+    // never a pipeline description.
+    "CLANCY_HEAP_COMPARE_EVERY",
+    "CLANCY_CARD_BEFORE_LAZY",
+    "CLANCY_SEND_EARLY_OUT",
+    "CLANCY_SUBRENDER_TIME_SAMPLE",
+    "CLANCY_FSR_FG_PROXY",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["CLANCY_PRELOAD_", "CLANCY_LOG_"];

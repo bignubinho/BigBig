@@ -9356,14 +9356,23 @@ impl Host {
         } else {
             Vec::new()
         };
-        let (owned, up): (Vec<_>, Vec<_>) = owned_all
-            .into_iter()
-            .partition(|send| send.copy.readback().is_some());
         let heap = if crate::heapfeed::queued() {
             crate::heapfeed::take_for_send(number)
         } else {
             None
         };
+        // V4.16 early-out cell: nothing queued in any of the
+        // three, leave before partitioning (same sends).
+        if crate::perf_flags::send_early_out()
+            && pieces.is_empty()
+            && owned_all.is_empty()
+            && heap.is_none()
+        {
+            return;
+        }
+        let (owned, up): (Vec<_>, Vec<_>) = owned_all
+            .into_iter()
+            .partition(|send| send.copy.readback().is_some());
         let total = pieces.len() + up.len() + heap.as_ref().map_or(0, |(q, _)| q.len());
         if total > 0 {
             if !pieces.is_empty() {
@@ -10167,6 +10176,7 @@ impl Host {
                 // The job tables a job-list dispatch reads
                 // (`CLANCY_DETILE_JOBLIST`) are held in `buffers`
                 // through the submission, like the raw uploads.
+                crate::cardzones::layer_own(list, "layer: detile dispatches");
                 buffers.extend(crate::detile_gpu::record_dispatches(
                     list,
                     run.iter().zip(dests.iter()).filter_map(|(op, dest)| {
@@ -10177,6 +10187,7 @@ impl Host {
                         Some(prepared)
                     }),
                 ));
+                crate::cardzones::layer_own(list, "layer: mip handles' copies after detile");
                 if !arenas.is_empty() {
                     let to_copy: Vec<_> = arenas
                         .iter()
@@ -11084,10 +11095,17 @@ impl Host {
         // ([`Host::graphics_send`]): the newest, and the host copies they
         // name (`None`: one of them is not known). Taken before the order of
         // the queue is held, which the line's lock must not be taken under.
-        let air = self
+        // V4.16 lazy cell: only the latest flight now; the
+        // named set is built below only where dirty/copies
+        // need the touches answer.
+        let lazy = crate::perf_flags::card_before_lazy();
+        let mut air = self
             .flights(crate::queues::COMPUTE, 0, |flights, waited| {
                 let live: Vec<_> = flights.iter().filter(|f| f.0 > waited).collect();
                 let latest = live.last()?.0;
+                if lazy {
+                    return Some((latest, None));
+                }
                 let mut named: Option<FastSet<usize>> = Some(FastSet::default());
                 for (_, t) in &live {
                     match (t, named.as_mut()) {
@@ -11116,6 +11134,26 @@ impl Host {
         let copies = CARD_COPIES.with(|c| std::mem::take(&mut *c.borrow_mut()));
         if declared.is_empty() && dirty.is_empty() && copies.is_empty() {
             return None;
+        }
+        if lazy && (!dirty.is_empty() || !copies.is_empty()) && let Some((latest, _)) = air {
+            // The named set for the flights the first look
+            // saw (up to `latest`); a flight sent since is
+            // not named, exactly as the eager look's set.
+            let named = self
+                .flights(crate::queues::COMPUTE, 0, |flights, waited| {
+                    let mut named: Option<FastSet<usize>> = Some(FastSet::default());
+                    for (_, t) in flights.iter().filter(|f| f.0 > waited && f.0 <= latest) {
+                        match (t, named.as_mut()) {
+                            (Some(t), Some(n)) => n.extend(
+                                t.held.iter().chain(t.reads.keys()).chain(t.writes.keys()).chain(t.steps.keys()).chain(t.card.iter()).copied(),
+                            ),
+                            _ => named = None,
+                        }
+                    }
+                    named
+                })
+                .flatten();
+            air = Some((latest, named));
         }
         let mut work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
         let work = work.as_mut()?;
@@ -18946,7 +18984,11 @@ impl Host {
             // where they are, and a legacy barrier from a state the texture is not in is undefined (on AMD it can
             // leave compression metadata wrong). Taken there for the tag and back with `unread`. (From larp-amd's
             // pull request 639.)
-            let exact: Vec<[crate::barriers::Texture; 2]> = if whole && crate::xefg::presents() {
+            let xess_present = crate::xefg::presents();
+            if xess_present {
+                crate::cardzones::layer_own(list, "layer: XeSS frame generation inputs");
+            }
+            let exact: Vec<[crate::barriers::Texture; 2]> = if whole && xess_present {
                 shown
                     .layouts()
                     .into_iter()
@@ -19006,6 +19048,9 @@ impl Host {
                 for plane in &over {
                     crate::planes::record(self, list, &back, [width, height], format, &plane.0.texture, plane.1, true);
                 }
+            }
+            if xess_present {
+                crate::cardzones::layer_own(list, "layer: present copy after XeSS inputs");
             }
             let capture = crate::capture::wanted(frame)
                 .then(|| {

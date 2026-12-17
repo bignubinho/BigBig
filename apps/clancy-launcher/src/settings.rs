@@ -160,6 +160,25 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     // V4.14 Hybrid UM shadow counter: log only, off by
     // default in code, activated on Diego's install.
     ("hybrid_um_shadow", "off"),
+    // V4.16 big pack cells: off by default in code; the safe
+    // ones activated on Diego's install with the switch to
+    // turn off. Denoiser/quality groups stay off until he
+    // chooses them (visible image cost).
+    ("barrier_batch", "off"),
+    ("slab_reuse", "off"),
+    ("async_log", "off"),
+    ("heap_compare_sample", "off"),
+    ("card_before_lazy", "off"),
+    ("send_early_out", "off"),
+    ("pipeline_inworld_4", "off"),
+    ("drain_carry", "off"),
+    ("fsr_fg_proxy", "off"),
+    ("recording_time_sample", "off"),
+    ("vram_governor_enforce", "off"),
+    ("denoiser_raw", "off"),
+    ("quality_shadows", "off"),
+    ("quality_rt", "off"),
+    ("quality_reflection", "off"),
 ];
 
 /// The keys a Reset puts back to their defaults: every choice of the pages (the game folder is
@@ -215,6 +234,8 @@ pub const PROFILE_KEYS: &[&str] = &[
     "shader_opt_scan", "shader_licm_probe",
     "recording_order", "recording_boost", "lens_prepass_skip",
     "stream_pool_12g", "xma_simd", "hybrid_um_shadow",
+    "barrier_batch", "slab_reuse", "async_log", "heap_compare_sample", "card_before_lazy", "send_early_out", "pipeline_inworld_4", "drain_carry",
+    "fsr_fg_proxy", "recording_time_sample", "vram_governor_enforce", "denoiser_raw", "quality_shadows", "quality_rt", "quality_reflection",
 ];
 
 /// The keys a profile never carries: folders, the launcher's language,
@@ -254,6 +275,8 @@ const CHOICE_KEYS: &[&str] = &[
     "shader_licm_probe", "recording_order", "recording_boost",
     "lens_prepass_skip", "stream_pool_12g", "xma_simd",
     "hybrid_um_shadow",
+    "barrier_batch", "slab_reuse", "async_log", "heap_compare_sample", "card_before_lazy", "send_early_out", "pipeline_inworld_4", "drain_carry",
+    "fsr_fg_proxy", "recording_time_sample", "vram_governor_enforce", "denoiser_raw", "quality_shadows", "quality_rt", "quality_reflection",
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]

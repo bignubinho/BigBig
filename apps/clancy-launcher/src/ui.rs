@@ -246,6 +246,8 @@ const SEARCH_INDEX: &[(&str, usize)] = &[
     ("cell_recording_order", 5), ("cell_recording_boost", 5),
     ("cell_lens_prepass_skip", 5), ("cell_stream_pool_12g", 5),
     ("cell_xma_simd", 5), ("cell_hybrid_um_shadow", 5),
+    ("cell_barrier_batch", 5), ("cell_slab_reuse", 5), ("cell_async_log", 5), ("cell_heap_compare_sample", 5), ("cell_card_before_lazy", 5), ("cell_send_early_out", 5), ("cell_pipeline4", 5), ("cell_drain_carry", 5),
+    ("cell_fsr_fg_proxy", 5), ("cell_recording_time_sample", 5), ("cell_vram_governor_enforce", 5), ("cell_denoiser_raw", 5), ("cell_quality_shadows", 5), ("cell_quality_rt", 5), ("cell_quality_reflection", 5),
     ("mods_load", 6), ("store_ultimate", 6), ("store_vice_city", 6),
     ("spotify_title", 6), ("os_title", 6),
     ("t_ab", 7), ("t_zip", 7), ("t_logs", 7), ("t_cache", 7),
@@ -852,6 +854,18 @@ impl App {
             "CLANCY_STREAM_POOL_12G" => Some("cell_stream_pool_12g"),
             "CLANCY_XMA_SIMD" => Some("cell_xma_simd"),
             "CLANCY_HYBRID_UM_SHADOW" => Some("cell_hybrid_um_shadow"),
+            "CLANCY_BARRIER_BATCH" => Some("cell_barrier_batch"),
+            "CLANCY_SLAB_REUSE" => Some("cell_slab_reuse"),
+            "CLANCY_LOG_ASYNC" => Some("cell_async_log"),
+            "CLANCY_HEAP_COMPARE_EVERY" => Some("cell_heap_compare_sample"),
+            "CLANCY_CARD_BEFORE_LAZY" => Some("cell_card_before_lazy"),
+            "CLANCY_SEND_EARLY_OUT" => Some("cell_send_early_out"),
+            "CLANCY_IN_WORLD_PIPELINE_WORKERS" => Some("cell_pipeline4"),
+            "CLANCY_DRAIN_CARRY" => Some("cell_drain_carry"),
+            "CLANCY_FSR_FG_PROXY" => Some("cell_fsr_fg_proxy"),
+            "CLANCY_SUBRENDER_TIME_SAMPLE" => Some("cell_recording_time_sample"),
+            "CLANCY_VRAM_GOVERNOR" => Some("cell_vram_governor_enforce"),
+            "CLANCY_TITLE_DENOISERS" => Some("cell_denoiser_raw"),
             _ => None,
         };
         match key {
@@ -4202,6 +4216,21 @@ impl App {
                 "stream_pool_12g" => "cell_stream_pool_12g",
                 "xma_simd" => "cell_xma_simd",
                 "hybrid_um_shadow" => "cell_hybrid_um_shadow",
+                "barrier_batch" => "cell_barrier_batch",
+                "slab_reuse" => "cell_slab_reuse",
+                "async_log" => "cell_async_log",
+                "heap_compare_sample" => "cell_heap_compare_sample",
+                "card_before_lazy" => "cell_card_before_lazy",
+                "send_early_out" => "cell_send_early_out",
+                "pipeline_inworld_4" => "cell_pipeline4",
+                "drain_carry" => "cell_drain_carry",
+                "fsr_fg_proxy" => "cell_fsr_fg_proxy",
+                "recording_time_sample" => "cell_recording_time_sample",
+                "vram_governor_enforce" => "cell_vram_governor_enforce",
+                "denoiser_raw" => "cell_denoiser_raw",
+                "quality_shadows" => "cell_quality_shadows",
+                "quality_rt" => "cell_quality_rt",
+                "quality_reflection" => "cell_quality_reflection",
                 "pipeline_wait" => "wait",
                 "priority" => "prio",
                 "mods" => "mods_load",
@@ -5250,6 +5279,42 @@ impl App {
         self.toggle_card(ui, "stream_pool_12g", "cell_stream_pool_12g", "cell_stream_pool_12g_note", true);
         self.toggle_card(ui, "xma_simd", "cell_xma_simd", "cell_xma_simd_note", true);
         self.toggle_card(ui, "hybrid_um_shadow", "cell_hybrid_um_shadow", "cell_hybrid_um_shadow_note", true);
+        // V4.16 big pack cells, same rules. Heap compare
+        // sampling needs kernel emission; quality groups put
+        // their high keys back to default when turned off.
+        self.toggle_card(ui, "barrier_batch", "cell_barrier_batch", "cell_barrier_batch_note", true);
+        self.toggle_card(ui, "slab_reuse", "cell_slab_reuse", "cell_slab_reuse_note", true);
+        self.toggle_card(ui, "async_log", "cell_async_log", "cell_async_log_note", true);
+        self.toggle_card(ui, "heap_compare_sample", "cell_heap_compare_sample", "cell_heap_compare_sample_note", emit_on);
+        self.toggle_card(ui, "card_before_lazy", "cell_card_before_lazy", "cell_card_before_lazy_note", true);
+        self.toggle_card(ui, "send_early_out", "cell_send_early_out", "cell_send_early_out_note", true);
+        self.toggle_card(ui, "pipeline_inworld_4", "cell_pipeline4", "cell_pipeline4_note", true);
+        self.toggle_card(ui, "drain_carry", "cell_drain_carry", "cell_drain_carry_note", true);
+        self.toggle_card(ui, "fsr_fg_proxy", "cell_fsr_fg_proxy", "cell_fsr_fg_proxy_note", true);
+        self.toggle_card(ui, "recording_time_sample", "cell_recording_time_sample", "cell_recording_time_sample_note", true);
+        self.toggle_card(ui, "vram_governor_enforce", "cell_vram_governor_enforce", "cell_vram_governor_enforce_note", true);
+        self.toggle_card(ui, "denoiser_raw", "cell_denoiser_raw", "cell_denoiser_raw_note", true);
+        let was_quality_shadows = self.s.on("quality_shadows");
+        self.toggle_card(ui, "quality_shadows", "cell_quality_shadows", "cell_quality_shadows_note", true);
+        if was_quality_shadows && !self.s.on("quality_shadows") && let Some(layer) = &self.root.layer
+            && let Err(e) = play::quality_group_off(layer, self.s.get("game_dir"), "quality_shadows")
+        {
+            eprintln!("quality group not put back: {e}");
+        }
+        let was_quality_rt = self.s.on("quality_rt");
+        self.toggle_card(ui, "quality_rt", "cell_quality_rt", "cell_quality_rt_note", true);
+        if was_quality_rt && !self.s.on("quality_rt") && let Some(layer) = &self.root.layer
+            && let Err(e) = play::quality_group_off(layer, self.s.get("game_dir"), "quality_rt")
+        {
+            eprintln!("quality group not put back: {e}");
+        }
+        let was_quality_reflection = self.s.on("quality_reflection");
+        self.toggle_card(ui, "quality_reflection", "cell_quality_reflection", "cell_quality_reflection_note", true);
+        if was_quality_reflection && !self.s.on("quality_reflection") && let Some(layer) = &self.root.layer
+            && let Err(e) = play::quality_group_off(layer, self.s.get("game_dir"), "quality_reflection")
+        {
+            eprintln!("quality group not put back: {e}");
+        }
         head(ui, self.t("grp_extra"), false);
         let mut extra = self.s.get("extra").to_owned();
         let mut extra_focused = false;

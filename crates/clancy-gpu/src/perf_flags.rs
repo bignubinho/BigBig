@@ -151,6 +151,10 @@ pub(crate) const FLAGS: &[&str] = &[
     // runtime-only. V4.15: its sampling step likewise.
     "CLANCY_HYBRID_UM_SHADOW",
     "CLANCY_HYBRID_UM_SHADOW_EVERY",
+    // V4.16 big pack cells: opt-in, runtime-only.
+    "CLANCY_HEAP_COMPARE_EVERY",
+    "CLANCY_CARD_BEFORE_LAZY",
+    "CLANCY_SEND_EARLY_OUT",
 ];
 
 fn format_flag_log(var: &str, label: &str) -> String {
@@ -1276,6 +1280,54 @@ pub(crate) fn heap_resolve_no_clone() -> bool {
 pub(crate) fn heap_checksum_once() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_flag(&ON, "CLANCY_HEAP_CHECKSUM_ONCE", "perf: heap span checksum once (CLANCY_HEAP_CHECKSUM_ONCE)", false)
+}
+
+/// Heap span compare sampled
+/// (`CLANCY_HEAP_COMPARE_EVERY=<n>`, opt-in; 1/absent = every
+/// pass): with kernel emission on, the Rust snapshot and both
+/// checksums are built only 1 pass in every n and the kernel
+/// spans are trusted between samples. A divergence is then
+/// detected up to n-1 passes late; the sampled pass still
+/// falls back that same pass and disables the kernel.
+/// Runtime-only.
+#[inline]
+pub(crate) fn heap_compare_every() -> u64 {
+    static EVERY: OnceLock<u64> = OnceLock::new();
+    *EVERY.get_or_init(|| {
+        let value = std::env::var("CLANCY_HEAP_COMPARE_EVERY").ok();
+        let every = parse_heap_compare_every(value.as_deref());
+        tracing::info!(every, "perf: heap span compare every {every} passes (CLANCY_HEAP_COMPARE_EVERY)");
+        every
+    })
+}
+
+/// `CLANCY_HEAP_COMPARE_EVERY`'s value. Pure.
+fn parse_heap_compare_every(value: Option<&str>) -> u64 {
+    value
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&n| (1..=1024).contains(&n))
+        .unwrap_or(1)
+}
+
+/// Card-before flight names built lazily
+/// (`CLANCY_CARD_BEFORE_LAZY=1`, opt-in): the named set of
+/// compute flights in the air is built only where dirty or
+/// card copies actually need the touches answer, not on
+/// every submission. Same order and touches. Runtime-only.
+#[inline]
+pub(crate) fn card_before_lazy() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_flag(&ON, "CLANCY_CARD_BEFORE_LAZY", "perf: card-before flight names only when needed (CLANCY_CARD_BEFORE_LAZY)", false)
+}
+
+/// Small/heap send early-out (`CLANCY_SEND_EARLY_OUT=1`,
+/// opt-in): with no pieces, no owned sends and no heap
+/// copies queued, return before partitioning the owned
+/// list. Same sends. Runtime-only.
+#[inline]
+pub(crate) fn send_early_out() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_flag(&ON, "CLANCY_SEND_EARLY_OUT", "perf: small/heap send leaves early when empty (CLANCY_SEND_EARLY_OUT)", false)
 }
 
 /// Wide pool without the per-job wrapper

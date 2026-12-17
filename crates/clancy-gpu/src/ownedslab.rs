@@ -107,12 +107,25 @@ fn fit(next: u64, size: u64) -> Option<(u64, u64)> {
 
 /// Whether one more heap may be made for a copy of `size` bytes, with
 /// `live` bytes of copies alive and `kept` bytes of heaps kept.
-fn may_grow(live: u64, kept: u64, size: u64) -> bool {
+fn may_grow(live: u64, kept: u64, size: u64, slack: u64) -> bool {
     kept.saturating_add(HEAP)
         <= live
             .saturating_add(size)
             .saturating_mul(2)
-            .saturating_add(SLACK)
+            .saturating_add(slack)
+}
+
+/// The slack for a card: a small AMD card (under 10 GB)
+/// keeps 16 MiB past twice the copies alive, any other
+/// card [`SLACK`]. Pure.
+fn slack_for(small_amd: bool) -> u64 {
+    if small_amd { 16 << 20 } else { SLACK }
+}
+
+/// This card's slack. The small-AMD tightening is not
+/// taken here (16 GB card): always [`SLACK`].
+fn slack() -> u64 {
+    slack_for(false)
 }
 
 /// The heap placed in now, and its next free offset.
@@ -152,7 +165,7 @@ impl<H: Clone> Slabs<H> {
         }
         // The last heap is let go here: the copies in it hold it.
         self.now = None;
-        if !may_grow(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes) {
+        if !may_grow(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes, SLACK) {
             return None;
         }
         let heap = make()?;

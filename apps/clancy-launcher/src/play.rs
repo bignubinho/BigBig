@@ -170,6 +170,19 @@ pub fn settings_divergence_from(file: &Values, settings: &str) -> Vec<String> {
             "vsync" => "vsync",
             "frame_generation" => "frame generation",
             "frame_generator" => "frame generator",
+            "exposure" => "exposure",
+            "upscaler_sharpening" => "sharpening",
+            "texture_detail" => "texture detail",
+            "crowd_density" => "crowd density",
+            "traffic_density" => "traffic density",
+            "directional_shadow_quality" => "sun shadow quality",
+            "local_shadow_quality" => "light shadow quality",
+            "rt_directional_shadows" => "ray-traced sun shadows",
+            "rt_local_shadows" => "ray-traced light shadows",
+            "bvh_quality" => "ray-tracing structure quality",
+            "reflection_quality" => "reflection quality",
+            "mirror_quality" => "mirror quality",
+            "global_illumination_quality" => "ambient light quality",
             _ => continue,
         };
         if let Some(is) = crate::options::value_in(settings, key) {
@@ -337,6 +350,12 @@ fn frame_generation(file: &mut Values, choice: &str) {
         "mvfg 3x" => ("mvfg", "3x"),
         "mvfg 4x" => ("mvfg", "4x"),
         _ => {
+            // XeSS runs by variable and off runs nothing: the
+            // file's generator goes back to default so a stale
+            // FSR/DLSS generator does not sit there looking
+            // active (V4.16; `default` is the settings file's
+            // own word for the title's value).
+            file.push(("frame_generator", "default".into()));
             file.push(("frame_generation", "off".into()));
             return;
         }
@@ -417,6 +436,21 @@ pub fn menu_choices(s: &Settings, layer: Option<&Layer>) -> (Values, Values) {
     file.push(("first_person", s.get("first_person").into()));
     // V-Sync: the F10 menu's own switch (each present waits for the screen's refresh).
     file.push(("vsync", s.get("vsync").into()));
+    // V4.16 quality groups (visible image decision, off by
+    // default): on raises only that group to high; ultra
+    // above it in write_title_inis still wins, so the groups
+    // are not written while ultra is on. Turning a group off
+    // puts its high keys back to default once (ui.rs calls
+    // quality_group_off, like ultra_off).
+    if !s.on("quality_ultra") {
+        for (key, group) in QUALITY_GROUPS {
+            if s.on(key) {
+                for &k in *group {
+                    file.push((k, "high".into()));
+                }
+            }
+        }
+    }
     if s.get("window_mode") != "fullscreen" {
         menu.push(("display_mode", s.get("window_mode").into()));
     }
@@ -624,6 +658,39 @@ pub fn ultra_off(layer: &Layer, game_dir: &str) -> std::io::Result<()> {
         Err(e) => return Err(e),
     };
     let back = ultra_values(false, &now);
+    if back.is_empty() { Ok(()) } else { set_ini_values(&ini, &back) }
+}
+
+/// V4.16 quality groups: the launcher switch and the
+/// settings.ini keys it raises to `high` while on.
+pub const QUALITY_GROUPS: &[(&str, &[&str])] = &[
+    ("quality_shadows", &["directional_shadow_quality", "local_shadow_quality"]),
+    ("quality_rt", &["rt_directional_shadows", "rt_local_shadows", "bvh_quality"]),
+    ("quality_reflection", &["reflection_quality", "mirror_quality", "global_illumination_quality"]),
+];
+
+/// A quality group turned off: its keys that sit at `high`
+/// back to the title's own (`default`), once, like
+/// [`ultra_off`]. A key set by hand to another level stays.
+pub fn quality_group_off(layer: &Layer, game_dir: &str, key: &str) -> std::io::Result<()> {
+    let Some((_, group)) = QUALITY_GROUPS.iter().find(|(k, _)| *k == key) else { return Ok(()) };
+    let Some(id) = crate::paths::title_id(game_dir) else { return Ok(()) };
+    let ini = layer.home.join("data").join(id).join("settings.ini");
+    let now = match std::fs::read(&ini) {
+        Ok(b) => crate::options::decode(&b),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let back: Values = group
+        .iter()
+        .filter(|k| {
+            now.lines().rev().find_map(|l| {
+                let (name, value) = l.split_once('=')?;
+                name.trim().eq_ignore_ascii_case(k).then(|| value.trim().eq_ignore_ascii_case("high"))
+            }) == Some(true)
+        })
+        .map(|&k| (k, "default".to_owned()))
+        .collect();
     if back.is_empty() { Ok(()) } else { set_ini_values(&ini, &back) }
 }
 
@@ -1346,6 +1413,51 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
         // chunks and the ownership-verification cost at the
         // sampled landings; writes everything as before.
         set(&mut e, "CLANCY_HYBRID_UM_SHADOW", "1".into());
+    }
+    // V4.16 big pack cells, off by default in code; extra
+    // keeps the last word and no preset sets them. The safe
+    // ones are activated on Diego's install to test, with
+    // the switch to turn off; denoiser/quality stay his
+    // visible choice.
+    if s.on("barrier_batch") {
+        set(&mut e, "CLANCY_BARRIER_BATCH", "1".into());
+    }
+    if s.on("slab_reuse") {
+        set(&mut e, "CLANCY_SLAB_REUSE", "1".into());
+    }
+    if s.on("async_log") {
+        set(&mut e, "CLANCY_LOG_ASYNC", "1".into());
+    }
+    if s.on("heap_compare_sample") {
+        set(&mut e, "CLANCY_HEAP_COMPARE_EVERY", "16".into());
+    }
+    if s.on("card_before_lazy") {
+        set(&mut e, "CLANCY_CARD_BEFORE_LAZY", "1".into());
+    }
+    if s.on("send_early_out") {
+        set(&mut e, "CLANCY_SEND_EARLY_OUT", "1".into());
+    }
+    if s.on("pipeline_inworld_4") {
+        set(&mut e, "CLANCY_IN_WORLD_PIPELINE_WORKERS", "4".into());
+    }
+    if s.on("drain_carry") {
+        set(&mut e, "CLANCY_DRAIN_CARRY", "1".into());
+    }
+    if s.on("fsr_fg_proxy") && s.get("frame_generation").eq_ignore_ascii_case("fsr 2x") {
+        // Only with FSR generation chosen: under XeSS the
+        // AMD proxy must not take the swap chain.
+        set(&mut e, "CLANCY_FSR_FG_PROXY", "1".into());
+    }
+    if s.on("recording_time_sample") {
+        set(&mut e, "CLANCY_SUBRENDER_TIME_SAMPLE", "4".into());
+    }
+    if s.on("vram_governor_enforce") {
+        set(&mut e, "CLANCY_VRAM_GOVERNOR", "enforce".into());
+    }
+    if s.on("denoiser_raw") {
+        // Partial cleanup by variable only: off writes
+        // nothing, so the file's value (today off) stands.
+        set(&mut e, "CLANCY_TITLE_DENOISERS", "reflections raw".into());
     }
     if s.on("heap_kernel_emit") {
         // K1 emission: candidates from the kernel watch index
@@ -2310,7 +2422,13 @@ mod tests {
         assert!(!e.iter().any(|(n, _)| n == "CLANCY_XESS_FG"));
         let mut file = Values::new();
         frame_generation(&mut file, s.get("frame_generation"));
-        assert_eq!(file, vec![("frame_generation", "off".to_owned())]);
+        assert_eq!(
+            file,
+            vec![
+                ("frame_generator", "default".to_owned()),
+                ("frame_generation", "off".to_owned())
+            ]
+        );
         // Got: its multiplier and its folder.
         let xess = d.join("bin").join("xess");
         std::fs::create_dir_all(&xess).unwrap();
@@ -2880,6 +2998,7 @@ mod tests {
                 "upscaler mode launcher=quality F10=ultra quality",
                 "frame generation launcher=off F10=2x",
                 "vsync launcher=off F10=on",
+                "exposure launcher=+1.0 F10=+1.5",
             ]
         );
         // Agreement (case aside) and missing lines: no warning.
@@ -2936,6 +3055,97 @@ mod tests {
         }
         for preset in crate::profiles::ENGINE_PRESETS {
             for flag in flags {
+                assert!(!preset.extra.contains(flag), "{} ships {flag}", preset.id);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+
+    #[test]
+    fn bigpack416_cells_defaults_extra_quality_and_presets() {
+        // V4.16: fifteen cells off by default; on sets exactly
+        // their flags (FSR proxy only under FSR generation);
+        // extra wins; quality groups write high only while on
+        // and not under ultra; no preset sets a switch or
+        // ships a flag.
+        let d = scratch("bigpack416");
+        let layer = layer_in(&d, false, false);
+        let keys = [
+            "barrier_batch", "slab_reuse", "async_log", "heap_compare_sample",
+            "card_before_lazy", "send_early_out", "pipeline_inworld_4", "drain_carry",
+            "fsr_fg_proxy", "recording_time_sample", "vram_governor_enforce",
+            "denoiser_raw", "quality_shadows", "quality_rt", "quality_reflection",
+        ];
+        let flags = [
+            "CLANCY_BARRIER_BATCH", "CLANCY_SLAB_REUSE", "CLANCY_LOG_ASYNC",
+            "CLANCY_HEAP_COMPARE_EVERY", "CLANCY_CARD_BEFORE_LAZY", "CLANCY_SEND_EARLY_OUT",
+            "CLANCY_IN_WORLD_PIPELINE_WORKERS", "CLANCY_DRAIN_CARRY", "CLANCY_FSR_FG_PROXY",
+            "CLANCY_SUBRENDER_TIME_SAMPLE", "CLANCY_VRAM_GOVERNOR", "CLANCY_TITLE_DENOISERS",
+        ];
+        let mut s = Settings::default();
+        for key in keys {
+            assert!(!s.on(key), "{key} must be off by default");
+        }
+        let env = environment(&s, &layer, true, "0");
+        for flag in flags {
+            assert!(!env.iter().any(|(n, _)| n == flag), "{flag} leaked while off");
+        }
+        for key in keys {
+            s.set(key, "on");
+        }
+        // XeSS chosen: the FSR proxy must not take the chain.
+        s.set("frame_generation", "xess 2x");
+        let env = environment(&s, &layer, true, "0");
+        let get = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("CLANCY_BARRIER_BATCH"), Some("1"));
+        assert_eq!(get("CLANCY_SLAB_REUSE"), Some("1"));
+        assert_eq!(get("CLANCY_LOG_ASYNC"), Some("1"));
+        assert_eq!(get("CLANCY_HEAP_COMPARE_EVERY"), Some("16"));
+        assert_eq!(get("CLANCY_CARD_BEFORE_LAZY"), Some("1"));
+        assert_eq!(get("CLANCY_SEND_EARLY_OUT"), Some("1"));
+        assert_eq!(get("CLANCY_IN_WORLD_PIPELINE_WORKERS"), Some("4"));
+        assert_eq!(get("CLANCY_DRAIN_CARRY"), Some("1"));
+        assert_eq!(get("CLANCY_FSR_FG_PROXY"), None, "proxy under XeSS");
+        assert_eq!(get("CLANCY_SUBRENDER_TIME_SAMPLE"), Some("4"));
+        assert_eq!(get("CLANCY_VRAM_GOVERNOR"), Some("enforce"));
+        assert_eq!(get("CLANCY_TITLE_DENOISERS"), Some("reflections raw"));
+        s.set("frame_generation", "fsr 2x");
+        let env = environment(&s, &layer, true, "0");
+        let get = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("CLANCY_FSR_FG_PROXY"), Some("1"));
+        s.set("extra", "CLANCY_BARRIER_BATCH=0;CLANCY_VRAM_GOVERNOR=shadow");
+        let env = environment(&s, &layer, true, "0");
+        let get = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("CLANCY_BARRIER_BATCH"), Some("0"), "extra wins");
+        assert_eq!(get("CLANCY_VRAM_GOVERNOR"), Some("shadow"), "extra wins");
+        // Quality groups in the file choices.
+        let (file, _) = menu_choices(&s, Some(&layer));
+        for k in [
+            "directional_shadow_quality", "local_shadow_quality", "rt_directional_shadows",
+            "rt_local_shadows", "bvh_quality", "reflection_quality", "mirror_quality",
+            "global_illumination_quality",
+        ] {
+            assert!(file.contains(&(k, "high".to_owned())), "{k} high while on");
+        }
+        s.set("quality_ultra", "on");
+        let (file, _) = menu_choices(&s, Some(&layer));
+        assert!(!file.iter().any(|(k, _)| *k == "directional_shadow_quality"), "ultra wins");
+        for preset in crate::profiles::IMAGE_PRESETS {
+            for (key, _) in preset.settings {
+                assert!(!keys.contains(key), "{} sets a V4.16 cell", preset.id);
+            }
+        }
+        for preset in crate::profiles::ENGINE_PRESETS {
+            for flag in flags {
+                // The governor ships as shadow in presets by
+                // design; the enforce cell steps it up only
+                // where extra does not hold shadow (extra
+                // keeps the last word, asserted above).
+                if flag == "CLANCY_VRAM_GOVERNOR" {
+                    assert!(preset.extra.contains("CLANCY_VRAM_GOVERNOR=shadow"), "{} governor", preset.id);
+                    continue;
+                }
                 assert!(!preset.extra.contains(flag), "{} ships {flag}", preset.id);
             }
         }

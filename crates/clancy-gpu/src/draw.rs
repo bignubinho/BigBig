@@ -4693,7 +4693,19 @@ impl State {
         // B2 cell: the Rust checksum rides the cached
         // snapshot; off, it is recomputed below as before.
         let checksum_once = crate::perf_flags::heap_checksum_once();
-        let (spans, rust_checksum_cached) = if checksum_once {
+        // V4.16 compare sampling: with emission on and this
+        // pass not sampled, trust the kernel spans and skip
+        // the Rust snapshot/checksums. The sampled pass
+        // compares as before; a divergence there falls back
+        // that pass and disables the kernel (detected up to
+        // every-1 passes late, said in the cell note).
+        let compare_every = crate::perf_flags::heap_compare_every();
+        let compare_sampled =
+            compare_every <= 1 || (picks.passes.saturating_sub(1)) % compare_every == 0;
+        let trust_kernel = emit_on && !compare_sampled;
+        let (spans, rust_checksum_cached) = if trust_kernel {
+            (std::sync::Arc::from([]), None)
+        } else if checksum_once {
             let (spans, checksum) =
                 picks.published_spans_checksum(|s: &crate::shadow::Shadow| s.id());
             (spans, Some(checksum))
@@ -4709,7 +4721,15 @@ impl State {
         let mut holds: Vec<std::sync::Arc<crate::shadow::Shadow>> = Vec::new();
         if kernel_on {
             let kernel = picks.kernel.as_deref_mut().expect("kernel made above");
-            match kernel.flush().and_then(|()| kernel.emit(checksum_once)) {
+            match kernel.flush().and_then(|()| kernel.emit(checksum_once && compare_sampled)) {
+                Ok(()) if trust_kernel => {
+                    if probe || crate::perf_flags::heap_kernel_counters() {
+                        let deltas = kernel.counters_delta();
+                        crate::heap_kernel::record_kernel_deltas(deltas);
+                    }
+                    holds = kernel.take_holds();
+                    kernel_spans = Some(kernel.take_spans());
+                }
                 Ok(()) => {
                     // The compare runs every pass either way;
                     // B2 only changes where the two checksums
@@ -4752,8 +4772,13 @@ impl State {
                 }
             }
         }
+        let copies_count = kernel_spans.as_ref().map_or(spans.len(), |s| s.len());
+        let copies_mb = kernel_spans
+            .as_ref()
+            .map_or_else(|| spans.iter().map(|s| s.2 - s.1).sum::<u64>(), |s| s.iter().map(|s| s.2 - s.1).sum::<u64>())
+            >> 20;
         if probe {
-            sample.copies = spans.len() as u64;
+            sample.copies = copies_count as u64;
             t_spans = Some(std::time::Instant::now());
         }
         let slots_len = slots.len();
@@ -4902,7 +4927,7 @@ impl State {
             crate::heap_k2shadow::record_pass(all);
         }
         HEAP_PASS_VIEWS[0].fetch_add(slots_len as u64, Ordering::Relaxed);
-        HEAP_PASS_VIEWS[1].fetch_add(spans.len() as u64, Ordering::Relaxed);
+        HEAP_PASS_VIEWS[1].fetch_add(copies_count as u64, Ordering::Relaxed);
         HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
         HEAP_BUFFER_MICROS.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
         if crate::perf_flags::heap_burst_stats() {
@@ -4916,8 +4941,8 @@ impl State {
             tracing::debug!(
                 slots = slots_len,
                 views,
-                copies = spans.len(),
-                mb = spans.iter().map(|s| s.2 - s.1).sum::<u64>() >> 20,
+                copies = copies_count,
+                mb = copies_mb,
                 ms = started.elapsed().as_millis(),
                 "buffer views picked by index: those of the heap made ready"
             );

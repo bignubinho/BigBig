@@ -27,7 +27,7 @@ struct Fields {
 }
 
 impl Fields {
-    fn host(&self) -> D3D12_SAMPLER_DESC {
+    fn host(&self, point_mips: bool) -> D3D12_SAMPLER_DESC {
         let linear = |f: u32| u32::from(f == 1 || f == 3);
         // The console's point sampling is anisotropic point on both axes:
         // at 1x that is one point tap. The host's anisotropic filter would
@@ -48,7 +48,9 @@ impl Fields {
             _ => u32::from(compares),
         };
         let filter = if aniso {
-            0x55
+            // Anisotropic with point mips where the host has
+            // them and the title asks point (or none).
+            if point_mips && self.mip != 2 { 0x54 } else { 0x55 }
         } else {
             linear(self.min) << 4 | linear(self.mag) << 2 | u32::from(self.mip == 2)
         };
@@ -96,6 +98,11 @@ pub(crate) fn raised(level: u32, anisotropic: bool, floor: Option<u32>) -> u32 {
 /// minimum and maximum LOD, LOD bias, secondary bias, anisotropy, its bias
 /// and threshold, comparison, border color, then tuning words.
 pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
+    console_point(words, false)
+}
+
+/// [`console`] with the host's point-mip support said.
+fn console_point(words: &[u32; 27], point_mips: bool) -> D3D12_SAMPLER_DESC {
     let f = |i: usize| f32::from_bits(words[i]);
     Fields {
         mag: words[1],
@@ -110,7 +117,7 @@ pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
         compare: words[16],
         border: [f(17), f(18), f(19), f(20)],
     }
-    .host()
+    .host(point_mips)
 }
 
 /// The host LOD bias the title asks for: its own bias (word 11) plus,
@@ -140,7 +147,7 @@ fn level_bias(primary: f32, secondary: Option<f32>) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{raised, title_bias};
+    use super::{console_point as console, raised, title_bias, *};
 
     fn words(primary: f32, secondary: f32) -> [u32; 27] {
         let mut w = [0u32; 27];

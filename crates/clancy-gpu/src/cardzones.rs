@@ -321,7 +321,9 @@ fn marked(
     if !m.on {
         return;
     }
-    if m.marks.len() == limit() {
+    if m.marks.len() == limit()
+        || m.stamps.as_ref().is_some_and(|s| m.marks.len() + 2 >= s.count as usize)
+    {
         FULL.fetch_add(1, Ordering::Relaxed);
         return;
     }
@@ -424,8 +426,10 @@ pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'stati
     let mut layer = match spare {
         Some(layer) => layer,
         None => {
-            // One mark, the close's, and a measured read-back's.
-            let Some(stamps) = stamps(3) else {
+            // The first mark, a few inside marks (detile,
+            // XeSS inputs), the close's, and a measured
+            // read-back's.
+            let Some(stamps) = stamps(16) else {
                 return;
             };
             let zones = OnList::default();
@@ -438,6 +442,23 @@ pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'stati
     layer.sent = Sending::default();
     marked(list, &layer.zones, key(name), None, Cow::Borrowed(name));
     LAYERS.with(|l| l.borrow_mut().push(layer));
+}
+
+/// Inside `list`, a list of the layer's own that [`layer`]
+/// began: another mark under `name` (V4.16: detile
+/// dispatches inside the mip list, XeSS inputs inside the
+/// present copy), so the sums split that stretch out.
+/// Nothing where the list took no layer marks.
+pub(crate) fn layer_own(list: &ID3D12GraphicsCommandList, name: &'static str) {
+    if !on() {
+        return;
+    }
+    let at = list.as_raw() as usize;
+    LAYERS.with(|layers| {
+        if let Some(layer) = layers.borrow_mut().iter_mut().rev().find(|x| x.list == at && x.zones.marks().closed == 0) {
+            marked(list, &layer.zones, key(name), None, Cow::Borrowed(name));
+        }
+    });
 }
 
 /// Before `list`, a list of the layer's own that [`layer`] began, is

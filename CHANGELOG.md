@@ -11,6 +11,35 @@ Base: Clancy oficial v1.8.3, fork lado a lado, oficial intacto como rollback.
 Hardware de medição: RX 9070 16 GB + Ryzen 5 5600 + 32 GB DDR4-3200,
 2560×1440. Meta: tudo no full, 35 fps nativos, sem gráfico feio.
 
+## V4.16 - pack grande: peças do 1.9.6/1.9.7 + células de CPU
+
+- **Peças do Clancy 1.9.6/1.9.7 sem interruptor**: capacidades
+  da placa no registro, geometria de raio de luz sem índice,
+  uma leitura só por programa, visão recusada vira vazia,
+  buffer sai da classe antes da visão gravável, amostragem
+  pontual de verdade, buffers guardados para o próximo uso.
+- **Interruptores novos no Avançado** (desligados no código;
+  os seguros ativados na instalação do Diego para testar,
+  sempre com opção de desligar): juntar avisos da placa,
+  reaproveitar espaço livre, registro sem travar, conferir
+  memória 1 em 16, só montar lista se precisar, sair cedo
+  sem envio, quatro ajudantes de efeito, orçamento de
+  textura por quadro, quadros gerados pela placa AMD (só
+  com geração FSR), medir fases 1 em 4 e proteger memória
+  de vídeo.
+- **Decisão de imagem visível, desligada**: limpeza de
+  reflexo parcial e grupos de qualidade (sombras altas,
+  raio de luz alto, reflexo e luz altos). Ligar custa placa;
+  desligar volta ao padrão do jogo.
+- **Aviso de divergência completo**: exposição, nitidez,
+  detalhe de textura, multidão, trânsito e os grupos de
+  qualidade também são nomeados quando o F10 diverge.
+  Geração XeSS/desligada limpa o gerador residual do arquivo.
+- **Tempo de placa por fase ganha** detile e entradas do
+  XeSS como trechos próprios (só com o contador ligado).
+- Nenhum ganho de FPS é declarado: o juiz é o teste
+  dirigindo na mesma área densa, com o registro lido depois.
+
 ## V4.15 - aviso de divergência do F10 + correções da auditoria da área densa
 
 - **Aviso quando o menu do jogo (F10) diverge do launcher**:

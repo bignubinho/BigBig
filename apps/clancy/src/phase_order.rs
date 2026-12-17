@@ -94,6 +94,11 @@ static BATCHES_NO_ROOM: AtomicUsize = AtomicUsize::new(0);
 /// and the placed+moved total then: a line at most every
 /// ten seconds, and only where something moved since.
 static REPORTED_AT_US: AtomicUsize = AtomicUsize::new(0);
+/// V4.16 timing sample (`CLANCY_SUBRENDER_TIME_SAMPLE=<n>`,
+/// 1/absent = every phase): only 1 phase in every n is
+/// timed, so the running averages refresh n times slower.
+static TIME_SAMPLE: AtomicU32 = AtomicU32::new(1);
+static TIME_COUNTER: AtomicUsize = AtomicUsize::new(0);
 static REPORTED_MOVED: AtomicUsize = AtomicUsize::new(0);
 
 thread_local! {
@@ -153,6 +158,11 @@ fn boost_word(word: Option<&str>) -> Option<Boost> {
 /// build we have the queue for. Call after `crate::subrender`'s
 /// `recording_threads` and before the title runs.
 pub fn install(blake3_hex: &str, base: usize) {
+    if let Some(w) = clancy_core::switch::word("CLANCY_SUBRENDER_TIME_SAMPLE", &["1", "2", "4", "8", "16"]) {
+        let n = w.parse::<u32>().unwrap_or(1);
+        TIME_SAMPLE.store(n, Ordering::Relaxed);
+        tracing::info!("render phases: timing 1 phase in every {n} (CLANCY_SUBRENDER_TIME_SAMPLE)");
+    }
     let order = order_asked();
     let boost = boost_asked();
     if !order && boost.is_none() {
@@ -490,7 +500,10 @@ extern "system" fn exec(task: usize, context: usize, async_context: usize) -> u6
         // SAFETY: as above.
         let (function, id) = unsafe { (((phase + 0x08) as *const usize).read().wrapping_sub(base), ((phase + 0x1C) as *const u32).read()) };
         if order {
-            timed = Some((slot(id, function), now_us()));
+            let every = TIME_SAMPLE.load(Ordering::Relaxed).max(1) as usize;
+            if every <= 1 || TIME_COUNTER.fetch_add(1, Ordering::Relaxed) % every == 0 {
+                timed = Some((slot(id, function), now_us()));
+            }
         }
         if boost != 0 && (function == q.lighting || (id, function) == q.ray_tracing) {
             // SAFETY: the calling thread's pseudo handle.
