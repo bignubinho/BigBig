@@ -925,14 +925,22 @@ fn scheduler() -> Option<&'static Scheduler> {
             })
             .count();
         scheduler.workers_started.store(started, Ordering::Release);
-        #[cfg(feature = "diagnostics")]
-        tracing::debug!(workers = started, "dstorage: workers");
-        #[cfg(not(feature = "diagnostics"))]
-        if stats::ds_stats() {
-            tracing::info!(workers = started, "dstorage: workers");
-        } else {
-            tracing::debug!(workers = started, "dstorage: workers");
-        }
+        // V4.19: the effective worker count in info once,
+        // with its origin, in every build: a session log
+        // must say whether the cell, a manual extra value
+        // or the default chose it (the GPT audit read the
+        // cell and the preset value coexisting and could
+        // not tell which ran).
+        let workers_env = std::env::var("CLANCY_DSTORAGE_WORKERS")
+            .or_else(|_| std::env::var("DARNER_DSTORAGE_WORKERS"))
+            .ok();
+        tracing::info!(
+            workers = started,
+            landing = landing_started,
+            env = workers_env.as_deref().unwrap_or("absent"),
+            default_would_be = default_workers,
+            "dstorage: workers started"
+        );
         #[cfg(feature = "diagnostics")]
         clancy_gpu::on_report(stats::report);
     });
@@ -1190,7 +1198,11 @@ fn work(scheduler: &'static Scheduler) {
                 landing_prio(),
             ) {
                 Landing::Pool => {
-                    let (tier, queued_at) = (job.tier, Stamp::now_if(stats::ds_stats()));
+                    // V4.19: the stamp also feeds the landing-prio
+                    // 250 ms escalation; without it (stats off,
+                    // the playing state) escalation never fired
+                    // and the A/B behaved unlike the game.
+                    let (tier, queued_at) = (job.tier, Stamp::now_if(landing_prio()));
                     landing.push(LandingJob {
                         job,
                         result,

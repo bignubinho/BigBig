@@ -163,6 +163,9 @@ pub(crate) const FLAGS: &[&str] = &[
     "CLANCY_CARD_COMPARE_MERGE_RUNS",
     "CLANCY_REAPER_BATCH",
     "CLANCY_KEEP_SHOWN_STATS",
+    // V4.19 GPT audit counters: counting only, runtime-only.
+    "CLANCY_QUEUE_WHY_STATS",
+    "CLANCY_CULL_SUSPECT_STATS",
 ];
 
 fn format_flag_log(var: &str, label: &str) -> String {
@@ -195,6 +198,8 @@ v418_flag!(pace_precise, "CLANCY_PACE_PRECISE", "precise hybrid sleep for frame 
 v418_flag!(card_compare_merge_runs, "CLANCY_CARD_COMPARE_MERGE_RUNS", "merge overlapping card-compare hash runs");
 v418_flag!(reaper_batch, "CLANCY_REAPER_BATCH", "hand retired objects to the reaper in batches of 64");
 v418_flag!(keep_shown_stats, "CLANCY_KEEP_SHOWN_STATS", "count refused views shown as null (anti-flash sizing)");
+v418_flag!(queue_why_stats, "CLANCY_QUEUE_WHY_STATS", "count host queue waits by reason");
+v418_flag!(cull_suspect_stats, "CLANCY_CULL_SUSPECT_STATS", "count culling suspects outside the chain");
 
 /// Each dispatch dimension clamped to the host limit of
 /// 65,535 groups (V4.18, Tequila audit): only ever changes
@@ -2432,6 +2437,7 @@ const FLAG_DUMP_EXTRA: &[&str] = &[
     "CLANCY_DSTORAGE_LANDED_WORKERS",
     "CLANCY_DSTORAGE_PRIORITY",
     "CLANCY_DSTORAGE_WORKERS",
+    "CLANCY_INFLATE",
     "CLANCY_DYNAMIC_CHUNK",
     "CLANCY_IN_WORLD_PIPELINE_WORKERS",
     "CLANCY_SUBRENDER_WORKERS",

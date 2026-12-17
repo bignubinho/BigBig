@@ -251,6 +251,7 @@ const SEARCH_INDEX: &[(&str, usize)] = &[
     ("cell_rt_reduced", 5), ("cell_rt_no_hits", 5),
     ("cell_thin_empty_skip", 5), ("cell_dispatch_clamp", 5), ("cell_made_ready", 5), ("cell_mips_visible_prio", 5), ("cell_mips_expected_boost", 5), ("cell_mips_take_unlocked", 5), ("cell_reaper_batch", 5),
     ("cell_pace_precise", 5), ("cell_card_compare_merge_runs", 5), ("cell_antiflash_count", 5), ("cell_compiler_guard", 5), ("cell_mip_bias", 5), ("cell_zlib_store", 5), ("cell_no_shader_replace", 5),
+    ("cell_texture_distance_high_mat", 5), ("cell_ds_yield", 5), ("cell_inflate_libdeflate", 5), ("cell_ds_tex_prio", 5), ("cell_landing_prio", 5), ("cell_queue_why_stats", 5), ("cell_cull_suspect_stats", 5),
     ("mods_load", 6), ("store_ultimate", 6), ("store_vice_city", 6),
     ("spotify_title", 6), ("os_title", 6),
     ("t_ab", 7), ("t_zip", 7), ("t_logs", 7), ("t_cache", 7),
@@ -883,6 +884,12 @@ impl App {
             "CLANCY_COMPILER_GUARD" => Some("cell_compiler_guard"),
             "CLANCY_MIP_BIAS" => Some("cell_mip_bias"),
             "CLANCY_ZLIB_STORE" => Some("cell_zlib_store"),
+            "CLANCY_DS_YIELD" => Some("cell_ds_yield"),
+            "CLANCY_INFLATE" => Some("cell_inflate_libdeflate"),
+            "CLANCY_DS_TEX_PRIO" => Some("cell_ds_tex_prio"),
+            "CLANCY_LANDING_PRIO" => Some("cell_landing_prio"),
+            "CLANCY_QUEUE_WHY_STATS" => Some("cell_queue_why_stats"),
+            "CLANCY_CULL_SUSPECT_STATS" => Some("cell_cull_suspect_stats"),
             _ => None,
         };
         match key {
@@ -4265,6 +4272,13 @@ impl App {
                 "mip_bias" => "cell_mip_bias",
                 "zlib_store" => "cell_zlib_store",
                 "no_shader_replace" => "cell_no_shader_replace",
+                "texture_distance_high_mat" => "cell_texture_distance_high_mat",
+                "ds_yield" => "cell_ds_yield",
+                "inflate_libdeflate" => "cell_inflate_libdeflate",
+                "ds_tex_prio" => "cell_ds_tex_prio",
+                "landing_prio" => "cell_landing_prio",
+                "queue_why_stats" => "cell_queue_why_stats",
+                "cull_suspect_stats" => "cell_cull_suspect_stats",
                 "pipeline_wait" => "wait",
                 "priority" => "prio",
                 "mods" => "mods_load",
@@ -5375,6 +5389,22 @@ impl App {
         self.picker_card(ui, "mip_bias", "cell_mip_bias", "cell_mip_bias_note", true);
         self.toggle_card(ui, "zlib_store", "cell_zlib_store", "cell_zlib_store_note", true);
         self.toggle_card(ui, "no_shader_replace", "cell_no_shader_replace", "cell_no_shader_replace_note", true);
+        // V4.19 GPT six-front audit cells: high-material
+        // distance puts its 1 back to 0.5 when turned off;
+        // the rest are plain variable switches.
+        let was_texture_distance_high_mat = self.s.on("texture_distance_high_mat");
+        self.toggle_card(ui, "texture_distance_high_mat", "cell_texture_distance_high_mat", "cell_texture_distance_high_mat_note", true);
+        if was_texture_distance_high_mat && !self.s.on("texture_distance_high_mat") && let Some(layer) = &self.root.layer
+            && let Err(e) = play::texture_distance_high_mat_off(layer, self.s.get("game_dir"))
+        {
+            eprintln!("high-material distance not put back: {e}");
+        }
+        self.toggle_card(ui, "ds_yield", "cell_ds_yield", "cell_ds_yield_note", true);
+        self.toggle_card(ui, "inflate_libdeflate", "cell_inflate_libdeflate", "cell_inflate_libdeflate_note", true);
+        self.toggle_card(ui, "ds_tex_prio", "cell_ds_tex_prio", "cell_ds_tex_prio_note", true);
+        self.toggle_card(ui, "landing_prio", "cell_landing_prio", "cell_landing_prio_note", true);
+        self.toggle_card(ui, "queue_why_stats", "cell_queue_why_stats", "cell_queue_why_stats_note", true);
+        self.toggle_card(ui, "cull_suspect_stats", "cell_cull_suspect_stats", "cell_cull_suspect_stats_note", true);
         head(ui, self.t("grp_extra"), false);
         let mut extra = self.s.get("extra").to_owned();
         let mut extra_focused = false;
@@ -6730,7 +6760,6 @@ mod ui_tests {
         assert_eq!(top3_height(9), top3_height(3));
     }
 
-    #[test]
     #[test]
     fn readiness_chips_block_only_what_already_blocks() {
         // All good: nothing blocks.

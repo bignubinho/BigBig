@@ -97,6 +97,38 @@ fn suspect(name: &str) -> bool {
         && (n.contains("Cull") || n.contains("Visibility") || n.contains("Window"))
 }
 
+/// V4.19 (`CLANCY_CULL_SUSPECT_STATS=1`, opt-in,
+/// runtime-only): suspect pipeline descriptions counted
+/// per name (bounded: 64 names), a summary line every
+/// 512 suspect descriptions. Counting only: no program
+/// joins the chain from this. If a producer suspect is
+/// described often and flickers, a named flag is the
+/// next step, judged one name at a time.
+fn note_suspect_stats(name: &str) {
+    if !crate::perf_flags::cull_suspect_stats() {
+        return;
+    }
+    static COUNTS: std::sync::LazyLock<std::sync::Mutex<(u64, std::collections::HashMap<String, u64>)>> =
+        std::sync::LazyLock::new(|| std::sync::Mutex::new((0, std::collections::HashMap::new())));
+    if let Ok(mut counts) = COUNTS.lock() {
+        counts.0 += 1;
+        if counts.1.len() < 64 || counts.1.contains_key(name) {
+            *counts.1.entry(name.to_owned()).or_default() += 1;
+        }
+        if counts.0 % 512 == 0 {
+            let mut top: Vec<(&String, &u64)> = counts.1.iter().collect();
+            top.sort_by(|a, b| b.1.cmp(a.1));
+            let shown: Vec<String> = top.iter().take(8).map(|(n, c)| format!("{n}={c}")).collect();
+            tracing::info!(
+                total = counts.0,
+                names = counts.1.len(),
+                top = %shown.join(" "),
+                "cull suspect v1: descriptions of cull-shaped programs outside the chain"
+            );
+        }
+    }
+}
+
 /// A suspect name said once a session (bounded: the first 64 names).
 fn note_suspect(name: &str) {
     static SAID: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
@@ -124,6 +156,7 @@ pub(crate) fn of_container(stage: &str, container: &[u8]) -> bool {
     }
     if suspect(name) {
         note_suspect(name);
+        note_suspect_stats(name);
     }
     false
 }

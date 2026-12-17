@@ -85,6 +85,17 @@ pub(crate) struct PassSample {
     pub resolve_found_ns: u64,
     pub resolve_update_ns: u64,
     pub resolve_queue_ns: u64,
+    /// V4.19 phase marks (probe only): HEAP_PICKS lock wait
+    /// at pass entry, Rust snapshot vs kernel flush/emit
+    /// inside spans, refresh loop vs bulk hold inside
+    /// refresh, and final vector capacities (alloc proxy).
+    pub lock_us: u64,
+    pub spans_snapshot_us: u64,
+    pub spans_kernel_us: u64,
+    pub refresh_loop_us: u64,
+    pub hold_bulk_us: u64,
+    pub holds_capacity: u64,
+    pub slots_capacity: u64,
 }
 
 // Pass aggregates, by index.
@@ -118,7 +129,14 @@ const P_BYTES_DEFER: usize = 30;
 const P_BYTES_OWNED: usize = 31;
 const P_FRAME_LAST: usize = 32;
 const P_RESOLVE_MIRROR_NS: usize = 33; // 4: mirror, found, update, queue
-const P_N: usize = 37;
+const P_LOCK: usize = 37;
+const P_SPANS_SNAPSHOT: usize = 38;
+const P_SPANS_KERNEL: usize = 39;
+const P_REFRESH_LOOP: usize = 40;
+const P_HOLD_BULK: usize = 41;
+const P_HOLDS_CAP: usize = 42;
+const P_SLOTS_CAP: usize = 43;
+const P_N: usize = 44;
 
 static PASS: [AtomicU64; P_N] = [const { AtomicU64::new(0) }; P_N];
 /// Phase histograms: collect, bywatch, resolve, spans, refresh, total.
@@ -196,7 +214,7 @@ pub(crate) fn record_pass(s: &PassSample) {
         add(&PASS[P_ALL_US], s.total_us);
         return;
     }
-    let pairs: [(usize, u64); 28] = [
+    let pairs: [(usize, u64); 35] = [
         (P_COLLECT, s.collect_us),
         (P_BYWATCH, s.bywatch_us),
         (P_RESOLVE, s.resolve_us),
@@ -225,6 +243,13 @@ pub(crate) fn record_pass(s: &PassSample) {
         (P_RESOLVE_MIRROR_NS + 1, s.resolve_found_ns),
         (P_RESOLVE_MIRROR_NS + 2, s.resolve_update_ns),
         (P_RESOLVE_MIRROR_NS + 3, s.resolve_queue_ns),
+        (P_LOCK, s.lock_us),
+        (P_SPANS_SNAPSHOT, s.spans_snapshot_us),
+        (P_SPANS_KERNEL, s.spans_kernel_us),
+        (P_REFRESH_LOOP, s.refresh_loop_us),
+        (P_HOLD_BULK, s.hold_bulk_us),
+        (P_HOLDS_CAP, s.holds_capacity),
+        (P_SLOTS_CAP, s.slots_capacity),
     ];
     for (i, v) in pairs {
         add(&PASS[i], v);
@@ -297,7 +322,9 @@ fn format_pass(p: &[u64; P_N], hist: &[[u64; 8]; 6]) -> String {
          spans_us={:.1} spans_rebuild={:.2} refresh_us={:.1} other_us={:.1} total_us={:.1} \
          hist_collect={} hist_bywatch={} hist_resolve={} hist_spans={} hist_refresh={} hist_total={} \
          skip_unwatched={:.1} owned={:.1} owned_first={:.1} defer={:.1} defer_dup={:.1} \
-         bytes_defer_mb={:.2} bytes_owned_mb={:.2}",
+         bytes_defer_mb={:.2} bytes_owned_mb={:.2} \
+         lock_us={:.1} spans_snapshot_us={:.1} spans_kernel_us={:.1} \
+         refresh_loop_us={:.1} hold_bulk_us={:.1} holds_cap={:.0} slots_cap={:.0}",
         p[P_PASSES],
         p[P_FRAME_LAST],
         p[P_ALL_PASSES],
@@ -341,6 +368,13 @@ fn format_pass(p: &[u64; P_N], hist: &[[u64; 8]; 6]) -> String {
         avg(p[P_DEFER_DUP], n),
         avg(p[P_BYTES_DEFER], n) / 1_048_576.0,
         avg(p[P_BYTES_OWNED], n) / 1_048_576.0,
+        avg(p[P_LOCK], n),
+        avg(p[P_SPANS_SNAPSHOT], n),
+        avg(p[P_SPANS_KERNEL], n),
+        avg(p[P_REFRESH_LOOP], n),
+        avg(p[P_HOLD_BULK], n),
+        avg(p[P_HOLDS_CAP], n),
+        avg(p[P_SLOTS_CAP], n),
     )
 }
 

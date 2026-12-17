@@ -4381,6 +4381,11 @@ impl State {
         let mut t_collect = None;
         let mut t_resolve = None;
         let mut t_spans = None;
+        // V4.19 probe marks: lock wait, snapshot/kernel
+        // split, refresh-loop/bulk split.
+        let mut t_lock = None;
+        let mut t_snapshot = None;
+        let mut t_refresh_loop = None;
         // Diagnostics: the pass is a phase of its own (`crate::vmcalls`).
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::HeapPass);
         // Per host heap: what each slot's buffer view reads, kept from pass
@@ -4392,6 +4397,9 @@ impl State {
         // At a heap's first pass, and after more releases or changes than
         // their logs keep, it looks at all of them.
         let mut kept = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
+        if probe {
+            t_lock = Some(std::time::Instant::now());
+        }
         let picks = kept
             .get_or_insert_with(Default::default)
             .entry(std::ptr::from_ref(host) as usize)
@@ -4712,6 +4720,9 @@ impl State {
         } else {
             (picks.published_spans(), None)
         };
+        if probe {
+            t_snapshot = Some(std::time::Instant::now());
+        }
         // Kernel flush + bulk emit, compared against the Rust spans
         // every pass (count + order-independent checksum) in both K0
         // and K1: a mismatch refreshes from Rust this pass and
@@ -4877,21 +4888,32 @@ impl State {
             }
         }
         }
+        if probe {
+            t_refresh_loop = Some(std::time::Instant::now());
+            sample.holds_capacity = holds.capacity() as u64;
+            sample.slots_capacity = slots.capacity() as u64;
+        }
         if !holds.is_empty() {
             // K2 shadow: the bulk hold's own clock, only with the
             // flag on (the hold set is the residual target if the
-            // would-skip population is empty).
-            let hold_started = k2shadow.then(std::time::Instant::now);
+            // would-skip population is empty). V4.19: the probe
+            // reads the same clock for hold_bulk_us.
+            let hold_started = (k2shadow || probe).then(std::time::Instant::now);
             let first = list.hold_copies_bulk(&holds);
             if probe {
                 sample.owned_first += first as u64;
             }
             if let Some(started) = hold_started {
-                crate::heap_k2shadow::record_hold_bulk(
-                    holds.len() as u64,
-                    first as u64,
-                    started.elapsed().as_micros() as u64,
-                );
+                if probe {
+                    sample.hold_bulk_us = started.elapsed().as_micros() as u64;
+                }
+                if k2shadow {
+                    crate::heap_k2shadow::record_hold_bulk(
+                        holds.len() as u64,
+                        first as u64,
+                        started.elapsed().as_micros() as u64,
+                    );
+                }
             }
         }
         if let Some(kernel_spans) = kernel_spans.take() {
@@ -4915,6 +4937,10 @@ impl State {
             sample.resolve_us = at(t_resolve).saturating_sub(sample.collect_us);
             sample.spans_us = at(t_spans).saturating_sub(at(t_resolve));
             sample.refresh_us = total.saturating_sub(at(t_spans));
+            sample.lock_us = at(t_lock);
+            sample.spans_snapshot_us = at(t_snapshot).saturating_sub(at(t_resolve));
+            sample.spans_kernel_us = at(t_spans).saturating_sub(at(t_snapshot));
+            sample.refresh_loop_us = at(t_refresh_loop).saturating_sub(at(t_spans));
             sample.other_us = total.saturating_sub(
                 sample.collect_us + sample.resolve_us + sample.spans_us + sample.refresh_us,
             );

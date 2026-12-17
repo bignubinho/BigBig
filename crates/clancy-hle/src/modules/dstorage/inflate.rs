@@ -45,7 +45,9 @@ fn mode() -> Mode {
             );
             Mode::Streaming
         });
-        tracing::debug!(?mode, "dstorage: inflate");
+        // V4.19: info once, so an A/B leg names its decoder
+        // in a normal session log, not only in debug.
+        tracing::info!(?mode, "dstorage: inflate");
         mode
     })
 }

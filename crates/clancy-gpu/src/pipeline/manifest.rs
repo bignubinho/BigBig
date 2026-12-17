@@ -161,6 +161,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "CLANCY_HITCH",
     "CLANCY_CULL_FIRST",
     "CLANCY_CULL_FIRST_EXTRA",
+    "CLANCY_QUEUE_WHY_STATS",
+    "CLANCY_CULL_SUSPECT_STATS",
     "CLANCY_POOL_ZEROS",
     // BIGBIG streaming/texture admission (the launcher's `extra`): they
     // change where bytes wait and which thread detiles them, never a
@@ -637,7 +639,7 @@ pub(crate) fn load() {
         }
     };
     let count = entries.len();
-    let loaded = Loaded { mode, path, identity, state: Mutex::new(State { entries, dirty: false }) };
+    let loaded = Loaded { mode, path: path.clone(), identity, state: Mutex::new(State { entries, dirty: false }) };
     if MANIFEST.set(loaded).is_err() {
         return;
     }
@@ -653,7 +655,10 @@ pub(crate) fn load() {
             "pipeline warm manifest: made under another build, driver or another setting a pipeline depends on; not used, written anew"
         );
     } else {
-        tracing::debug!(file = found, ?mode, ms, "pipeline warm manifest: no entries");
+        // V4.19: info, not debug: a cold start with no
+        // manifest is exactly the session whose log must
+        // say so (the 16:32 cold rebuild had no line).
+        tracing::info!(file = found, ?mode, ms, path = %path.display(), "pipeline warm manifest: no entries, written anew");
     }
 }
 

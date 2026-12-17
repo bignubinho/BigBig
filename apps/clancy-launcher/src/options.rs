@@ -179,6 +179,13 @@ pub fn managed(s: &Settings) -> Vec<&'static str> {
     if s.on("quality_ultra") {
         keys.extend_from_slice(crate::play::ULTRA_KEYS);
     }
+    // V4.19: while the high-material distance switch is on
+    // the launcher writes the key at each Play, so the
+    // GAME OPTIONS page must not offer it as editable;
+    // off, it is the player's again.
+    if s.on("texture_distance_high_mat") {
+        keys.push("texture_distance_high_mat");
+    }
     keys
 }
 

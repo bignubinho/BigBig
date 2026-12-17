@@ -121,7 +121,12 @@ fn manifest_base() -> Option<&'static [u8; 32]> {
                 programs = m.programs.len(),
                 "shader cache: translations keyed by the translator's version (the release check's manifest holds here)"
             ),
+            // V4.19: say both reasons when both hold, so a
+            // release check is not run only to discover the
+            // profile also does not match this host.
             _ if !key::manifest_is_current() => tracing::info!(
+                profile_matches = m.profiles.iter().any(|p| p.signature == signature),
+                settings,
                 "shader cache: translations keyed by the translator's sources (no release check was made for this build)"
             ),
             _ => tracing::info!(

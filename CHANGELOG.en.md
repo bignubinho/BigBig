@@ -12,6 +12,38 @@ rollback. Measurement hardware: RX 9070 16 GB + Ryzen 5 5600 + 32 GB
 DDR4-3200, 2560×1440. Goal: everything on full, 35 native fps, no ugly
 picture.
 
+## V4.19 - GPT six-front audit (picture, CPU, GPU)
+
+- Picture: new high-detail material distance switch
+  (half scale to full, turning off returns to half),
+  activated on Diego's install; texture upgrades 10 to
+  20 on his install. Against material blur, with the
+  streaming/memory cost declared on the switch.
+  Launcher/F10 divergence now also names distance and
+  upgrades.
+- CPU/reads: new switches for read helpers sharing the
+  processor, unpacking reads in one go (a refused read
+  falls back to the old way) and first texture copy
+  first on read and on arrival, activated with the
+  switch to turn off. Fix: the arrival queue's 250 ms
+  escalation never fired without counters on; now it
+  does. The log says how many read helpers started and
+  where the number came from, and which unpacker ran.
+- New counters, log only: why one card queue waits for
+  the other, culling programs outside the protected
+  chain, join overflow cause (minimum depth and bottom
+  age) and new copy-pass phases (lock, snapshot, kernel,
+  loop, bulk).
+- Startup log: a missing pipeline manifest now shows in
+  the normal log, and the effect cache says both reasons
+  when both hold.
+- Out with a reason: the true compute queue stays off
+  (suspected of closing while loading), the 6 culling
+  programs land first as counting, and the effect
+  manifest is a process decision, not a silent fix.
+- No FPS gain is claimed: the judge is a driving test in
+  the same dense area, with the log read after.
+
 ## V4.18 - ranking pack (Vodka, Funk, OceanDrive, Tequila, Mothercore, Dagorhir)
 
 - Piece-by-piece audit of the ranking builds against our

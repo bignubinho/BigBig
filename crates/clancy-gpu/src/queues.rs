@@ -189,8 +189,48 @@ pub(crate) const WHY_SETUP: usize = 4;
 /// on the graphics queue (a wait on the relay's own fence).
 pub(crate) const WHY_FETCH: usize = 5;
 /// The reasons counted.
-#[cfg(feature = "diagnostics")]
 const WHYS: usize = 6;
+
+/// V4.19 (`CLANCY_QUEUE_WHY_STATS=1`, opt-in, runtime-only):
+/// waits inserted per queue x reason, untold textures and
+/// untold sends by kind, counted in the release build too.
+/// The diagnostics build already counted these behind its
+/// feature, which is not the playing build and cools the
+/// caches when used to measure; this is counting only, no
+/// ordering change. Off: one OnceLock load per wait.
+static WHY_COUNTS: [[std::sync::atomic::AtomicU64; WHYS]; 2] =
+    [const { [const { std::sync::atomic::AtomicU64::new(0) }; WHYS] }; 2];
+static WHY_UNTOLD_COUNTS: [[std::sync::atomic::AtomicU64; 2]; 2] =
+    [const { [const { std::sync::atomic::AtomicU64::new(0) }; 2] }; 2];
+static WHY_SENDS: [std::sync::atomic::AtomicU64; 6] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+fn why_stats_on() -> bool {
+    crate::perf_flags::queue_why_stats()
+}
+
+/// The V4.19 counter's line, per frame, on the report
+/// cadence; nothing while the flag is off.
+pub(crate) fn why_stats_line(frames: f64) {
+    if !why_stats_on() || frames <= 0.0 {
+        return;
+    }
+    use std::sync::atomic::Ordering::Relaxed;
+    let c = WHY_COUNTS.each_ref().map(|q| q.each_ref().map(|c| c.swap(0, Relaxed) as f64 / frames));
+    let u = WHY_UNTOLD_COUNTS.each_ref().map(|q| q.each_ref().map(|c| c.swap(0, Relaxed) as f64 / frames));
+    let s = WHY_SENDS.each_ref().map(|c| c.swap(0, Relaxed) as f64 / frames);
+    tracing::info!(
+        "queue why v1 per_frame graphics title={:.2} shared={:.2} send={:.2} untold={:.2} setup={:.2} fetch={:.2} untold_textures={:.1}/{:.1} compute title={:.2} shared={:.2} send={:.2} untold={:.2} setup={:.2} fetch={:.2} untold_textures={:.1}/{:.1} untold_sends readback={:.2} event_textures={:.2} mip_handles={:.2} object_textures={:.2} copies={:.2} tiles={:.2}",
+        c[GRAPHICS][WHY_TITLE], c[GRAPHICS][WHY_SHARED], c[GRAPHICS][WHY_SEND],
+        c[GRAPHICS][WHY_UNTOLD], c[GRAPHICS][WHY_SETUP], c[GRAPHICS][WHY_FETCH],
+        u[GRAPHICS][0], u[GRAPHICS][1],
+        c[COMPUTE][WHY_TITLE], c[COMPUTE][WHY_SHARED], c[COMPUTE][WHY_SEND],
+        c[COMPUTE][WHY_UNTOLD], c[COMPUTE][WHY_SETUP], c[COMPUTE][WHY_FETCH],
+        u[COMPUTE][0], u[COMPUTE][1],
+        s[SEND_READBACK], s[SEND_EVENT_TEXTURES], s[SEND_MIP_HANDLES],
+        s[SEND_OBJECT_TEXTURES], s[SEND_COPIES], s[SEND_TILES],
+    );
+}
 
 /// Diagnostics, since the last report, per host queue: the title's
 /// submissions prepared for it, the `ExecuteCommandLists` of their lists,
@@ -291,8 +331,9 @@ pub(crate) fn sent(queue: usize, beside: bool) {
 pub(crate) fn waited(queue: usize, why: usize) {
     #[cfg(feature = "diagnostics")]
     count(queue, 3 + why);
-    #[cfg(not(feature = "diagnostics"))]
-    let _ = (queue, why);
+    if why_stats_on() && why < WHYS {
+        WHY_COUNTS[queue][why].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 /// The textures `crate::host`'s `untold` and `bracketed` found for a
@@ -305,8 +346,11 @@ pub(crate) fn untold_textures(queue: usize, found: [u32; 2], waited: bool) {
             c.fetch_add(u64::from(n), std::sync::atomic::Ordering::Relaxed);
         }
     }
-    #[cfg(not(feature = "diagnostics"))]
-    let _ = (queue, found, waited);
+    if waited && why_stats_on() {
+        for (c, n) in WHY_UNTOLD_COUNTS[queue].iter().zip(found) {
+            c.fetch_add(u64::from(n), std::sync::atomic::Ordering::Relaxed);
+        }
+    }
 }
 
 /// The graphics queue was told to wait for [`WHY_UNTOLD`] by a send of the
@@ -314,8 +358,9 @@ pub(crate) fn untold_textures(queue: usize, found: [u32; 2], waited: bool) {
 pub(crate) fn untold_send(kind: usize) {
     #[cfg(feature = "diagnostics")]
     UNTOLD_SENDS[kind].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    #[cfg(not(feature = "diagnostics"))]
-    let _ = kind;
+    if why_stats_on() && kind < WHY_SENDS.len() {
+        WHY_SENDS[kind].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 /// A settle waited while compute flights were in the air (diagnostics).

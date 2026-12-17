@@ -11,6 +11,40 @@ Base: Clancy oficial v1.8.3, fork lado a lado, oficial intacto como rollback.
 Hardware de medição: RX 9070 16 GB + Ryzen 5 5600 + 32 GB DDR4-3200,
 2560×1440. Meta: tudo no full, 35 fps nativos, sem gráfico feio.
 
+## V4.19 - auditoria GPT seis frentes (imagem, CPU, GPU)
+
+- Imagem: interruptor novo de distância do material
+  detalhado (metade da escala para cheia, desligar volta
+  à metade), ativado na instalação do Diego; upgrades de
+  textura 10 para 20 na instalação dele. Contra a
+  massinha de material, com custo de leitura/memória
+  declarado no interruptor. Divergência entre launcher e
+  F10 agora nomeia também distância e upgrades.
+- CPU/leitura: interruptores novos para ajudantes
+  dividirem o processador, desempacotar leitura de uma
+  vez (recusada volta ao jeito antigo) e primeira copia
+  da textura primeiro na leitura e na chegada, ativados
+  com opcao de desligar. Correção: a escalada de 250 ms
+  da fila de chegada não disparava sem contadores
+  ligados; agora dispara. Registro diz quantos ajudantes
+  de leitura subiram e de onde veio o número, e qual
+  desempacotador rodou.
+- Contadores novos, só registro: por que uma fila da
+  placa espera a outra, programas de corte fora da cadeia
+  protegida, causa do overflow de join (profundidade
+  mínima e idade do fundo) e fases novas do passe de
+  copias (trava, retrato, núcleo, volta, lote).
+- Registro de abertura: manifesto de pipelines ausente
+  agora aparece no registro normal, e o cache de efeitos
+  diz os dois motivos quando os dois valem.
+- Fora com motivo: fila de calculo verdadeira segue
+  desligada (suspeita de fechar no carregamento), os 6
+  programas de corte entram primeiro como contagem, e
+  manifesto de efeitos e decisão de processo, não
+  correção silenciosa.
+- Nenhum ganho de FPS é declarado: o juiz e o teste
+  dirigindo na mesma área densa, com o registro lido depois.
+
 ## V4.18 - pacote do ranking (Vodka, Funk, OceanDrive, Tequila, Mothercore, Dagorhir)
 
 - Auditoria peça a peça dos builds do ranking contra o

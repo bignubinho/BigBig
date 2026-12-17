@@ -183,6 +183,8 @@ pub fn settings_divergence_from(file: &Values, settings: &str) -> Vec<String> {
             "reflection_quality" => "reflection quality",
             "mirror_quality" => "mirror quality",
             "global_illumination_quality" => "ambient light quality",
+            "texture_distance_high_mat" => "high-detail material texture distance",
+            "texture_upgrades_a_frame" => "texture upgrades a frame",
             _ => continue,
         };
         if let Some(is) = crate::options::value_in(settings, key) {
@@ -428,6 +430,24 @@ pub fn menu_choices(s: &Settings, layer: Option<&Layer>) -> (Values, Values) {
     file.push(("exposure", exposure(s.get("exposure"))));
     file.push(("texture_detail", s.get("texture_detail").into()));
     file.push(("texture_upgrades_a_frame", s.get("texture_upgrades").into()));
+    // V4.19 high-detail material texture distance
+    // (settings-only, off by default in code, activated
+    // on Diego's install): the file sits at 0.5, half
+    // the scale; on writes 1, the top of the title's
+    // list, so high-detail materials stay sharp from
+    // farther. Outside the ultra block on purpose:
+    // ultra does not cover this key, so ultra must not
+    // suppress the 1 and leave the 0.5. Off writes
+    // nothing; turning off puts a 1 back to 0.5 once
+    // (ui.rs calls texture_distance_high_mat_off; a 1
+    // set by hand in F10 goes back too, another value
+    // set by hand stays). No variable carries this
+    // file key, so `extra` has no word here. Cost:
+    // more high-detail texture asked from farther,
+    // streaming/VRAM; judge by eye + mip-gap.
+    if s.on("texture_distance_high_mat") {
+        file.push(("texture_distance_high_mat", "1".into()));
+    }
     // Population density (25% to 100%, live in F10 too): the launcher's
     // sliders are the choice, written like the other menu choices; a
     // change made in F10 stays until a slider moves (to_write).
@@ -713,6 +733,20 @@ fn keys_back_to_default(
     keys: &[&'static str],
     from: &str,
 ) -> std::io::Result<()> {
+    keys_back_to(layer, game_dir, keys, from, "default")
+}
+
+/// [`keys_back_to_default`] to a named value instead of the
+/// title's own: the V4.19 high-material distance returns to
+/// the 0.5 this install started from, not to an unknown
+/// title default that would silently move the A/B baseline.
+fn keys_back_to(
+    layer: &Layer,
+    game_dir: &str,
+    keys: &[&'static str],
+    from: &str,
+    to: &str,
+) -> std::io::Result<()> {
     let Some(id) = crate::paths::title_id(game_dir) else { return Ok(()) };
     let ini = layer.home.join("data").join(id).join("settings.ini");
     let now = match std::fs::read(&ini) {
@@ -728,7 +762,7 @@ fn keys_back_to_default(
                 name.trim().eq_ignore_ascii_case(k).then(|| value.trim().eq_ignore_ascii_case(from))
             }) == Some(true)
         })
-        .map(|&k| (k, "default".to_owned()))
+        .map(|&k| (k, to.to_owned()))
         .collect();
     if back.is_empty() { Ok(()) } else { set_ini_values(&ini, &back) }
 }
@@ -746,6 +780,14 @@ pub fn quality_group_off(layer: &Layer, game_dir: &str, key: &str) -> std::io::R
 /// switch's text); another level set by hand stays.
 pub fn rt_reduced_off(layer: &Layer, game_dir: &str) -> std::io::Result<()> {
     keys_back_to_default(layer, game_dir, RT_REDUCED_KEYS, "low")
+}
+
+/// High-detail material distance turned off: a `1` in the
+/// file back to the 0.5 it started from, once. A `1` set by
+/// hand in F10 goes back too (declared in the switch's
+/// text); another value set by hand stays.
+pub fn texture_distance_high_mat_off(layer: &Layer, game_dir: &str) -> std::io::Result<()> {
+    keys_back_to(layer, game_dir, &["texture_distance_high_mat"], "1", "0.5")
 }
 
 /// The translator's version the shader cache keys on, as `clancy.exe shader-key` says it.
@@ -1566,6 +1608,35 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
     }
     if s.on("no_shader_replace") {
         set(&mut e, "CLANCY_SHADER_REPLACE", "0".into());
+    }
+    // V4.19 GPT six-front audit cells: engine flags that
+    // already existed without a switch, off by default in
+    // code, the safe ones activated on Diego's install
+    // with the switch to turn off; extra keeps the last
+    // word and no preset sets them. ds_yield cedes the
+    // core every 4 finished reads; inflate_libdeflate is
+    // the whole-buffer decoder (a refused stream falls
+    // back to streaming); ds_tex_prio/landing_prio put
+    // first texture copies ahead in the read/landing
+    // queues inside their anti-starvation guards;
+    // queue_why_stats/cull_suspect_stats only count.
+    if s.on("ds_yield") {
+        set(&mut e, "CLANCY_DS_YIELD", "1".into());
+    }
+    if s.on("inflate_libdeflate") {
+        set(&mut e, "CLANCY_INFLATE", "libdeflate".into());
+    }
+    if s.on("ds_tex_prio") {
+        set(&mut e, "CLANCY_DS_TEX_PRIO", "1".into());
+    }
+    if s.on("landing_prio") {
+        set(&mut e, "CLANCY_LANDING_PRIO", "1".into());
+    }
+    if s.on("queue_why_stats") {
+        set(&mut e, "CLANCY_QUEUE_WHY_STATS", "1".into());
+    }
+    if s.on("cull_suspect_stats") {
+        set(&mut e, "CLANCY_CULL_SUSPECT_STATS", "1".into());
     }
     if s.on("rt_no_hits") {
         // V4.17 diagnostic only, off by default and never
@@ -3441,6 +3512,125 @@ mod tests {
         }
         for preset in crate::profiles::ENGINE_PRESETS {
             assert!(!preset.extra.contains("CLANCY_RT_NO_HITS"), "{} ships no-hits", preset.id);
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn v419_gpt_cells_defaults_env_settings_extra_and_presets() {
+        // V4.19 GPT six-front audit: seven cells off by
+        // default in code; the six variable cells write
+        // exactly their flag, extra keeps the last word;
+        // high-material distance writes 1 (also under
+        // ultra, which does not cover the key), off writes
+        // nothing, turning off puts 1 back to 0.5 and
+        // leaves a hand-set value; divergence names both
+        // texture keys; managed() follows the switch; no
+        // preset sets a switch or ships a flag.
+        let d = scratch("v419");
+        let layer = layer_in(&d, false, false);
+        let mut s = Settings::default();
+        let toggles = [
+            "texture_distance_high_mat", "ds_yield",
+            "inflate_libdeflate", "ds_tex_prio", "landing_prio",
+            "queue_why_stats", "cull_suspect_stats",
+        ];
+        for key in toggles {
+            assert!(!s.on(key), "{key} must be off by default");
+        }
+        let env = environment(&s, &layer, true, "0");
+        for flag in [
+            "CLANCY_DS_YIELD", "CLANCY_INFLATE", "CLANCY_DS_TEX_PRIO",
+            "CLANCY_LANDING_PRIO", "CLANCY_QUEUE_WHY_STATS",
+            "CLANCY_CULL_SUSPECT_STATS",
+        ] {
+            assert!(!env.iter().any(|(n, _)| n == flag), "{flag} leaked while off");
+        }
+        let (file, _) = menu_choices(&s, Some(&layer));
+        assert!(
+            !file.iter().any(|(n, _)| *n == "texture_distance_high_mat"),
+            "high_mat written while off"
+        );
+        assert!(!crate::options::managed(&s).contains(&"texture_distance_high_mat"));
+        for key in toggles {
+            s.set(key, "on");
+        }
+        let env = environment(&s, &layer, true, "0");
+        let get = |e: &Vec<(String, String)>, k: &str| {
+            e.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone())
+        };
+        for (flag, want) in [
+            ("CLANCY_DS_YIELD", "1"),
+            ("CLANCY_INFLATE", "libdeflate"),
+            ("CLANCY_DS_TEX_PRIO", "1"),
+            ("CLANCY_LANDING_PRIO", "1"),
+            ("CLANCY_QUEUE_WHY_STATS", "1"),
+            ("CLANCY_CULL_SUSPECT_STATS", "1"),
+        ] {
+            assert_eq!(get(&env, flag).as_deref(), Some(want), "{flag}");
+        }
+        let (file, _) = menu_choices(&s, Some(&layer));
+        let values: Vec<&str> = file
+            .iter()
+            .filter(|(n, _)| *n == "texture_distance_high_mat")
+            .map(|(_, v)| v.as_str())
+            .collect();
+        assert_eq!(values, ["1"], "high_mat on");
+        assert!(crate::options::managed(&s).contains(&"texture_distance_high_mat"));
+        // Ultra does not cover the key: the 1 still writes.
+        s.set("quality_ultra", "on");
+        let (file, _) = menu_choices(&s, Some(&layer));
+        assert!(
+            file.iter().any(|(n, v)| *n == "texture_distance_high_mat" && v == "1"),
+            "high_mat suppressed under ultra"
+        );
+        s.set("quality_ultra", "off");
+        // Extra keeps the last word on the variable cells.
+        s.set("extra", "CLANCY_DS_YIELD=0;CLANCY_INFLATE=zlib");
+        let env = environment(&s, &layer, true, "0");
+        assert_eq!(get(&env, "CLANCY_DS_YIELD").as_deref(), Some("0"), "extra wins");
+        assert_eq!(get(&env, "CLANCY_INFLATE").as_deref(), Some("zlib"), "extra wins");
+        s.set("extra", "");
+        // Divergence names the texture keys.
+        let (file, _) = menu_choices(&s, Some(&layer));
+        let div = settings_divergence_from(
+            &file,
+            "texture_distance_high_mat = 0.5\ntexture_upgrades_a_frame = 10\n",
+        );
+        assert!(div.iter().any(|l| l.contains("high-detail material")), "{div:?}");
+        assert!(div.iter().any(|l| l.contains("texture upgrades")), "{div:?}");
+        // Turning high_mat off: 1 back to 0.5, hand-set stays.
+        let game = d.join("game");
+        std::fs::create_dir_all(&game).unwrap();
+        std::fs::write(game.join("MicrosoftGame.config"), "<TitleId>7952987A</TitleId>").unwrap();
+        let data = d.join("data").join("7952987A");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(
+            data.join("settings.ini"),
+            "texture_distance_high_mat = 1\r\ntexture_distance_all = 2\r\n",
+        )
+        .unwrap();
+        texture_distance_high_mat_off(&layer, game.to_str().unwrap()).unwrap();
+        let now = std::fs::read_to_string(data.join("settings.ini")).unwrap();
+        assert!(now.contains("texture_distance_high_mat = 0.5"), "{now}");
+        assert!(now.contains("texture_distance_all = 2"), "outside the switch: {now}");
+        std::fs::write(data.join("settings.ini"), "texture_distance_high_mat = 0.375\n").unwrap();
+        texture_distance_high_mat_off(&layer, game.to_str().unwrap()).unwrap();
+        let now = std::fs::read_to_string(data.join("settings.ini")).unwrap();
+        assert!(now.contains("0.375"), "hand-set value stays: {now}");
+        for preset in crate::profiles::IMAGE_PRESETS {
+            for (key, _) in preset.settings {
+                assert!(!toggles.contains(key), "{} sets a V4.19 cell", preset.id);
+            }
+        }
+        for preset in crate::profiles::ENGINE_PRESETS {
+            for flag in [
+                "CLANCY_DS_YIELD", "CLANCY_INFLATE", "CLANCY_DS_TEX_PRIO",
+                "CLANCY_LANDING_PRIO", "CLANCY_QUEUE_WHY_STATS",
+                "CLANCY_CULL_SUSPECT_STATS",
+            ] {
+                assert!(!preset.extra.contains(flag), "{} ships {flag}", preset.id);
+            }
         }
         let _ = std::fs::remove_dir_all(&d);
     }

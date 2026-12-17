@@ -206,6 +206,19 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("mip_bias", "off"),
     ("zlib_store", "off"),
     ("no_shader_replace", "off"),
+    // V4.19 GPT six-front audit cells: off by default in
+    // code; the safe ones activated on Diego's install
+    // with the switch to turn off. texture_distance_
+    // high_mat is settings-only (0.5 -> 1); the DS cells
+    // are engine flags that already existed without a
+    // switch; queue/cull are counters only.
+    ("texture_distance_high_mat", "off"),
+    ("ds_yield", "off"),
+    ("inflate_libdeflate", "off"),
+    ("ds_tex_prio", "off"),
+    ("landing_prio", "off"),
+    ("queue_why_stats", "off"),
+    ("cull_suspect_stats", "off"),
 ];
 
 /// The keys a Reset puts back to their defaults: every choice of the pages (the game folder is
@@ -266,6 +279,7 @@ pub const PROFILE_KEYS: &[&str] = &[
     "rt_reduced", "rt_no_hits",
     "thin_empty_skip", "dispatch_clamp", "made_ready", "mips_visible_prio", "mips_expected_boost", "mips_take_unlocked", "reaper_batch",
     "pace_precise", "card_compare_merge_runs", "antiflash_count", "compiler_guard", "mip_bias", "zlib_store", "no_shader_replace",
+    "texture_distance_high_mat", "ds_yield", "inflate_libdeflate", "ds_tex_prio", "landing_prio", "queue_why_stats", "cull_suspect_stats",
 ];
 
 /// The keys a profile never carries: folders, the launcher's language,
@@ -310,6 +324,7 @@ const CHOICE_KEYS: &[&str] = &[
     "rt_reduced", "rt_no_hits",
     "thin_empty_skip", "dispatch_clamp", "made_ready", "mips_visible_prio", "mips_expected_boost", "mips_take_unlocked", "reaper_batch",
     "pace_precise", "card_compare_merge_runs", "antiflash_count", "compiler_guard", "mip_bias", "zlib_store", "no_shader_replace",
+    "texture_distance_high_mat", "ds_yield", "inflate_libdeflate", "ds_tex_prio", "landing_prio", "queue_why_stats", "cull_suspect_stats",
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]

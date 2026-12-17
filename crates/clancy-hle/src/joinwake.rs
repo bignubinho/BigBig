@@ -257,10 +257,22 @@ struct Counters {
     depth_hist: [AtomicU64; 5],
     would_wake_nested: AtomicU64,
     overflow_wake_calls: AtomicU64,
+    // V4.19 join-cause counters (append-only; indices 37+
+    // in take()): overflow by age of the stack's bottom
+    // (<100 ms / 100 ms-1 s / >1 s: young = legitimate
+    // burst, old = stale entry) and ends of unknown
+    // graphs while joins are open.
+    overflow_age: [AtomicU64; 3],
+    end_unknown: AtomicU64,
 }
 
 /// Maxima over the window, swapped out by the report thread (not deltas).
 static MAX_DEPTH: AtomicU64 = AtomicU64::new(0);
+/// V4.19: shallowest depth a join opened at in the window
+/// (swapped out by the report thread). Returning to 0
+/// between bursts = legitimate depth; staying above 0
+/// window after window = a leaked stack entry.
+static DEPTH_MIN: AtomicU64 = AtomicU64::new(u64::MAX);
 static OUTER_AGE_MAX_MS: AtomicU64 = AtomicU64::new(0);
 
 static C: Counters = Counters {
@@ -304,6 +316,8 @@ static C: Counters = Counters {
     ],
     would_wake_nested: AtomicU64::new(0),
     overflow_wake_calls: AtomicU64::new(0),
+    overflow_age: [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)],
+    end_unknown: AtomicU64::new(0),
 };
 
 /// One open join: graph, start in ticks, whether this chain woke
@@ -609,6 +623,7 @@ fn entered(graph: u64, ret_off: u64, count: u32, nodes: u32, t: u64) {
         C.joins.fetch_add(1, Relaxed);
         C.depth_hist[depth.min(4)].fetch_add(1, Relaxed);
         MAX_DEPTH.fetch_max(depth as u64, Relaxed);
+        DEPTH_MIN.fetch_min(depth as u64, Relaxed);
         if depth > 0 {
             C.nested.fetch_add(1, Relaxed);
             let age_ms = t.saturating_sub(stack0.0[0].start) / ticks_ms();
@@ -774,6 +789,14 @@ fn entered(graph: u64, ret_off: u64, count: u32, nodes: u32, t: u64) {
     });
     if matches!(pushed, Ok(false)) {
         C.overflow.fetch_add(1, Relaxed);
+        // V4.19: age of the stack's bottom at the overflow.
+        let age_ms = if depth > 0 {
+            t.saturating_sub(stack0.0[0].start) / ticks_ms()
+        } else {
+            0
+        };
+        let bucket = if age_ms < 100 { 0 } else if age_ms < 1000 { 1 } else { 2 };
+        C.overflow_age[bucket].fetch_add(1, Relaxed);
     }
 }
 /// The join's end (0x145098990, rcx = the graph), any thread. Only an end
@@ -785,7 +808,15 @@ unsafe extern "C" fn ended(regs: *mut Regs) {
     let Ok(mut stack) = OPEN.try_with(Cell::get) else {
         return;
     };
+    let depth_before = stack.1.min(stack.0.len());
     let Some((open, out_of_order)) = open_pop(&mut stack, graph) else {
+        // V4.19: an end for a graph this thread never
+        // opened, while joins are open: candidate end of
+        // an overflowed join, or a reused graph address.
+        // Counted only; the silent path is unchanged.
+        if depth_before > 0 {
+            C.end_unknown.fetch_add(1, Relaxed);
+        }
         return;
     };
     let _ = OPEN.try_with(|o| o.set(stack));
@@ -935,7 +966,7 @@ unsafe fn setup(base: usize, mut mode: Mode) -> bool {
                     .map(|(a, b)| a.wrapping_sub(*b))
                     .collect();
                 before = now;
-                if std::panic::catch_unwind(|| line(&d, ": 30 s", Some(C.longest.swap(0, Relaxed)), MAX_DEPTH.swap(0, Relaxed), OUTER_AGE_MAX_MS.swap(0, Relaxed))).is_err() {
+                if std::panic::catch_unwind(|| line(&d, ": 30 s", Some(C.longest.swap(0, Relaxed)), MAX_DEPTH.swap(0, Relaxed), OUTER_AGE_MAX_MS.swap(0, Relaxed), DEPTH_MIN.swap(u64::MAX, Relaxed))).is_err() {
                     return;
                 }
             }
@@ -943,7 +974,7 @@ unsafe fn setup(base: usize, mut mode: Mode) -> bool {
     true
 }
 
-const N: usize = 37;
+const N: usize = 41;
 
 fn take() -> [u64; N] {
     [
@@ -984,10 +1015,14 @@ fn take() -> [u64; N] {
         C.depth_hist[4].load(Relaxed),
         C.would_wake_nested.load(Relaxed),
         C.overflow_wake_calls.load(Relaxed),
+        C.overflow_age[0].load(Relaxed),
+        C.overflow_age[1].load(Relaxed),
+        C.overflow_age[2].load(Relaxed),
+        C.end_unknown.load(Relaxed),
     ]
 }
 
-fn line(d: &[u64], when: &str, longest: Option<u64>, max_depth: u64, outer_age_max_ms: u64) {
+fn line(d: &[u64], when: &str, longest: Option<u64>, max_depth: u64, outer_age_max_ms: u64, depth_min: u64) {
     let tpms = ticks_ms() as f64;
     let m = mode();
     let mark = MARK_MS.load(Relaxed);
@@ -1042,6 +1077,12 @@ fn line(d: &[u64], when: &str, longest: Option<u64>, max_depth: u64, outer_age_m
         d[30], d[31], d[32], d[33], d[34],
         d[21], d[22], d[28], d[29], d[23], d[24],
         d[25], d[26], d[27], d[35], d[36],
+    );
+    // V4.19 join-cause segment, appended.
+    tracing::info!(
+        "join wake cause v1: depth_min {} (0 = stack empties between bursts); overflow by bottom age <100ms/100ms-1s/>1s {}/{}/{}; end of unknown graph while open {}",
+        if depth_min == u64::MAX { -1 } else { depth_min as i64 },
+        d[37], d[38], d[39], d[40],
     );
 }
 
