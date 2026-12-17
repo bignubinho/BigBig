@@ -3233,6 +3233,7 @@ fn create() -> windows::core::Result<Host> {
                 "perf: CLANCY_MIPS_COPY_QUEUE=1 only counts and does not route to the copy queue while CLANCY_MIPS_PARTITION=1"
             );
         }
+        crate::perf_flags::dump_flags_if_asked();
         say_card(adapter.as_ref());
         tracing::info!("host device: D3D12 device made");
         Ok(Host {
@@ -19005,20 +19006,15 @@ impl Host {
         let Some([own, shared]) = self.video_memory_groups() else {
             return;
         };
-        tracing::debug!(
-            "video memory as the system counts it, {}: the card's own: budget {} MB, in use {} MB, {} MB could still be \
-             reserved, {} MB reserved; the PC's shared with the card: budget {} MB, in use {} MB, {} MB could still be \
-             reserved, {} MB reserved",
-            when,
-            own[0] >> 20,
-            own[1] >> 20,
-            own[2] >> 20,
-            own[3] >> 20,
-            shared[0] >> 20,
-            shared[1] >> 20,
-            shared[2] >> 20,
-            shared[3] >> 20
-        );
+        // V4.07: the same line, at info only with
+        // CLANCY_DXGI_BUDGET_LOG (the diag_counters cell); the
+        // cadence and the query are the ones that already ran.
+        let line = crate::perf_flags::budget_line(when, own, shared);
+        if crate::perf_flags::dxgi_budget_log() {
+            tracing::info!("{line}");
+        } else {
+            tracing::debug!("{line}");
+        }
     }
 
     /// A buffer in system memory that the CPU maps (write-back, so reading

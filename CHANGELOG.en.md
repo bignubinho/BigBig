@@ -12,6 +12,26 @@ rollback. Measurement hardware: RX 9070 16 GB + Ryzen 5 5600 + 32 GB
 DDR4-3200, 2560×1440. Goal: everything on full, 35 native fps, no ugly
 picture.
 
+## V4.07 - complete diagnostic counters (opt-in OFF)
+
+- The "Diagnostic counters" switch (V4.06) now also turns on
+  `CLANCY_DS_STATS` (DirectStorage queue/inflight/histogram/
+  waits/fallbacks) and `CLANCY_TEX_AGE` (texture age and
+  deferred-visible, the drain A/B's judge), which had been left
+  out. Two new log-only flags join it, off by default and set
+  by the same switch: `CLANCY_DXGI_BUDGET_LOG` (the DXGI
+  budget/use/reservation line that was already queried,
+  promoted from debug to info on the same cadence, no new poll
+  or shed) and `CLANCY_FLAG_DUMP` (a one-time alphabetical dump
+  of effective/absent flags at startup, so the diff between
+  A/B legs is only the cell). Cost visible in the switch note
+  in all 11 languages: log volume and a tiny CPU cost, identical
+  on both sides. Off, no flag reaches the environment; `extra`
+  still has the last word and no preset touches the switch.
+- No FPS or texture gain is claimed: this is the counter
+  baseline for Diego's A/B, same route, no frame generation,
+  one factor at a time.
+
 ## V4.06 - A/B cells in the launcher (opt-in OFF) + honest DirectSlab counter
 
 - Advanced gains an "A/B cells (opt-in, off by default)"

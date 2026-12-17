@@ -124,6 +124,9 @@ pub(crate) const FLAGS: &[&str] = &[
     "CLANCY_DESCRIPTOR_CENSUS",
     // Bogdy/LARP audit counters (V4.00): counting only, runtime-only.
     "CLANCY_BOGDY_AUDIT_STATS",
+    // V4.07 diagnostic counters: logging only, runtime-only.
+    "CLANCY_DXGI_BUDGET_LOG",
+    "CLANCY_FLAG_DUMP",
 ];
 
 fn format_flag_log(var: &str, label: &str) -> String {
@@ -1982,8 +1985,127 @@ pub(crate) fn shader_compile_stats() -> bool {
     env_flag(&ON, "CLANCY_SHADER_COMPILE_STATS", "perf: shader compile counters (CLANCY_SHADER_COMPILE_STATS)", false)
 }
 
+/// DXGI budget line at info (`CLANCY_DXGI_BUDGET_LOG=1`, opt-in OFF,
+/// V4.07): promotes the existing `log_video_memory` debug line to
+/// info on the cadence that already queries it. No new poll, no
+/// shed, no budget-change registration. Runtime-only.
+#[inline]
+pub(crate) fn dxgi_budget_log() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_flag(&ON, "CLANCY_DXGI_BUDGET_LOG", "perf: DXGI budget line at info (CLANCY_DXGI_BUDGET_LOG)", false)
+}
+
+/// One budget group as `used/budget MB (pct%)`, or `n/a` when the
+/// system gave no budget (never a measured-looking 0%). Pure.
+pub(crate) fn budget_group_text(used: u64, budget: u64) -> String {
+    if budget == 0 {
+        return format!("{} MB in use, budget n/a", used >> 20);
+    }
+    format!("{} / {} MB ({}%)", used >> 20, budget >> 20, used.saturating_mul(100) / budget)
+}
+
+/// The whole DXGI budget line for both groups. Pure; `own`/`shared`
+/// are [budget, used, available_for_reservation, reserved] bytes.
+pub(crate) fn budget_line(when: &str, own: [u64; 4], shared: [u64; 4]) -> String {
+    format!(
+        "video memory as the system counts it, {when}: the card's own: {}, {} MB could still be reserved, {} MB reserved; the PC's shared with the card: {}, {} MB could still be reserved, {} MB reserved",
+        budget_group_text(own[1], own[0]),
+        own[2] >> 20,
+        own[3] >> 20,
+        budget_group_text(shared[1], shared[0]),
+        shared[2] >> 20,
+        shared[3] >> 20,
+    )
+}
+
+/// Effective-flag dump (`CLANCY_FLAG_DUMP=1`, opt-in OFF, V4.07):
+/// one info line per known flag at startup, alphabetical, raw
+/// value or `absent`, so the diff between A/B legs is only the
+/// cell. Read-only; runtime-only.
+#[inline]
+pub(crate) fn flag_dump() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_flag(&ON, "CLANCY_FLAG_DUMP", "perf: effective flag dump (CLANCY_FLAG_DUMP)", false)
+}
+
+/// Flags read outside this module (HLE/DirectStorage, placement,
+/// title workers) that the dump also names. Values are read raw
+/// from the environment; absence is said, never guessed.
+const FLAG_DUMP_EXTRA: &[&str] = &[
+    "CLANCY_ASYNC_COMPUTE",
+    "CLANCY_CORES",
+    "CLANCY_DS_STATS",
+    "CLANCY_DSTORAGE_LANDED_WORKERS",
+    "CLANCY_DSTORAGE_PRIORITY",
+    "CLANCY_DSTORAGE_WORKERS",
+    "CLANCY_DYNAMIC_CHUNK",
+    "CLANCY_IN_WORLD_PIPELINE_WORKERS",
+    "CLANCY_SUBRENDER_WORKERS",
+    "CLANCY_THIN_PRIORITY",
+    "CLANCY_THIN_THREADS",
+];
+
+/// Every flag the dump names: this module's plus the extras,
+/// alphabetical, no duplicates. Pure.
+pub(crate) fn flag_dump_names() -> Vec<&'static str> {
+    let mut names: Vec<&'static str> = FLAGS.iter().chain(FLAG_DUMP_EXTRA).copied().collect();
+    names.sort_unstable();
+    names.dedup();
+    names
+}
+
+/// One dump line: `flag dump: NAME=value`, `=absent` when unset,
+/// `=empty` when set blank (a typo/blank keeps the default, and
+/// the dump must not hide that). Pure.
+pub(crate) fn flag_dump_line(name: &str, value: Option<&str>) -> String {
+    match value {
+        None => format!("flag dump: {name}=absent"),
+        Some(v) if v.trim().is_empty() => format!("flag dump: {name}=empty"),
+        Some(v) => format!("flag dump: {name}={}", v.trim()),
+    }
+}
+
+/// Says the dump once, if asked. Called at host-device creation,
+/// beside the card line.
+pub(crate) fn dump_flags_if_asked() {
+    if !flag_dump() {
+        return;
+    }
+    for name in flag_dump_names() {
+        let value = std::env::var(name).ok();
+        tracing::info!("{}", flag_dump_line(name, value.as_deref()));
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn budget_line_says_na_without_a_budget_never_zero_percent() {
+        let mib = 1u64 << 20;
+        assert_eq!(super::budget_group_text(512 * mib, 0), "512 MB in use, budget n/a");
+        assert_eq!(super::budget_group_text(8 * 1024 * mib, 16 * 1024 * mib), "8192 / 16384 MB (50%)");
+        let line = super::budget_line("with the memory line", [16 * 1024 * mib, 8 * 1024 * mib, 1024 * mib, 0], [0, 256 * mib, 0, 0]);
+        assert!(line.contains("8192 / 16384 MB (50%)"), "{line}");
+        assert!(line.contains("budget n/a"), "{line}");
+        assert!(!line.contains("(0%)"), "{line}");
+    }
+
+    #[test]
+    fn flag_dump_is_alphabetical_deduped_and_says_absent() {
+        let names = super::flag_dump_names();
+        let mut sorted = names.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(names, sorted);
+        for want in ["CLANCY_DS_STATS", "CLANCY_TEX_AGE", "CLANCY_FLAG_DUMP", "CLANCY_DXGI_BUDGET_LOG"] {
+            assert!(names.contains(&want), "{want} missing from the dump");
+        }
+        assert_eq!(super::flag_dump_line("CLANCY_X", None), "flag dump: CLANCY_X=absent");
+        assert_eq!(super::flag_dump_line("CLANCY_X", Some("  ")), "flag dump: CLANCY_X=empty");
+        assert_eq!(super::flag_dump_line("CLANCY_X", Some(" 1 ")), "flag dump: CLANCY_X=1");
+        assert_eq!(super::flag_dump_line("CLANCY_X", Some("lixo")), "flag dump: CLANCY_X=lixo");
+    }
+
     #[test]
     fn early_most_defaults_by_at_creation_and_clamps() {
         assert_eq!(super::parse_early_most(None, false), 2048);

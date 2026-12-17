@@ -1008,12 +1008,23 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
         set(&mut e, "CLANCY_DRAIN_VISIBLE_EXTRA_MB", "12".into());
     }
     if s.on("diag_counters") {
-        // Counters only, no behaviour change: mip wanted-vs-shown,
-        // descriptor census and drain cap/EMA, said in the log
-        // every 1,000 submissions. Cost: log volume, tiny CPU.
+        // Counters only, no behaviour change (V4.07 extends the
+        // V4.06 set with the two judges it lacked): mip
+        // wanted-vs-shown, descriptor census, drain cap/EMA,
+        // DirectStorage queue/inflight/wait/fallback counters and
+        // texture age/deferred-visible, plus the DXGI budget line
+        // at info on the existing memory-line cadence and a
+        // one-time alphabetical dump of effective flags so the
+        // diff between A/B legs is only the cell. Cost: log
+        // volume (DS report every ~5 s, ~150 dump lines once),
+        // tiny CPU; identical on both sides of an A/B.
         set(&mut e, "CLANCY_MIP_GAP", "1".into());
         set(&mut e, "CLANCY_DESCRIPTOR_CENSUS", "1".into());
         set(&mut e, "CLANCY_DRAIN_STATS", "1".into());
+        set(&mut e, "CLANCY_DS_STATS", "1".into());
+        set(&mut e, "CLANCY_TEX_AGE", "1".into());
+        set(&mut e, "CLANCY_DXGI_BUDGET_LOG", "1".into());
+        set(&mut e, "CLANCY_FLAG_DUMP", "1".into());
     }
     if s.on("detile_joblist") {
         // One GPU detile dispatch per run segment (job list)
@@ -2213,6 +2224,10 @@ mod tests {
             "CLANCY_MIP_GAP",
             "CLANCY_DESCRIPTOR_CENSUS",
             "CLANCY_DRAIN_STATS",
+            "CLANCY_DS_STATS",
+            "CLANCY_TEX_AGE",
+            "CLANCY_DXGI_BUDGET_LOG",
+            "CLANCY_FLAG_DUMP",
             "CLANCY_DETILE_JOBLIST",
             "CLANCY_DETILE_JOBLIST_GROUP",
             "CLANCY_HEAP_KERNEL",
@@ -2234,17 +2249,22 @@ mod tests {
         assert_eq!(get("CLANCY_MIP_GAP"), Some("1"));
         assert_eq!(get("CLANCY_DESCRIPTOR_CENSUS"), Some("1"));
         assert_eq!(get("CLANCY_DRAIN_STATS"), Some("1"));
+        assert_eq!(get("CLANCY_DS_STATS"), Some("1"));
+        assert_eq!(get("CLANCY_TEX_AGE"), Some("1"));
+        assert_eq!(get("CLANCY_DXGI_BUDGET_LOG"), Some("1"));
+        assert_eq!(get("CLANCY_FLAG_DUMP"), Some("1"));
         assert_eq!(get("CLANCY_DETILE_JOBLIST"), Some("1"));
         assert_eq!(get("CLANCY_DETILE_JOBLIST_GROUP"), Some("1"));
         assert_eq!(get("CLANCY_HEAP_KERNEL"), Some("1"));
         // Emission is a different cell and is never set here.
         assert_eq!(get("CLANCY_HEAP_KERNEL_EMIT"), None);
         // extra keeps the last word, and the override is listed.
-        s.set("extra", "CLANCY_DRAIN_VISIBLE_EXTRA_MB=0;CLANCY_MIP_GAP=0");
+        s.set("extra", "CLANCY_DRAIN_VISIBLE_EXTRA_MB=0;CLANCY_MIP_GAP=0;CLANCY_DS_STATS=0");
         let env = environment(&s, &layer, true, "0");
         let get = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
         assert_eq!(get("CLANCY_DRAIN_VISIBLE_EXTRA_MB"), Some("0"));
         assert_eq!(get("CLANCY_MIP_GAP"), Some("0"));
+        assert_eq!(get("CLANCY_DS_STATS"), Some("0"));
         let overrides = extra_overrides(&s, &layer);
         assert!(overrides.iter().any(|(n, was, now)| {
             n == "CLANCY_DRAIN_VISIBLE_EXTRA_MB" && was == "12" && now == "0"

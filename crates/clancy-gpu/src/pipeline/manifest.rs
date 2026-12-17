@@ -355,6 +355,9 @@ const RUNTIME_ONLY: &[&str] = &[
     "CLANCY_DESCRIPTOR_CENSUS",
     // Bogdy/LARP audit counters: logging only.
     "CLANCY_BOGDY_AUDIT_STATS",
+    // V4.07 diagnostic counters: logging only.
+    "CLANCY_DXGI_BUDGET_LOG",
+    "CLANCY_FLAG_DUMP",
     "CLANCY_DIRECT_SLAB",
     "CLANCY_SENDPREP_SPLIT",
     "CLANCY_PIPELINE_PREBIND",

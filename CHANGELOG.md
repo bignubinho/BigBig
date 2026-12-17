@@ -11,6 +11,27 @@ Base: Clancy oficial v1.8.3, fork lado a lado, oficial intacto como rollback.
 Hardware de medição: RX 9070 16 GB + Ryzen 5 5600 + 32 GB DDR4-3200,
 2560×1440. Meta: tudo no full, 35 fps nativos, sem gráfico feio.
 
+## V4.07 - contadores de diagnóstico completos (opt-in OFF)
+
+- O interruptor "Contadores de diagnóstico" (V4.06) agora liga
+  também `CLANCY_DS_STATS` (fila/inflight/histograma/esperas/
+  fallbacks do DirectStorage) e `CLANCY_TEX_AGE` (idade de
+  textura e deferred-visible, o juiz do A/B de drain), que
+  tinham ficado fora. Somam-se duas flags novas só de log,
+  desligadas por padrão e ligadas pelo mesmo interruptor:
+  `CLANCY_DXGI_BUDGET_LOG` (a linha de budget/uso/reserva do
+  DXGI que já era consultada, promovida de debug para info na
+  mesma cadência, sem poll nem shed novo) e `CLANCY_FLAG_DUMP`
+  (dump único alfabético das flags efetivas/ausentes na
+  abertura, para o diff entre as pernas do A/B ser só a
+  célula). Custo visível na nota do interruptor nos 11
+  idiomas: volume de log e CPU pequena, igual nos dois lados.
+  Desligado, nenhuma flag chega ao ambiente; o `extra` continua
+  com a última palavra e nenhum preset mexe no interruptor.
+- Nenhum ganho de FPS ou textura é declarado: é a baseline de
+  contadores para o A/B do Diego, mesma rota, sem frame
+  generation, um fator por vez.
+
 ## V4.06 - c?lulas A/B no launcher (opt-in OFF) + contador DirectSlab honesto
 
 - Avan?ado ganha a se??o "C?lulas A/B (opt-in, desligadas por
