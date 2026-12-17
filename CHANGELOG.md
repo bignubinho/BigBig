@@ -11,6 +11,24 @@ Base: Clancy oficial v1.8.3, fork lado a lado, oficial intacto como rollback.
 Hardware de medição: RX 9070 16 GB + Ryzen 5 5600 + 32 GB DDR4-3200,
 2560×1440. Meta: tudo no full, 35 fps nativos, sem gráfico feio.
 
+## V4.17 - raio de luz reduzido + diagnóstico sem acerto
+
+- **Raio de luz reduzido** (interruptor novo no Avançado,
+  desligado no código e ativado na instalação do Diego para
+  testar, sempre com opção de desligar): baixa luz do
+  ambiente, reflexo e sombra das luzes para o mínimo, onde
+  hoje estão no padrão do jogo. Imagem mais simples e pode
+  ficar mais escura; vale no próximo abrir. Desligar volta
+  ao padrão do jogo. Qualidade ultra e os grupos de
+  qualidade altos vencem esse mínimo.
+- **Diagnóstico: raio de luz sem acerto** (interruptor novo,
+  desligado e não ativado): só para medir quanto custa o
+  raio de luz -- nenhum raio acerta, a imagem quebra de
+  propósito e os efeitos são refeitos na primeira abertura.
+  Não é para jogar.
+- Nenhum ganho de FPS é declarado: o juiz é o teste
+  dirigindo na mesma área densa, com o registro lido depois.
+
 ## V4.16 - pack grande: peças do 1.9.6/1.9.7 + células de CPU
 
 - **Peças do Clancy 1.9.6/1.9.7 sem interruptor**: capacidades

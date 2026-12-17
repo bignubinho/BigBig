@@ -450,6 +450,31 @@ pub fn menu_choices(s: &Settings, layer: Option<&Layer>) -> (Values, Values) {
                 }
             }
         }
+        // V4.17 reduced ray tracing (settings-only, off by
+        // default in code, activated on Diego's install):
+        // ambient light, reflection and light shadows at
+        // `low`, the floor of their scale, where the file
+        // still sits at the title's `default`. Ultra above
+        // wins (not written while ultra is on, like the
+        // quality groups) and a quality group covering a
+        // key wins over the low for that key, so the file
+        // never carries both words for one key. Turning it
+        // off puts its `low` keys back to `default` once
+        // (ui.rs calls rt_reduced_off, like quality_group_off;
+        // a `low` set by hand in F10 goes back too, and the
+        // divergence warning names these keys while they
+        // differ). No variable carries these file keys, so
+        // `extra` has no word here.
+        if s.on("rt_reduced") {
+            for &k in RT_REDUCED_KEYS {
+                let covered = QUALITY_GROUPS
+                    .iter()
+                    .any(|(key, group)| s.on(key) && group.contains(&k));
+                if !covered {
+                    file.push((k, "low".into()));
+                }
+            }
+        }
     }
     if s.get("window_mode") != "fullscreen" {
         menu.push(("display_mode", s.get("window_mode").into()));
@@ -669,11 +694,25 @@ pub const QUALITY_GROUPS: &[(&str, &[&str])] = &[
     ("quality_reflection", &["reflection_quality", "mirror_quality", "global_illumination_quality"]),
 ];
 
-/// A quality group turned off: its keys that sit at `high`
+/// V4.17 reduced ray tracing: the settings.ini keys the
+/// `rt_reduced` switch puts at `low` while on (ambient
+/// light, reflection, light shadows -- the three still at
+/// the title's `default` on Diego's install; ray-traced
+/// shadows, the structure and the mirror already sit at
+/// `low` there and are not this switch's to move).
+pub const RT_REDUCED_KEYS: &[&str] = &[
+    "global_illumination_quality", "reflection_quality", "local_shadow_quality",
+];
+
+/// `keys` that sit at `from` in the title's `settings.ini`
 /// back to the title's own (`default`), once, like
 /// [`ultra_off`]. A key set by hand to another level stays.
-pub fn quality_group_off(layer: &Layer, game_dir: &str, key: &str) -> std::io::Result<()> {
-    let Some((_, group)) = QUALITY_GROUPS.iter().find(|(k, _)| *k == key) else { return Ok(()) };
+fn keys_back_to_default(
+    layer: &Layer,
+    game_dir: &str,
+    keys: &[&'static str],
+    from: &str,
+) -> std::io::Result<()> {
     let Some(id) = crate::paths::title_id(game_dir) else { return Ok(()) };
     let ini = layer.home.join("data").join(id).join("settings.ini");
     let now = match std::fs::read(&ini) {
@@ -681,17 +720,32 @@ pub fn quality_group_off(layer: &Layer, game_dir: &str, key: &str) -> std::io::R
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e),
     };
-    let back: Values = group
+    let back: Values = keys
         .iter()
         .filter(|k| {
             now.lines().rev().find_map(|l| {
                 let (name, value) = l.split_once('=')?;
-                name.trim().eq_ignore_ascii_case(k).then(|| value.trim().eq_ignore_ascii_case("high"))
+                name.trim().eq_ignore_ascii_case(k).then(|| value.trim().eq_ignore_ascii_case(from))
             }) == Some(true)
         })
         .map(|&k| (k, "default".to_owned()))
         .collect();
     if back.is_empty() { Ok(()) } else { set_ini_values(&ini, &back) }
+}
+
+/// A quality group turned off: its keys that sit at `high`
+/// back to the title's own (`default`), once.
+pub fn quality_group_off(layer: &Layer, game_dir: &str, key: &str) -> std::io::Result<()> {
+    let Some((_, group)) = QUALITY_GROUPS.iter().find(|(k, _)| *k == key) else { return Ok(()) };
+    keys_back_to_default(layer, game_dir, group, "high")
+}
+
+/// Reduced ray tracing turned off: its keys that sit at
+/// `low` back to the title's own (`default`), once. A
+/// `low` set by hand in F10 goes back too (declared in the
+/// switch's text); another level set by hand stays.
+pub fn rt_reduced_off(layer: &Layer, game_dir: &str) -> std::io::Result<()> {
+    keys_back_to_default(layer, game_dir, RT_REDUCED_KEYS, "low")
 }
 
 /// The translator's version the shader cache keys on, as `clancy.exe shader-key` says it.
@@ -1458,6 +1512,17 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
         // Partial cleanup by variable only: off writes
         // nothing, so the file's value (today off) stands.
         set(&mut e, "CLANCY_TITLE_DENOISERS", "reflections raw".into());
+    }
+    if s.on("rt_no_hits") {
+        // V4.17 diagnostic only, off by default and never
+        // activated on Diego's install: every ray misses,
+        // so ray-traced shadow, ambient light and reflection
+        // come out wrong on purpose -- it measures the trace
+        // ceiling, it is not a way to play. The flag is part
+        // of the shader cache key, so the first start with
+        // it (and the first back without it) retranslates
+        // shaders. Extra keeps the last word, as everywhere.
+        set(&mut e, "CLANCY_RT_NO_HITS", "1".into());
     }
     if s.on("heap_kernel_emit") {
         // K1 emission: candidates from the kernel watch index
@@ -3148,6 +3213,96 @@ mod tests {
                 }
                 assert!(!preset.extra.contains(flag), "{} ships {flag}", preset.id);
             }
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn rtoff417_cells_defaults_extra_ultra_quality_and_presets() {
+        // V4.17: rt_reduced (settings-only low) and rt_no_hits
+        // (diagnostic variable) off by default in code; on,
+        // exactly low on the three file keys / CLANCY_RT_NO_HITS=1;
+        // extra wins over the diagnostic; ultra and a covering
+        // quality group win over the low; turning rt_reduced off
+        // puts its low keys back to default and leaves a hand-set
+        // level; no preset sets a switch or ships the flag.
+        let d = scratch("rtoff417");
+        let layer = layer_in(&d, false, false);
+        let mut s = Settings::default();
+        for key in ["rt_reduced", "rt_no_hits"] {
+            assert!(!s.on(key), "{key} must be off by default");
+        }
+        let env = environment(&s, &layer, true, "0");
+        assert!(!env.iter().any(|(n, _)| n == "CLANCY_RT_NO_HITS"), "no-hits leaked while off");
+        let (file, _) = menu_choices(&s, Some(&layer));
+        for k in RT_REDUCED_KEYS {
+            assert!(!file.iter().any(|(n, _)| *n == *k), "{k} written while rt_reduced off");
+        }
+        // Diagnostic on: exactly its flag; extra keeps the last word.
+        s.set("rt_no_hits", "on");
+        let env = environment(&s, &layer, true, "0");
+        let get = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("CLANCY_RT_NO_HITS"), Some("1"));
+        s.set("extra", "CLANCY_RT_NO_HITS=0");
+        let env = environment(&s, &layer, true, "0");
+        let get = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("CLANCY_RT_NO_HITS"), Some("0"), "extra wins");
+        s.set("extra", "");
+        // Reduced on: low on exactly its three keys, once each.
+        s.set("rt_reduced", "on");
+        let (file, _) = menu_choices(&s, Some(&layer));
+        for k in RT_REDUCED_KEYS {
+            let values: Vec<&str> = file.iter().filter(|(n, _)| *n == *k).map(|(_, v)| v.as_str()).collect();
+            assert_eq!(values, ["low"], "{k} while rt_reduced on");
+        }
+        // A covering quality group wins over the low for its keys:
+        // high once, no low beside it; the uncovered key stays low.
+        s.set("quality_reflection", "on");
+        let (file, _) = menu_choices(&s, Some(&layer));
+        for k in ["global_illumination_quality", "reflection_quality"] {
+            let values: Vec<&str> = file.iter().filter(|(n, _)| *n == k).map(|(_, v)| v.as_str()).collect();
+            assert_eq!(values, ["high"], "{k} quality group wins");
+        }
+        let values: Vec<&str> = file
+            .iter()
+            .filter(|(n, _)| *n == "local_shadow_quality")
+            .map(|(_, v)| v.as_str())
+            .collect();
+        assert_eq!(values, ["low"], "local shadow still reduced");
+        s.set("quality_reflection", "off");
+        // Ultra wins: the reduced keys are not written at all
+        // (write_title_inis puts ultra over them).
+        s.set("quality_ultra", "on");
+        let (file, _) = menu_choices(&s, Some(&layer));
+        for k in RT_REDUCED_KEYS {
+            assert!(!file.iter().any(|(n, _)| *n == *k), "{k} written under ultra");
+        }
+        s.set("quality_ultra", "off");
+        // Turning rt_reduced off: low back to default, a level set
+        // by hand stays, keys outside the switch untouched.
+        let game = d.join("game");
+        std::fs::create_dir_all(&game).unwrap();
+        std::fs::write(game.join("MicrosoftGame.config"), "<TitleId>7952987A</TitleId>").unwrap();
+        let data = d.join("data").join("7952987A");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(
+            data.join("settings.ini"),
+            "global_illumination_quality = low\r\nreflection_quality = high\r\nlocal_shadow_quality = low\r\nmirror_quality = low\r\n",
+        )
+        .unwrap();
+        rt_reduced_off(&layer, game.to_str().unwrap()).unwrap();
+        let now = std::fs::read_to_string(data.join("settings.ini")).unwrap();
+        assert!(now.contains("global_illumination_quality = default"), "{now}");
+        assert!(now.contains("reflection_quality = high"), "hand-set level stays: {now}");
+        assert!(now.contains("local_shadow_quality = default"), "{now}");
+        assert!(now.contains("mirror_quality = low"), "outside the switch: {now}");
+        for preset in crate::profiles::IMAGE_PRESETS {
+            for (key, _) in preset.settings {
+                assert!(!["rt_reduced", "rt_no_hits"].contains(key), "{} sets a V4.17 cell", preset.id);
+            }
+        }
+        for preset in crate::profiles::ENGINE_PRESETS {
+            assert!(!preset.extra.contains("CLANCY_RT_NO_HITS"), "{} ships no-hits", preset.id);
         }
         let _ = std::fs::remove_dir_all(&d);
     }

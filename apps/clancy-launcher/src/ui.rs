@@ -248,6 +248,7 @@ const SEARCH_INDEX: &[(&str, usize)] = &[
     ("cell_xma_simd", 5), ("cell_hybrid_um_shadow", 5),
     ("cell_barrier_batch", 5), ("cell_slab_reuse", 5), ("cell_async_log", 5), ("cell_heap_compare_sample", 5), ("cell_card_before_lazy", 5), ("cell_send_early_out", 5), ("cell_pipeline4", 5), ("cell_drain_carry", 5),
     ("cell_fsr_fg_proxy", 5), ("cell_recording_time_sample", 5), ("cell_vram_governor_enforce", 5), ("cell_denoiser_raw", 5), ("cell_quality_shadows", 5), ("cell_quality_rt", 5), ("cell_quality_reflection", 5),
+    ("cell_rt_reduced", 5), ("cell_rt_no_hits", 5),
     ("mods_load", 6), ("store_ultimate", 6), ("store_vice_city", 6),
     ("spotify_title", 6), ("os_title", 6),
     ("t_ab", 7), ("t_zip", 7), ("t_logs", 7), ("t_cache", 7),
@@ -866,6 +867,7 @@ impl App {
             "CLANCY_SUBRENDER_TIME_SAMPLE" => Some("cell_recording_time_sample"),
             "CLANCY_VRAM_GOVERNOR" => Some("cell_vram_governor_enforce"),
             "CLANCY_TITLE_DENOISERS" => Some("cell_denoiser_raw"),
+            "CLANCY_RT_NO_HITS" => Some("cell_rt_no_hits"),
             _ => None,
         };
         match key {
@@ -4231,6 +4233,8 @@ impl App {
                 "quality_shadows" => "cell_quality_shadows",
                 "quality_rt" => "cell_quality_rt",
                 "quality_reflection" => "cell_quality_reflection",
+                "rt_reduced" => "cell_rt_reduced",
+                "rt_no_hits" => "cell_rt_no_hits",
                 "pipeline_wait" => "wait",
                 "priority" => "prio",
                 "mods" => "mods_load",
@@ -5315,6 +5319,18 @@ impl App {
         {
             eprintln!("quality group not put back: {e}");
         }
+        // V4.17 RT cells: reduced ray tracing puts its low
+        // keys back to default when turned off; the no-hits
+        // diagnostic is a plain variable switch, off by
+        // default, picture broken on purpose.
+        let was_rt_reduced = self.s.on("rt_reduced");
+        self.toggle_card(ui, "rt_reduced", "cell_rt_reduced", "cell_rt_reduced_note", true);
+        if was_rt_reduced && !self.s.on("rt_reduced") && let Some(layer) = &self.root.layer
+            && let Err(e) = play::rt_reduced_off(layer, self.s.get("game_dir"))
+        {
+            eprintln!("reduced ray tracing not put back: {e}");
+        }
+        self.toggle_card(ui, "rt_no_hits", "cell_rt_no_hits", "cell_rt_no_hits_note", true);
         head(ui, self.t("grp_extra"), false);
         let mut extra = self.s.get("extra").to_owned();
         let mut extra_focused = false;

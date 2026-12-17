@@ -179,6 +179,13 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("quality_shadows", "off"),
     ("quality_rt", "off"),
     ("quality_reflection", "off"),
+    // V4.17 RT cells, off by default in code: rt_reduced
+    // (settings-only low) is activated on Diego's install
+    // with the switch to turn off; rt_no_hits is a
+    // diagnostic that breaks the picture on purpose and
+    // is never activated for him.
+    ("rt_reduced", "off"),
+    ("rt_no_hits", "off"),
 ];
 
 /// The keys a Reset puts back to their defaults: every choice of the pages (the game folder is
@@ -236,6 +243,7 @@ pub const PROFILE_KEYS: &[&str] = &[
     "stream_pool_12g", "xma_simd", "hybrid_um_shadow",
     "barrier_batch", "slab_reuse", "async_log", "heap_compare_sample", "card_before_lazy", "send_early_out", "pipeline_inworld_4", "drain_carry",
     "fsr_fg_proxy", "recording_time_sample", "vram_governor_enforce", "denoiser_raw", "quality_shadows", "quality_rt", "quality_reflection",
+    "rt_reduced", "rt_no_hits",
 ];
 
 /// The keys a profile never carries: folders, the launcher's language,
@@ -277,6 +285,7 @@ const CHOICE_KEYS: &[&str] = &[
     "hybrid_um_shadow",
     "barrier_batch", "slab_reuse", "async_log", "heap_compare_sample", "card_before_lazy", "send_early_out", "pipeline_inworld_4", "drain_carry",
     "fsr_fg_proxy", "recording_time_sample", "vram_governor_enforce", "denoiser_raw", "quality_shadows", "quality_rt", "quality_reflection",
+    "rt_reduced", "rt_no_hits",
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]

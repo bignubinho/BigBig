@@ -12,6 +12,23 @@ rollback. Measurement hardware: RX 9070 16 GB + Ryzen 5 5600 + 32 GB
 DDR4-3200, 2560×1440. Goal: everything on full, 35 native fps, no ugly
 picture.
 
+## V4.17 - reduced ray tracing + no-hits diagnostic
+
+- **Reduced ray tracing** (new switch in Advanced, off in
+  code and activated on Diego's install to test, always
+  with the switch to turn off): lowers ambient light,
+  reflection and light shadows to the minimum, where they
+  sit at the game's default today. Simpler picture, may
+  look darker; applies next start. Turning off returns to
+  the game's default. Ultra quality and the high quality
+  groups win over this minimum.
+- **Diagnostic: ray tracing with no hits** (new switch, off
+  and not activated): only to measure what ray tracing
+  costs -- no ray hits, the picture breaks on purpose and
+  effects are rebuilt on first start. Not for playing.
+- No FPS gain is claimed: the judge is a driving test in
+  the same dense area, with the log read after.
+
 ## V4.16 - big pack: 1.9.6/1.9.7 pieces + CPU cells
 
 - **Clancy 1.9.6/1.9.7 pieces with no switch**: card
