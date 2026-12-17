@@ -12,6 +12,41 @@ rollback. Measurement hardware: RX 9070 16 GB + Ryzen 5 5600 + 32 GB
 DDR4-3200, 2560×1440. Goal: everything on full, 35 native fps, no ugly
 picture.
 
+## V4.05 - launcher rebuilt: big hero, Quality in one row, no dock on Home
+
+- Bigger default window (1280x800, 760x540 responsive minimum) and
+  a single top bar: brand, areas as nav pills (active on the
+  orange-to-pink gradient), updates/language.
+- Home without the square summary dock and without a duplicated
+  PLAY: a big full-width hero with our own layered procedural art
+  (violet/pink sky, big sun, hazy far skyline, near skyline with
+  lit windows and varied roofs, water with reflection), two-line
+  title, one gradient PLAY, readiness and autosave on the veil,
+  close-on-play and LivePix discreet at the edges. The dock with
+  summary and PLAY stays on the other areas.
+- Quality: the 5 image presets as equal cards, one row, visible
+  without scrolling at the default size -- Performance, Balanced
+  (Series S), Detail (Series X), PS5 Pro (AMD) and Max
+  (Cinematic) -- with internal render, GPU cost and the derived
+  ACTIVE seal (cyan edge, pink glow). Texture always full; frame
+  generation, output resolution, extra and folders untouched;
+  applying shows the diff, saves a backup and can be undone. PS5
+  Pro (AMD) stays an honest diagnostic cell: FSR Balanced
+  ~1485x835 at 1440p, no Ray Reconstruction, no equivalence
+  promise, never a default or suggestion, only where FSR is the
+  path.
+- Readiness as a strip of 5 equal cells under the cards; compact
+  search in the Quality section header.
+- Motion with a job: staggered entrance (hero, cards, strip),
+  hover/press on cards and buttons, nav pill and crossfade on tab
+  change, light hero parallax and subtle life in the art (stars,
+  reflection), all off under Windows reduced motion and no
+  continuous repaint outside focused Home.
+- Persistence kept (launcher.ini is the source of truth, no F10
+  sync on open); our F9 and F10 untouched (diff gate: launcher,
+  texts, changelog only). No fps gain claimed: this is the
+  launcher.
+
 ## V4.04 - launcher hero + image presets; visible texture does not wait for the drain cap (opt-in)
 
 - Home becomes a real launch screen, in the larp-more-better

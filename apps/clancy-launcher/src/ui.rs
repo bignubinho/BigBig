@@ -1,6 +1,7 @@
-//! The BIGBIG window: a clean professional tab bar over five areas of its own (Inicio,
-//! Grafico, Controles, Jogo e Mod, Suporte/Apoio), a permanent summary dock with PLAY
-//! always visible,
+//! The BIGBIG window: one top bar with nav pills over five areas of its own (Inicio,
+//! Grafico, Controles, Jogo e Mod, Suporte/Apoio); Inicio is a full-width launch
+//! screen (layered hero, one gradient PLAY, five equal Quality cards, readiness
+//! strip) and the summary dock with PLAY lives on the other areas,
 //! and the work behind them (the downloads, the installs) on threads of their own so
 //! that the window is never held. The eight functional pages underneath keep their ids,
 //! shortcuts and settings; only their grouping and presentation are reorganised. The
@@ -81,6 +82,16 @@ mod ui_colors {
     pub const GRAD_ORANGE: Color32 = Color32::from_rgb(255, 138, 61);
     pub const GRAD_VIOLET: Color32 = Color32::from_rgb(124, 77, 255);
     pub const GRAD_BLUE: Color32 = Color32::from_rgb(61, 169, 255);
+    // V4.05 PLAY gradient, orange to pink (the reference pattern, our
+    // colours): white 22px semibold on #E85D26 is 3.49:1 and on
+    // #D81B6A is 4.90:1, both over the 3:1 large-text floor.
+    pub const PLAY_GRAD_A: Color32 = Color32::from_rgb(232, 93, 38); // #E85D26
+    pub const PLAY_GRAD_B: Color32 = Color32::from_rgb(216, 27, 106); // #D81B6A
+    // Nav pills carry normal-size text, so their gradient is one step
+    // darker: white on #BE4A18 is 5.02:1, on #C2185B 5.87:1 (AA).
+    pub const NAV_GRAD_A: Color32 = Color32::from_rgb(190, 74, 24); // #BE4A18
+    pub const NAV_GRAD_B: Color32 = Color32::from_rgb(194, 24, 91); // #C2185B
+    pub const CYAN: Color32 = Color32::from_rgb(56, 189, 248); // #38BDF8, ready/active edge
 }
 use ui_colors as c;
 
@@ -130,6 +141,18 @@ mod motion {
     /// Duration for a state travel, honouring reduced motion.
     pub fn state_secs() -> f32 {
         if reduced() { 0.0 } else { STATE }
+    }
+    /// V4.05 entrance: one orchestrated stagger on open (hero, then
+    /// Quality cards 40ms apart, then the readiness strip), 260ms
+    /// each, ease-out, never blocking input -- hit rects are final
+    /// from frame 0, only paint travels. Reduced motion lands at 1.
+    pub const ENTER: f32 = 0.26;
+    pub const STAGGER: f32 = 0.04;
+    pub fn enter_t(elapsed: f32, delay: f32, reduced_motion: bool) -> f32 {
+        if reduced_motion {
+            return 1.0;
+        }
+        ease_out((elapsed - delay) / ENTER)
     }
 }
 
@@ -521,6 +544,18 @@ pub struct App {
     hw: Option<Hardware>,
     hw_rx: Option<Receiver<Hardware>>,
     page: usize,
+    /// When the window opened: the V4.05 entrance stagger clock (once
+    /// per session, never re-run on returning to Inicio).
+    opened_at: std::time::Instant,
+    /// Smoothed hero parallax (-1..1 per axis), lerped toward the
+    /// pointer so layers drift instead of jumping.
+    hero_par: (f32, f32),
+    /// When the area last changed: the short tab crossfade clock.
+    area_changed_at: std::time::Instant,
+    /// Layout bucket (area, narrow, short): crossing it resets the
+    /// scroll to the top, so shrinking the window never leaves the
+    /// hero title cut off under the top bar.
+    scroll_bucket: (usize, bool, bool),
     /// The advanced gate in Suporte/Apoio: hidden until opened, every run.
     lab_open: bool,
     frames: u32,
@@ -672,6 +707,10 @@ impl App {
             hw: None,
             hw_rx: Some(rx),
             page,
+            opened_at: std::time::Instant::now(),
+            hero_par: (0.0, 0.0),
+            area_changed_at: std::time::Instant::now(),
+            scroll_bucket: (usize::MAX, false, false),
             lab_open: false,
             frames: 0,
             task: None,
@@ -762,6 +801,12 @@ impl App {
 
     fn t(&self, key: &str) -> &'static str {
         text(self.lang, key)
+    }
+
+    /// Entrance progress (0..1) for an element delayed by `delay`
+    /// seconds in the opening stagger; 1 under reduced motion.
+    fn enter(&self, delay: f32) -> f32 {
+        motion::enter_t(self.opened_at.elapsed().as_secs_f32(), delay, motion::reduced())
     }
 
     /// The choices kept in `launcher.ini`. One that cannot be written (a folder Windows'
@@ -2114,17 +2159,23 @@ fn prepare_status_line(phase: &str, report: play::PrepareProgress) -> String {
     }
 }
 
-/// Header and tab-bar heights: roomy at the usual window size, tighter at the
-/// minimum so the content and the summary dock keep their space.
-fn chrome_sizes(window_height: f32) -> (f32, f32) {
-    if window_height >= 640.0 { (64.0, 48.0) } else { (58.0, 44.0) }
+/// The single top bar (brand, nav pills, updates, language): one row
+/// at the usual window, two rows toward the minimum so the pills
+/// never run under the language picker.
+fn chrome_height(window_width: f32) -> f32 {
+    if window_width >= 1024.0 { 68.0 } else { 112.0 }
 }
 
-/// The command dock's width: full summary and PLAY at the usual size, narrower at
-/// the minimum window so the controls keep a usable column.
-fn content_width(ui: &egui::Ui) -> f32 {
-    let window = ui.ctx().content_rect().width();
-    (window - dock_width(window) - 64.0).max(320.0)
+/// Content width: Inicio has no dock in V4.05 (the hero, the Quality
+/// cards and the readiness strip own the full width; the summary
+/// dock lives on the other areas), so its column is the window less
+/// 24px margins. Other areas keep the dock column.
+fn content_width_for(window_width: f32, inicio: bool) -> f32 {
+    if inicio {
+        (window_width - 48.0).max(320.0)
+    } else {
+        (window_width - dock_width(window_width) - 64.0).max(320.0)
+    }
 }
 
 fn dock_width(window_width: f32) -> f32 {
@@ -2133,10 +2184,34 @@ fn dock_width(window_width: f32) -> f32 {
     if window_width >= 980.0 { 320.0 } else if window_width >= 860.0 { 272.0 } else { 232.0 }
 }
 
-/// The update button's left edge in a header `window_width` wide: language
-/// (150) and update (148) pinned right with their gaps and margin.
-fn header_update_left(window_width: f32) -> f32 {
-    window_width - 24.0 - 150.0 - 10.0 - 148.0
+/// V4.05 Inicio metrics, one place so the first screen is provably
+/// whole at 1280x800: hero 340, Quality header 54, cards 196 in one
+/// row of five, readiness strip 58 -- no scroll, no dock.
+fn inicio_hero_h(content_w: f32) -> f32 {
+    if content_w >= 1100.0 { 340.0 } else if content_w >= 900.0 { 312.0 } else { 264.0 }
+}
+const INICIO_CARD_H: f32 = 196.0;
+fn inicio_card_cols(content_w: f32, count: usize) -> usize {
+    if content_w >= 980.0 {
+        count.max(1)
+    } else if content_w >= 640.0 {
+        3.min(count.max(1))
+    } else {
+        2.min(count.max(1))
+    }
+}
+fn inicio_first_screen_h(window_w: f32, window_h: f32) -> f32 {
+    let _ = window_h;
+    chrome_height(window_w)
+        + 16.0
+        + inicio_hero_h(content_width_for(window_w, true))
+        + 16.0
+        + 54.0
+        + 8.0
+        + INICIO_CARD_H
+        + 14.0
+        + 58.0
+        + 16.0
 }
 
 /// `text` cut with an ellipsis until it measures at most `max_width` in
@@ -2219,6 +2294,87 @@ fn gradient_fill(p: &egui::Painter, rect: Rect, radius: f32) {
     p.add(egui::Shape::mesh(mesh));
 }
 
+/// A rounded rect filled with a two-stop gradient, left to right,
+/// with an overall alpha (nav pill crossfade, PLAY, active seal).
+fn gradient_fill_colors(p: &egui::Painter, rect: Rect, radius: f32, a: Color32, b: Color32, alpha_mul: f32) {
+    let steps = 24;
+    let mut mesh = egui::Mesh::default();
+    for i in 0..=steps {
+        let t = i as f32 / steps as f32;
+        let x = rect.left() + rect.width() * t;
+        let edge = (x - rect.left()).min(rect.right() - x);
+        let inset = if edge < radius {
+            radius - (radius * radius - (radius - edge) * (radius - edge)).sqrt()
+        } else {
+            0.0
+        };
+        let col = alpha(mix(a, b, t), (255.0 * alpha_mul.clamp(0.0, 1.0)) as u8);
+        mesh.colored_vertex(pos2(x, rect.top() + inset), col);
+        mesh.colored_vertex(pos2(x, rect.bottom() - inset), col);
+    }
+    for i in 0..steps {
+        let v = (i * 2) as u32;
+        mesh.add_triangle(v, v + 1, v + 2);
+        mesh.add_triangle(v + 1, v + 3, v + 2);
+    }
+    p.add(egui::Shape::mesh(mesh));
+}
+
+/// A rounded rect filled with a two-stop gradient, top to bottom
+/// (card surfaces: one step of depth, never a flat square).
+fn gradient_fill_v(p: &egui::Painter, rect: Rect, radius: f32, a: Color32, b: Color32) {
+    let steps = 16;
+    let mut mesh = egui::Mesh::default();
+    for i in 0..=steps {
+        let t = i as f32 / steps as f32;
+        let y = rect.top() + rect.height() * t;
+        let edge = (y - rect.top()).min(rect.bottom() - y);
+        let inset = if edge < radius {
+            radius - (radius * radius - (radius - edge) * (radius - edge)).sqrt()
+        } else {
+            0.0
+        };
+        let col = mix(a, b, t);
+        mesh.colored_vertex(pos2(rect.left() + inset, y), col);
+        mesh.colored_vertex(pos2(rect.right() - inset, y), col);
+    }
+    for i in 0..steps {
+        let v = (i * 2) as u32;
+        mesh.add_triangle(v, v + 1, v + 2);
+        mesh.add_triangle(v + 1, v + 3, v + 2);
+    }
+    p.add(egui::Shape::mesh(mesh));
+}
+
+/// Mask a painted rect's corners back to the page colour so layered
+/// art (the hero) reads as a rounded surface, not a pasted photo.
+fn corner_mask(p: &egui::Painter, rect: Rect, radius: f32, bg: Color32) {
+    for (cx, cy, sx, sy) in [
+        (rect.left() + radius, rect.top() + radius, -1.0f32, -1.0f32),
+        (rect.right() - radius, rect.top() + radius, 1.0, -1.0),
+        (rect.left() + radius, rect.bottom() - radius, -1.0, 1.0),
+        (rect.right() - radius, rect.bottom() - radius, 1.0, 1.0),
+    ] {
+        let mut pts = vec![pos2(cx + sx * radius, cy + sy * radius)];
+        for i in 0..=8 {
+            let t = i as f32 / 8.0;
+            let ang = t * std::f32::consts::FRAC_PI_2;
+            pts.push(pos2(cx + sx * radius * ang.cos(), cy + sy * radius * ang.sin()));
+        }
+        p.add(egui::Shape::convex_polygon(pts, bg, Stroke::NONE));
+    }
+}
+
+/// Deterministic 0..1 hash for the hero art: the same skyline every
+/// opening (identity), only the motion changes.
+fn hash01(n: u32) -> f32 {
+    let mut x = n.wrapping_mul(2654435761);
+    x ^= x >> 15;
+    x = x.wrapping_mul(2246822519);
+    x ^= x >> 13;
+    (x % 10000) as f32 / 10000.0
+}
+
 /// A section heading inside an area: the title and a hairline to the edge.
 /// Podium colours for the top supporters: gold, silver, bronze.
 fn medal_color(rank: usize) -> Color32 {
@@ -2268,7 +2424,7 @@ fn head(ui: &mut egui::Ui, s: &str, first: bool) {
     if !first {
         ui.add_space(18.0);
     }
-    let (r, _) = ui.allocate_exact_size(vec2(content_width(ui), 30.0), Sense::hover());
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
     // A short pink tick marks the section; the hairline stays graphite.
     ui.painter().rect_filled(
         Rect::from_min_size(pos2(r.left(), r.center().y - 8.0), vec2(3.0, 16.0)),
@@ -2671,21 +2827,28 @@ impl App {
     }
 
     fn header(&mut self, ui: &mut egui::Ui) {
-        // The mark, the name and version on the left, the language on the right, a neon hairline below.
+        // V4.05 top bar: brand left, the five areas as nav pills in
+        // the middle (active pill on the orange-to-pink gradient),
+        // updates and language right. One row at the usual window,
+        // two rows toward the minimum. A 2px gradient hairline under
+        // the bar ties it to the hero without decorating the page.
         let rect = ui.max_rect();
-        neon_hline(ui.painter(), rect.left(), rect.right(), rect.bottom() - 0.5, 1.0);
-        let mark = Rect::from_min_size(pos2(rect.left() + 24.0, rect.center().y - 19.0), vec2(38.0, 38.0));
+        let two_rows = rect.height() > 80.0;
+        let row1_h = if two_rows { 56.0 } else { rect.height() };
+        let cy = rect.top() + row1_h / 2.0;
+        let mark = Rect::from_min_size(pos2(rect.left() + 24.0, cy - 18.0), vec2(36.0, 36.0));
         gradient_fill(ui.painter(), mark, 10.0);
         ui.painter().rect_stroke(mark, CornerRadius::same(10), Stroke::new(1.0, alpha(c::NEON_PINK, 90)), StrokeKind::Inside);
-        paint_text(ui, mark.center(), Align2::CENTER_CENTER, "B", semi(21.0), c::WHITE);
-        let lx = mark.right() + 14.0;
-        let brand = paint_text(ui, pos2(lx, rect.center().y - 24.0), Align2::LEFT_TOP, "BIGBIG", semi(28.0), c::TEXT);
-        let sub = format!("{}  \u{b7}  {}", self.root.display_version, self.t("subtitle"));
-        let sub = fit_label(ui, &sub, small(), header_update_left(rect.width()) - lx - 12.0);
-        paint_text(ui, pos2(lx, brand.bottom() + 1.0), Align2::LEFT_TOP, &sub, small(), c::SUB);
-        // Verificar/atualizar, beside the language: quiet while up to date,
-        // filled pink with the new version when the check on open found one.
-        let upd_rect = Rect::from_min_size(pos2(rect.left() + header_update_left(rect.width()), rect.center().y - 20.0), vec2(148.0, 40.0));
+        paint_text(ui, mark.center(), Align2::CENTER_CENTER, "B", semi(20.0), c::WHITE);
+        let lx = mark.right() + 12.0;
+        paint_text(ui, pos2(lx, cy - 11.0), Align2::LEFT_CENTER, "BIGBIG", semi(21.0), c::TEXT);
+        let sub = self.root.display_version.clone();
+        let sub = fit_label(ui, &sub, small(), if two_rows { rect.width() - lx - 320.0 } else { 190.0 });
+        paint_text(ui, pos2(lx, cy + 13.0), Align2::LEFT_CENTER, &sub, small(), c::SUB);
+        // Updates + language, pinned right (same behaviour as before).
+        let lang_w = 142.0;
+        let upd_w = 142.0;
+        let upd_rect = Rect::from_min_size(pos2(rect.right() - 24.0 - lang_w - 10.0 - upd_w, cy - 19.0), vec2(upd_w, 38.0));
         let upd_label = if self.upd_installing {
             format!("{}…", fmt(self.t("upd_install"), &[self.upd.as_ref().map_or("", |r| r.tag.as_str())]))
         } else if self.upd_busy {
@@ -2707,25 +2870,24 @@ impl App {
             } else {
                 c::FIELD
             };
-            p.rect_filled(upd_rect, CornerRadius::same(10), fill);
-            p.rect_stroke(upd_rect, CornerRadius::same(10), Stroke::new(1.0, if self.upd.is_some() { c::ACCENT } else { c::BORDER }), StrokeKind::Inside);
+            p.rect_filled(upd_rect, CornerRadius::same(19), fill);
+            p.rect_stroke(upd_rect, CornerRadius::same(19), Stroke::new(1.0, if self.upd.is_some() { c::ACCENT } else { c::BORDER }), StrokeKind::Inside);
             let upd_label = fit_label(ui, &upd_label, semi(13.5), upd_rect.width() - 16.0);
             paint_text(ui, upd_rect.center(), Align2::CENTER_CENTER, &upd_label, semi(13.5), if self.upd.is_some() { c::WHITE } else { c::TEXT });
             if upd_resp.has_focus() {
-                p.rect_stroke(upd_rect.shrink(1.0), CornerRadius::same(8), Stroke::new(1.5, c::FOCUS), StrokeKind::Inside);
+                p.rect_stroke(upd_rect.shrink(1.0), CornerRadius::same(18), Stroke::new(1.5, c::FOCUS), StrokeKind::Inside);
             }
         }
         if upd_resp.clicked() {
             self.update_click();
         }
-        // The language; readiness lives in the command dock.
         let mut lang_value = self.lang.code().to_owned();
         let langs: Vec<String> = Lang::ALL.iter().map(|l| l.code().to_owned()).collect();
         let names: Vec<String> = Lang::ALL.iter().map(|l| l.name().to_owned()).collect();
-        let lang_rect = Rect::from_min_size(pos2(rect.right() - 24.0 - 150.0, rect.center().y - 20.0), vec2(150.0, 40.0));
+        let lang_rect = Rect::from_min_size(pos2(rect.right() - 24.0 - lang_w, cy - 19.0), vec2(lang_w, 38.0));
         let mut changed = false;
         ui.scope_builder(egui::UiBuilder::new().max_rect(lang_rect), |ui| {
-            changed = picker(ui, "ui_language", &langs, &names, &mut lang_value, 140.0);
+            changed = picker(ui, "ui_language", &langs, &names, &mut lang_value, 132.0);
         })
         .response
         .on_hover_text(self.t("lang_tip"));
@@ -2737,64 +2899,68 @@ impl App {
             }
             self.lang_arg = None;
         }
-    }
-
-    fn route_nav(&mut self, ui: &mut egui::Ui) {
-        // The tab bar: five areas, left aligned, measured labels. The selected
-        // tab is white on a pink tint with a 3px pink bar; the rest read in
-        // the secondary colour, never dead grey.
-        let rect = ui.max_rect();
-        neon_hline(ui.painter(), rect.left(), rect.right(), rect.bottom() - 0.5, 1.0);
+        // Nav pills: measured labels, centred in the free span (or in
+        // their own row toward the minimum). The active pill settles
+        // in on the gradient; hover answers at once; press dips.
         let area = area_of(self.page);
-        // Measured first: a language with long area names shrinks the tab
-        // font instead of running the last tab off the bar at 760 wide.
         let labels: Vec<String> = AREAS.iter().map(|(_, label, _, _)| self.t(label).to_uppercase()).collect();
-        let mut nav_size = 13.5;
-        let total = |size: f32| {
-            labels.iter().map(|t| ui.fonts_mut(|f| f.layout_no_wrap(t.clone(), semi(size), c::TEXT).size().x) + 28.0 + 6.0).sum::<f32>() - 6.0
+        let nav_cy = if two_rows { rect.top() + row1_h + (rect.height() - row1_h) / 2.0 } else { cy };
+        let span = if two_rows {
+            (rect.left() + 16.0, rect.right() - 16.0)
+        } else {
+            (lx + 205.0, upd_rect.left() - 16.0)
         };
-        while nav_size > 11.5 && 24.0 + total(nav_size) > rect.width() - 12.0 {
+        let mut nav_size = 13.0;
+        let pill_w = |ui: &mut egui::Ui, size: f32| -> Vec<f32> {
+            labels.iter().map(|t| ui.fonts_mut(|f| f.layout_no_wrap(t.clone(), semi(size), c::TEXT).size().x) + 34.0).collect()
+        };
+        let mut widths = pill_w(ui, nav_size);
+        while nav_size > 11.0 && widths.iter().sum::<f32>() + 8.0 * 4.0 > span.1 - span.0 {
             nav_size -= 0.5;
+            widths = pill_w(ui, nav_size);
         }
-        let mut x = rect.left() + 24.0;
+        let total: f32 = widths.iter().sum::<f32>() + 8.0 * 4.0;
+        let mut x = span.0 + ((span.1 - span.0 - total) / 2.0).max(0.0);
         for (n, (_, _, _, first)) in AREAS.iter().enumerate() {
-            let text = labels[n].clone();
-            let text_w = ui.fonts_mut(|f| f.layout_no_wrap(text.clone(), semi(nav_size), c::TEXT).size().x);
-            let w = text_w + 32.0;
-            let item = Rect::from_min_size(pos2(x, rect.top() + 6.0), vec2(w, rect.height() - 12.0));
+            let w = widths[n];
+            let item = Rect::from_min_size(pos2(x, nav_cy - 19.0), vec2(w, 38.0));
             let resp = ui.interact(item, ui.scope_id().with(("area", n)), Sense::click())
                 .on_hover_text(fmt(self.t("nav_tip"), &[&format!("Ctrl+{}", first + 1)]));
-            if resp.clicked() {
+            if resp.clicked() && area_of(*first) != area {
+                self.page = *first;
+                self.area_changed_at = std::time::Instant::now();
+            } else if resp.clicked() {
                 self.page = *first;
             }
             let sel = area == n;
-            // Selection settles in (tint fades, bar grows from the centre)
-            // so a tab change reads as movement, not a teleport; hover is
-            // instant, as high-frequency feedback must be.
             let t = motion::ease_out(
                 ui.ctx().animate_bool_with_time(resp.id.with("sel"), sel, motion::state_secs()),
             );
             let p = ui.painter();
+            let surface = if resp.is_pointer_button_down_on() { item.shrink(1.0) } else { item };
+            if t < 1.0 {
+                let base = if resp.hovered() { c::FIELD_HOVER } else { alpha(c::FIELD, 170) };
+                p.rect_filled(surface, CornerRadius::same(19), base);
+                p.rect_stroke(surface, CornerRadius::same(19), Stroke::new(1.0, c::BORDER), StrokeKind::Inside);
+            }
             if t > 0.0 {
-                p.rect_filled(item, CornerRadius::same(10), alpha(c::NAV_SEL, (255.0 * t) as u8));
-                let bar_w = (item.width() - 20.0) * t;
-                p.rect_filled(
-                    Rect::from_min_size(
-                        pos2(item.center().x - bar_w / 2.0, rect.bottom() - 3.0),
-                        vec2(bar_w, 3.0),
-                    ),
-                    CornerRadius::same(2),
-                    c::NEON_PINK,
-                );
-            } else if resp.hovered() {
-                p.rect_filled(item, CornerRadius::same(10), c::NAV_HOVER);
+                gradient_fill_colors(p, surface, 19.0, c::NAV_GRAD_A, c::NAV_GRAD_B, t);
             }
             if resp.has_focus() {
-                p.rect_stroke(item.shrink(1.0), CornerRadius::same(10), Stroke::new(1.5, c::FOCUS), StrokeKind::Inside);
+                p.rect_stroke(item.shrink(1.0), CornerRadius::same(18), Stroke::new(1.5, c::CYAN), StrokeKind::Inside);
             }
-            paint_text(ui, item.center(), Align2::CENTER_CENTER, &text, semi(nav_size), if sel || resp.hovered() { c::TEXT } else { c::SUB });
-            x += w + 6.0;
+            paint_text(ui, item.center(), Align2::CENTER_CENTER, &labels[n], semi(nav_size), if sel || resp.hovered() { c::WHITE } else { c::SUB });
+            x += w + 8.0;
         }
+        // Gradient hairline under the bar.
+        gradient_fill_colors(
+            ui.painter(),
+            Rect::from_min_max(pos2(rect.left(), rect.bottom() - 2.0), pos2(rect.right(), rect.bottom())),
+            0.0,
+            alpha(c::PLAY_GRAD_A, 160),
+            alpha(c::PLAY_GRAD_B, 160),
+            1.0,
+        );
     }
 
     fn command_dock(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -2808,9 +2974,9 @@ impl App {
         let x = rect.left() + 24.0;
         let w = rect.width() - 48.0;
         let compact = rect.height() < 560.0;
-        let mut y = rect.top() + if compact { 14.0 } else { 22.0 };
+        let mut y = rect.top() + if compact { 10.0 } else { 22.0 };
         paint_text(ui, pos2(x, y), Align2::LEFT_CENTER, self.t("dock"), semi(12.0), c::SUB);
-        y += if compact { 14.0 } else { 18.0 };
+        y += if compact { 12.0 } else { 18.0 };
         // The state seal: the 3-second answer. Blue = ready/updating,
         // orange = something is missing (and the seal itself is the way in).
         let ok = self.ok();
@@ -2822,7 +2988,7 @@ impl App {
         } else {
             (self.t("dock_missing"), self.t("dock_missing_hint"), c::NEON_ORANGE, c::ORANGE_TINT)
         };
-        let seal_h = if compact { 54.0 } else { 68.0 };
+        let seal_h = if compact { 50.0 } else { 68.0 };
         let pill = Rect::from_min_size(pos2(x, y), vec2(w, seal_h));
         let resp = ui.interact(pill, ui.scope_id().with("dock_ready"), if ok || updating { Sense::hover() } else { Sense::click() });
         let p = ui.painter();
@@ -2844,7 +3010,7 @@ impl App {
         if !ok && !updating && resp.on_hover_text(self.t("missing_tip")).clicked() {
             self.page = 0;
         }
-        y = pill.bottom() + if compact { 12.0 } else { 20.0 };
+        y = pill.bottom() + if compact { 8.0 } else { 20.0 };
         let summary = [
             (self.t("console"), self.label_of("console", self.s.get("console"))),
             (self.t("upscaler"), self.label_of("upscaler", self.s.get("upscaler"))),
@@ -2856,12 +3022,12 @@ impl App {
             if compact {
                 // One line each at the minimum window: name left, value right.
                 let name_fit = fit_label(ui, name, small(), w * 0.42);
-                paint_text(ui, pos2(x, y + 10.0), Align2::LEFT_CENTER, &name_fit, small(), c::SUB);
+                paint_text(ui, pos2(x, y + 9.0), Align2::LEFT_CENTER, &name_fit, small(), c::SUB);
                 let short = fit_label(ui, short, strong(), w * 0.55);
-                paint_text(ui, pos2(x + w, y + 10.0), Align2::RIGHT_CENTER, &short, strong(), c::TEXT);
-                y += 22.0;
+                paint_text(ui, pos2(x + w, y + 9.0), Align2::RIGHT_CENTER, &short, strong(), c::TEXT);
+                y += 18.0;
                 ui.painter().line_segment([pos2(x, y), pos2(x + w, y)], Stroke::new(1.0, c::BORDER));
-                y += 6.0;
+                y += 4.0;
             } else {
                 let short = fit_label(ui, short, strong(), w);
                 paint_text(ui, pos2(x, y), Align2::LEFT_CENTER, name, small(), c::SUB);
@@ -2875,7 +3041,7 @@ impl App {
         y += 4.0;
         let mut close = self.s.on("close_on_play");
         let cap = self.t("close_on_play");
-        let close_h = if compact { 58.0 } else { 76.0 };
+        let close_h = if compact { 52.0 } else { 76.0 };
         let tr = Rect::from_min_size(pos2(x, y), vec2(w, close_h));
         let resp = ui.interact(tr, ui.scope_id().with("close_on_play"), Sense::click());
         if resp.clicked() {
@@ -2972,11 +3138,13 @@ impl App {
                 let on = ui.is_enabled();
                 let down = resp.is_pointer_button_down_on();
                 if on && !ending {
-                    let fill = if down { c::ACCENT_FILL_DOWN } else if resp.hovered() { c::ACCENT_FILL_HOVER } else { c::ACCENT_FILL };
-                    // Press feedback at 0ms: the surface dips 1.5px, the
-                    // label and layout never move.
+                    // V4.05: the same orange-to-pink gradient as the
+                    // hero PLAY; press dips at 0ms, hover brightens.
                     let surface = if down { r.shrink(1.5) } else { r };
-                    ui.painter().rect_filled(surface, CornerRadius::same(12), fill);
+                    gradient_fill_colors(ui.painter(), surface, 14.0, c::PLAY_GRAD_A, c::PLAY_GRAD_B, 1.0);
+                    if resp.hovered() && !down {
+                        ui.painter().rect_filled(surface, CornerRadius::same(14), Color32::from_white_alpha(16));
+                    }
                 } else {
                     let fill = if !on { c::OFF } else if down { c::FIELD_DOWN } else if resp.hovered() { c::FIELD_HOVER } else { c::FIELD };
                     ui.painter().rect_filled(r, CornerRadius::same(12), fill);
@@ -3022,7 +3190,7 @@ impl App {
         if changed > 0 {
             chips.push(fmt(self.t("session_chip"), &[&changed.to_string()]));
         }
-        let row_w = content_width(ui);
+        let row_w = ui.available_width();
         let mut rows: Vec<Vec<String>> = vec![Vec::new()];
         let mut used = 0.0;
         for chip in chips {
@@ -3045,28 +3213,29 @@ impl App {
             });
             ui.add_space(8.0);
         }
-        self.option_search(ui);
+        let search_w = ui.available_width();
+        self.option_search(ui, search_w);
         ui.add_space(14.0);
     }
 
 
     /// The option search: type, pick a result, land on its page. It only
     /// navigates; the F10 catalogue's options join once it is loaded.
-    fn option_search(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(12.0);
-    // navigates; the F10 catalogue's options join once it is loaded.
-    let hint = self.t("search_hint").to_owned();
-    let mut query = self.search.clone();
-    ui.add_sized(
-        vec2(ui.available_width(), 42.0),
-        egui::TextEdit::singleline(&mut query)
-            .font(body())
-            .hint_text(RichText::new(hint).font(body()).color(c::SUB))
-            .align(Align2::LEFT_CENTER)
-            .margin(vec2(14.0, 9.0)),
-    );
-    self.search = query;
-    if !self.search.trim().is_empty() {
+    fn option_search(&mut self, ui: &mut egui::Ui, width: f32) {
+        let hint = self.t(if width < 340.0 { "search_hint_short" } else { "search_hint" }).to_owned();
+        let mut query = self.search.clone();
+        ui.add_sized(
+            vec2(width, 40.0),
+            egui::TextEdit::singleline(&mut query)
+                .font(body())
+                .hint_text(RichText::new(hint).font(body()).color(c::SUB))
+                .align(Align2::LEFT_CENTER)
+                .margin(vec2(14.0, 9.0)),
+        );
+        self.search = query;
+        if self.search.trim().is_empty() {
+            return;
+        }
         let mut entries: Vec<(String, usize)> =
             SEARCH_INDEX.iter().map(|(key, page)| (self.t(key).to_owned(), *page)).collect();
         if let Some((_, Some(cat))) = &self.opts.cat {
@@ -3089,7 +3258,7 @@ impl App {
             let area_label = self.t(AREAS[area_of(*page)].1);
             let text = format!("{label}   \u{b7}   {area_label}");
             let r = ui.add_sized(
-                vec2(ui.available_width(), 36.0),
+                vec2(width, 36.0),
                 egui::Button::new(RichText::new(text).font(body()).color(c::TEXT))
                     .fill(c::FIELD)
                     .stroke(Stroke::new(1.0, c::BORDER))
@@ -3108,29 +3277,56 @@ impl App {
             self.search.clear();
         }
     }
-    }
 
-    /// V4.04 Inicio hero: our own procedural sunset (city, bridge,
-    /// striped sun) in the BIGBIG palette -- graphite, pink, orange,
-    /// blue -- painted with the Painter, no image asset and no
-    /// borrowed art. The big title, the readiness line, the visible
-    /// autosave state and one dominant PLAY live on it; the dock
-    /// keeps its own PLAY on every area. Text sits on a graphite
-    /// veil, never on the raw art, so contrast stays AA.
+    /// V4.05 Inicio hero: our own layered sunset -- violet/pink sky,
+    /// a big sun, a hazy far skyline, a near skyline with lit
+    /// windows and varied roofs, water with the sun's reflection --
+    /// painted with the Painter, no image asset and no borrowed art
+    /// (the larp-more-better pattern is the layout: big hero, nav
+    /// pills, equal Quality cards; the art and identity are ours).
+    /// Two-line title, one dominant gradient PLAY (Inicio has no
+    /// dock, so PLAY exists once on this screen), readiness and
+    /// autosave said on the veil, close-on-play and LivePix discreet
+    /// at the edges. Parallax is a few px per layer, stars twinkle
+    /// slowly, repaint is capped near 30fps and only while Inicio is
+    /// focused; reduced motion stills all of it.
     fn inicio_hero(&mut self, ui: &mut egui::Ui) {
-        let width = content_width(ui);
-        let height = if width < 560.0 { 216.0 } else { 248.0 };
+        let width = ui.available_width();
+        let height = inicio_hero_h(width);
         let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+        let enter = self.enter(0.0);
+        let reduced = motion::reduced();
+        let elapsed = self.opened_at.elapsed().as_secs_f32();
+        // Parallax target from the pointer, smoothed in state.
+        let pointer = ui.input(|i| i.pointer.hover_pos());
+        let target = if reduced {
+            (0.0, 0.0)
+        } else if let Some(pos) = pointer.filter(|p| rect.contains(*p)) {
+            (
+                ((pos.x - rect.center().x) / (width / 2.0)).clamp(-1.0, 1.0),
+                ((pos.y - rect.center().y) / (height / 2.0)).clamp(-1.0, 1.0),
+            )
+        } else {
+            (0.0, 0.0)
+        };
+        self.hero_par.0 += (target.0 - self.hero_par.0) * 0.12;
+        self.hero_par.1 += (target.1 - self.hero_par.1) * 0.12;
+        let (par_x, par_y) = self.hero_par;
+        let focused = ui.ctx().input(|i| i.viewport().focused.unwrap_or(true));
+        if !reduced && focused {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
+        }
         let p = ui.painter_at(rect);
-        let horizon = rect.top() + height * 0.68;
-        // Sky: graphite-blue down through violet and pink to orange.
+        let horizon = rect.top() + height * 0.74;
+        // Sky: graphite-blue through violet and magenta to orange.
         let sky = [
-            (0.0, mix(c::BASE, c::GRAD_BLUE, 0.25)),
-            (0.38, mix(c::BASE, c::GRAD_VIOLET, 0.55)),
-            (0.72, mix(c::GRAD_PINK, c::BASE, 0.35)),
-            (1.0, mix(c::NEON_ORANGE, c::GRAD_PINK, 0.35)),
+            (0.0, Color32::from_rgb(20, 27, 51)),
+            (0.38, Color32::from_rgb(59, 42, 107)),
+            (0.62, Color32::from_rgb(142, 42, 110)),
+            (0.82, Color32::from_rgb(214, 69, 112)),
+            (1.0, Color32::from_rgb(255, 138, 76)),
         ];
-        let steps = 28;
+        let steps = 36;
         for i in 0..steps {
             let t0 = i as f32 / steps as f32;
             let t1 = (i + 1) as f32 / steps as f32;
@@ -3140,187 +3336,352 @@ impl App {
                         return mix(w[0].1, w[1].1, (t - w[0].0) / (w[1].0 - w[0].0));
                     }
                 }
-                sky[3].1
+                sky[4].1
             };
             let y0 = rect.top() + (horizon - rect.top()) * t0;
             let y1 = rect.top() + (horizon - rect.top()) * t1 + 1.0;
             p.rect_filled(Rect::from_min_max(pos2(rect.left(), y0), pos2(rect.right(), y1)), CornerRadius::ZERO, col(t0));
         }
-        // Stars in the upper sky, deterministic so they never twinkle.
-        for i in 0..46u32 {
-            let fx = ((i * 2654435761) % 1000) as f32 / 1000.0;
-            let fy = ((i * 40503) % 1000) as f32 / 1000.0;
-            let a = 60 + (i * 37) % 120;
+        // Stars, upper sky only, slow twinkle (still under reduced motion).
+        for i in 0..110u32 {
+            let fx = hash01(i * 3 + 11);
+            let fy = hash01(i * 7 + 5);
+            if fx < 0.42 && fy > 0.35 {
+                continue; // keep the title zone clean
+            }
+            let tw = if reduced { 0.75 } else { 0.65 + 0.35 * (elapsed * (0.7 + hash01(i) * 0.9) + i as f32).sin() };
+            let a = ((50.0 + hash01(i * 13) * 130.0) * tw) as u8;
             p.circle_filled(
-                pos2(rect.left() + width * fx, rect.top() + height * 0.34 * fy),
-                if i % 7 == 0 { 1.6 } else { 1.0 },
-                alpha(if i % 5 == 0 { c::NEON_BLUE } else { c::WHITE }, a as u8),
+                pos2(rect.left() + width * fx - par_x * 1.0, rect.top() + height * 0.42 * fy - par_y * 0.5),
+                if i % 9 == 0 { 1.7 } else { 1.0 },
+                alpha(if i % 5 == 0 { c::CYAN } else { c::WHITE }, a),
             );
         }
-        // The striped sun, right of the title, sinking to the horizon.
-        let sun_c = pos2(rect.left() + width * 0.74, horizon - height * 0.16);
-        let sun_r = height * 0.21;
-        p.circle_filled(sun_c, sun_r + 10.0, alpha(c::NEON_ORANGE, 36));
-        p.circle_filled(sun_c, sun_r, mix(c::NEON_ORANGE, c::GRAD_PINK, 0.30));
-        p.with_clip_rect(Rect::from_min_max(pos2(sun_c.x - sun_r, sun_c.y), pos2(sun_c.x + sun_r, sun_c.y + sun_r)))
-            .circle_filled(sun_c, sun_r, mix(c::GRAD_PINK, c::NEON_ORANGE, 0.25));
-        for (i, gap) in [0.30f32, 0.52, 0.72, 0.90].iter().enumerate() {
+        // Thin cloud bands on the art side.
+        for i in 0..5u32 {
+            let cw = width * (0.16 + hash01(i * 17 + 3) * 0.20);
+            let cx = rect.left() + width * (0.52 + hash01(i * 19 + 7) * 0.40) - par_x * 2.0;
+            let cyy = rect.top() + height * (0.10 + i as f32 * 0.075);
+            p.rect_filled(
+                Rect::from_min_size(pos2(cx, cyy), vec2(cw, 5.0 + hash01(i * 23) * 5.0)),
+                CornerRadius::same(5),
+                alpha(if i % 2 == 0 { c::GRAD_PINK } else { c::GRAD_VIOLET }, 42),
+            );
+        }
+        // The big sun, base near the horizon, halo breathing slowly.
+        let sun_c = pos2(rect.left() + width * 0.755 - par_x * 2.0, horizon - height * 0.225 - par_y * 1.0);
+        let sun_r = height * 0.30;
+        let breathe = if reduced { 1.0 } else { 1.0 + 0.04 * (elapsed * 1.05).sin() };
+        for (r_mul, a) in [(2.6f32, 7u8), (2.15, 11), (1.8, 16), (1.52, 22), (1.3, 30), (1.14, 40)] {
+            p.circle_filled(sun_c, sun_r * r_mul * breathe, alpha(c::NEON_ORANGE, a));
+        }
+        let sun_steps = 24;
+        for i in 0..sun_steps {
+            let t0 = i as f32 / sun_steps as f32;
+            let y0 = sun_c.y - sun_r + 2.0 * sun_r * t0;
+            let y1 = sun_c.y - sun_r + 2.0 * sun_r * ((i + 1) as f32 / sun_steps as f32) + 1.0;
+            let dy = (y0 - sun_c.y).abs().min(sun_r);
+            let half = (sun_r * sun_r - dy * dy).max(0.0).sqrt();
+            let col = mix(Color32::from_rgb(255, 209, 102), Color32::from_rgb(255, 94, 58), t0);
+            p.rect_filled(Rect::from_min_max(pos2(sun_c.x - half, y0), pos2(sun_c.x + half, y1)), CornerRadius::ZERO, col);
+        }
+        // Three contained cuts in the sun's lower third.
+        for (i, gap) in [0.42f32, 0.62, 0.82].iter().enumerate() {
             let y = sun_c.y + sun_r * gap;
             let half = (sun_r * sun_r - (y - sun_c.y).powi(2)).max(0.0).sqrt();
             p.rect_filled(
-                Rect::from_min_max(pos2(sun_c.x - half, y), pos2(sun_c.x + half, y + 2.0 + i as f32 * 1.6)),
+                Rect::from_min_max(pos2(sun_c.x - half, y), pos2(sun_c.x + half, y + 2.5 + i as f32 * 2.2)),
                 CornerRadius::ZERO,
-                alpha(c::BASE, 150),
+                alpha(Color32::from_rgb(142, 42, 110), 190),
             );
         }
-        // City skyline silhouettes with lit windows, both banks.
-        let ink = Color32::from_rgb(9, 11, 17);
-        let towers = [0.30f32, 0.52, 0.40, 0.66, 0.46, 0.58, 0.36, 0.62, 0.44, 0.54, 0.34, 0.48];
-        let tw = width / towers.len() as f32;
-        for (i, h) in towers.iter().enumerate() {
-            let x0 = rect.left() + tw * i as f32;
-            let top = horizon - height * 0.34 * h;
-            p.rect_filled(Rect::from_min_max(pos2(x0 + 2.0, top), pos2(x0 + tw - 2.0, horizon + 2.0)), CornerRadius::ZERO, alpha(ink, 228));
-            for wnd in 0..6u32 {
-                if (i as u32 * 7 + wnd * 13) % 3 == 0 {
-                    let wx = x0 + 6.0 + ((wnd * 17 + i as u32 * 5) % 24) as f32;
-                    let wy = top + 8.0 + wnd as f32 * 11.0;
-                    if wy < horizon - 6.0 && wx < x0 + tw - 6.0 {
+        // Far skyline: violet, hazy, low -- the depth layer.
+        let far_ink = Color32::from_rgb(98, 70, 142);
+        let mut fx = rect.left() - 30.0 - par_x * 4.0;
+        let mut fi = 0u32;
+        while fx < rect.right() + 30.0 {
+            let bw = 34.0 + hash01(fi * 31 + 2) * 58.0;
+            let bh = 30.0 + hash01(fi * 37 + 9).powf(1.3) * 66.0;
+            p.rect_filled(
+                Rect::from_min_max(pos2(fx, horizon - bh), pos2(fx + bw, horizon + 2.0)),
+                CornerRadius::ZERO,
+                alpha(far_ink, 190),
+            );
+            fx += bw + 3.0 + hash01(fi * 41) * 14.0;
+            fi += 1;
+        }
+        // Horizon haze over the far layer's base.
+        for i in 0..8 {
+            let t = i as f32 / 8.0;
+            p.rect_filled(
+                Rect::from_min_max(
+                    pos2(rect.left(), horizon - 34.0 + 34.0 * t),
+                    pos2(rect.right(), horizon - 34.0 + 34.0 * (t + 0.125) + 1.0),
+                ),
+                CornerRadius::ZERO,
+                alpha(Color32::from_rgb(255, 205, 190), (26.0 * t) as u8),
+            );
+        }
+        // Near skyline: varied widths/heights/roofs, lit windows.
+        // Buildings near the sun's axis stay low so the disc is never
+        // cut through its centre.
+        let ink = Color32::from_rgb(11, 15, 28);
+        let mut bx = rect.left() - 24.0 - par_x * 7.0;
+        let mut bi = 0u32;
+        while bx < rect.right() + 24.0 {
+            let bw = 40.0 + hash01(bi * 43 + 4) * 78.0;
+            let mut bh = 34.0 + hash01(bi * 47 + 8).powf(1.45) * 152.0;
+            let centre_dist = ((bx + bw / 2.0) - sun_c.x).abs();
+            if centre_dist < sun_r * 1.15 {
+                bh = bh.min(height * 0.30);
+            }
+            let top = horizon - bh;
+            let body = mix(ink, Color32::from_rgb(38, 30, 66), hash01(bi * 97 + 3) * 0.55);
+            p.rect_filled(Rect::from_min_max(pos2(bx, top), pos2(bx + bw, horizon + 2.0)), CornerRadius::ZERO, alpha(body, 250));
+            // Roof variety: stepped top, water tank, antenna.
+            match bi % 4 {
+                0 => {
+                    p.rect_filled(
+                        Rect::from_min_max(pos2(bx + bw * 0.22, top - 9.0), pos2(bx + bw * 0.78, top)),
+                        CornerRadius::ZERO,
+                        alpha(ink, 248),
+                    );
+                }
+                1 => {
+                    p.rect_filled(
+                        Rect::from_min_max(pos2(bx + bw * 0.62, top - 13.0), pos2(bx + bw * 0.62 + 13.0, top)),
+                        CornerRadius::ZERO,
+                        alpha(ink, 248),
+                    );
+                }
+                2 => {
+                    let ax = bx + bw * 0.5;
+                    p.line_segment([pos2(ax, top), pos2(ax, top - 22.0)], Stroke::new(1.6, alpha(ink, 248)));
+                    let blink = reduced || (elapsed * 0.5 + bi as f32).fract() < 0.72;
+                    if blink {
+                        p.circle_filled(pos2(ax, top - 24.0), 2.4, alpha(c::NEON_PINK, 220));
+                    }
+                }
+                _ => {}
+            }
+            // Windows: a real grid, about a third lit, amber with a
+            // few cold cyan, denser toward the horizon.
+            let cols = ((bw - 14.0) / 13.0).max(1.0) as u32;
+            let rows = ((bh - 16.0) / 16.0).max(1.0) as u32;
+            for cx_i in 0..cols {
+                for ry_i in 0..rows {
+                    let h = hash01(bi * 1009 + cx_i * 131 + ry_i * 17 + 6);
+                    let depth = ry_i as f32 / rows.max(1) as f32;
+                    if h < 0.36 + depth * 0.22 {
+                        let wx = bx + 8.0 + cx_i as f32 * 13.0;
+                        let wy = top + 9.0 + ry_i as f32 * 16.0;
+                        let flicker = if reduced { 1.0 } else { 0.88 + 0.12 * (elapsed * 0.6 + h * 40.0).sin() };
+                        let a = ((120.0 + h * 300.0).min(235.0) * flicker) as u8;
                         p.rect_filled(
-                            Rect::from_min_size(pos2(wx, wy), vec2(3.0, 4.0)),
-                            CornerRadius::ZERO,
-                            alpha(if wnd % 4 == 0 { c::NEON_BLUE } else { c::NEON_ORANGE }, 170),
+                            Rect::from_min_size(pos2(wx, wy), vec2(5.0, 7.0)),
+                            CornerRadius::same(1),
+                            alpha(if h < 0.035 { c::CYAN } else { Color32::from_rgb(255, 196, 107) }, a),
                         );
                     }
                 }
             }
+            bx += bw + 4.0 + hash01(bi * 53 + 1) * 16.0;
+            bi += 1;
         }
-        // Water below the horizon, with the sun's broken reflection.
-        p.rect_filled(Rect::from_min_max(pos2(rect.left(), horizon), rect.max), CornerRadius::ZERO, mix(c::BASE, c::GRAD_BLUE, 0.16));
-        for i in 0..14u32 {
-            let y = horizon + 6.0 + i as f32 * (height * 0.30 / 14.0);
-            let len = sun_r * (0.5 + (i % 5) as f32 * 0.22);
-            let off = ((i * 29) % 40) as f32 - 20.0;
-            p.line_segment(
-                [pos2(sun_c.x - len + off, y), pos2(sun_c.x + len + off, y)],
-                Stroke::new(2.0, alpha(if i % 3 == 0 { c::GRAD_PINK } else { c::NEON_ORANGE }, 110)),
+        // Water: dark blue bands, the sun's broken reflection and
+        // short window glints, drifting a few px.
+        let water_top = horizon;
+        for i in 0..10 {
+            let t = i as f32 / 10.0;
+            let y0 = water_top + (rect.bottom() - water_top) * t;
+            let y1 = water_top + (rect.bottom() - water_top) * (t + 0.1) + 1.0;
+            p.rect_filled(
+                Rect::from_min_max(pos2(rect.left(), y0), pos2(rect.right(), y1)),
+                CornerRadius::ZERO,
+                mix(Color32::from_rgb(24, 28, 52), Color32::from_rgb(8, 11, 22), t),
             );
         }
-        // The bridge: deck, two towers, suspension cables, hangers.
-        let deck_y = horizon + height * 0.10;
-        let tower_h = height * 0.34;
-        let tx = [rect.left() + width * 0.30, rect.left() + width * 0.66];
-        for x in tx {
-            p.rect_filled(Rect::from_min_max(pos2(x - 4.0, deck_y - tower_h), pos2(x + 4.0, deck_y + height * 0.10)), CornerRadius::ZERO, ink);
-            p.circle_filled(pos2(x, deck_y - tower_h), 3.0, c::NEON_PINK);
+        let drift = if reduced { 0.0 } else { (elapsed * 0.8).sin() * 3.0 };
+        for i in 0..30u32 {
+            let t = i as f32 / 30.0;
+            let y = water_top + 5.0 + t * (rect.bottom() - water_top - 12.0);
+            let len = sun_r * (0.5 + t * 1.15) * (0.55 + hash01(i * 59 + 3) * 0.75);
+            let off = (hash01(i * 61 + 7) - 0.5) * sun_r * 0.9 + drift * (0.4 + t) - par_x * 5.0;
+            let a = (185.0 * (1.0 - t * 0.66) * (0.55 + hash01(i * 67) * 0.45)) as u8;
+            p.rect_filled(
+                Rect::from_min_size(pos2(sun_c.x - len / 2.0 + off, y), vec2(len, 2.6)),
+                CornerRadius::same(1),
+                alpha(if i % 3 == 0 { c::GRAD_PINK } else { Color32::from_rgb(255, 140, 66) }, a),
+            );
         }
-        let cable = Stroke::new(1.6, alpha(ink, 235));
-        let anchors = [rect.left() + 6.0, tx[0], tx[1], rect.right() - 6.0];
-        for seg in 0..3 {
-            let (x0, x1) = (anchors[seg], anchors[seg + 1]);
-            let y0 = if seg == 0 { deck_y } else { deck_y - tower_h };
-            let y1 = if seg == 2 { deck_y } else { deck_y - tower_h };
-            let sag = if seg == 1 { tower_h * 0.72 } else { tower_h * 0.30 };
-            let mut prev = pos2(x0, y0);
-            for i in 1..=16 {
-                let t = i as f32 / 16.0;
-                let y = y0 + (y1 - y0) * t + sag * 4.0 * t * (1.0 - t);
-                let pt = pos2(x0 + (x1 - x0) * t, y);
-                p.line_segment([prev, pt], cable);
-                if i % 2 == 0 && pt.y < deck_y - 4.0 {
-                    p.line_segment([pt, pos2(pt.x, deck_y)], Stroke::new(1.0, alpha(ink, 200)));
-                }
-                prev = pt;
-            }
+        for i in 0..36u32 {
+            let gx = rect.left() + hash01(i * 71 + 2) * width - par_x * 5.0;
+            let gy = water_top + 6.0 + hash01(i * 73 + 4) * (rect.bottom() - water_top - 14.0);
+            p.rect_filled(
+                Rect::from_min_size(pos2(gx, gy), vec2(6.0 + hash01(i * 79) * 9.0, 2.0)),
+                CornerRadius::same(1),
+                alpha(Color32::from_rgb(255, 196, 107), 44),
+            );
         }
-        p.rect_filled(Rect::from_min_max(pos2(rect.left(), deck_y), pos2(rect.right(), deck_y + 5.0)), CornerRadius::ZERO, ink);
-        p.line_segment([pos2(rect.left(), deck_y), pos2(rect.right(), deck_y)], Stroke::new(1.6, alpha(c::NEON_PINK, 200)));
-        // Graphite veil on the text side, fading to the art.
-        for i in 0..16 {
-            let t = i as f32 / 16.0;
-            let x0 = rect.left() + width * 0.62 * t;
-            let x1 = rect.left() + width * 0.62 * (t + 1.0 / 16.0) + 1.0;
+        // Graphite veil on the text side + a soft floor under PLAY.
+        for i in 0..20 {
+            let t = i as f32 / 20.0;
+            let x0 = rect.left() + width * 0.60 * t;
+            let x1 = rect.left() + width * 0.60 * (t + 1.0 / 20.0) + 1.0;
             p.rect_filled(
                 Rect::from_min_max(pos2(x0, rect.top()), pos2(x1, rect.bottom())),
                 CornerRadius::ZERO,
-                alpha(c::BASE, (168.0 * (1.0 - t)) as u8),
+                alpha(c::BASE, (196.0 * (1.0 - t).powf(1.35)) as u8),
             );
         }
-        p.rect_stroke(rect, CornerRadius::same(14), Stroke::new(1.0, c::BORDER), StrokeKind::Inside);
-        // Eyebrow, title, subtitle, readiness -- all on the veil.
-        let x = rect.left() + 28.0;
+        for i in 0..8 {
+            let t = i as f32 / 8.0;
+            let y0 = rect.bottom() - height * 0.30 * (1.0 - t);
+            p.rect_filled(
+                Rect::from_min_max(pos2(rect.left(), y0), pos2(rect.left() + width * 0.58, y0 + height * 0.30 / 8.0 + 1.0)),
+                CornerRadius::ZERO,
+                alpha(c::BASE, (70.0 * t) as u8),
+            );
+        }
+        corner_mask(&p, rect, 18.0, c::PAGE);
+        p.rect_stroke(rect, CornerRadius::same(18), Stroke::new(1.0, alpha(c::WHITE, 26)), StrokeKind::Inside);
+        // Text on the veil: eyebrow, two-line title, subtitle, state.
+        let x = rect.left() + 36.0;
+        let title_size = if width >= 1100.0 { 62.0 } else if width >= 900.0 { 54.0 } else { 44.0 };
         let version = self.root.display_version.clone();
-        paint_text(ui, pos2(x, rect.top() + 26.0), Align2::LEFT_CENTER, &format!("BIGBIG \u{b7} {version}"), semi(12.5), c::NEON_ORANGE);
-        paint_text(ui, pos2(x + 2.0, rect.top() + 66.0), Align2::LEFT_CENTER, "BIGBIG", semi(56.0), alpha(c::GRAD_PINK, 160));
-        paint_text(ui, pos2(x, rect.top() + 64.0), Align2::LEFT_CENTER, "BIGBIG", semi(56.0), c::WHITE);
-        let sub = fit_label(ui, self.t("hero_sub"), body(), (width * 0.56).max(240.0));
-        paint_text(ui, pos2(x, rect.top() + 104.0), Align2::LEFT_CENTER, &sub, body(), c::TEXT);
+        paint_text(ui, pos2(x, rect.top() + 30.0), Align2::LEFT_CENTER, &format!("BIGBIG \u{b7} {version}"), semi(12.5), c::NEON_ORANGE);
+        let line1_y = rect.top() + 30.0 + title_size * 0.62;
+        paint_text(ui, pos2(x + 2.0, line1_y + 3.0), Align2::LEFT_CENTER, "BIGBIG", semi(title_size), alpha(Color32::BLACK, 110));
+        paint_text(ui, pos2(x, line1_y), Align2::LEFT_CENTER, "BIGBIG", semi(title_size), c::WHITE);
+        let line2_y = line1_y + title_size * 0.98;
+        paint_text(ui, pos2(x + 2.0, line2_y + 3.0), Align2::LEFT_CENTER, "Launcher", semi(title_size), alpha(Color32::BLACK, 110));
+        paint_text(ui, pos2(x, line2_y), Align2::LEFT_CENTER, "Launcher", semi(title_size), mix(c::GRAD_PINK, c::WHITE, 0.18));
+        let sub_y = line2_y + title_size * 0.66;
+        let sub = fit_label(ui, self.t("hero_sub"), body(), (width * 0.52).max(260.0));
+        paint_text(ui, pos2(x, sub_y), Align2::LEFT_CENTER, &sub, body(), c::TEXT);
         let ok = self.ok();
         let ending = !self.running.1.is_empty();
         let ready_line = if ending {
             self.t("chip_running").to_owned()
         } else if ok {
-            format!(
-                "{} \u{b7} {} \u{b7} {}",
-                self.t("ready"),
-                self.label_of("console", self.s.get("console")),
-                self.label_of("upscaler", self.s.get("upscaler"))
-            )
+            if width < 900.0 {
+                format!(
+                    "{} \u{b7} {} \u{b7} {}",
+                    self.t("ready"),
+                    self.label_of("console", self.s.get("console")),
+                    self.label_of("upscaler", self.s.get("upscaler"))
+                )
+            } else {
+                format!(
+                    "{} \u{b7} {} \u{b7} {} \u{b7} {}",
+                    self.t("ready"),
+                    self.label_of("console", self.s.get("console")),
+                    self.label_of("upscaler", self.s.get("upscaler")),
+                    self.label_of("frame_generation", self.s.get("frame_generation"))
+                )
+            }
         } else {
             self.t("dock_missing").to_owned()
         };
-        let ready_line = fit_label(ui, &ready_line, strong(), (width * 0.56).max(240.0));
-        p.circle_filled(pos2(x + 5.0, rect.top() + 130.0), 5.0, if ok && !ending { c::NEON_BLUE } else { c::NEON_ORANGE });
-        paint_text(ui, pos2(x + 18.0, rect.top() + 130.0), Align2::LEFT_CENTER, &ready_line, strong(), c::TEXT);
-        // Visible autosave state, top right on its own dark pill:
-        // the launcher.ini truth, said where the eye lands.
+        let ready_line = fit_label(ui, &ready_line, strong(), (width * 0.52).max(260.0));
+        let pulse = if reduced { 1.0 } else { 0.78 + 0.22 * (elapsed * 2.6).sin() };
+        p.circle_filled(pos2(x + 5.0, sub_y + 26.0), 8.0, alpha(if ok && !ending { c::CYAN } else { c::NEON_ORANGE }, (70.0 * pulse) as u8));
+        p.circle_filled(pos2(x + 5.0, sub_y + 26.0), 4.5, if ok && !ending { c::CYAN } else { c::NEON_ORANGE });
+        paint_text(ui, pos2(x + 18.0, sub_y + 26.0), Align2::LEFT_CENTER, &ready_line, strong(), c::TEXT);
+        // Autosave, discreet pill top right.
         let saving = self.s != self.saved;
         let save_label = self.t(if saving { "hero_saving" } else { "hero_saved" }).to_owned();
-        let save_w = ui.fonts_mut(|f| f.layout_no_wrap(save_label.clone(), strong(), c::TEXT).size().x) + 44.0;
+        let save_w = ui.fonts_mut(|f| f.layout_no_wrap(save_label.clone(), strong(), c::TEXT).size().x) + 42.0;
         let pill = Rect::from_min_size(pos2(rect.right() - save_w - 18.0, rect.top() + 16.0), vec2(save_w, 32.0));
-        p.rect_filled(pill, CornerRadius::same(16), alpha(c::BASE, 205));
-        p.rect_stroke(pill, CornerRadius::same(16), Stroke::new(1.0, if saving { c::NEON_ORANGE } else { c::NEON_BLUE }), StrokeKind::Inside);
-        p.circle_filled(pos2(pill.left() + 17.0, pill.center().y), 5.0, if saving { c::NEON_ORANGE } else { c::NEON_BLUE });
-        paint_text(ui, pos2(pill.left() + 30.0, pill.center().y), Align2::LEFT_CENTER, &save_label, strong(), c::TEXT);
-        // The dominant PLAY, bottom left on the veil; same guards
-        // and same action as the dock's, never a second behaviour.
+        p.rect_filled(pill, CornerRadius::same(16), alpha(c::BASE, 190));
+        p.rect_stroke(pill, CornerRadius::same(16), Stroke::new(1.0, alpha(if saving { c::NEON_ORANGE } else { c::CYAN }, 170)), StrokeKind::Inside);
+        p.circle_filled(pos2(pill.left() + 16.0, pill.center().y), 4.5, if saving { c::NEON_ORANGE } else { c::CYAN });
+        paint_text(ui, pos2(pill.left() + 28.0, pill.center().y), Align2::LEFT_CENTER, &save_label, strong(), c::TEXT);
+        // The one PLAY on Inicio: gradient, dominant, same guards and
+        // same action as the dock's on the other areas.
         let play_label = if ending { self.t("end_game") } else { self.t("play") }.to_owned();
-        let play_rect = Rect::from_min_size(pos2(x, rect.bottom() - 76.0), vec2(252.0, 56.0));
+        let play_w = if width >= 900.0 { 264.0 } else { 224.0 };
+        let play_rect = Rect::from_min_size(pos2(x, rect.bottom() - 84.0), vec2(play_w, 58.0));
         let enabled = (ending || ok) && self.root.layer.is_some() && self.task.is_none() && !self.upd_installing && self.cache_clean_rx.is_none();
         let resp = ui.interact(play_rect, ui.scope_id().with("hero_play"), Sense::click());
-        let fill = if !enabled {
-            c::OFF
-        } else if ending {
-            c::FIELD
-        } else if resp.is_pointer_button_down_on() {
-            c::ACCENT_FILL_DOWN
-        } else if resp.hovered() {
-            c::ACCENT_FILL_HOVER
+        let down = enabled && resp.is_pointer_button_down_on();
+        let surface = if down { play_rect.shrink(1.5) } else { play_rect };
+        if enabled && !ending {
+            p.rect_filled(surface.translate(vec2(0.0, 6.0)), CornerRadius::same(16), alpha(Color32::BLACK, 110));
+            gradient_fill_colors(&p, surface, 16.0, c::PLAY_GRAD_A, c::PLAY_GRAD_B, 1.0);
+            if resp.hovered() && !down {
+                p.rect_filled(surface, CornerRadius::same(16), Color32::from_white_alpha(18));
+            }
+            if down {
+                p.rect_filled(surface, CornerRadius::same(16), Color32::from_black_alpha(28));
+            }
         } else {
-            c::ACCENT_FILL
-        };
-        let surface = if enabled && resp.is_pointer_button_down_on() { play_rect.shrink(1.5) } else { play_rect };
-        p.rect_filled(surface, CornerRadius::same(12), fill);
-        if ending || !enabled {
-            p.rect_stroke(play_rect, CornerRadius::same(12), Stroke::new(1.0, if ending && enabled { c::NEON_ORANGE } else { c::BORDER }), StrokeKind::Inside);
+            p.rect_filled(surface, CornerRadius::same(16), if enabled { alpha(c::BASE, 200) } else { alpha(c::OFF, 220) });
+            p.rect_stroke(surface, CornerRadius::same(16), Stroke::new(1.5, if ending && enabled { c::NEON_ORANGE } else { c::BORDER }), StrokeKind::Inside);
         }
         if resp.has_focus() {
-            p.rect_stroke(play_rect.expand(2.0), CornerRadius::same(14), Stroke::new(1.5, c::FOCUS), StrokeKind::Inside);
+            p.rect_stroke(play_rect.expand(2.0), CornerRadius::same(18), Stroke::new(2.0, c::CYAN), StrokeKind::Inside);
         }
         let color = if !enabled { c::DIM } else if ending { c::NEON_ORANGE } else { c::WHITE };
-        let tw = ui.fonts_mut(|f| f.layout_no_wrap(play_label.clone(), semi(22.0), c::TEXT).size().x);
-        let left = play_rect.center().x - (16.0 + 12.0 + tw) / 2.0;
+        let tw = ui.fonts_mut(|f| f.layout_no_wrap(play_label.clone(), semi(23.0), c::TEXT).size().x);
+        let left = play_rect.center().x - (18.0 + 14.0 + tw) / 2.0;
         if ending {
-            p.rect_filled(Rect::from_center_size(pos2(left + 8.0, play_rect.center().y), vec2(14.0, 14.0)), CornerRadius::same(2), color);
+            p.rect_filled(Rect::from_center_size(pos2(left + 9.0, play_rect.center().y), vec2(15.0, 15.0)), CornerRadius::same(2), color);
         } else {
             p.add(egui::Shape::convex_polygon(
-                vec![pos2(left, play_rect.center().y - 8.0), pos2(left + 16.0, play_rect.center().y), pos2(left, play_rect.center().y + 8.0)],
+                vec![pos2(left, play_rect.center().y - 9.0), pos2(left + 18.0, play_rect.center().y), pos2(left, play_rect.center().y + 9.0)],
                 color,
                 Stroke::NONE,
             ));
         }
-        paint_text(ui, pos2(left + 28.0, play_rect.center().y), Align2::LEFT_CENTER, &play_label, semi(22.0), color);
-        self.option_search(ui);
+        paint_text(ui, pos2(left + 32.0, play_rect.center().y), Align2::LEFT_CENTER, &play_label, semi(23.0), color);
+        // Close-on-play beside PLAY (the dock's toggle, discreet here
+        // so Inicio keeps the function without the dock square).
+        let mut close = self.s.on("close_on_play");
+        let close_rect = Rect::from_min_size(pos2(play_rect.right() + 20.0, play_rect.center().y - 22.0), vec2(196.0, 44.0));
+        if close_rect.right() < rect.right() - 16.0 {
+            let cresp = ui.interact(close_rect, ui.scope_id().with("hero_close_on_play"), Sense::click())
+                .on_hover_text(self.t("close_on_play"));
+            if cresp.clicked() {
+                close = !close;
+            }
+            let sw = Rect::from_min_size(pos2(close_rect.left(), close_rect.center().y - 12.0), vec2(44.0, 24.0));
+            switch_pill(ui, cresp.id, sw, close, cresp.hovered(), cresp.is_pointer_button_down_on(), true);
+            let cap = fit_label(ui, self.t("close_short"), small(), 140.0);
+            paint_text(ui, pos2(sw.right() + 10.0, close_rect.center().y), Align2::LEFT_CENTER, &cap, small(), c::TEXT);
+            if cresp.has_focus() {
+                p.rect_stroke(close_rect.shrink(1.0), CornerRadius::same(10), Stroke::new(1.5, c::CYAN), StrokeKind::Inside);
+            }
+            self.s.set("close_on_play", if close { "on" } else { "off" });
+        }
+        // LivePix, discreet pill bottom right over the water.
+        if !paths::DONATE_URL.is_empty() {
+            let donate_label = format!("{} \u{b7} LivePix", self.t("donate"));
+            let dw = ui.fonts_mut(|f| f.layout_no_wrap(donate_label.clone(), strong(), c::TEXT).size().x) + 52.0;
+            let drect = Rect::from_min_size(pos2(rect.right() - dw - 18.0, rect.bottom() - 52.0), vec2(dw, 36.0));
+            let dresp = ui.interact(drect, ui.scope_id().with("hero_donate"), Sense::click())
+                .on_hover_text(self.t("donate_tip"));
+            p.rect_filled(drect, CornerRadius::same(18), alpha(c::BASE, if dresp.hovered() { 225 } else { 190 }));
+            p.rect_stroke(drect, CornerRadius::same(18), Stroke::new(1.0, alpha(c::NEON_ORANGE, 190)), StrokeKind::Inside);
+            let (dcx, dcy) = (drect.left() + 20.0, drect.center().y);
+            p.add(egui::Shape::convex_polygon(
+                vec![pos2(dcx, dcy - 8.0), pos2(dcx + 8.0, dcy), pos2(dcx, dcy + 8.0), pos2(dcx - 8.0, dcy)],
+                c::NEON_ORANGE,
+                Stroke::NONE,
+            ));
+            paint_text(ui, pos2(dcx + 16.0, dcy), Align2::LEFT_CENTER, &donate_label, strong(), c::TEXT);
+            if dresp.has_focus() {
+                p.rect_stroke(drect.expand(2.0), CornerRadius::same(20), Stroke::new(1.5, c::CYAN), StrokeKind::Inside);
+            }
+            if dresp.clicked() {
+                paths::open(paths::DONATE_URL);
+            }
+        }
+        // Entrance fade (paint only; PLAY was clickable from frame 0).
+        if enter < 1.0 {
+            p.rect_filled(rect, CornerRadius::same(18), alpha(c::PAGE, (255.0 * (1.0 - enter)) as u8));
+            ui.ctx().request_repaint();
+        }
         if enabled && resp.on_hover_text(self.t(if ending { "end_game_tip" } else { "play_tip" })).clicked() {
             if ending {
                 self.ask(self.t("m_end_game"), Kind::Question, Then::EndOnly(self.running.1.clone()));
@@ -3365,70 +3726,188 @@ impl App {
         }
     }
 
-    /// V4.04 image preset cards on Inicio: Performance / Balanced /
-    /// PS5 Pro (AMD) / Detail / Max as comparable cards with the
-    /// internal render and the cost on the card. ATIVO is derived
-    /// from the current values; the PS5 Pro (AMD) diagnostic cell
-    /// only shows where FSR is the path (never a dead card on
-    /// NVIDIA, never a default, never suggested). Applying is the
-    /// diff dialog above, with the same backup/undo as the engine
-    /// presets below; nothing is applied by opening the page.
+    /// V4.05 Quality cards on Inicio: Performance / Balanced
+    /// (Series S) / Detail (Series X) / PS5 Pro (AMD) diagnostic /
+    /// Max (Cinematic) as five equal cards in one row at the usual
+    /// window, internal render and GPU cost on the card, ATIVO
+    /// derived from the current values (cyan edge, pink glow). The
+    /// PS5 Pro (AMD) cell only shows where FSR is the path, is never
+    /// a default and never suggested; applying is the diff dialog
+    /// above, with backup/undo; nothing applies by opening the page.
     fn image_preset_cards(&mut self, ui: &mut egui::Ui) {
-        head(ui, self.t("grp_image_presets"), false);
-        let note_w = content_width(ui);
-        ui.scope_builder(egui::UiBuilder::new().max_rect(Rect::from_min_size(ui.cursor().min, vec2(note_w, 200.0))), |ui| {
-            ui.add(egui::Label::new(RichText::new(self.t("img_presets_note")).font(desc()).color(c::SUB)).wrap());
+        let row_w = ui.available_width();
+        // Section header: title + note left, compact search right.
+        let (head_rect, _) = ui.allocate_exact_size(vec2(row_w, 54.0), Sense::hover());
+        paint_text(ui, pos2(head_rect.left(), head_rect.top() + 15.0), Align2::LEFT_CENTER, self.t("quality_title"), semi(20.0), c::TEXT);
+        let note_full = self.t("quality_note");
+        let note_src = if row_w < 980.0 { note_full.split(" \u{b7} ").next().unwrap_or(note_full) } else { note_full };
+        let note = fit_label(ui, note_src, small(), (row_w - 340.0).max(200.0));
+        paint_text(ui, pos2(head_rect.left(), head_rect.top() + 40.0), Align2::LEFT_CENTER, &note, small(), c::SUB);
+        let search_w = 300.0f32.min(row_w * 0.42);
+        let search_rect = Rect::from_min_size(pos2(head_rect.right() - search_w, head_rect.top() + 7.0), vec2(search_w, 40.0));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(search_rect), |ui| {
+            self.option_search(ui, search_w);
         });
         ui.add_space(8.0);
         let fsr = play::has_fsr(self.root.layer.as_ref());
-        let (active_label, apply_label) = (self.t("preset_active").to_owned(), self.t("preset_apply").to_owned());
-        let cards: Vec<(&'static str, String, String, bool)> = profiles::IMAGE_PRESETS
+        let (active_label, apply_label, cost_label, axis_ref) = (
+            self.t("preset_active").to_owned(),
+            self.t("preset_apply").to_owned(),
+            self.t("img_cost").to_owned(),
+            self.t("img_axis_ref").to_owned(),
+        );
+        // Display order: Performance, Balanced, Detail, PS5 Pro, Max.
+        let order = ["performance", "balanced", "detail", "ps5pro_amd", "max"];
+        let meta = |id: &str| -> (&'static str, &'static str, usize, Color32) {
+            match id {
+                "performance" => ("50%", "~1280\u{d7}720", 2, c::NEON_BLUE),
+                "balanced" => ("67%", "~1707\u{d7}960", 3, c::CYAN),
+                "detail" => ("100%", "2560\u{d7}1440", 4, c::NEON_PINK),
+                "ps5pro_amd" => ("58%", "~1485\u{d7}835", 3, c::NEON_ORANGE),
+                _ => ("100%", "2560\u{d7}1440", 5, c::GRAD_VIOLET),
+            }
+        };
+        struct CardData {
+            id: &'static str,
+            label: String,
+            tag: String,
+            short: String,
+            active: bool,
+        }
+        let cards: Vec<CardData> = order
             .iter()
+            .filter_map(|id| profiles::find_image_preset(id))
             .filter(|preset| preset.id != "ps5pro_amd" || !self.has_nvidia)
-            .map(|preset| {
-                (
-                    preset.id,
-                    self.t(preset.label_key).to_owned(),
-                    self.t(preset.note_key).to_owned(),
-                    profiles::image_preset_active(&self.s, preset),
-                )
+            .map(|preset| CardData {
+                id: preset.id,
+                label: self.t(preset.label_key).to_owned(),
+                tag: self.t(&format!("{}_tag", preset.label_key)).to_owned(),
+                short: self.t(&format!("{}_short", preset.label_key)).to_owned(),
+                active: profiles::image_preset_active(&self.s, preset),
             })
             .collect();
+        let cols = inicio_card_cols(row_w, cards.len());
+        let gap = 14.0;
+        let card_w = (row_w - gap * (cols - 1) as f32) / cols as f32;
         let mut act: Option<String> = None;
-        let row_w = content_width(ui);
-        let cols = if row_w >= 640.0 { 3usize } else { 2usize };
-        let card_w = (row_w - 10.0 * (cols - 1) as f32) / cols as f32;
-        for chunk in cards.chunks(cols) {
-          ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing = vec2(10.0, 10.0);
-            for (id, label, note, active) in chunk {
-                let w = card_w;
-                egui::Frame::new()
-                    .fill(c::CARD)
-                    .stroke(Stroke::new(if *active { 1.5 } else { 1.0 }, if *active { c::ACCENT } else { c::BORDER }))
-                    .corner_radius(CornerRadius::same(10))
-                    .inner_margin(egui::Margin::same(14))
-                    .show(ui, |ui| {
-                        ui.set_width(w - 28.0);
-                        ui.vertical(|ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(RichText::new(label).font(strong()).color(c::TEXT));
-                                if *active {
-                                    ui.label(RichText::new(&active_label).font(strong()).color(c::ACCENT));
-                                }
-                            });
-                            ui.add_space(4.0);
-                            ui.add(egui::Label::new(RichText::new(note).font(desc()).color(c::SUB)).wrap());
-                            ui.add_space(8.0);
-                            let r = ui.add_enabled_ui(fsr, |ui| button(ui, &apply_label, *active, 110.0, 34.0));
-                            if r.inner.clicked() {
-                                act = Some((*id).to_owned());
-                            }
-                        });
-                    });
+        for (row_i, chunk) in cards.chunks(cols).enumerate() {
+            let (row_rect, _) = ui.allocate_exact_size(vec2(row_w, INICIO_CARD_H), Sense::hover());
+            for (col_i, card) in chunk.iter().enumerate() {
+                let idx = row_i * cols + col_i;
+                let enter = self.enter(0.10 + idx as f32 * motion::STAGGER);
+                let base = Rect::from_min_size(
+                    pos2(row_rect.left() + col_i as f32 * (card_w + gap), row_rect.top()),
+                    vec2(card_w, INICIO_CARD_H),
+                );
+                let hover_resp = ui.interact(base, ui.scope_id().with(("img_card", card.id)), Sense::hover());
+                let hover_t = motion::ease_out(ui.ctx().animate_bool_with_time(
+                    hover_resp.id.with("hover"),
+                    hover_resp.hovered() && !motion::reduced(),
+                    0.12,
+                ));
+                let lift = -3.0 * hover_t + (1.0 - enter) * 14.0;
+                let rect = base.translate(vec2(0.0, lift));
+                let (pct, axis, cost, accent) = meta(card.id);
+                let p = ui.painter_at(base.expand(8.0));
+                // Shadow, then the surface (one step of vertical depth).
+                p.rect_filled(rect.translate(vec2(0.0, 5.0 + 3.0 * hover_t)), CornerRadius::same(16), alpha(Color32::BLACK, if card.active { 120 } else { 80 }));
+                gradient_fill_v(&p, rect, 16.0, mix(c::ELEVATED, accent, if card.active { 0.16 } else { 0.05 }), c::CARD);
+                if card.active {
+                    p.rect_stroke(rect.expand(2.0), CornerRadius::same(18), Stroke::new(2.0, alpha(c::NEON_PINK, 130)), StrokeKind::Inside);
+                    p.rect_stroke(rect, CornerRadius::same(16), Stroke::new(2.0, c::CYAN), StrokeKind::Inside);
+                } else {
+                    let border = mix(c::BORDER, accent, 0.25 + 0.55 * hover_t);
+                    p.rect_stroke(rect, CornerRadius::same(16), Stroke::new(1.0 + hover_t * 0.5, border), StrokeKind::Inside);
+                }
+                // Accent tick at the top, in the card's own colour.
+                p.rect_filled(
+                    Rect::from_min_size(pos2(rect.left() + 16.0, rect.top() + 14.0), vec2(26.0, 4.0)),
+                    CornerRadius::same(2),
+                    accent,
+                );
+                let ix = rect.left() + 16.0;
+                let iw = rect.width() - 32.0;
+                let name = fit_label(ui, &card.label, semi(17.0), iw - if card.active { 74.0 } else { 0.0 });
+                paint_text(ui, pos2(ix, rect.top() + 34.0), Align2::LEFT_CENTER, &name, semi(17.0), c::TEXT);
+                if card.active {
+                    let pill_w = ui.fonts_mut(|f| f.layout_no_wrap(active_label.clone(), semi(11.0), c::TEXT).size().x) + 22.0;
+                    let pill = Rect::from_min_size(pos2(rect.right() - pill_w - 14.0, rect.top() + 22.0), vec2(pill_w, 24.0));
+                    gradient_fill_colors(&p, pill, 12.0, c::PLAY_GRAD_A, c::PLAY_GRAD_B, 1.0);
+                    paint_text(ui, pill.center(), Align2::CENTER_CENTER, &active_label, semi(11.0), c::WHITE);
+                }
+                let tag = fit_label(ui, &card.tag, semi(12.0), iw);
+                paint_text(ui, pos2(ix, rect.top() + 52.0), Align2::LEFT_CENTER, &tag, semi(12.0), accent);
+                // Internal render: the comparable number.
+                let pct_rect = paint_text(ui, pos2(ix, rect.top() + 80.0), Align2::LEFT_CENTER, pct, semi(31.0), c::WHITE);
+                paint_text(
+                    ui,
+                    pos2(pct_rect.right() + 8.0, rect.top() + 87.0),
+                    Align2::LEFT_CENTER,
+                    &format!("{axis} {axis_ref}"),
+                    small(),
+                    c::SUB,
+                );
+                // Two-line short note, clipped to its slot so every
+                // card keeps the same anatomy.
+                let galley = ui.fonts_mut(|f| f.layout(card.short.clone(), small(), c::SUB, iw));
+                p.with_clip_rect(Rect::from_min_size(pos2(ix, rect.top() + 98.0), vec2(iw, 32.0)))
+                    .galley(pos2(ix, rect.top() + 98.0), galley, c::SUB);
+                // GPU cost segments, above the button.
+                paint_text(ui, pos2(ix, rect.top() + 140.0), Align2::LEFT_CENTER, &cost_label, small(), c::DIM);
+                let seg_w = 24.0;
+                let seg_total = seg_w * 5.0 + 4.0 * 4.0;
+                for s_i in 0..5 {
+                    let sx = rect.right() - 16.0 - seg_total + s_i as f32 * (seg_w + 4.0);
+                    p.rect_filled(
+                        Rect::from_min_size(pos2(sx, rect.top() + 137.0), vec2(seg_w, 6.0)),
+                        CornerRadius::same(3),
+                        if s_i < cost { accent } else { c::FIELD },
+                    );
+                }
+                // Apply, full inner width; the active card says so.
+                let btn = Rect::from_min_size(pos2(ix, rect.bottom() - 48.0), vec2(iw, 36.0));
+                let btn_hit = Rect::from_min_size(pos2(base.left() + 16.0, base.bottom() - 48.0), vec2(iw, 36.0));
+                let enabled = fsr && !card.active;
+                let bresp = ui.interact(btn_hit, ui.scope_id().with(("img_apply", card.id)), Sense::click());
+                let bdown = enabled && bresp.is_pointer_button_down_on();
+                let bsurface = if bdown { btn.shrink(1.0) } else { btn };
+                if card.active {
+                    p.rect_filled(bsurface, CornerRadius::same(11), alpha(c::NEON_PINK, 42));
+                    p.rect_stroke(bsurface, CornerRadius::same(11), Stroke::new(1.0, alpha(c::CYAN, 190)), StrokeKind::Inside);
+                    paint_text(ui, bsurface.center(), Align2::CENTER_CENTER, &active_label, semi(13.5), c::TEXT);
+                } else {
+                    let fill = if !enabled {
+                        c::FIELD_OFF
+                    } else if bdown {
+                        c::FIELD_DOWN
+                    } else if bresp.hovered() {
+                        c::FIELD_HOVER
+                    } else {
+                        c::FIELD
+                    };
+                    p.rect_filled(bsurface, CornerRadius::same(11), fill);
+                    p.rect_stroke(
+                        bsurface,
+                        CornerRadius::same(11),
+                        Stroke::new(1.0, if enabled && bresp.hovered() { accent } else { c::BORDER_STRONG }),
+                        StrokeKind::Inside,
+                    );
+                    paint_text(ui, bsurface.center(), Align2::CENTER_CENTER, &apply_label, semi(13.5), if enabled { c::TEXT } else { c::DIM });
+                }
+                if bresp.has_focus() {
+                    p.rect_stroke(btn.expand(2.0), CornerRadius::same(13), Stroke::new(1.5, c::CYAN), StrokeKind::Inside);
+                }
+                if enter < 1.0 {
+                    p.rect_filled(base, CornerRadius::same(16), alpha(c::PAGE, (255.0 * (1.0 - enter)) as u8));
+                    ui.ctx().request_repaint();
+                }
+                if enabled && bresp.clicked() {
+                    act = Some(card.id.to_owned());
+                }
             }
-          });
-          ui.add_space(10.0);
+            if row_i + 1 < cards.len().div_ceil(cols) {
+                ui.add_space(gap);
+            }
         }
         if let Some(id) = act {
             self.ask_image_preset(&id);
@@ -3694,7 +4173,7 @@ impl App {
     /// with the same undo. Nothing is applied by opening the page.
     fn preset_cards(&mut self, ui: &mut egui::Ui) {
         head(ui, self.t("grp_presets_home"), false);
-        let note_w = content_width(ui);
+        let note_w = ui.available_width();
         ui.scope_builder(egui::UiBuilder::new().max_rect(Rect::from_min_size(ui.cursor().min, vec2(note_w, 200.0))), |ui| {
             ui.add(egui::Label::new(RichText::new(self.t("preset_home_note")).font(desc()).color(c::SUB)).wrap());
         });
@@ -3723,7 +4202,7 @@ impl App {
         let can_undo = self.last_preset_backup.as_ref().is_some_and(|b| b.is_file());
         let mut act: Option<String> = None;
         let mut undo = false;
-        let row_w = content_width(ui);
+        let row_w = ui.available_width();
         let cols = if row_w >= 640.0 { 3usize } else { 2usize };
         let card_w = (row_w - 10.0 * (cols - 1) as f32) / cols as f32;
         for chunk in cards.chunks(cols) {
@@ -3782,9 +4261,11 @@ impl App {
         }
     }
 
-    /// V4.03 readiness chips on Inicio: real state or no chip. Game
-    /// folder, profile/extra, update, shaders, game running; only
-    /// the already-blocking states block, warnings never do.
+    /// V4.05 readiness strip on Inicio: five equal cells in one
+    /// surface (game, profile/extra, update, shaders, running),
+    /// real state or no cell; only the already-blocking states
+    /// block, warnings never do. Toward the minimum it wraps 3+2
+    /// with the same cell width, never unequal pills.
     fn readiness_chips(&mut self, ui: &mut egui::Ui) {
         let game_ok = self.game_state() == GameExe::Ok;
         let running = !self.running.1.is_empty();
@@ -3825,51 +4306,80 @@ impl App {
             (states[3], self.t(if shaders_current { "chip_shaders_ok" } else { "chip_shaders_first" }).to_owned()),
             (states[4], self.t(if running { "chip_running" } else { "chip_not_running" }).to_owned()),
         ];
-        let row_w = content_width(ui);
-        let mut chip_rows: Vec<Vec<usize>> = vec![Vec::new()];
-        let mut used = 0.0;
-        for (i, (_, text)) in chips.iter().enumerate() {
-            let w = ui.fonts_mut(|f| f.layout_no_wrap(text.clone(), desc(), c::TEXT).size().x) + 52.0;
-            if used > 0.0 && used + 8.0 + w > row_w {
-                chip_rows.push(Vec::new());
-                used = 0.0;
-            }
-            used += if used > 0.0 { 8.0 } else { 0.0 } + w;
-            chip_rows.last_mut().unwrap().push(i);
-        }
-        for row in chip_rows {
-          ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-            for i in row {
-                let (state, text) = &chips[i];
+        let row_w = ui.available_width();
+        let cols = if row_w >= 980.0 { 5usize } else { 3usize };
+        let gap = 12.0;
+        let cell_w = (row_w - gap * (cols - 1) as f32) / cols as f32;
+        let enter = self.enter(0.34);
+        for (row_i, chunk) in chips.chunks(cols).enumerate() {
+            let (row_rect, _) = ui.allocate_exact_size(vec2(row_w, 58.0), Sense::hover());
+            let lift = (1.0 - enter) * 10.0;
+            let p = ui.painter_at(row_rect.expand(4.0));
+            for (col_i, (state, text)) in chunk.iter().enumerate() {
+                let cell = Rect::from_min_size(
+                    pos2(row_rect.left() + col_i as f32 * (cell_w + gap), row_rect.top() + lift),
+                    vec2(cell_w, 58.0),
+                );
                 let color = match state {
-                    ChipState::Ok => c::GOOD,
+                    ChipState::Ok => c::CYAN,
                     ChipState::Warn | ChipState::Blocked => c::WARN,
                 };
-                egui::Frame::new()
-                    .fill(c::ELEVATED)
-                    .stroke(Stroke::new(1.0, if *state == ChipState::Blocked { c::NEON_ORANGE } else { c::BORDER }))
-                    .corner_radius(CornerRadius::same(16))
-                    .inner_margin(egui::Margin::symmetric(12, 7))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            let (r, _) = ui.allocate_exact_size(vec2(12.0, 18.0), Sense::hover());
-                            ui.painter().circle_filled(r.center(), 4.5, color);
-                            ui.label(RichText::new(text).font(desc()).color(c::TEXT));
-                        });
-                    });
+                gradient_fill_v(&p, cell, 14.0, c::ELEVATED, c::CARD);
+                p.rect_stroke(
+                    cell,
+                    CornerRadius::same(14),
+                    Stroke::new(1.0, if *state == ChipState::Blocked { c::NEON_ORANGE } else { c::BORDER }),
+                    StrokeKind::Inside,
+                );
+                p.circle_filled(pos2(cell.left() + 20.0, cell.center().y), 8.0, alpha(color, 52));
+                p.circle_filled(pos2(cell.left() + 20.0, cell.center().y), 4.5, color);
+                let (title, detail) = match text.split_once(": ") {
+                    Some((a, b)) => (a.to_owned(), b.to_owned()),
+                    None => (text.clone(), String::new()),
+                };
+                let text_w = cell_w - 48.0;
+                let title = fit_label(ui, &title, semi(13.5), text_w);
+                if detail.is_empty() {
+                    paint_text(ui, pos2(cell.left() + 38.0, cell.center().y), Align2::LEFT_CENTER, &title, semi(13.5), c::TEXT);
+                } else {
+                    paint_text(ui, pos2(cell.left() + 38.0, cell.center().y - 11.0), Align2::LEFT_CENTER, &title, semi(13.5), c::TEXT);
+                    let detail = fit_label(ui, &detail, small(), text_w);
+                    paint_text(ui, pos2(cell.left() + 38.0, cell.center().y + 12.0), Align2::LEFT_CENTER, &detail, small(), c::SUB);
+                }
             }
-          });
-          ui.add_space(8.0);
+            if enter < 1.0 {
+                p.rect_filled(row_rect, CornerRadius::same(14), alpha(c::PAGE, (255.0 * (1.0 - enter)) as u8));
+                ui.ctx().request_repaint();
+            }
+            if row_i + 1 < chips.len().div_ceil(cols) {
+                ui.add_space(gap);
+            }
         }
-        ui.add_space(2.0);
     }
 
     fn page_game(&mut self, ui: &mut egui::Ui) {
-        // The launch order: readiness, the comparable image cards,
-        // the engine presets, then This PC and the rest below.
-        self.readiness_chips(ui);
+        // V4.05 launch order: Quality cards, readiness strip, then
+        // the engine presets, This PC and the rest below the fold in
+        // a centred column (forms do not stretch to hero width).
+        ui.add_space(16.0);
         self.image_preset_cards(ui);
+        ui.add_space(14.0);
+        self.readiness_chips(ui);
+        ui.add_space(22.0);
+        let avail = ui.available_width();
+        let col_w = avail.min(980.0);
+        let inset = ((avail - col_w) / 2.0).max(0.0);
+        ui.horizontal(|ui| {
+            ui.add_space(inset);
+            ui.vertical(|ui| {
+                ui.set_width(col_w);
+                ui.set_max_width(col_w);
+                self.page_game_rest(ui);
+            });
+        });
+    }
+
+    fn page_game_rest(&mut self, ui: &mut egui::Ui) {
         self.preset_cards(ui);
         self.this_pc(ui);
         // A driver of the card older than half a year: said, with the maker's page, until the
@@ -5621,23 +6131,51 @@ impl eframe::App for App {
         self.first_frames(&ctx);
         self.poll(&ctx);
         let enter = self.keys(&ctx);
-        let (header_h, route_h) = chrome_sizes(ctx.content_rect().height());
-        let dock_w = dock_width(ctx.content_rect().width());
-        egui::Panel::top("header").exact_size(header_h).frame(egui::Frame::new().fill(c::BASE)).show(ui, |ui| self.header(ui));
-        egui::Panel::top("route").exact_size(route_h).frame(egui::Frame::new().fill(c::SIDE)).show(ui, |ui| self.route_nav(ui));
-        egui::Panel::right("dock").exact_size(dock_w).resizable(false).frame(egui::Frame::new().fill(c::SIDE)).show(ui, |ui| self.command_dock(ui, &ctx));
+        let win = ctx.content_rect();
+        let inicio = area_of(self.page) == 0;
+        egui::Panel::top("header").exact_size(chrome_height(win.width())).frame(egui::Frame::new().fill(c::BASE)).show(ui, |ui| self.header(ui));
+        if !inicio {
+            // The summary dock (with its PLAY) lives on the other
+            // areas; Inicio's hero carries the only PLAY there.
+            egui::Panel::right("dock").exact_size(dock_width(win.width())).resizable(false).frame(egui::Frame::new().fill(c::SIDE)).show(ui, |ui| self.command_dock(ui, &ctx));
+        }
         egui::CentralPanel::default().frame(egui::Frame::new().fill(c::PAGE)).show(ui, |ui| {
             // One scroll state per area: switching areas starts at its hero,
             // never halfway down with the heading cut off under the tab bar.
-            egui::ScrollArea::vertical().id_salt(("area", area_of(self.page))).auto_shrink([false, false]).show(ui, |ui| {
-                egui::Frame::new().inner_margin(egui::Margin { left: 32, right: 32, top: 24, bottom: 28 }).show(ui, |ui| {
-                    let content_w = (ctx.content_rect().width() - dock_w - 64.0).max(320.0);
+            let bucket = (area_of(self.page), win.width() < 1024.0, win.height() < 640.0);
+            let reset_scroll = bucket != self.scroll_bucket;
+            self.scroll_bucket = bucket;
+            let mut scroll = egui::ScrollArea::vertical().id_salt(("area", area_of(self.page))).auto_shrink([false, false]);
+            if reset_scroll {
+                scroll = scroll.vertical_scroll_offset(0.0);
+            }
+            scroll.show(ui, |ui| {
+                let margin = if inicio {
+                    egui::Margin { left: 24, right: 24, top: 16, bottom: 16 }
+                } else {
+                    egui::Margin { left: 32, right: 32, top: 24, bottom: 28 }
+                };
+                egui::Frame::new().inner_margin(margin).show(ui, |ui| {
+                    let content_w = content_width_for(win.width(), inicio);
                     ui.set_width(content_w);
                     ui.set_max_width(content_w);
                     self.area_content(ui);
                 });
             });
         });
+        // Tab crossfade: a short fade over the content (paint only,
+        // input already landed); reduced motion switches instantly.
+        if !motion::reduced() {
+            let t = self.area_changed_at.elapsed().as_secs_f32() / 0.14;
+            if t < 1.0 && self.opened_at.elapsed().as_secs_f32() > 0.8 {
+                let fade_rect = Rect::from_min_max(
+                    pos2(win.left(), win.top() + chrome_height(win.width())),
+                    win.max,
+                );
+                ui.painter().rect_filled(fade_rect, CornerRadius::ZERO, alpha(c::PAGE, (120.0 * (1.0 - motion::ease_out(t))) as u8));
+                ctx.request_repaint();
+            }
+        }
         self.s.set("last_tab", PAGES[self.page].0);
         // The mods folders read again when Jogo e Mod is next shown.
         if area_of(self.page) != 3 {
@@ -5794,48 +6332,55 @@ mod ui_tests {
 
     #[test]
     fn chrome_and_dock_fit_default_and_minimum() {
-        assert_eq!(chrome_sizes(720.0), (64.0, 48.0));
-        assert_eq!(chrome_sizes(540.0), (58.0, 44.0));
-        assert_eq!(dock_width(1100.0), 320.0);
+        assert_eq!(chrome_height(1280.0), 68.0);
+        assert_eq!(chrome_height(1024.0), 68.0);
+        assert_eq!(chrome_height(760.0), 112.0);
+        assert_eq!(dock_width(1280.0), 320.0);
         assert_eq!(dock_width(940.0), 272.0);
         assert_eq!(dock_width(760.0), 232.0);
+        // Inicio has no dock: the full width less 24px margins.
+        assert_eq!(content_width_for(1280.0, true), 1232.0);
+        assert_eq!(content_width_for(1280.0, false), 896.0);
         // Content keeps room for the widest control row (picker 250, FPS
         // slider block ~290) plus margins, even at the minimum window.
-        assert!(760.0 - dock_width(760.0) - 64.0 >= 460.0);
-        assert!(1100.0 - dock_width(1100.0) - 64.0 >= 700.0);
+        assert!(content_width_for(760.0, false) >= 460.0);
     }
 
     #[test]
-    fn header_leaves_room_for_the_subtitle_at_both_sizes() {
-        // Brand text starts at 76; the subtitle gets everything up to the
-        // update button, less a gap. At the minimum that is 350 px, which
-        // the long subtitles overflow -- fit_label cuts them there instead
-        // of painting under the button.
-        assert_eq!(header_update_left(760.0), 428.0);
-        assert_eq!(header_update_left(940.0), 608.0);
-        assert!(header_update_left(760.0) - 76.0 - 12.0 >= 320.0);
-        // Update (148) + gap (10) + language (150) + margin (24) end flush.
-        assert_eq!(header_update_left(760.0) + 148.0 + 10.0 + 150.0 + 24.0, 760.0);
+    fn inicio_first_screen_is_whole_at_1280x800() {
+        // Hero + Quality header + five equal cards in one row +
+        // readiness strip fit the default window with no scroll.
+        assert!(inicio_first_screen_h(1280.0, 800.0) <= 800.0, "{}", inicio_first_screen_h(1280.0, 800.0));
+        assert_eq!(inicio_hero_h(1232.0), 340.0);
+        assert_eq!(inicio_card_cols(1232.0, 5), 5);
+        assert_eq!(inicio_card_cols(1232.0, 4), 4);
+        assert_eq!(inicio_card_cols(852.0, 5), 3);
+        assert_eq!(inicio_card_cols(560.0, 5), 2);
+        let card_w: f32 = (1232.0 - 14.0 * 4.0) / 5.0;
+        assert!((card_w - 235.2).abs() < 0.01);
+        // Card proportion stays landscape, never a square.
+        let ratio = card_w / INICIO_CARD_H;
+        assert!((1.1..1.45).contains(&ratio), "ratio {ratio}");
     }
 
     #[test]
     fn dock_compact_rows_end_above_the_pinned_phrase() {
-        // Minimum window: content height 540-58-44 = 438, compact dock.
+        // Minimum window: content height 540-112 = 428, compact dock.
         // Title/seal/summary/close-on-play end at 262; the phrase is pinned
         // at height-168 = 270, LivePix at -150 and PLAY at -88.
-        let height = 540.0 - 58.0 - 44.0;
-        let rows_end = 14.0 + 14.0 + 54.0 + 12.0 + 4.0 * (22.0 + 6.0) + 4.0 + 58.0;
+        let height = 540.0 - 112.0;
+        let rows_end = 10.0 + 12.0 + 50.0 + 8.0 + 4.0 * (18.0 + 4.0) + 4.0 + 52.0;
         assert!(rows_end < height - 168.0, "rows {rows_end} vs phrase {}", height - 168.0);
         assert!(height - 150.0 + 52.0 <= height - 88.0, "LivePix above PLAY, no overlap");
         assert!(height - 88.0 + 64.0 <= height - 16.0, "PLAY inside the dock");
-        // Usual window: 780-64-48 = 668, stacked summary rows, top 3 fits.
-        let height = 780.0 - 64.0 - 48.0;
+        // Usual window: 800-68 = 732, stacked summary rows, top 3 fits.
+        let height = 800.0 - 68.0;
         let rows_end = 22.0 + 18.0 + 68.0 + 20.0 + 4.0 * (32.0 + 9.0) + 4.0 + 76.0;
         assert!(rows_end < height - 168.0, "rows {rows_end} vs phrase {}", height - 168.0);
         assert!(top3_fits(rows_end, height, 3), "top 3 fits the usual dock");
         // Minimum window: no room, the block is omitted, never overlapped.
-        let height = 540.0 - 58.0 - 44.0;
-        let rows_end = 14.0 + 14.0 + 54.0 + 12.0 + 4.0 * (22.0 + 6.0) + 4.0 + 58.0;
+        let height = 540.0 - 112.0;
+        let rows_end = 10.0 + 12.0 + 50.0 + 8.0 + 4.0 * (18.0 + 4.0) + 4.0 + 52.0;
         assert!(!top3_fits(rows_end, height, 3), "top 3 omitted at the minimum");
         assert!(!top3_fits(rows_end, height, 0), "no donors, no block");
         assert_eq!(top3_height(1), 52.0);
@@ -5934,6 +6479,14 @@ mod ui_tests {
         for fill in [c::ACCENT_FILL, c::ACCENT_FILL_HOVER, c::ACCENT_FILL_DOWN] {
             assert!(contrast(c::WHITE, fill) >= 4.5, "white on filled pink {fill:?} is {:.2}:1", contrast(c::WHITE, fill));
         }
+        // V4.05 gradients: PLAY is large text (3:1 floor), nav pills
+        // are normal text (4.5:1 floor), at both stops.
+        for stop in [c::PLAY_GRAD_A, c::PLAY_GRAD_B] {
+            assert!(contrast(c::WHITE, stop) >= 3.0, "white on PLAY gradient {stop:?} is {:.2}:1", contrast(c::WHITE, stop));
+        }
+        for stop in [c::NAV_GRAD_A, c::NAV_GRAD_B] {
+            assert!(contrast(c::WHITE, stop) >= 4.5, "white on nav gradient {stop:?} is {:.2}:1", contrast(c::WHITE, stop));
+        }
     }
 }
 
@@ -5955,6 +6508,12 @@ mod motion_tests {
         }
         // Routine UI travel stays under the 300ms ceiling.
         assert!(motion::STATE < 0.3);
+        // Entrance stagger: delayed elements wait, all land by
+        // delay+ENTER, reduced motion is instant.
+        assert_eq!(motion::enter_t(0.0, 0.1, false), 0.0);
+        assert_eq!(motion::enter_t(0.1 + motion::ENTER, 0.1, false), 1.0);
+        assert_eq!(motion::enter_t(0.0, 0.34, true), 1.0);
+        assert!(motion::ENTER + 0.34 < 0.65);
     }
 }
 

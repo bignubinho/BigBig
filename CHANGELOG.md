@@ -11,6 +11,41 @@ Base: Clancy oficial v1.8.3, fork lado a lado, oficial intacto como rollback.
 Hardware de medição: RX 9070 16 GB + Ryzen 5 5600 + 32 GB DDR4-3200,
 2560×1440. Meta: tudo no full, 35 fps nativos, sem gráfico feio.
 
+## V4.05 - launcher reformulado: hero grande, Quality em uma linha, sem doca no Inicio
+
+- Janela padrao maior (1280x800, minimo 760x540 responsivo) e barra
+  superior unica: marca, areas como pills de navegacao (ativa em
+  gradiente laranja-rosa) e Atualizacoes/idioma.
+- Inicio sem a doca/resumo quadrado e sem JOGAR duplicado: hero
+  full-width grande com arte procedural nossa em camadas (ceu
+  violeta/rosa, sol grande, skyline distante com nevoa, skyline
+  perto com janelas acesas e telhados variados, agua com reflexo),
+  titulo em duas linhas, um unico JOGAR em gradiente laranja-rosa,
+  estado de prontidao e salvo automatico no veu, fechar-ao-abrir e
+  LivePix discretos nas bordas. A doca com resumo e JOGAR continua
+  nas outras areas.
+- Quality: os 5 presets de imagem em cards iguais, uma linha so,
+  visiveis sem rolagem no tamanho padrao -- Performance,
+  Equilibrado (Series S), Detalhe (Series X), PS5 Pro (AMD) e
+  Maximo (Cinematic) -- com render interno, custo de GPU e selo
+  ATIVO derivado (borda ciano, brilho rosa). Textura sempre cheia;
+  frame generation, resolucao de saida, extra e pastas intocados;
+  aplicar mostra o diff, salva backup e tem Desfazer. O PS5 Pro
+  (AMD) segue celula de diagnostico honesta: FSR Balanced
+  ~1485x835 em 1440p, sem Ray Reconstruction, sem promessa de
+  equivalencia, nunca padrao nem sugestao, so onde FSR e o caminho.
+- Prontidao em faixa de 5 celulas iguais abaixo dos cards; busca
+  compacta no cabecalho da secao Quality.
+- Animacao com funcao: entrada escalonada (hero, cards, faixa),
+  hover/press nos cards e botoes, pill de aba e crossfade na troca
+  de area, parallax leve das camadas do hero e vida sutil na arte
+  (estrelas, reflexo), tudo desligado com reduced motion do
+  Windows e sem repaint continuo fora do Inicio focado.
+- Persistencia mantida (launcher.ini fonte da verdade, sem sync do
+  F10 na abertura); F9 e F10 nossos intocados (gate de diff so
+  launcher/textos/changelog). Sem ganho de fps declarado: e
+  launcher.
+
 ## V4.04 - launcher hero + presets de imagem; textura visivel nao espera o teto do drain (opt-in)
 
 - Inicio vira tela de largada de verdade, no padrao visual do
