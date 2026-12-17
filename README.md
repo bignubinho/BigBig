@@ -12,8 +12,10 @@ nativo. Baixar qualidade é paliativo temporário, nunca a solução.
 
 ![Launcher BIGBIG](docs/images/bigbig-launcher.png)
 
-*Preview fiel do launcher BIGBIG V2.14 (INÍCIO · GRÁFICO · CONTROLES ·
-JOGO E MOD · SUPORTE/APOIO).*
+*Preview histórico do launcher BIGBIG V2.14. O launcher atual é o da
+**V4.05**, aprovado e congelado e mantido na **V4.06** (hero grande,
+cards Quality em uma linha, INÍCIO · GRÁFICO · CONTROLES · JOGO E MOD ·
+SUPORTE/APOIO); captura nova pendente.*
 
 > **Este repositório não contém arquivos, código nem assets do jogo.**
 > Você precisa da sua própria cópia. O projeto não é afiliado nem endossado
@@ -35,11 +37,12 @@ Tudo medido no PC acima, com log e A/B na mesma rota. Detalhes em
 [docs/BIGBIG-NOTAS.md](docs/BIGBIG-NOTAS.md), histórico em
 [CHANGELOG.md](CHANGELOG.md) e números em [docs/BIGBIG-LOGS.md](docs/BIGBIG-LOGS.md).
 
-- **Launcher 100% próprio**, profissional e clean: INÍCIO, GRÁFICO,
-  CONTROLES, JOGO E MOD, SUPORTE/APOIO. JOGAR sempre visível, LivePix acima
-  dele, Atualizações ao lado do idioma, sliders próprios, avançado escondido
-  atrás de abertura explícita. Neon rosa/laranja/azul discreto, sem copiar
-  o visual de nenhum outro launcher.
+- **Launcher 100% próprio** (V4.05, aprovado, congelado e mantido na
+  V4.06): hero grande com arte procedural nossa, cards Quality comparáveis em uma linha (Performance, Equilibrado,
+  Detalhe, PS5 Pro (AMD) diagnóstico, Máximo), prontidão real, INÍCIO,
+  GRÁFICO, CONTROLES, JOGO E MOD, SUPORTE/APOIO, JOGAR único no hero,
+  LivePix, Atualizações ao lado do idioma e persistência corrigida
+  (configuração salva não é sobrescrita na abertura).
 - **Textura dirigindo** (o problema central): detile GPU largo (scratch
   4×16 MiB), drain com teto de 4 MB + prioridade + orçamento de 2 ms,
   early textures (make-ahead), filled levels funcionando em release,
@@ -56,18 +59,30 @@ Tudo medido no PC acima, com log e A/B na mesma rota. Detalhes em
 - **Diagnóstico honesto**: contadores de admissão e de recusa do detile,
   tempos de preparing/drain, hitch de frame longo, F9 reduzido central.
   Peça que não ganha em ms ou deixa o jogo feio sai ou fica desligada.
+- **Células A/B da V4.06** (opt-in, **OFF por padrão** no launcher):
+  drain visível +12 MiB, contadores de diagnóstico
+  mip-gap/census/drain-stats, detile job-list+grupo e kernel heap C++
+  sombra (K0), além do contador DirectSlab honesto. São instrumentos de
+  medição, não ganho declarado.
 
-## Estado atual (V2.14)
+## Estado atual (V4.06 publicada)
 
-- Textura cerca de **80%** pelo teste dirigindo; placeholder e borrão
-  melhoraram muito, ainda não acabaram. **Só vira V3 quando a textura de
-  carros, terreno e humanos estiver corrigida dirigindo**, sem perder fps.
-- Sessão de referência V2.11: mundo a **32,7 fps nativos** (mediana das
-  janelas), P95 de frame 38,7 ms; no trecho pesado comparável, 29,3 fps e
-  P95 42,3 ms. Detile GPU preparado subiu de 3,5% para **11,3%** dos mips.
-  Números completos e ressalvas em [docs/BIGBIG-LOGS.md](docs/BIGBIG-LOGS.md).
-- Gargalos restantes conhecidos: tail do detile, cauda de preparing no
-  trecho pesado e hitch de textura.
+- **Versão publicada mais recente: V4.06**, com o launcher da V4.05
+  mantido congelado (aprovado). A V4.06 traz as células A/B opt-in OFF
+  listadas acima; nada novo ligado por padrão. Histórico completo em
+  [CHANGELOG.md](CHANGELOG.md).
+- **Massinha/delay de textura ainda não resolvidos.** No log da sessão
+  V4.03, a fila pré-cópia adiou 13.358 grupos, 1.097 visíveis na tela,
+  e o kept saturou em ~2.048 MiB — a espera é na fila antes da cópia.
+  Nenhum ganho é declarado sem A/B na mesma rota, sem Frame Generation,
+  com o Diego dirigindo e avisando o fim do teste para leitura do log.
+- Opções de imagem novas (V4.02) são opt-in desligadas por padrão, com
+  custo visível no launcher: AF 16x e texturas distantes AMD.
+- **Benchmarks são datados por versão.** A sessão de referência V2.11
+  (32,7 fps nativos de mediana; 29,3 fps e P95 42,3 ms no trecho pesado
+  comparável) é histórica e não descreve a V4.06. Números e ressalvas
+  em [docs/BIGBIG-LOGS.md](docs/BIGBIG-LOGS.md); não compare versões
+  diferentes como se fossem a mesma build.
 
 ## Hardware alvo
 
@@ -108,7 +123,7 @@ Licença: [GPL-3.0-or-later](LICENSE), a mesma da base.
 
 ## Documentação nossa
 
-- [CHANGELOG.md](CHANGELOG.md) — histórico de versões do BIGBIG (V2.0 → V2.14)
+- [CHANGELOG.md](CHANGELOG.md) — histórico de versões do BIGBIG (V2.0 → V4.06)
 - [docs/BIGBIG-NOTAS.md](docs/BIGBIG-NOTAS.md) — notas de melhoria e decisões
 - [docs/BIGBIG-LOGS.md](docs/BIGBIG-LOGS.md) — logs resumidos e medições
 - [docs/bigbig-update.md](docs/bigbig-update.md) — como o update próprio funciona

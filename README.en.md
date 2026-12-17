@@ -14,8 +14,11 @@ solution.
 
 ![BIGBIG launcher](docs/images/bigbig-launcher.png)
 
-*Faithful preview of the BIGBIG V2.14 launcher (INÍCIO · GRÁFICO · CONTROLES ·
-JOGO E MOD · SUPORTE/APOIO — Home, Graphics, Controls, Game & Mods, Support).*
+*Historical preview of the BIGBIG V2.14 launcher. The current launcher is
+the **V4.05** one, approved and frozen and kept in **V4.06** (large hero,
+Quality cards in one row, INÍCIO · GRÁFICO · CONTROLES · JOGO E MOD ·
+SUPORTE/APOIO — Home, Graphics, Controls, Game & Mods, Support); a new
+capture is pending.*
 
 > **This repository contains no game files, code or assets.** You need your
 > own copy of the game. The project is not affiliated with or endorsed by the
@@ -37,11 +40,13 @@ Everything measured on the PC above, with logs and same-route A/B. Details in
 [CHANGELOG.en.md](CHANGELOG.en.md), numbers in
 [docs/BIGBIG-LOGS.en.md](docs/BIGBIG-LOGS.en.md).
 
-- **100% original launcher**, clean and professional: INÍCIO, GRÁFICO,
-  CONTROLES, JOGO E MOD, SUPORTE/APOIO. PLAY always visible, LivePix above
-  it, Updates beside the language picker, own sliders, advanced options
-  behind an explicit open. Discreet pink/orange/blue neon, copied from no
-  other launcher.
+- **100% original launcher** (V4.05, approved, frozen and kept in
+  V4.06): large hero with our own procedural
+  art, comparable Quality cards in one row (Performance, Balanced, Detail,
+  PS5 Pro (AMD) diagnostic, Max), real readiness, INÍCIO, GRÁFICO,
+  CONTROLES, JOGO E MOD, SUPORTE/APOIO, a single PLAY in the hero, LivePix,
+  Updates beside the language picker, and fixed persistence (saved settings
+  are not overwritten on open).
 - **Driving textures** (the central problem): wide GPU detile (4×16 MiB
   scratch), drain capped at 4 MB with priority and a 2 ms time budget, early
   textures (make-ahead), filled levels working in release, 16x anisotropy,
@@ -58,18 +63,29 @@ Everything measured on the PC above, with logs and same-route A/B. Details in
   preparing/drain timings, long-frame hitch reporting, reduced central F9
   panel. A piece that gains nothing in ms or makes the game ugly is removed
   or stays off.
+- **V4.06 A/B cells** (opt-in, **OFF by default** in the launcher):
+  visible drain +12 MiB, mip-gap/census/drain-stats diagnostic counters,
+  detile job-list+group and a shadow C++ heap kernel (K0), plus the honest
+  DirectSlab counter. These are measurement instruments, not a claimed gain.
 
-## Current state (V2.14)
+## Current state (V4.06 published)
 
-- Textures about **80%** by driving tests; placeholder and blur much improved,
-  not finished. **It only becomes V3 when car, terrain and pedestrian
-  textures are fixed while driving**, without losing fps.
-- Reference session V2.11: in-world **32.7 native fps** (median of windows),
-  frame P95 38.7 ms; in the comparable heavy stretch, 29.3 fps and P95
-  42.3 ms. GPU detile prepared rose from 3.5% to **11.3%** of mips. Full
-  numbers and caveats in [docs/BIGBIG-LOGS.en.md](docs/BIGBIG-LOGS.en.md).
-- Known remaining bottlenecks: detile tail, preparing tail in the heavy
-  stretch, and texture hitch.
+- **Latest published release: V4.06**, keeping the approved, frozen V4.05
+  launcher. V4.06 adds the opt-in OFF A/B cells listed above; nothing new
+  is on by default. Full history in [CHANGELOG.en.md](CHANGELOG.en.md).
+- **Clay-like textures / texture delay are not fixed yet.** In the V4.03
+  session log, the pre-copy queue deferred 13,358 groups, 1,097 of them
+  visible on screen, and kept saturated at ~2,048 MiB — the wait is in the
+  queue before the copy. No gain is claimed without same-route A/B, frame
+  generation off, with Diego driving and reporting the end of the run for
+  log reading.
+- New image options (V4.02) are opt-in and off by default, with visible
+  cost in the launcher: AF 16x and AMD distant textures.
+- **Benchmarks are dated by version.** The V2.11 reference session
+  (32.7 native fps median; 29.3 fps and P95 42.3 ms in the comparable heavy
+  stretch) is historical and does not describe V4.06. Numbers and caveats
+  in [docs/BIGBIG-LOGS.en.md](docs/BIGBIG-LOGS.en.md); do not compare
+  different versions as if they were the same build.
 
 ## Target hardware
 
@@ -109,7 +125,7 @@ License: [GPL-3.0-or-later](LICENSE), the same as the base.
 
 ## Our documentation
 
-- [CHANGELOG.en.md](CHANGELOG.en.md) — BIGBIG version history (V2.0 → V2.14)
+- [CHANGELOG.en.md](CHANGELOG.en.md) — BIGBIG version history (V2.0 → V4.06)
 - [docs/BIGBIG-NOTAS.en.md](docs/BIGBIG-NOTAS.en.md) — improvement notes and decisions
 - [docs/BIGBIG-LOGS.en.md](docs/BIGBIG-LOGS.en.md) — summarized logs and measurements
 - [docs/bigbig-update.md](docs/bigbig-update.md) — how the own update works

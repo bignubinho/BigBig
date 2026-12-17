@@ -7,6 +7,35 @@ Não são A/B de laboratório: cena, rota e configuração mudam entre sessões,
 e cada tabela diz a ressalva. Frame Generation ligado não conta como fps
 nativo; os fps abaixo são nativos.
 
+> **Versão atual publicada: V4.06** (launcher da V4.05 mantido
+> congelado, aprovado). Cada seção abaixo é datada pela versão da
+> sessão: números da V2.11/V2.7 são históricos e **não** descrevem a
+> V4.06. Não compare versões diferentes como se fossem a mesma build.
+
+## Sessão V4.03 (log de 16/12/2026, base da V4.04)
+
+- Upload depois de aceito pousa em no máximo 1 frame; a espera é na
+  fila antes da cópia: o teto de drain de 12 MiB adiou 13.358 eventos
+  de grupo, 1.097 visíveis na tela.
+- Kept mips saturado no teto de 2.048 MiB; VRAM registrada em
+  11,6/13,7 GB do orçamento.
+- Correção da V4.04 é opt-in desligada por padrão
+  (`CLANCY_DRAIN_VISIBLE_EXTRA_MB`); nenhum ganho declarado sem A/B na
+  mesma rota sem Frame Generation.
+
+## V4.06 publicada (sem número novo declarado)
+
+- Células A/B opt-in **OFF por padrão** no launcher: drain visível
+  +12 MiB, contadores de diagnóstico mip-gap/census/drain-stats, detile
+  job-list+grupo e kernel heap C++ sombra (K0); mais o contador
+  DirectSlab honesto. Launcher da V4.05 mantido congelado.
+- Massinha **não** resolvida: vale o quadro da sessão V4.03 acima
+  (13.358 grupos adiados na fila pré-cópia, 1.097 visíveis; kept
+  saturado em ~2.048 MiB).
+- Próxima medição, nesta ordem: baseline só com contadores, depois A/B
+  do drain visível, um fator por vez, mesma rota, sem Frame Generation,
+  com o Diego dirigindo. Até lá, nenhum fps/ms da V4.06 é declarado.
+
 ## V2.11 contra V2.7 (sessão de referência)
 
 Config V2.11: Series X, 2560×1440, FSR Ultra Quality, XeSS FG 2x, textura
@@ -69,5 +98,6 @@ da próxima etapa; small já caiu muito em bytes.
 - **Oficial 1.8.3 de referência**: mundo tipicamente 25–27 fps nativos,
   preparing 1,8–4,0 ms, GPU 78–91%, VRAM 8,6–9,9 GB. Gargalo: CPU do título
   gravando milhares de draws + GPU já alta; não é cache nem heap.
-- **Meta**: 35 fps = 28,6 ms/frame. Do trecho pesado atual (29,3 fps),
-  faltam ~5 ms de parede — nenhuma peça sozinha faz isso.
+- **Meta**: 35 fps = 28,6 ms/frame. Do trecho pesado histórico da
+  V2.11 (29,3 fps), faltavam ~5 ms de parede — nenhuma peça sozinha
+  faz isso; benchmark datado, não é o número da V4.06.

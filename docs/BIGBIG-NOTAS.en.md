@@ -55,13 +55,25 @@ What actually attacked it, in evidence order:
 
 ## Launcher
 
-Three generations to get it right: 16-bit retro (rejected), generic clean
-(rejected for looking like the original frontend), original neon (deformed,
-fixed) and the current clean professional one — INÍCIO, GRÁFICO, CONTROLES,
-JOGO E MOD, SUPORTE/APOIO, neutral graphite, discreet neon, dominant PLAY,
-LivePix above it, Updates beside the language picker. UX reference
-(Steam/Xbox/Riot: simple navigation, clear zones), copying nobody.
-Everything ported must work: no dead buttons.
+Several generations to get it right: 16-bit retro (rejected), generic clean
+(rejected for looking like the original frontend), neon (deformed, fixed),
+clean professional (V2.14, the historical preview in the README) and the
+current **V4.05** one, approved and frozen and kept in the **published
+V4.06**: large hero with our own procedural art, equal Quality cards in
+one row, real readiness, INÍCIO, GRÁFICO, CONTROLES, JOGO E MOD,
+SUPORTE/APOIO, a single PLAY in the hero, LivePix, Updates beside the
+language picker, and persistence fixed in V4.03. Everything ported must
+work: no dead buttons; nothing on by default without visible cost.
+
+## V4.06: A/B cells, no gain claimed
+
+Opt-in and **OFF by default** in the launcher: visible drain +12 MiB,
+mip-gap/census/drain-stats diagnostic counters, detile job-list+group
+and a shadow C++ heap kernel (K0); plus the honest DirectSlab counter.
+Clay-like textures are **not** fixed: in the V4.03 log, the pre-copy
+queue deferred 13,358 groups (1,097 visible) and kept saturated at
+~2,048 MiB. No gain without same-route A/B, frame generation off, with
+Diego driving.
 
 ## Population density
 
@@ -79,12 +91,30 @@ Clancy over itself. LivePix is only the public page URL in code; no API key
 in the repository — top supporters, when it lands, reads a list published by
 a CI job with the secret outside the code.
 
-## Known queue
+## Known queue (priority roadmap, post-V4.06)
 
-- Detile stage B (tail): isolated probe before porting anything.
-- Selective package from newer Clancy versions, one item per commit.
-- Async compute and visual fast-FP A/B, one factor at a time, FG off for
-  native measurement.
-- Async residency in slices, behind an off-by-default flag.
-- Working Ultimate Edition / Vice City Pack / Store IDs switches.
-- V3 only with textures fixed while driving.
+No invented gain: each item lands as a counter/probe or an opt-in OFF
+A/B cell and only becomes default with same-route A/B, frame generation
+off, with Diego driving.
+
+1. **Measure first**: counters-only baseline; then visible-drain A/B,
+   one factor at a time (gate: descriptor delta = 0).
+2. **Cell by the data**: kept **or** drain cap, never both together;
+   oversubscription on the Ryzen 5600; paging heartbeat/trim outside
+   the lock; bindless SRV retry; batched descriptors + CopyBatch;
+   sharding.
+3. **Evaluated items (verdict)**: DirectStorage HLE counter
+   (backpressure/request sizing only if it saturates); DXGI budget log
+   as a safety net; Sampler Feedback only with evidence to rebuild it;
+   D3D12MA only with measured pain; Zstd vs GDeflate only as a cache
+   probe.
+4. **C++/HLSL and CPU→GPU** only where counter + A/B prove a gain.
+   DMCA-blocked source is not mined nor downloaded from mirrors; pieces
+   from other launchers only selectively, behind flag/A/B, without
+   swapping the base.
+
+Other known items, without jumping ahead of the above: detile stage B
+(tail) with an isolated probe, selective package from newer Clancy
+versions one item per commit, async compute and visual fast-FP A/B,
+async residency in slices behind an off-by-default flag, and working
+Ultimate Edition / Vice City Pack / Store IDs switches.

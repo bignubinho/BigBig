@@ -7,6 +7,35 @@ These are not lab A/Bs: scene, route and config change between sessions, and
 each table states its caveat. Frame generation on does not count as native
 fps; the fps below are native.
 
+> **Current published release: V4.06** (the approved, frozen V4.05
+> launcher is kept). Every section below is dated by the session's
+> version: V2.11/V2.7 numbers are historical and do **not** describe
+> V4.06. Do not compare different versions as if they were the same build.
+
+## V4.03 session (16/12/2026 log, basis for V4.04)
+
+- Once accepted, an upload lands within 1 frame; the wait is in the queue
+  before the copy: the 12 MiB drain cap deferred 13,358 group events,
+  1,097 of them visible on screen.
+- Kept mips saturated at the 2,048 MiB cap; VRAM recorded at 11.6/13.7 GB
+  of budget.
+- The V4.04 fix is opt-in and off by default
+  (`CLANCY_DRAIN_VISIBLE_EXTRA_MB`); no gain claimed without same-route
+  A/B with frame generation off.
+
+## V4.06 published (no new number claimed)
+
+- A/B cells opt-in and **OFF by default** in the launcher: visible drain
+  +12 MiB, mip-gap/census/drain-stats diagnostic counters, detile
+  job-list+group and a shadow C++ heap kernel (K0); plus the honest
+  DirectSlab counter. The V4.05 launcher is kept frozen.
+- Clay-like textures are **not** fixed: the V4.03 session picture above
+  stands (13,358 groups deferred in the pre-copy queue, 1,097 visible;
+  kept saturated at ~2,048 MiB).
+- Next measurement, in this order: counters-only baseline, then visible
+  drain A/B, one factor at a time, same route, frame generation off,
+  with Diego driving. Until then, no V4.06 fps/ms is claimed.
+
 ## V2.11 vs V2.7 (reference session)
 
 V2.11 config: Series X, 2560×1440, FSR Ultra Quality, XeSS FG 2x, full
@@ -69,5 +98,6 @@ stage's target; small already fell a lot in bytes.
 - **Official 1.8.3 reference**: in-world typically 25–27 native fps,
   preparing 1.8–4.0 ms, GPU 78–91%, VRAM 8.6–9.9 GB. Bottleneck: title CPU
   recording thousands of draws + already-high GPU; not cache or heap.
-- **Goal**: 35 fps = 28.6 ms/frame. From the current heavy stretch
-  (29.3 fps), ~5 ms of wall time remain — no single piece does that.
+- **Goal**: 35 fps = 28.6 ms/frame. From the historical V2.11 heavy
+  stretch (29.3 fps), ~5 ms of wall time remained — no single piece
+  does that; a dated benchmark, not the V4.06 number.

@@ -53,13 +53,25 @@ O que atacou de verdade, em ordem de evidência:
 
 ## Launcher
 
-Três gerações até acertar: retrô 16-bit (rejeitado), clean genérico
-(rejeitado por parecer o frontend original), original neon (deformado,
-corrigido) e o profissional clean atual — INÍCIO, GRÁFICO, CONTROLES,
-JOGO E MOD, SUPORTE/APOIO, grafite neutro, neon discreto, JOGAR dominante,
-LivePix acima dele, Atualizações ao lado do idioma. Referência de UX
-(Steam/Xbox/Riot: navegação simples, zonas claras), sem copiar ninguém.
-Tudo que porta tem que ser funcional: sem botão morto.
+Várias gerações até acertar: retrô 16-bit (rejeitado), clean genérico
+(rejeitado por parecer o frontend original), neon (deformado, corrigido),
+profissional clean (V2.14, preview histórico no README) e o atual da
+**V4.05**, aprovado e congelado e mantido na **V4.06 publicada**: hero
+grande com arte procedural nossa, cards Quality iguais em uma linha,
+prontidão real, INÍCIO, GRÁFICO, CONTROLES, JOGO E MOD, SUPORTE/APOIO,
+JOGAR único no hero, LivePix, Atualizações ao lado do idioma e
+persistência corrigida na V4.03. Tudo que porta tem que ser funcional:
+sem botão morto; nada ligado por padrão sem custo visível.
+
+## V4.06: células A/B, sem ganho declarado
+
+Opt-in e **OFF por padrão** no launcher: drain visível +12 MiB,
+contadores de diagnóstico mip-gap/census/drain-stats, detile
+job-list+grupo e kernel heap C++ sombra (K0); mais o contador
+DirectSlab honesto. Massinha **não** resolvida: no log da V4.03, a fila
+pré-cópia adiou 13.358 grupos (1.097 visíveis) e o kept saturou em
+~2.048 MiB. Nenhum ganho sem A/B na mesma rota, sem Frame Generation,
+com o Diego dirigindo.
 
 ## Densidade populacional
 
@@ -77,12 +89,30 @@ o Clancy oficial por cima. LivePix é só a URL pública da página no código;
 nenhuma chave de API no repositório — top apoiadores, quando entrar, lê uma
 lista publicada por job de CI com segredo fora do código.
 
-## Fila conhecida
+## Fila conhecida (roadmap prioritário, pós-V4.06)
 
-- Etapa B do detile (tail): probe isolado antes de portar qualquer coisa.
-- Pacote seletivo das versões novas do Clancy, um item por commit.
-- A/B async compute e fast-FP visual, um fator por vez, FG desligado na
-  medição nativa.
-- Residência assíncrona em fatias, atrás de flag desligada.
-- Switches Ultimate Edition / Vice City Pack / Store IDs funcionais.
-- Só vira V3 com textura corrigida dirigindo.
+Sem ganho inventado: cada item entra como contador/probe ou célula A/B
+opt-in OFF e só vira padrão com A/B na mesma rota, sem Frame Generation,
+com o Diego dirigindo.
+
+1. **Medir primeiro**: baseline só com contadores; depois A/B do drain
+   visível, um fator por vez (gate: delta de descritores = 0).
+2. **Célula pelo dado**: kept **ou** teto do drain, nunca os dois
+   juntos; oversubscription no Ryzen 5600; paging heartbeat/trim fora
+   do lock; retry de bindless SRV; descritores em lote + CopyBatch;
+   sharding.
+3. **Itens avaliados (veredito)**: contador DirectStorage HLE
+   (backpressure/request sizing só se saturar); log de orçamento DXGI
+   como rede de segurança; Sampler Feedback só com evidência para
+   reconstruir; D3D12MA só com dor medida; Zstd×GDeflate só como probe
+   de cache.
+4. **C++/HLSL e CPU→GPU** só onde contador + A/B provarem ganho.
+   Fonte bloqueada por DMCA não se minera nem se baixa de espelho;
+   peça de outro launcher só seletiva, atrás de flag/A/B, sem trocar a
+   base.
+
+Demais itens conhecidos, sem passar na frente do acima: etapa B do
+detile (tail) com probe isolado, pacote seletivo das versões novas do
+Clancy um item por commit, A/B async compute e fast-FP visual,
+residência assíncrona em fatias atrás de flag desligada e switches
+Ultimate Edition / Vice City Pack / Store IDs funcionais.
