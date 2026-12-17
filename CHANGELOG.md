@@ -11,6 +11,36 @@ Base: Clancy oficial v1.8.3, fork lado a lado, oficial intacto como rollback.
 Hardware de medição: RX 9070 16 GB + Ryzen 5 5600 + 32 GB DDR4-3200,
 2560×1440. Meta: tudo no full, 35 fps nativos, sem gráfico feio.
 
+## V4.24 - centro da cidade: heap em lote, motivos de descarte e espera do join
+
+- Por que o centro cai para 16-17 FPS: a placa espera
+  (GPU 65% ocupada), quem segura é a CPU preparando o
+  frame. O salto do Mandy é shader mais leve em placa
+  NVIDIA limitada pela GPU; aqui o gargalo é outro.
+- Heap em lote: as cópias do heap em lote vão para uma
+  lista simples em vez de uma entrada por cópia no
+  mapa, o passo que a sombra provou sem divergência
+  (256 comparações). Se divergir ou passar do limite,
+  volta sozinho ao caminho de hoje, contado no
+  registro uma vez por minuto com o picked_ms.
+  Interruptor no Avançado, ligado na instalação.
+- Contar desenhos descartados: motivo por assinatura
+  uma vez por minuto (sendo feito, recusado, sem
+  tradução, construtor, desconhecido e outros),
+  reconciliando com o total. Só conta; a correção vem
+  pelo número, na próxima versão.
+- Contar espera do join: causa da espera que sobra
+  (fila com trabalhador dormindo, todos ocupados, sem
+  fila), sem mexer em quem acorda. Só conta.
+- Combo de jogar enxuto: diagnóstico pesado fora do
+  padrão de jogo (fica no perfil de medição), juízes
+  leves de um minuto mantidos. Exceção de diagnóstico
+  declarada, com interruptor para religar.
+- Fora, com motivo: SCAN/LICM do tradutor (retraduz
+  tudo, sem prova em AMD, censo primeiro), correção de
+  descarte e de join (contador primeiro). Nenhum ganho
+  de FPS declarado sem o teste na mesma área densa.
+
 ## V4.23 - auditoria do Mandy 2.1.0: censo de shaders, nitidez, cache e som
 
 - O Mandy 2.1.0 (Oreo) foi achado e auditado pela nota

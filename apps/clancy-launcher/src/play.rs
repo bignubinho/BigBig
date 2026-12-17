@@ -1486,6 +1486,19 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
     if matches!(s.get("ds_cache_gb"), "8" | "16" | "32" | "64") {
         set(&mut e, "CLANCY_DSTORAGE_CACHE_GB", s.get("ds_cache_gb").into());
     }
+    // V4.24 downtown-CPU cells: heap bulk hold in a plain
+    // list (the shadow proved it, fallback to the map on
+    // any divergence) and dropped/join reason counters.
+    // Extra last word, no preset sets them.
+    if s.on("heap_batch_resolve") {
+        set(&mut e, "CLANCY_HEAP_BATCH_RESOLVE", "1".into());
+    }
+    if s.on("dropped_reason_stats") {
+        set(&mut e, "CLANCY_DROPPED_REASON_STATS", "1".into());
+    }
+    if s.on("join_wait_stats") {
+        set(&mut e, "CLANCY_JOIN_WAIT_STATS", "1".into());
+    }
     if s.on("heap_kernel_shadow") || s.on("heap_kernel_emit") {
         // C++ heap-buffer kernel K0: shadow-compare, Rust stays
         // synchronized. Cost: extra CPU per heap pass; it proves
@@ -3791,6 +3804,43 @@ mod tests {
         for preset in crate::profiles::ENGINE_PRESETS {
             assert!(!preset.extra.contains("CLANCY_RT_NO_HITS"), "{} ships no-hits", preset.id);
         }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn v424_downtown_cells_defaults_env_and_extra() {
+        // V4.24: three toggles off by default in code; on
+        // writes exactly its flag; extra keeps the last word.
+        let d = scratch("v424");
+        let layer = layer_in(&d, false, false);
+        let mut s = Settings::default();
+        let cells = [
+            ("heap_batch_resolve", "CLANCY_HEAP_BATCH_RESOLVE"),
+            ("dropped_reason_stats", "CLANCY_DROPPED_REASON_STATS"),
+            ("join_wait_stats", "CLANCY_JOIN_WAIT_STATS"),
+        ];
+        for (key, _) in cells {
+            assert!(!s.on(key), "{key} must be off by default");
+        }
+        let get = |e: &Vec<(String, String)>, k: &str| {
+            e.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone())
+        };
+        let env = environment(&s, &layer, true, "0");
+        for (_, flag) in cells {
+            assert_eq!(get(&env, flag), None, "{flag} leaked while off");
+        }
+        for (key, _) in cells {
+            s.set(key, "on");
+        }
+        let env = environment(&s, &layer, true, "0");
+        for (_, flag) in cells {
+            assert_eq!(get(&env, flag).as_deref(), Some("1"), "{flag}");
+        }
+        s.set("extra", "CLANCY_HEAP_BATCH_RESOLVE=0;CLANCY_JOIN_WAIT_STATS=0");
+        let env = environment(&s, &layer, true, "0");
+        assert_eq!(get(&env, "CLANCY_HEAP_BATCH_RESOLVE").as_deref(), Some("0"), "extra wins");
+        assert_eq!(get(&env, "CLANCY_JOIN_WAIT_STATS").as_deref(), Some("0"), "extra wins");
+        assert_eq!(get(&env, "CLANCY_DROPPED_REASON_STATS").as_deref(), Some("1"));
         let _ = std::fs::remove_dir_all(&d);
     }
 

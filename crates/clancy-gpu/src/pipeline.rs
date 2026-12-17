@@ -750,6 +750,45 @@ fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
         .map(|shader| shader.hash.as_str())
 }
 
+/// V4.24: the dropped-reason kind for a pipeline with no
+/// host pipeline (`crate::dropped`): no pipeline set, or
+/// the pending state; `unknown` if it has one after all
+/// (the caller dropped it for another cause). Counting
+/// only, outside the diagnostics feature.
+pub(crate) fn missing_reason(this: This) -> crate::dropped::Reason {
+    use crate::dropped::Reason;
+    if this.is_null() {
+        return Reason::NoPipeline;
+    }
+    make::missing_kind(&pipeline(this).host).unwrap_or(Reason::Unknown)
+}
+
+/// V4.24: a dropped pipeline's signature for the census
+/// table: stage and hash of each shader, culling
+/// programs marked (the ones outside the chain). Built
+/// only when the signature is new to the table.
+pub(crate) fn drop_signature(this: This) -> String {
+    if this.is_null() {
+        return "none".into();
+    }
+    let p = pipeline(this);
+    let mut parts: Vec<String> = p
+        .shaders
+        .iter()
+        .map(|s| {
+            if s.cull {
+                format!("{}:{}:cull", s.stage, s.hash)
+            } else {
+                format!("{}:{}", s.stage, s.hash)
+            }
+        })
+        .collect();
+    if p.builder {
+        parts.push("builder".into());
+    }
+    if parts.is_empty() { "empty".into() } else { parts.join("+") }
+}
+
 pub(crate) fn is_skipped(this: This) -> bool {
     !this.is_null() && skipped_shader(&pipeline(this).shaders).is_some()
 }

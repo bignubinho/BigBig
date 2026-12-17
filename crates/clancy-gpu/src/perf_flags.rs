@@ -185,6 +185,12 @@ pub(crate) const FLAGS: &[&str] = &[
     // V4.23 Mandy-audit cells: a counter and honest
     // switches, all runtime-only.
     "CLANCY_SHADER_CENSUS",
+    // V4.24 downtown-CPU cells: the heap bulk hold in a
+    // plain list (shadow-proved) and two counters; all
+    // runtime-only, toggling never cools the manifest.
+    "CLANCY_HEAP_BATCH_RESOLVE",
+    "CLANCY_DROPPED_REASON_STATS",
+    "CLANCY_JOIN_WAIT_STATS",
 ];
 
 fn format_flag_log(var: &str, label: &str) -> String {
@@ -244,6 +250,15 @@ v418_flag!(pass_submit_census, "CLANCY_PASS_SUBMIT_CENSUS", "count zero-work pas
 // (replaced/refused/untranslated) is logged a minute
 // before any translation behaviour is touched.
 v418_flag!(shader_census, "CLANCY_SHADER_CENSUS", "count replaced, refused and untranslated shader programs");
+// V4.24 downtown is CPU-starved (GPU 65% busy, heap
+// picked_ms peaks 70-81 ms): the bulk plain-owned hold
+// the V4.21 shadow proved (divergences=0, 256 compares,
+// subset bulk_only) goes to a plain list instead of the
+// hash map, with total fallback; dropped draws and join
+// waits get reason counters before any behaviour.
+v418_flag!(heap_batch_resolve, "CLANCY_HEAP_BATCH_RESOLVE", "hold bulk plain-owned heap copies in a plain list");
+v418_flag!(dropped_reason_stats, "CLANCY_DROPPED_REASON_STATS", "count dropped draws by reason and signature");
+v418_flag!(join_wait_stats, "CLANCY_JOIN_WAIT_STATS", "count join waits by pool cause");
 
 /// Each dispatch dimension clamped to the host limit of
 /// 65,535 groups (V4.18, Tequila audit): only ever changes

@@ -26,6 +26,14 @@
 //!   once; a worker woken for nothing pops twice and sleeps again).
 //! - `CLANCY_JOINWAKE_MS=<ms>`: the under/over mark of the counters (default
 //!   12, clamped 1-1000).
+//! - `CLANCY_JOIN_WAIT_STATS=1` (V4.24, opt-in): the residual
+//!   wait by cause -- a `join wait v1` line on the same 30 s
+//!   cadence (queued with a worker sleeping, queued with
+//!   every worker busy, no queue, pool unreadable; nested
+//!   split, wait histogram, wake joins). Counting only: the
+//!   wake policy and MUST BE ZERO are untouched. With no
+//!   `CLANCY_JOINWAKE` it places the hooks in report mode
+//!   (nothing is woken) so the counter stands alone.
 //!
 //! A join opened inside another join (the main thread helping run a
 //! node that joins a sub-graph) wakes the delta (V3.8): demand that
@@ -333,11 +341,15 @@ struct Open {
     asked: [u32; 2],
     asked_spill: u32,
     spill_pool: u8, // u8::MAX = none
+    /// V4.24 join-wait cause at entry (`wait_cause`) and
+    /// whether it opened inside another join.
+    cause: u8,
+    nested: bool,
 }
 
 impl Open {
     fn new(graph: u64, start: u64) -> Open {
-        Open { graph, start, spill_pool: u8::MAX, ..Default::default() }
+        Open { graph, start, spill_pool: u8::MAX, cause: CAUSE_UNKNOWN, ..Default::default() }
     }
 }
 
@@ -350,7 +362,7 @@ type OpenStack = ([Open; 8], usize);
 thread_local! {
     static OPEN: Cell<OpenStack> = const {
         Cell::new((
-            [Open { graph: 0, start: 0, woke: false, asked: [0; 2], asked_spill: 0, spill_pool: u8::MAX }; 8],
+            [Open { graph: 0, start: 0, woke: false, asked: [0; 2], asked_spill: 0, spill_pool: u8::MAX, cause: CAUSE_UNKNOWN, nested: false }; 8],
             0,
         ))
     };
@@ -418,6 +430,133 @@ fn open_pop(stack: &mut OpenStack, graph: u64) -> Option<(Open, bool)> {
     stack.0[depth - 1] = Open::new(0, 0);
     stack.1 = depth - 1;
     Some((entry, pos != depth - 1))
+}
+
+// ---- V4.24 join wait stats (`CLANCY_JOIN_WAIT_STATS`) ----
+// The residual wait by cause, counted at entry (the pools'
+// state the wake decision already read) and closed at the
+// join's end with its duration. Atomics only, no lock on
+// the join path; the line rides the existing 30 s report.
+pub(crate) const CAUSE_QUEUED_SLEEPING: u8 = 0;
+pub(crate) const CAUSE_QUEUED_ALL_BUSY: u8 = 1;
+pub(crate) const CAUSE_NO_QUEUE: u8 = 2;
+pub(crate) const CAUSE_UNKNOWN: u8 = 3;
+const CAUSES: usize = 4;
+/// Wait histogram edges in ms (8 buckets).
+const WAIT_EDGES_MS: [u64; 7] = [0, 1, 2, 4, 8, 16, 32];
+
+/// Whether the join-wait counter is on (read once).
+fn join_wait_stats() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("CLANCY_JOIN_WAIT_STATS")
+            .is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"))
+    })
+}
+
+/// The cause of a join's wait from the pools at its entry,
+/// pure: a queued job with a sleeping worker (a wake could
+/// help), queued with every worker busy, no queue at all
+/// (waiting on running nodes or a producer), or a pool
+/// that could not be read.
+fn wait_cause(pools: [Option<PoolState>; 2]) -> u8 {
+    if pools.iter().any(Option::is_none) {
+        return CAUSE_UNKNOWN;
+    }
+    let queued = pools.iter().flatten().any(|p| p.queued > 0);
+    if !queued {
+        return CAUSE_NO_QUEUE;
+    }
+    if pools.iter().flatten().any(|p| p.queued > 0 && p.busy < p.n) {
+        CAUSE_QUEUED_SLEEPING
+    } else {
+        CAUSE_QUEUED_ALL_BUSY
+    }
+}
+
+/// Histogram bucket of a wait in ms, pure.
+fn wait_bucket(ms: u64) -> usize {
+    WAIT_EDGES_MS.iter().position(|&e| ms <= e).unwrap_or(WAIT_EDGES_MS.len())
+}
+
+#[derive(Default)]
+struct WaitCounters {
+    joins: [AtomicU64; CAUSES],
+    ticks: [AtomicU64; CAUSES],
+    nested_joins: AtomicU64,
+    nested_ticks: AtomicU64,
+    woke_joins: AtomicU64,
+    woke_ticks: AtomicU64,
+    hist: [AtomicU64; 8],
+    queued_pool: [AtomicU64; 2],
+    queued_joins_pool: [AtomicU64; 2],
+    sleeping_pool: [AtomicU64; 2],
+}
+
+static W: WaitCounters = WaitCounters {
+    joins: [const { AtomicU64::new(0) }; CAUSES],
+    ticks: [const { AtomicU64::new(0) }; CAUSES],
+    nested_joins: AtomicU64::new(0),
+    nested_ticks: AtomicU64::new(0),
+    woke_joins: AtomicU64::new(0),
+    woke_ticks: AtomicU64::new(0),
+    hist: [const { AtomicU64::new(0) }; 8],
+    queued_pool: [const { AtomicU64::new(0) }; 2],
+    queued_joins_pool: [const { AtomicU64::new(0) }; 2],
+    sleeping_pool: [const { AtomicU64::new(0) }; 2],
+};
+
+/// The `join wait v1` line for one 30 s window, pure.
+/// `d` is the window's deltas in `wait_take` order.
+fn wait_line(d: &[u64], tpms: f64) -> String {
+    let mean = |ticks: u64, joins: u64| {
+        if joins > 0 { ticks as f64 / joins as f64 / tpms } else { 0.0 }
+    };
+    let hist: Vec<String> = d[14..22].iter().map(u64::to_string).collect();
+    format!(
+        "join wait v1 (CLANCY_JOIN_WAIT_STATS) joins={} queued_sleeping={} ({:.2} ms) \
+         queued_all_busy={} ({:.2} ms) no_queue={} ({:.2} ms) unknown={} ({:.2} ms) \
+         nested={} ({:.2} ms) woke={} ({:.2} ms) \
+         wait_hist_ms<=0/1/2/4/8/16/32/32+={} \
+         pool0_queued_joins={} pool0_queued_avg={:.1} pool0_sleeping_avg={:.1} \
+         pool1_queued_joins={} pool1_queued_avg={:.1} pool1_sleeping_avg={:.1}",
+        d[0] + d[1] + d[2] + d[3],
+        d[0], mean(d[4], d[0]),
+        d[1], mean(d[5], d[1]),
+        d[2], mean(d[6], d[2]),
+        d[3], mean(d[7], d[3]),
+        d[8], mean(d[9], d[8]),
+        d[10], mean(d[11], d[10]),
+        hist.join("/"),
+        d[24],
+        if d[24] > 0 { d[22] as f64 / d[24] as f64 } else { 0.0 },
+        if d[24] > 0 { d[26] as f64 / d[24] as f64 } else { 0.0 },
+        d[25],
+        if d[25] > 0 { d[23] as f64 / d[25] as f64 } else { 0.0 },
+        if d[25] > 0 { d[27] as f64 / d[25] as f64 } else { 0.0 },
+    )
+}
+
+const WAIT_N: usize = 28;
+
+fn wait_take() -> [u64; WAIT_N] {
+    [
+        W.joins[0].load(Relaxed), W.joins[1].load(Relaxed),
+        W.joins[2].load(Relaxed), W.joins[3].load(Relaxed),
+        W.ticks[0].load(Relaxed), W.ticks[1].load(Relaxed),
+        W.ticks[2].load(Relaxed), W.ticks[3].load(Relaxed),
+        W.nested_joins.load(Relaxed), W.nested_ticks.load(Relaxed),
+        W.woke_joins.load(Relaxed), W.woke_ticks.load(Relaxed),
+        0, 0,
+        W.hist[0].load(Relaxed), W.hist[1].load(Relaxed),
+        W.hist[2].load(Relaxed), W.hist[3].load(Relaxed),
+        W.hist[4].load(Relaxed), W.hist[5].load(Relaxed),
+        W.hist[6].load(Relaxed), W.hist[7].load(Relaxed),
+        W.queued_pool[0].load(Relaxed), W.queued_pool[1].load(Relaxed),
+        W.queued_joins_pool[0].load(Relaxed),
+        W.queued_joins_pool[1].load(Relaxed),
+        W.sleeping_pool[0].load(Relaxed), W.sleeping_pool[1].load(Relaxed),
+    ]
 }
 
 fn mode() -> Mode {
@@ -613,12 +752,13 @@ fn entered(graph: u64, ret_off: u64, count: u32, nodes: u32, t: u64) {
     // Our part, guarded; the title's wake loop is called outside the guard.
     // Returns the plan, this join's watermark entry fields, and whether
     // the plan wakes anyone.
-    let (plan, asked, asked_spill, spill_pool, woke): (
+    let (plan, asked, asked_spill, spill_pool, woke, cause): (
         [(usize, u32); 3],
         [u32; 2],
         u32,
         u8,
         bool,
+        u8,
     ) = guard(|| {
         C.joins.fetch_add(1, Relaxed);
         C.depth_hist[depth.min(4)].fetch_add(1, Relaxed);
@@ -645,6 +785,22 @@ fn entered(graph: u64, ret_off: u64, count: u32, nodes: u32, t: u64) {
         let (anc_asked, anc_spill, anc_spill_pool) = ancestor_asked(&stack0);
         let mut plan = [(0usize, 0u32); 3];
         let s: [Option<PoolState>; 2] = [state(0), state(1)];
+        // V4.24 join wait: the cause from the same pool
+        // read the wake decision uses; counted at the end
+        // with the duration. No lock, no wake change.
+        let cause = wait_cause(s);
+        if join_wait_stats() {
+            for i in 0..2 {
+                if let Some(p) = s[i] {
+                    if p.queued > 0 {
+                        W.queued_joins_pool[i].fetch_add(1, Relaxed);
+                        W.queued_pool[i].fetch_add(u64::from(p.queued), Relaxed);
+                        W.sleeping_pool[i]
+                            .fetch_add(u64::from(p.n.saturating_sub(p.busy)), Relaxed);
+                    }
+                }
+            }
+        }
         for i in 0..2 {
             if s[i].is_some() {
                 SEEN_MADE[i].store(true, Relaxed);
@@ -764,7 +920,7 @@ fn entered(graph: u64, ret_off: u64, count: u32, nodes: u32, t: u64) {
             write_back(&mut stack, own_ask, spill_ask, spill_pool, woke);
             o.set(stack);
         });
-        (plan, asked, asked_spill, spill_pool, woke)
+        (plan, asked, asked_spill, spill_pool, woke, cause)
     });
     if should_wake(m) {
         for &(pool, ask) in plan.iter().filter(|p| p.0 != 0) {
@@ -780,7 +936,16 @@ fn entered(graph: u64, ret_off: u64, count: u32, nodes: u32, t: u64) {
             title_wake(pool, ask);
         }
     }
-    let entry = Open { graph, start: t, woke, asked, asked_spill, spill_pool };
+    let entry = Open {
+        graph,
+        start: t,
+        woke,
+        asked,
+        asked_spill,
+        spill_pool,
+        cause,
+        nested: depth > 0,
+    };
     let pushed = OPEN.try_with(|o| {
         let mut stack = o.get();
         let ok = open_push(&mut stack, entry).is_ok();
@@ -837,6 +1002,20 @@ unsafe extern "C" fn ended(regs: *mut Regs) {
         C.ended.fetch_add(1, Relaxed);
         C.ticks.fetch_add(d, Relaxed);
         C.longest.fetch_max(d, Relaxed);
+        if join_wait_stats() {
+            let cause = (open.cause as usize).min(CAUSES - 1);
+            W.joins[cause].fetch_add(1, Relaxed);
+            W.ticks[cause].fetch_add(d, Relaxed);
+            if open.nested {
+                W.nested_joins.fetch_add(1, Relaxed);
+                W.nested_ticks.fetch_add(d, Relaxed);
+            }
+            if open.woke {
+                W.woke_joins.fetch_add(1, Relaxed);
+                W.woke_ticks.fetch_add(d, Relaxed);
+            }
+            W.hist[wait_bucket(d / ticks_ms())].fetch_add(1, Relaxed);
+        }
     });
 }
 
@@ -957,6 +1136,7 @@ unsafe fn setup(base: usize, mut mode: Mode) -> bool {
         .spawn(|| {
             below_normal();
             let mut before = take();
+            let mut wait_before = wait_take();
             loop {
                 std::thread::sleep(Duration::from_secs(30));
                 let now = take();
@@ -968,6 +1148,16 @@ unsafe fn setup(base: usize, mut mode: Mode) -> bool {
                 before = now;
                 if std::panic::catch_unwind(|| line(&d, ": 30 s", Some(C.longest.swap(0, Relaxed)), MAX_DEPTH.swap(0, Relaxed), OUTER_AGE_MAX_MS.swap(0, Relaxed), DEPTH_MIN.swap(u64::MAX, Relaxed))).is_err() {
                     return;
+                }
+                if join_wait_stats() {
+                    let wait_now = wait_take();
+                    let wd: Vec<u64> = wait_now
+                        .iter()
+                        .zip(wait_before.iter())
+                        .map(|(a, b)| a.wrapping_sub(*b))
+                        .collect();
+                    wait_before = wait_now;
+                    tracing::info!("{}", wait_line(&wd, ticks_ms() as f64));
                 }
             }
         });
@@ -1110,7 +1300,12 @@ unsafe extern "C" fn wait_entered(regs: *mut Regs) {
 /// # Safety
 /// `base` is the mapped title image and no title code runs yet.
 pub unsafe fn install(blake3_hex: &str, base: usize) {
-    let mode = requested();
+    let mut mode = requested();
+    if mode == Mode::Off && join_wait_stats() {
+        // V4.24: the counter stands alone in report mode;
+        // nothing is woken that the title would not wake.
+        mode = Mode::Report;
+    }
     if mode == Mode::Off {
         return;
     }
@@ -1144,6 +1339,38 @@ mod tests {
 
     fn pool(n: u32, busy: u32, queued: u32) -> PoolState {
         PoolState { n, busy, queued }
+    }
+
+    #[test]
+    fn wait_cause_names_sleeping_busy_empty_and_unknown() {
+        use super::{
+            CAUSE_NO_QUEUE, CAUSE_QUEUED_ALL_BUSY, CAUSE_QUEUED_SLEEPING, CAUSE_UNKNOWN,
+            wait_bucket, wait_cause, wait_line,
+        };
+        assert_eq!(
+            wait_cause([Some(pool(8, 2, 3)), Some(pool(4, 4, 0))]),
+            CAUSE_QUEUED_SLEEPING
+        );
+        assert_eq!(
+            wait_cause([Some(pool(8, 8, 3)), Some(pool(4, 4, 1))]),
+            CAUSE_QUEUED_ALL_BUSY
+        );
+        assert_eq!(wait_cause([Some(pool(8, 2, 0)), Some(pool(4, 0, 0))]), CAUSE_NO_QUEUE);
+        assert_eq!(wait_cause([None, Some(pool(4, 0, 0))]), CAUSE_UNKNOWN);
+        assert_eq!(wait_bucket(0), 0);
+        assert_eq!(wait_bucket(1), 1);
+        assert_eq!(wait_bucket(3), 3);
+        assert_eq!(wait_bucket(32), 6);
+        assert_eq!(wait_bucket(33), 7);
+        let mut d = [0u64; 28];
+        d[0] = 100;
+        d[4] = 100 * 4_000;
+        d[2] = 50;
+        d[6] = 50 * 1_000;
+        let line = wait_line(&d, 1000.0);
+        assert!(line.starts_with("join wait v1 (CLANCY_JOIN_WAIT_STATS) joins=150 "), "{line}");
+        assert!(line.contains("queued_sleeping=100 (4.00 ms)"), "{line}");
+        assert!(line.contains("no_queue=50 (1.00 ms)"), "{line}");
     }
 
     #[test]

@@ -22,6 +22,8 @@ mod hitch;
 pub mod mipgap;
 /// V4.22 pass/submit census counters (shadow, opt-in).
 pub(crate) mod census;
+/// V4.24 dropped-draw reason census (counting only, opt-in).
+pub(crate) mod dropped;
 /// V4.22 route index/protection for kept textures (opt-in).
 pub(crate) mod route;
 /// V4.22 session report final line (clean exit).

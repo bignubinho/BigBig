@@ -3480,21 +3480,41 @@ impl State {
 
     /// Brings the host list up to date for a draw; false if the draw cannot
     /// run on the host.
-    fn prepare(&mut self, list: &HostList, indexed: bool) -> bool {
+    fn prepare(
+        &mut self,
+        list: &HostList,
+        indexed: bool,
+    ) -> Result<(), crate::dropped::Reason> {
         self.prepare_for(list, indexed, false)
     }
 
+    /// V4.24: one dropped draw/dispatch counted with its
+    /// reason (the census is counting only; `DROPPED`
+    /// itself is unchanged).
+    fn note_dropped(&self, reason: crate::dropped::Reason) {
+        DROPPED.fetch_add(1, Ordering::Relaxed);
+        crate::dropped::note(reason, self.pipeline, || {
+            crate::pipeline::drop_signature(self.pipeline as This)
+        });
+    }
+
     /// As [`State::prepare`], for draws (`mesh` false) or mesh dispatches.
-    fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
+    fn prepare_for(
+        &mut self,
+        list: &HostList,
+        indexed: bool,
+        mesh: bool,
+    ) -> Result<(), crate::dropped::Reason> {
+        use crate::dropped::Reason;
         if crate::pipeline::is_skipped(self.pipeline as This) {
-            return false;
+            return Err(Reason::Skipped);
         }
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
-            return false;
+            return Err(crate::pipeline::missing_reason(self.pipeline as This));
         };
         if p.compute || p.mesh != mesh {
             once!(mesh, "draw: a draw or mesh dispatch with another kind of pipeline is dropped");
-            return false;
+            return Err(Reason::KindMismatch);
         }
         if p.rects && self.topology != RECTANGLES {
             // Its geometry stage would turn each triangle into a rectangle.
@@ -3502,10 +3522,10 @@ impl State {
         }
         let p = self.quad_pipeline(p);
         if !self.bind(list, p, false) {
-            return false;
+            return Err(Reason::BindFailed);
         }
         if !self.input_buffers(list, p.slots, indexed) {
-            return false;
+            return Err(Reason::InputFailed);
         }
         self.targets_used(list);
         #[cfg(feature = "diagnostics")]
@@ -3515,7 +3535,7 @@ impl State {
             (&self.target_handles, self.depth_handle).hash(&mut key);
             crate::barriers::drawn(list, key.finish());
         }
-        true
+        Ok(())
     }
 
     /// The vertex buffers the pipeline's input layout reads (`slots`) and,
@@ -4966,6 +4986,9 @@ impl State {
         HEAP_PASS_VIEWS[1].fetch_add(copies_count as u64, Ordering::Relaxed);
         HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
         HEAP_BUFFER_MICROS.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        if crate::heap_probe::heap_batch_on() {
+            crate::heap_probe::batch_pass(started.elapsed().as_micros() as u64);
+        }
         if crate::perf_flags::heap_burst_stats() {
             record_heap_burst(slots_len, started.elapsed().as_micros() as u64);
         }
@@ -5138,7 +5161,7 @@ impl State {
     /// thread groups.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, threads: bool) {
         if crate::pipeline::is_skipped(self.pipeline as This) {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            self.note_dropped(crate::dropped::Reason::Skipped);
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
             return;
@@ -5146,7 +5169,7 @@ impl State {
         // The console's structure builder never runs (`crate::bvh`): reached only with its
         // calls not hooked.
         if crate::pipeline::is_builder(self.pipeline as This) {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            self.note_dropped(crate::dropped::Reason::Builder);
             once!("ray-tracing structure builder: a stage of the console's is dispatched (its calls are not hooked), not run");
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_why_of(
@@ -5160,7 +5183,7 @@ impl State {
                 pipeline = format_args!("{:#x}", self.pipeline),
                 "dispatch: dropped, no host pipeline"
             );
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            self.note_dropped(crate::pipeline::missing_reason(self.pipeline as This));
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_drop(self.pipeline as This);
@@ -5173,7 +5196,7 @@ impl State {
             return;
         }
         if !self.bind(list, p, true) {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            self.note_dropped(crate::dropped::Reason::BindFailed);
             return;
         }
         self.observe_rr_dispatch(p);
@@ -6044,7 +6067,8 @@ impl State {
         } else {
             crate::census::note_work();
         }
-        let ran = self.prepare_for(list, false, true)
+        let prepared = self.prepare_for(list, false, true);
+        let ran = prepared.is_ok()
             && match list.list.cast::<ID3D12GraphicsCommandList6>() {
                 Ok(l6) => {
                     #[cfg(feature = "diagnostics")]
@@ -6075,7 +6099,7 @@ impl State {
         }
         self.queried(list, ran);
         if !ran {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            self.note_dropped(prepared.err().unwrap_or(crate::dropped::Reason::Unknown));
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -7536,11 +7560,12 @@ impl State {
         if crate::hudless::wanted() {
             self.before_shown_target(list, vertices == 3 && instances == 1);
         }
-        let ready = self.prepare(list, false);
+        let prepared = self.prepare(list, false);
         // A pipeline with the rectangle geometry stage draws the title's
         // vertices as they are; any other gets its rectangles expanded.
         let rects = self.topology == RECTANGLES && !self.completes_rects();
-        let ran = ready && (!rects || self.rectangles(list, vertices, first));
+        let expanded = prepared.is_ok() && (!rects || self.rectangles(list, vertices, first));
+        let ran = expanded;
         if rects {
             // (the expansion set vertex buffers of its own on the host list)
             self.input_vertex = None;
@@ -7591,7 +7616,7 @@ impl State {
         }
         self.queried(list, ran);
         if !ran {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            self.note_dropped(prepared.err().unwrap_or(crate::dropped::Reason::Rectangles));
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -7866,7 +7891,12 @@ impl State {
         if crate::hudless::wanted() {
             self.before_shown_target(list, false);
         }
-        let ran = !lost && self.prepare(list, true);
+        let prepared = if lost {
+            Err(crate::dropped::Reason::Rectangles)
+        } else {
+            self.prepare(list, true)
+        };
+        let ran = prepared.is_ok();
         if ran {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
@@ -7905,7 +7935,7 @@ impl State {
         }
         self.queried(list, ran);
         if !ran {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            self.note_dropped(prepared.err().unwrap_or(crate::dropped::Reason::Unknown));
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -8087,8 +8117,8 @@ impl State {
             (bounded, at)
         };
         let ran = match kind {
-            DRAW | INDEXED => self.prepare(list, kind == INDEXED),
-            MESH => self.prepare_for(list, false, true),
+            DRAW | INDEXED => self.prepare(list, kind == INDEXED).is_ok(),
+            MESH => self.prepare_for(list, false, true).is_ok(),
             DISPATCH => self.bind(list, p, true),
             _ => false,
         };

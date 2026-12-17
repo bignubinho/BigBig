@@ -358,6 +358,113 @@ pub(crate) fn hold_vec_shadow_compare(holds: u64, unique: u64, missing: u64) {
     }
 }
 
+// ---- V4.24 heap batch resolve (`CLANCY_HEAP_BATCH_RESOLVE`) ----
+// The K3 step the shadow above proved: the bulk plain-owned
+// hold appends its Arcs to a plain list on the Deferred
+// instead of one hash-map entry per copy in the heap pass
+// (the downtown `picked_ms` peak). Same lifetime, same set
+// counted at submission (`Touch` inserts the list's
+// pointers beside the map's keys); individual `hold_copy`
+// holds and everything with side effects stay on the map.
+// Any divergence the sampled shadow sees (against map and
+// list together) disables the batch for the process and
+// every later bulk falls back to the map, counted. An
+// oversized bulk also falls back, counted. Off, or after a
+// divergence: exactly today's path.
+static BATCH_DISABLED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static BATCH_PASSES: AtomicU64 = AtomicU64::new(0);
+static BATCH_BULKS: AtomicU64 = AtomicU64::new(0);
+static BATCH_ITEMS: AtomicU64 = AtomicU64::new(0);
+static BATCH_FALLBACKS: AtomicU64 = AtomicU64::new(0);
+static BATCH_FALLBACK_ITEMS: AtomicU64 = AtomicU64::new(0);
+static BATCH_DIVERGENCES: AtomicU64 = AtomicU64::new(0);
+static BATCH_PICKED_US: AtomicU64 = AtomicU64::new(0);
+
+/// Largest bulk, and largest list total, the plain list
+/// takes; past either, the map (today's path) holds it.
+pub(crate) const BATCH_MAX_BULK: usize = 32_768;
+pub(crate) const BATCH_MAX_TOTAL: usize = 65_536;
+
+/// Whether this bulk may go to the plain list. Pure.
+pub(crate) fn batch_decide(enabled: bool, bulk: usize, already: usize) -> bool {
+    enabled && bulk <= BATCH_MAX_BULK && already.saturating_add(bulk) <= BATCH_MAX_TOTAL
+}
+
+pub(crate) fn heap_batch_on() -> bool {
+    crate::perf_flags::heap_batch_resolve()
+        && crate::perf_flags::heap_kernel_emit()
+        && !BATCH_DISABLED.load(Ordering::Relaxed)
+}
+
+/// One bulk held in the plain list.
+pub(crate) fn batch_held(items: u64) {
+    BATCH_BULKS.fetch_add(1, Ordering::Relaxed);
+    add(&BATCH_ITEMS, items);
+}
+
+/// One bulk that fell back to the map (oversized, or the
+/// batch disabled by a divergence).
+pub(crate) fn batch_fallback(items: u64) {
+    BATCH_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+    add(&BATCH_FALLBACK_ITEMS, items);
+}
+
+/// The sampled shadow found a bulk pointer in neither the
+/// map nor the plain list: the batch is disabled for the
+/// process, later bulks fall back to the map. What the
+/// list already holds stays held (same lifetime).
+pub(crate) fn batch_divergence(missing: u64) {
+    let divergences = BATCH_DIVERGENCES.fetch_add(1, Ordering::Relaxed) + 1;
+    BATCH_DISABLED.store(true, Ordering::Relaxed);
+    tracing::warn!(
+        divergences,
+        missing,
+        "heap batch v1: divergence, batch disabled for the process \
+         (CLANCY_HEAP_BATCH_RESOLVE); later bulks fall back to the map"
+    );
+}
+
+/// One heap pass's `picked_ms` share, while the batch is
+/// on, for the minute line beside the bulk counts.
+pub(crate) fn batch_pass(picked_us: u64) {
+    BATCH_PASSES.fetch_add(1, Ordering::Relaxed);
+    add(&BATCH_PICKED_US, picked_us);
+}
+
+/// The minute line, pure.
+pub(crate) fn batch_line(
+    passes: u64,
+    bulks: u64,
+    items: u64,
+    fallbacks: u64,
+    fallback_items: u64,
+    divergences: u64,
+    picked_us: u64,
+    disabled: bool,
+) -> String {
+    format!(
+        "heap batch v1 (CLANCY_HEAP_BATCH_RESOLVE) passes={passes} bulk={bulks} \
+         items={items} fallback={fallbacks} fallback_items={fallback_items} \
+         divergences={divergences} disabled={disabled} picked_ms={:.2}",
+        picked_us as f64 / passes.max(1) as f64 / 1e3
+    )
+}
+
+/// Takes the minute's batch counts and formats the line.
+pub(crate) fn batch_take_line() -> String {
+    batch_line(
+        BATCH_PASSES.swap(0, Ordering::Relaxed),
+        BATCH_BULKS.swap(0, Ordering::Relaxed),
+        BATCH_ITEMS.swap(0, Ordering::Relaxed),
+        BATCH_FALLBACKS.swap(0, Ordering::Relaxed),
+        BATCH_FALLBACK_ITEMS.swap(0, Ordering::Relaxed),
+        BATCH_DIVERGENCES.load(Ordering::Relaxed),
+        BATCH_PICKED_US.swap(0, Ordering::Relaxed),
+        BATCH_DISABLED.load(Ordering::Relaxed),
+    )
+}
+
 fn take<const N: usize>(cells: &[AtomicU64; N]) -> [u64; N] {
     std::array::from_fn(|i| cells[i].swap(0, Ordering::Relaxed))
 }
@@ -545,6 +652,25 @@ mod tests {
         assert_eq!(bucket(u64::MAX, &PREP_EDGES), 11);
         assert_eq!(bucket(499, &PREP_EDGES), 0);
         assert_eq!(bucket(500, &PREP_EDGES), 1);
+    }
+
+    #[test]
+    fn batch_decide_falls_back_past_the_limits() {
+        assert!(batch_decide(true, 3_448, 0));
+        assert!(batch_decide(true, BATCH_MAX_BULK, BATCH_MAX_TOTAL - BATCH_MAX_BULK));
+        assert!(!batch_decide(true, BATCH_MAX_BULK + 1, 0), "oversized bulk");
+        assert!(!batch_decide(true, 1, BATCH_MAX_TOTAL), "list full");
+        assert!(!batch_decide(false, 1, 0), "disabled");
+        assert!(!batch_decide(true, usize::MAX, usize::MAX), "no overflow");
+    }
+
+    #[test]
+    fn batch_line_names_passes_bulk_fallback_and_picked() {
+        let line = batch_line(600, 590, 2_000_000, 2, 70_000, 0, 600 * 6_730, false);
+        assert!(line.starts_with("heap batch v1 (CLANCY_HEAP_BATCH_RESOLVE) passes=600 bulk=590 "), "{line}");
+        assert!(line.contains("fallback=2"), "{line}");
+        assert!(line.contains("divergences=0"), "{line}");
+        assert!(line.contains("picked_ms=6.73"), "{line}");
     }
 
     #[test]

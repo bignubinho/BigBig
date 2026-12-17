@@ -124,6 +124,7 @@ fn out() -> Option<&'static Mutex<Out>> {
 pub(crate) fn presented(frame: u64) {
     session_presented();
     census_presented();
+    v424_presented();
     use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let Some(out) = out() else {
@@ -354,6 +355,31 @@ fn census_presented() {
                 crate::shader_replace::without_translation_count(),
             )
         );
+    }
+}
+
+/// V4.24 downtown counters: one `dropped reason v1` and
+/// one `heap batch v1` line a minute while their flags are
+/// on, on the same present clock as the shader census.
+/// Counting only.
+fn v424_presented() {
+    if !crate::perf_flags::dropped_reason_stats()
+        && !crate::perf_flags::heap_batch_resolve()
+    {
+        return;
+    }
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    let now = std::time::Instant::now();
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let due = last.is_none_or(|at| now.duration_since(at).as_secs() >= 60);
+    if due {
+        *last = Some(now);
+        if crate::perf_flags::dropped_reason_stats() {
+            tracing::info!("{}", crate::dropped::take_line());
+        }
+        if crate::perf_flags::heap_batch_resolve() {
+            tracing::info!("{}", crate::heap_probe::batch_take_line());
+        }
     }
 }
 

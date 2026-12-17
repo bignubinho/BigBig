@@ -262,6 +262,7 @@ const SEARCH_INDEX: &[(&str, usize)] = &[
     ("cell_pressure_governor", 5), ("cell_pass_submit_census", 5),
     ("cell_detile_bytes", 5), ("cell_submit_coalesce", 5), ("cell_submit_ahead", 5),
     ("cell_shader_census", 5), ("cell_audio_decode", 5), ("cell_ds_cache_gb", 5),
+    ("cell_heap_batch_resolve", 5), ("cell_dropped_reason_stats", 5), ("cell_join_wait_stats", 5),
     ("mods_load", 6), ("store_ultimate", 6), ("store_vice_city", 6),
     ("spotify_title", 6), ("os_title", 6),
     ("t_ab", 7), ("t_zip", 7), ("t_logs", 7), ("t_cache", 7),
@@ -922,6 +923,9 @@ impl App {
             "CLANCY_SHADER_CENSUS" => Some("cell_shader_census"),
             "CLANCY_AUDIO_DECODE_THREAD" => Some("cell_audio_decode"),
             "CLANCY_DSTORAGE_CACHE_GB" => Some("cell_ds_cache_gb"),
+            "CLANCY_HEAP_BATCH_RESOLVE" => Some("cell_heap_batch_resolve"),
+            "CLANCY_DROPPED_REASON_STATS" => Some("cell_dropped_reason_stats"),
+            "CLANCY_JOIN_WAIT_STATS" => Some("cell_join_wait_stats"),
             _ => None,
         };
         match key {
@@ -4338,6 +4342,9 @@ impl App {
                 "ds_cache_gb" => "cell_ds_cache_gb",
                 "audio_decode" => "cell_audio_decode",
                 "shader_census" => "cell_shader_census",
+                "join_wait_stats" => "cell_join_wait_stats",
+                "dropped_reason_stats" => "cell_dropped_reason_stats",
+                "heap_batch_resolve" => "cell_heap_batch_resolve",
                 "pipeline_reuse_diag" => "cell_pipeline_reuse_diag",
                 "async_saves" => "cell_async_saves",
                 "fast_bcpack" => "cell_fast_bcpack",
@@ -5573,6 +5580,15 @@ impl App {
         self.toggle_card(ui, "shader_census", "cell_shader_census", "cell_shader_census_note", true);
         self.toggle_card(ui, "audio_decode", "cell_audio_decode", "cell_audio_decode_note", true);
         self.picker_card(ui, "ds_cache_gb", "cell_ds_cache_gb", "cell_ds_cache_gb_note", true);
+        // V4.24 downtown-CPU cells: heap bulk in a plain
+        // list (needs the heap kernel emit switch, like
+        // its shadow) and two reason counters; activated
+        // on Diego's install, all with the switch to turn
+        // off. Heavy diagnostics stay out of the playing
+        // combo (measurement profile instead).
+        self.toggle_card(ui, "heap_batch_resolve", "cell_heap_batch_resolve", "cell_heap_batch_resolve_note", emit_on);
+        self.toggle_card(ui, "dropped_reason_stats", "cell_dropped_reason_stats", "cell_dropped_reason_stats_note", true);
+        self.toggle_card(ui, "join_wait_stats", "cell_join_wait_stats", "cell_join_wait_stats_note", true);
         head(ui, self.t("grp_extra"), false);
         let mut extra = self.s.get("extra").to_owned();
         let mut extra_focused = false;

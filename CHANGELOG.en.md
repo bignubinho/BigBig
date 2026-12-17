@@ -12,6 +12,37 @@ rollback. Measurement hardware: RX 9070 16 GB + Ryzen 5 5600 + 32 GB
 DDR4-3200, 2560×1440. Goal: everything on full, 35 native fps, no ugly
 picture.
 
+## V4.24 - downtown: heap batch, dropped reasons and join waits
+
+- Why downtown falls to 16-17 fps: the card waits
+  (GPU 65% busy), the CPU preparing the frame is the
+  limit. The Mandy jump is a lighter shader on a
+  GPU-limited NVIDIA card; the bottleneck here is
+  another one.
+- Heap batch: bulk heap copies go to a plain list
+  instead of one map entry per copy, the step the
+  shadow proved with no divergence (256 compares).
+  On divergence or past the limit it falls back to
+  today path by itself, counted in the log once a
+  minute with picked_ms. Switch in Advanced, on in
+  the install.
+- Count dropped draws: reason by signature once a
+  minute (being made, refused, untranslated, builder,
+  unknown and others), reconciling with the total.
+  Counting only; the fix comes from the number, next
+  version.
+- Count join waits: the cause of the remaining wait
+  (queued with a worker sleeping, all busy, no
+  queue), without changing who wakes. Counting only.
+- Lean playing combo: heavy diagnostics out of the
+  playing default (they stay in the measurement
+  profile), light one-minute judges kept. Declared
+  diagnostics exception, switch to turn back on.
+- Out, with reason: translator SCAN/LICM (retranslates
+  everything, no AMD proof, census first), dropped
+  and join fixes (counter first). No fps gain declared
+  without the test in the same dense area.
+
 ## V4.23 - Mandy 2.1.0 audit: shader census, sharpness, cache and sound
 
 - Mandy 2.1.0 (Oreo) was found and audited from its

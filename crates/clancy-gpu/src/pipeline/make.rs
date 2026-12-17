@@ -509,6 +509,25 @@ pub(crate) fn missing(p: &Pending) -> Option<String> {
     }
 }
 
+/// V4.24: why a pipeline has no host pipeline yet, as a
+/// kind for the dropped-reason census -- the runtime
+/// twin of the diagnostics-only [`missing`]. `None`
+/// when it has one. Counting only; reads the same state.
+pub(crate) fn missing_kind(p: &Pending) -> Option<crate::dropped::Reason> {
+    use crate::dropped::Reason;
+    match p.made.get() {
+        Some(Some(_)) => None,
+        None => Some(Reason::BeingMade),
+        Some(None) => Some(
+            if p.shaders.iter().any(|s| matches!(s.translated.get(), Some(None))) {
+                Reason::Untranslated
+            } else {
+                Reason::Refused
+            },
+        ),
+    }
+}
+
 static KEEP_GRAPHICS_PIPELINES: OnceLock<bool> = OnceLock::new();
 
 // The resident gameplay run reached about 65 GiB of process private commit.

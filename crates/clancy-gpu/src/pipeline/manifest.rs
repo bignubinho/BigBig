@@ -182,6 +182,11 @@ const RUNTIME_ONLY: &[&str] = &[
     // V4.23 Mandy-audit counter: logging only, never a
     // pipeline description.
     "CLANCY_SHADER_CENSUS",
+    // V4.24 downtown-CPU cells: a hold list and two
+    // counters change no pipeline description.
+    "CLANCY_HEAP_BATCH_RESOLVE",
+    "CLANCY_DROPPED_REASON_STATS",
+    "CLANCY_JOIN_WAIT_STATS",
     "CLANCY_POOL_ZEROS",
     // BIGBIG streaming/texture admission (the launcher's `extra`): they
     // change where bytes wait and which thread detiles them, never a

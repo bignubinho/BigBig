@@ -5729,6 +5729,13 @@ struct Deferred {
     /// same lifetime as the map, cleared in `clear`.
     copies_held_shadow: Vec<std::sync::Arc<crate::shadow::Shadow>>,
     copies_held_shadow_sampled: bool,
+    /// V4.24 heap batch (`CLANCY_HEAP_BATCH_RESOLVE`): the
+    /// bulk plain-owned holds in a plain list instead of
+    /// `copies_held` map entries, the step the hold-vec
+    /// shadow proved. Same lifetime as the map, cleared
+    /// with it, counted at submission beside the map's
+    /// keys; individual holds stay on the map.
+    copies_held_bulk: Vec<std::sync::Arc<crate::shadow::Shadow>>,
     /// What else the list's commands need alive until it has run: a DLSS
     /// feature it evaluated (`crate::dlss`).
     held: Vec<Box<dyn std::any::Any + Send>>,
@@ -5809,6 +5816,7 @@ impl Deferred {
             copies_held,
             copies_held_shadow,
             copies_held_shadow_sampled,
+            copies_held_bulk,
             held,
             refreshed,
             textures,
@@ -5838,6 +5846,7 @@ impl Deferred {
         copies_held.reuse();
         copies_held_shadow.reuse();
         *copies_held_shadow_sampled = false;
+        copies_held_bulk.reuse();
         held.reuse();
         refreshed.reuse();
         textures.reuse();
@@ -6532,6 +6541,11 @@ impl Touch {
                 for &key in deferred.copies_held.keys() {
                     t.held.insert(key);
                 }
+                // V4.24 heap batch: the plain list's copies
+                // are read by the list exactly as the map's.
+                for shadow in &deferred.copies_held_bulk {
+                    t.held.insert(Arc::as_ptr(shadow) as usize);
+                }
                 if let Some(began) = touch_began {
                     crate::heap_probe::record_touch(began.elapsed().as_micros() as u64, 1);
                 }
@@ -6544,10 +6558,22 @@ impl Touch {
                     let holds = ptrs.len() as u64;
                     ptrs.sort_unstable();
                     ptrs.dedup();
+                    // With the batch on, a bulk pointer
+                    // lives in the plain list, not the map:
+                    // the subset is against both together,
+                    // and a miss is a batch divergence too.
+                    let bulk: std::collections::HashSet<usize> = deferred
+                        .copies_held_bulk
+                        .iter()
+                        .map(|s| Arc::as_ptr(s) as usize)
+                        .collect();
                     let missing = ptrs
                         .iter()
-                        .filter(|p| !deferred.copies_held.contains_key(p))
+                        .filter(|p| !deferred.copies_held.contains_key(p) && !bulk.contains(p))
                         .count() as u64;
+                    if missing > 0 && crate::perf_flags::heap_batch_resolve() {
+                        crate::heap_probe::batch_divergence(missing);
+                    }
                     crate::heap_probe::hold_vec_shadow_compare(
                         holds,
                         ptrs.len() as u64,
@@ -14932,6 +14958,8 @@ impl HostList {
                 && deferred.uploads.is_empty()
                 && deferred.kept.is_empty()
                 && deferred.copies_held.is_empty()
+                && deferred.copies_held_bulk.is_empty()
+                && deferred.copies_held_bulk.is_empty()
                 && deferred.held.is_empty()
                 && deferred.textures.is_empty()
                 && deferred.writes.is_empty()
@@ -15697,16 +15725,66 @@ impl HostList {
             deferred.copies_held_shadow_sampled = true;
             deferred.copies_held_shadow.extend(shadows.iter().cloned());
         }
+        // V4.24 heap batch: the plain list instead of one
+        // map entry per copy, only this bulk plain-owned
+        // path, with total fallback (oversized bulk, or a
+        // divergence disabled the batch: counted, and the
+        // map below is today's path exactly).
+        let batch = crate::heap_probe::batch_decide(
+            crate::heap_probe::heap_batch_on(),
+            shadows.len(),
+            deferred.copies_held_bulk.len(),
+        );
         let mut first = 0usize;
-        for shadow in shadows {
-            let copy = std::sync::Arc::as_ptr(shadow) as usize;
-            if let std::collections::hash_map::Entry::Vacant(v) =
-                deferred.copies_held.entry(copy)
+        if batch {
+            // Exact first-hold count only where a counter
+            // reads it (probe/vodka/diagnostics); the plain
+            // path pays no set walk for a number nobody sees.
+            if crate::perf_flags::heap_probe()
+                || crate::vodka_stats::on()
+                || cfg!(feature = "diagnostics")
             {
-                v.insert(shadow.clone());
-                first += 1;
+                let mut seen: std::collections::HashSet<usize> = deferred
+                    .copies_held
+                    .keys()
+                    .copied()
+                    .chain(
+                        deferred
+                            .copies_held_bulk
+                            .iter()
+                            .map(|s| std::sync::Arc::as_ptr(s) as usize),
+                    )
+                    .collect();
+                for shadow in shadows {
+                    if seen.insert(std::sync::Arc::as_ptr(shadow) as usize) {
+                        first += 1;
+                    }
+                }
+            } else {
+                first = shadows.len();
             }
-            self.held_lately[(copy >> 6) % HELD_LATELY].store(copy, Ordering::Relaxed);
+            deferred.copies_held_bulk.extend(shadows.iter().cloned());
+            for shadow in shadows {
+                let copy = std::sync::Arc::as_ptr(shadow) as usize;
+                self.held_lately[(copy >> 6) % HELD_LATELY]
+                    .store(copy, Ordering::Relaxed);
+            }
+            crate::heap_probe::batch_held(shadows.len() as u64);
+        } else {
+            if crate::perf_flags::heap_batch_resolve() {
+                crate::heap_probe::batch_fallback(shadows.len() as u64);
+            }
+            for shadow in shadows {
+                let copy = std::sync::Arc::as_ptr(shadow) as usize;
+                if let std::collections::hash_map::Entry::Vacant(v) =
+                    deferred.copies_held.entry(copy)
+                {
+                    v.insert(shadow.clone());
+                    first += 1;
+                }
+                self.held_lately[(copy >> 6) % HELD_LATELY]
+                    .store(copy, Ordering::Relaxed);
+            }
         }
         #[cfg(feature = "diagnostics")]
         {
@@ -15726,7 +15804,13 @@ impl HostList {
     /// Diagnostics (the repeat check): whether the list holds `shadow`.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn holds_copy(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> bool {
-        self.deferred().copies_held.contains_key(&(std::sync::Arc::as_ptr(shadow) as usize))
+        let copy = std::sync::Arc::as_ptr(shadow) as usize;
+        let deferred = self.deferred();
+        deferred.copies_held.contains_key(&copy)
+            || deferred
+                .copies_held_bulk
+                .iter()
+                .any(|s| std::sync::Arc::as_ptr(s) as usize == copy)
     }
 
     /// Keeps `object` alive until the list is reset.

@@ -257,6 +257,13 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("shader_census", "off"),
     ("audio_decode", "on"),
     ("ds_cache_gb", "off"),
+    // V4.24 downtown-CPU cells: the heap bulk hold in a
+    // plain list (shadow-proved, fallback total) and two
+    // reason counters. Off by default in code, activated
+    // on Diego's install with the switch to turn off.
+    ("heap_batch_resolve", "off"),
+    ("dropped_reason_stats", "off"),
+    ("join_wait_stats", "off"),
 ];
 
 /// The keys a Reset puts back to their defaults: every choice of the pages (the game folder is
@@ -323,6 +330,7 @@ pub const PROFILE_KEYS: &[&str] = &[
     "session_report", "route_index", "route_warm", "pressure_governor",
     "pass_submit_census", "detile_bytes", "submit_coalesce", "submit_ahead",
     "shader_census", "audio_decode", "ds_cache_gb",
+    "heap_batch_resolve", "dropped_reason_stats", "join_wait_stats",
 ];
 
 /// The keys a profile never carries: folders, the launcher's language,
@@ -373,6 +381,7 @@ const CHOICE_KEYS: &[&str] = &[
     "session_report", "route_index", "route_warm", "pressure_governor",
     "pass_submit_census", "detile_bytes", "submit_coalesce", "submit_ahead",
     "shader_census", "audio_decode", "ds_cache_gb",
+    "heap_batch_resolve", "dropped_reason_stats", "join_wait_stats",
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
