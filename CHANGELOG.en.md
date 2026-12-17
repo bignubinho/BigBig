@@ -33,6 +33,15 @@ picture.
   degraded config (FSR Quality/FSR FG/vsync on) that was
   installed.
 
+- Bogdy/LARP audit checked piece by piece: heapfeed mapped-direct
+  (GPU_UPLOAD), governor/pressure zones, submit coalesce/ahead,
+  mesh warm, descriptor census, thin/subrender/DS/early threads
+  and wave32/shader-opt/fast-fp already had equivalents and were
+  not duplicated. What had no proof entered as the OFF counter
+  `CLANCY_BOGDY_AUDIT_STATS=1` (geometric place-slab, sendprep
+  candidates, prebind candidates outside mesh, AMD VRAM guard at
+  88%): nothing is slabbed, split, prebound or trimmed differently.
+
 ### A launcher that reflects the game (front B)
 
 - Catalog of the published versions with each zip's SHA-256 shown

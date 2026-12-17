@@ -316,10 +316,11 @@ impl Pending {
             // Before it is published: a draw that finds it made then finds
             // the driver's work on it done too ([`warm_mesh`], opt-in
             // `CLANCY_MESH_WARM=1`; off, this is one flag read).
-            if let Some(p) = made.as_ref()
-                && mesh_warm_wanted(p.mesh, on_worker(), holding_input(), crate::perf_flags::mesh_warm())
-            {
-                warm_mesh(p);
+            if let Some(p) = made.as_ref() {
+                crate::motor322::note_bogdy_prebind(p.mesh, on_worker(), holding_input());
+                if mesh_warm_wanted(p.mesh, on_worker(), holding_input(), crate::perf_flags::mesh_warm()) {
+                    warm_mesh(p);
+                }
             }
             if world && keep_finished && made.is_some() {
                 WORLD_LOAD_KEPT.fetch_add(1, Ordering::Relaxed);

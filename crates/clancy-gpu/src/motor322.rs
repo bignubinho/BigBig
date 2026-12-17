@@ -275,6 +275,93 @@ pub(crate) fn census_unknown(used: i64, fixed: i64, owners_live: i64, chunk_rema
     used - fixed - owners_live - chunk_remainder
 }
 
+
+// ---- Bogdy/LARP audit (V4.00): counters for the pieces with no
+// proven equivalent yet. Ideas reimplemented from the audit, no
+// code copied; every piece stays a counter until an A/B on the
+// frozen route proves it. Equivalents already standing and NOT
+// recounted: heapfeed mapped-direct (GPU_UPLOAD fed heap),
+// governor pressure zones + VRAM saving (VRAM guard form),
+// submit coalesce/ahead (sendprep's overlap, unsplit), mesh
+// warm (prebind form for mesh), descriptor census + caller=,
+// thin/subrender/DS/early threads, wave32/shader-opt/fast-fp.
+
+/// Geometric place-slab size in u32 words for refill number
+/// `refills` (0-based), pure: 256 words doubling to a 2048 cap,
+/// always a multiple of 4. The audit's slab reserves scratch
+/// words in geometric slabs instead of exact sizes; here it only
+/// sizes what a slab would have covered.
+pub(crate) fn place_slab_words(refills: u32) -> usize {
+    (256usize << refills.min(3)).min(2048)
+}
+
+/// Whether a submission is a sendprep split candidate, pure:
+/// at least two lists and a preparation weight past the floor
+/// (512 on a 12-thread-or-smaller CPU, 256 above it -- the
+/// audit's anti-oversplit floors, kept as the counter's ruler).
+pub(crate) fn sendprep_candidate(lists: usize, weight: u64, logical: usize) -> bool {
+    let floor = if logical <= 12 { 512 } else { 256 };
+    lists >= 2 && weight >= floor
+}
+
+/// Whether an AMD VRAM guard would enter now, pure: AMD card,
+/// a real budget, and use at or past `pct`% of it (88 in the
+/// audit). The standing governor already zones pressure at
+/// 85/92/97 and the saving form trims kept mips under its own
+/// flag; this only counts how often the guard line is crossed
+/// on a big card, where neither trims by default.
+pub(crate) fn vram_guard_would_enter(amd: bool, used: u64, budget: u64, pct: u64) -> bool {
+    amd && budget > 0
+        && u128::from(used) * 100 >= u128::from(budget) * u128::from(pct.clamp(50, 99))
+}
+
+/// Whether a made pipeline is a worker-prebind candidate, pure:
+/// made on a worker, not while the title holds the input (the
+/// mesh-warm conditions), and not a mesh pipeline (those already
+/// have `CLANCY_MESH_WARM`). Graphics/compute prebind is the
+/// unproven piece; this counts its population.
+pub(crate) fn prebind_candidate(mesh: bool, worker: bool, holding: bool) -> bool {
+    !mesh && worker && !holding
+}
+
+static BOGDY: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+/// One scratch-words reservation (`HostList::scratch_view`):
+/// counted, and whether one geometric slab (2048 words) would
+/// have covered it whole.
+pub(crate) fn note_bogdy_scratch(len: u64) {
+    if crate::perf_flags::bogdy_audit_stats() {
+        BOGDY[0].fetch_add(1, Relaxed);
+        BOGDY[1].fetch_add(len, Relaxed);
+        if len <= (place_slab_words(3) as u64) * 4 {
+            BOGDY[2].fetch_add(1, Relaxed);
+        }
+    }
+}
+
+/// One late submission of `lists` lists (`Host::execute_late`):
+/// weight is counted as lists alone (the preparation weight the
+/// audit splits on is not measured here, so the candidate count
+/// is an upper bound said as such in the line).
+pub(crate) fn note_bogdy_submission(lists: usize) {
+    if crate::perf_flags::bogdy_audit_stats() {
+        BOGDY[3].fetch_add(1, Relaxed);
+        let logical = std::thread::available_parallelism().map_or(12, |n| n.get());
+        if sendprep_candidate(lists, (lists as u64) * 64, logical) {
+            BOGDY[4].fetch_add(1, Relaxed);
+            BOGDY[5].fetch_add(lists as u64, Relaxed);
+        }
+    }
+}
+
+/// One pipeline made on a worker (`pipeline::make`): counted
+/// when it is a prebind candidate the mesh warm does not cover.
+pub(crate) fn note_bogdy_prebind(mesh: bool, worker: bool, holding: bool) {
+    if crate::perf_flags::bogdy_audit_stats() && prebind_candidate(mesh, worker, holding) {
+        BOGDY[6].fetch_add(1, Relaxed);
+    }
+}
+
 /// One submission done (`crate::texevents::prep_submission`): every
 /// 1,000, the cells' counters are said and begun again. Off (every
 /// flag): one load each and nothing counted, no clock, no snapshot.
@@ -283,7 +370,8 @@ pub(crate) fn window_tick() {
     let quad = crate::perf_flags::quad_mask_stats();
     let indirect = crate::perf_flags::indirect_stats();
     let census = crate::perf_flags::descriptor_census();
-    if !vram && !quad && !indirect && !census && !crate::perf_flags::pipeline_defer()
+    let bogdy = crate::perf_flags::bogdy_audit_stats();
+    if !vram && !quad && !indirect && !census && !bogdy && !crate::perf_flags::pipeline_defer()
         && !crate::perf_flags::heap_trim_empty()
     {
         return;
@@ -333,6 +421,20 @@ pub(crate) fn window_tick() {
         tracing::info!(
             "motor322 execute-indirect (CLANCY_INDIRECT_STATS), 1000 submissions: {}",
             if counts.is_empty() { "none".to_owned() } else { counts.join(", ") },
+        );
+    }
+    if bogdy {
+        let b: Vec<u64> = BOGDY.iter().map(|c| c.swap(0, Relaxed)).collect();
+        let guard = crate::cardmem::figures().map_or((0, 0), |f| {
+            let amd = crate::host::host().is_some_and(|h| h.is_amd());
+            (u64::from(vram_guard_would_enter(amd, f.used, f.budget, 88)), f.budget >> 20)
+        });
+        tracing::info!(
+            "bogdy400 audit (CLANCY_BOGDY_AUDIT_STATS), 1000 submissions: scratch reservations {} \
+             ({} bytes, {} inside one 2048-word slab); late submissions {}, sendprep candidates {} \
+             ({} lists, upper bound: weight counted as lists only); worker prebind candidates {} \
+             (mesh warm already covers mesh); AMD VRAM guard at 88% would-enter {} (budget {} MB)",
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], guard.0, guard.1,
         );
     }
     if census {
@@ -430,6 +532,30 @@ mod tests {
         assert!(!pipeline_defer_due(true, false, true, false, false));
         assert!(!pipeline_defer_due(true, false, false, true, false));
         assert!(!pipeline_defer_due(true, false, false, false, true));
+    }
+
+    #[test]
+    fn bogdy_audit_decisions_are_pure_and_bounded() {
+        assert_eq!(place_slab_words(0), 256);
+        assert_eq!(place_slab_words(1), 512);
+        assert_eq!(place_slab_words(3), 2048);
+        assert_eq!(place_slab_words(99), 2048);
+        // Sendprep: two lists and the floor, by CPU size.
+        assert!(!sendprep_candidate(1, 9999, 12));
+        assert!(!sendprep_candidate(8, 511, 12));
+        assert!(sendprep_candidate(8, 512, 12));
+        assert!(sendprep_candidate(4, 256, 16));
+        assert!(!sendprep_candidate(4, 255, 16));
+        // VRAM guard: AMD only, real budget, 88% line.
+        assert!(vram_guard_would_enter(true, 88, 100, 88));
+        assert!(!vram_guard_would_enter(true, 87, 100, 88));
+        assert!(!vram_guard_would_enter(false, 100, 100, 88));
+        assert!(!vram_guard_would_enter(true, 100, 0, 88));
+        // Prebind: worker-made, not holding, mesh already covered.
+        assert!(prebind_candidate(false, true, false));
+        assert!(!prebind_candidate(true, true, false));
+        assert!(!prebind_candidate(false, false, false));
+        assert!(!prebind_candidate(false, true, true));
     }
 
     #[test]

@@ -120,6 +120,8 @@ pub(crate) const FLAGS: &[&str] = &[
     "CLANCY_QUAD_MASK_STATS",
     "CLANCY_INDIRECT_STATS",
     "CLANCY_DESCRIPTOR_CENSUS",
+    // Bogdy/LARP audit counters (V4.00): counting only, runtime-only.
+    "CLANCY_BOGDY_AUDIT_STATS",
 ];
 
 fn format_flag_log(var: &str, label: &str) -> String {
@@ -1881,6 +1883,22 @@ pub(crate) fn indirect_stats() -> bool {
 pub(crate) fn descriptor_census() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_flag(&ON, "CLANCY_DESCRIPTOR_CENSUS", "perf: dynamic descriptor owner census (CLANCY_DESCRIPTOR_CENSUS)", false)
+}
+
+/// Bogdy/LARP audit counters (`CLANCY_BOGDY_AUDIT_STATS=1`, opt-in,
+/// V4.00): how often the pieces the Bogdy/LARP source audit named
+/// would even apply here -- a geometric place-slab for scratch
+/// words, splitting a large submission sendprep-style, prebinding
+/// a made pipeline on its worker, and an AMD VRAM guard entering
+/// at 88% of budget. The equivalents that already exist (heapfeed
+/// mapped direct, governor zones, submit coalesce/ahead, mesh
+/// warm, descriptor census) are not recounted. Counters only:
+/// nothing is slabbed, split, prebound or trimmed differently.
+/// Runtime-only.
+#[inline]
+pub(crate) fn bogdy_audit_stats() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_flag(&ON, "CLANCY_BOGDY_AUDIT_STATS", "perf: Bogdy/LARP audit counters (CLANCY_BOGDY_AUDIT_STATS)", false)
 }
 
 #[cfg(test)]

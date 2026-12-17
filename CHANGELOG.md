@@ -31,6 +31,15 @@ Hardware de medição: RX 9070 16 GB + Ryzen 5 5600 + 32 GB DDR4-3200,
   native, vsync off, FG da base boa), nao da config degradada
   (FSR Quality/FG FSR/vsync on) que estava instalada.
 
+- Auditoria Bogdy/LARP conferida peca a peca: heapfeed mapped-direct
+  (GPU_UPLOAD), governor/zona de pressao, submit coalesce/ahead,
+  mesh warm, censo de descritores, threads thin/subrender/DS/early e
+  wave32/shader-opt/fast-fp ja tinham equivalente e nao foram
+  duplicados. O que nao tinha prova entrou como contador OFF
+  `CLANCY_BOGDY_AUDIT_STATS=1` (place-slab geometrico, candidatos
+  sendprep, candidatos prebind fora do mesh, VRAM guard AMD a 88%):
+  nada e slabado, dividido, prebindado ou trimado diferente.
+
 ### Launcher que reflete o jogo (frente B)
 
 - Catalogo de versoes publicadas com SHA-256 do zip visivel antes do
