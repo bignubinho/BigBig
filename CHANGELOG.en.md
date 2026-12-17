@@ -12,6 +12,31 @@ rollback. Measurement hardware: RX 9070 16 GB + Ryzen 5 5600 + 32 GB
 DDR4-3200, 2560×1440. Goal: everything on full, 35 native fps, no ugly
 picture.
 
+## V4.21 - three missions: textures, queues/memory, pipeline cache
+
+- Textures: a new counter for the time until a texture
+  shows sharp, stage by stage (decode, detile, admitted,
+  recorded, resident, first draw), log only. A sampled
+  shadow checking the plain heap copy list against the
+  current map; touch and whole-pass wait counters behind
+  the existing probe. Nothing changes in game.
+- Queues/memory: one counter line (requested/admitted/
+  refused, governor, kept copies, landing, card memory).
+  Honest switches for the fast unpacker and kept copies
+  (2048/1536/1024 MB); background saves exist but ship
+  off. The preset keeps the governor in shadow over the
+  enforce switch: the page now says so, effective mode
+  unchanged.
+- Pipeline cache: the exact reason when the cache is not
+  reused (including a new driver folder), reuse/miss
+  counters by reason, rate and time left in the log, the
+  overlay and Prepare shaders, with a final summary.
+  Carrying the cache across driver folders exists but
+  ships off, waiting for its on-card test.
+- No FPS gain declared: counters, a shadow and switches;
+  the test is driving the same dense area and reading
+  the new log lines.
+
 ## V4.20 - organised launcher: Advanced on top
 
 - Advanced left Support: it is now its own area on the

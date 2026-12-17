@@ -1895,6 +1895,21 @@ pub(crate) fn window_use() -> [u64; 7] {
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
     const IDLE_FRAMES: u64 = 4;
+    // V4.21 sample before the sweep: windows retained and
+    // their held bytes (`windows_held` sums, deduped).
+    if crate::queues::ram_on() {
+        if let Ok(map) = LOOSE.try_read() {
+            let held = windows_held(map.values().map(|s| {
+                (
+                    Arc::as_ptr(s) as usize,
+                    s.len,
+                    Arc::strong_count(s),
+                    crate::host::references(&s.buffer),
+                )
+            }));
+            crate::queues::ram_shadow_windows(held[0], held[3] + held[5]);
+        }
+    }
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.

@@ -219,6 +219,21 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("landing_prio", "off"),
     ("queue_why_stats", "off"),
     ("cull_suspect_stats", "off"),
+    // V4.21 three-mission cells: off by default in code;
+    // the safe counters/switches activated on Diego's
+    // install with the switch to turn off. async_saves
+    // and pipeline_cache_carry stay OFF on his install
+    // (save/frame correlation + kill-test, and the carry
+    // device gate, are pending). kept_mips is a picker;
+    // 2048 is today's effective value from the preset.
+    ("tex_time_to_visible", "off"),
+    ("heap_hold_vec_shadow", "off"),
+    ("queue_ram_stats", "off"),
+    ("fast_bcpack", "off"),
+    ("async_saves", "off"),
+    ("kept_mips", "off"),
+    ("pipeline_reuse_diag", "off"),
+    ("pipeline_cache_carry", "off"),
 ];
 
 /// The keys a Reset puts back to their defaults: every choice of the pages (the game folder is
@@ -280,6 +295,8 @@ pub const PROFILE_KEYS: &[&str] = &[
     "thin_empty_skip", "dispatch_clamp", "made_ready", "mips_visible_prio", "mips_expected_boost", "mips_take_unlocked", "reaper_batch",
     "pace_precise", "card_compare_merge_runs", "antiflash_count", "compiler_guard", "mip_bias", "zlib_store", "no_shader_replace",
     "texture_distance_high_mat", "ds_yield", "inflate_libdeflate", "ds_tex_prio", "landing_prio", "queue_why_stats", "cull_suspect_stats",
+    "tex_time_to_visible", "heap_hold_vec_shadow", "queue_ram_stats", "fast_bcpack",
+    "async_saves", "kept_mips", "pipeline_reuse_diag", "pipeline_cache_carry",
 ];
 
 /// The keys a profile never carries: folders, the launcher's language,
@@ -325,6 +342,8 @@ const CHOICE_KEYS: &[&str] = &[
     "thin_empty_skip", "dispatch_clamp", "made_ready", "mips_visible_prio", "mips_expected_boost", "mips_take_unlocked", "reaper_batch",
     "pace_precise", "card_compare_merge_runs", "antiflash_count", "compiler_guard", "mip_bias", "zlib_store", "no_shader_replace",
     "texture_distance_high_mat", "ds_yield", "inflate_libdeflate", "ds_tex_prio", "landing_prio", "queue_why_stats", "cull_suspect_stats",
+    "tex_time_to_visible", "heap_hold_vec_shadow", "queue_ram_stats", "fast_bcpack",
+    "async_saves", "kept_mips", "pipeline_reuse_diag", "pipeline_cache_carry",
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]

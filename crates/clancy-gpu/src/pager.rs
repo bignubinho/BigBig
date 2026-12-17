@@ -1259,6 +1259,7 @@ impl State {
         }
         self.blocks.insert(page, Block { order: order as u8, kind, committed });
         self.counted += round64k(bytes);
+        crate::queues::ram_pager_admitted(round64k(bytes));
         Some(self.address(page))
     }
 
@@ -1325,6 +1326,7 @@ impl State {
                 let slot = first_fit(s.used, n).expect("a page indexed by its longest free run has it");
                 s.used |= (((1u32 << n) - 1) as u16) << slot;
                 self.set_small(page, s);
+                crate::queues::ram_pager_admitted(u64::from(n) * SLOT as u64);
                 return Some(self.address(page) + slot as usize * SLOT);
             }
         }
@@ -1348,6 +1350,7 @@ impl State {
         }
         t.set_used(t.used() + PAGE as u64);
         self.counted += PAGE as u64;
+        crate::queues::ram_pager_admitted(asked);
         self.set_small(page, Small { gpu, used: ((1u32 << n) - 1) as u16 });
         add(SMALL_PAGES, 1);
         Some(self.address(page))
@@ -1785,6 +1788,8 @@ static REFUSED_TOTAL_ROOM: AtomicU64 = AtomicU64::new(0);
 /// A hand-out of `bytes` refused for the reason `i` ([`REFUSED_BUDGET`] or
 /// [`REFUSED_ROOM`]): counted, and its bytes summed.
 fn refuse(i: usize, bytes: u64) {
+    // V4.21 queue/RAM counter: requested/refused/streak.
+    crate::queues::ram_pager_refused(bytes, i == REFUSED_BUDGET);
     add(i, 1);
     if i == REFUSED_BUDGET {
         REFUSED_TOTAL_BUDGET.fetch_add(1, Relaxed);

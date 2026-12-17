@@ -41,6 +41,9 @@ use clancy_shader::{HwStage, RootType};
 static CACHE: OnceLock<Cache> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
+/// V4.21 reuse diag: 2 unknown yet, 0 no, 1 yes.
+static PROFILE_MATCHES: AtomicU64 = AtomicU64::new(2);
+static KEY_BY_EPOCH: AtomicU64 = AtomicU64::new(2);
 
 /// Keeps translated shaders in `dir` from now on.
 pub fn use_shader_cache(dir: PathBuf) {
@@ -55,6 +58,23 @@ pub fn use_shader_cache(dir: PathBuf) {
 /// Shaders found in the cache and translated since the start.
 pub(crate) fn counts() -> (u64, u64) {
     (HITS.load(Ordering::Relaxed), MISSES.load(Ordering::Relaxed))
+}
+
+/// V4.21 (`pipeline reuse v1`): hits, misses, whether a
+/// release-check profile matches this host, and whether
+/// keys are by epoch (manifest) or by sources.
+pub(crate) fn reuse_state() -> (u64, u64, Option<bool>, Option<bool>) {
+    let word = |v: u64| match v {
+        0 => Some(false),
+        1 => Some(true),
+        _ => None,
+    };
+    (
+        HITS.load(Ordering::Relaxed),
+        MISSES.load(Ordering::Relaxed),
+        word(PROFILE_MATCHES.load(Ordering::Relaxed)),
+        word(KEY_BY_EPOCH.load(Ordering::Relaxed)),
+    )
 }
 
 /// The entries' encoding ([`encode`], [`decode`]), raised whenever it changes: part of
@@ -114,6 +134,11 @@ fn manifest_base() -> Option<&'static [u8; 32]> {
         let settings = host_settings();
         let signature = key::signature_of(settings);
         let base = base_for(m, key::sources_digest(), &signature);
+        PROFILE_MATCHES.store(
+            u64::from(m.profiles.iter().any(|p| p.signature == signature)),
+            Ordering::Relaxed,
+        );
+        KEY_BY_EPOCH.store(u64::from(base.is_some()), Ordering::Relaxed);
         match (&base, m.profiles.iter().find(|p| p.signature == signature)) {
             (Some(_), Some(profile)) => tracing::info!(
                 epoch = m.epoch,

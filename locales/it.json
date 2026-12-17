@@ -239,6 +239,7 @@
         "menu.when.start": "prossimo avvio",
         "overlay.compiling_pipelines": "Compilazione delle pipeline",
         "overlay.loading_pipelines": "Caricamento delle pipeline",
+        "overlay.pipeline_hint": "You can continue once the pipelines are compiled.",
         "perf.01pct_low": "0,1% peggiore",
         "perf.1pct_low": "1% peggiore",
         "perf.compiling": "compilazione",

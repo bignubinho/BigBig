@@ -240,6 +240,7 @@
         "menu.when.start": "próximo inicio",
         "overlay.compiling_pipelines": "Compilando pipelines",
         "overlay.loading_pipelines": "Cargando caché de pipelines",
+        "overlay.pipeline_hint": "You can continue once the pipelines are compiled.",
         "perf.01pct_low": "0,1% mín.",
         "perf.1pct_low": "1% mín.",
         "perf.compiling": "compilando",

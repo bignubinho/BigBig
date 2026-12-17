@@ -127,7 +127,7 @@ pub mod pipeline;
 mod primitive;
 pub mod query;
 pub mod queue;
-mod queues;
+pub mod queues;
 pub mod reflex;
 pub mod regions;
 mod residency;

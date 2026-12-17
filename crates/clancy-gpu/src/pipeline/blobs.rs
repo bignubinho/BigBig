@@ -883,6 +883,39 @@ static REFUSED: Mutex<BTreeMap<i32, u64>> = Mutex::new(BTreeMap::new());
 /// and nothing asked for them: counted by `super::make` once released, so one
 /// a draw asked for meanwhile, and that is made after all, is not counted.
 pub(crate) static PASSED_OVER: AtomicU64 = AtomicU64::new(0);
+/// V4.21 carry: blobs imported from the previous driver
+/// folder after the driver accepted them, and refused.
+static IMPORTED: AtomicU64 = AtomicU64::new(0);
+static IMPORTED_REFUSED: AtomicU64 = AtomicU64::new(0);
+
+/// V4.21 `pipeline reuse v1` blob counts: loaded, skipped
+/// on disk, miss absent, miss damaged, refused total,
+/// refused by code, imported, imported refused, blobs off.
+#[allow(clippy::type_complexity)]
+pub(crate) fn reuse_counts() -> (u64, u64, u64, u64, u64, String, u64, u64, bool) {
+    let refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
+    let total: u64 = refused.values().sum();
+    let codes = if refused.is_empty() {
+        "none".to_owned()
+    } else {
+        refused
+            .iter()
+            .map(|(code, n)| format!("{code:#010x}:{n}"))
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    (
+        LOADED.load(Relaxed),
+        PASSED_OVER.load(Relaxed),
+        COUNTS.absent.load(Relaxed),
+        COUNTS.damaged.load(Relaxed),
+        total,
+        codes,
+        IMPORTED.load(Relaxed),
+        IMPORTED_REFUSED.load(Relaxed),
+        entries_dir().is_none(),
+    )
+}
 
 /// The pipeline named `name`, of `kind`: by `create` with its cached blob
 /// if there is one, else (or if the host refuses it) by `create(None)`,
@@ -953,6 +986,65 @@ fn pipeline_in<T>(
             }
         }
         Found::Absent => {
+            // V4.21 carry import: the same name in the previous
+            // driver folder, tried once per name, only where
+            // the manifest sidecar proved description and
+            // translation unchanged. The driver validates the
+            // blob at creation; accepted, it is copied into
+            // this folder (copy-on-accept); refused, it is
+            // counted by code and compiled as today. Never
+            // across adapters/PIX: the previous folder is the
+            // last-identity sibling of this one, same scope
+            // shape, and a mismatch is a refusal, not a picture.
+            if let (Some(store), Some(prev)) = (store, super::manifest::carry_dir())
+                && store.entries.as_ref().is_some_and(|dir| *dir != prev)
+            {
+                static TRIED: std::sync::OnceLock<Mutex<std::collections::HashSet<String>>> =
+                    std::sync::OnceLock::new();
+                let first_try = {
+                    let mut tried = TRIED
+                        .get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if tried.len() > 200_000 {
+                        tried.clear();
+                    }
+                    tried.insert(name.to_owned())
+                };
+                if first_try
+                    && let Ok(bytes) = std::fs::read(path_of(&prev, name))
+                    && bytes.len() > HEADER
+                    && &bytes[..8] == TAG
+                    && u64::from_le_bytes(bytes[8..16].try_into().unwrap_or_default())
+                        == (bytes.len() - HEADER) as u64
+                    && bytes[16..HEADER] == blake3::hash(&bytes[HEADER..]).as_bytes()[..16]
+                {
+                    let blob: Arc<[u8]> = Arc::from(&bytes[HEADER..]);
+                    let created = Instant::now();
+                    let made = {
+                        let _call = call("import", name);
+                        invoke_create(name, kind_name, "import", || create(Some(&blob)))
+                    };
+                    match made {
+                        Ok(pso) => {
+                            let driver = created.elapsed();
+                            COUNTS.with_blob[kind].add(driver);
+                            note_in_play(true, driver);
+                            COUNTS.blob_bytes[kind].fetch_add(blob.len() as u64, Relaxed);
+                            LOADED.fetch_add(1, Relaxed);
+                            IMPORTED.fetch_add(1, Relaxed);
+                            keep(store, name, blob, false);
+                            return Ok(pso);
+                        }
+                        Err(e) => {
+                            IMPORTED_REFUSED.fetch_add(1, Relaxed);
+                            let mut refused =
+                                REFUSED.lock().unwrap_or_else(|e| e.into_inner());
+                            *refused.entry(e.code().0).or_default() += 1;
+                        }
+                    }
+                }
+            }
             COUNTS.absent.fetch_add(1, Relaxed);
             ("no blob".to_owned(), false)
         }

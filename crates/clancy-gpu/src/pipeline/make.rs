@@ -2130,6 +2130,7 @@ pub fn prepare_listed(progress: &dyn Fn(u64, u64)) -> u64 {
             progress(made, of);
         }
         if LISTED_QUEUED.load(Ordering::Relaxed) && WAITING.load(Ordering::Relaxed) == 0 {
+            reuse_line(0.0, 0, None);
             return FINISHED.load(Ordering::Relaxed);
         }
         std::thread::sleep(Duration::from_millis(250));
@@ -2346,6 +2347,64 @@ fn should_say_warm_start(
     hold && made > 0 && listed && (due || (drained && !said))
 }
 
+/// V4.21 `pipeline reuse v1` (`CLANCY_PIPELINE_REUSE_DIAG`):
+/// manifest/blob/shader reuse and misses by exact reason,
+/// with rate/remaining/ETA where the caller measured them
+/// (`eta_s` None says `na`, never an invented number).
+fn reuse_line(rate_per_s: f64, remaining: u64, eta_s: Option<u64>) {
+    if !crate::perf_flags::pipeline_reuse_diag() {
+        return;
+    }
+    let (loaded, skipped, absent, damaged, refused, codes, imported, imported_refused, blobs_off) =
+        super::blobs::reuse_counts();
+    let (hits, misses, profile, by_epoch) = crate::shader_cache::reuse_state();
+    let word = |v: Option<bool>| match v {
+        Some(true) => "true",
+        Some(false) => "false",
+        None => "na",
+    };
+    tracing::info!(
+        "pipeline reuse v1 (CLANCY_PIPELINE_REUSE_DIAG) manifest_entries={} \
+         manifest_reason={} manifest_carried={} manifest_skipped={} \
+         blob_loaded={} blob_skipped_on_disk={} blob_miss_absent={} \
+         blob_miss_damaged={} blob_refused={} blob_refused_codes={} \
+         blob_imported={} blob_imported_refused={} blobs_off={} \
+         shader_hits={} shader_misses={} shader_profile_matches={} \
+         shader_key={} rate_per_s={:.1} remaining={} eta_s={}",
+        super::manifest::entries_loaded(),
+        super::manifest::reason(),
+        super::manifest::carried(),
+        super::manifest::SKIPPED.load(Ordering::Relaxed),
+        loaded,
+        skipped,
+        absent,
+        damaged,
+        refused,
+        codes,
+        imported,
+        imported_refused,
+        blobs_off,
+        hits,
+        misses,
+        word(profile),
+        match by_epoch {
+            Some(true) => "epoch",
+            Some(false) => "sources",
+            None => "na",
+        },
+        rate_per_s,
+        remaining,
+        eta_s.map_or_else(|| "na".to_owned(), |s| s.to_string()),
+    );
+}
+
+/// ETA seconds from a measured rate: none without a rate
+/// or with nothing remaining. Pure.
+fn eta_seconds(rate_per_s: f64, remaining: u64) -> Option<u64> {
+    (rate_per_s > 0.0 && remaining > 0)
+        .then(|| (remaining as f64 / rate_per_s).ceil() as u64)
+}
+
 /// Starts the thread that shows the queue's progress across the top of
 /// the picture while pipelines are being made, a bar and "made / of" for
 /// the batch since the queue was last empty (while the title is held, and
@@ -2368,7 +2427,10 @@ fn progress() {
         let mut batch_made_from = super::blobs::MADE.load(Ordering::Relaxed);
         let mut batch_loaded_from = super::blobs::LOADED.load(Ordering::Relaxed);
         let mut empty_since: Option<Instant> = None;
-        let mut shown: Option<(u64, u64, bool)> = None;
+        let mut shown: Option<(u64, u64, bool, u64)> = None;
+        // V4.21 rate/ETA: finished sampled over >=5 s windows.
+        let mut rate_sample: Option<(Instant, u64)> = None;
+        let mut rate_per_s = 0.0f64;
         let started = Instant::now();
         let mut warm_at: Option<Instant> = None;
         let mut last_commit_sample = Instant::now();
@@ -2408,6 +2470,18 @@ fn progress() {
                      (CLANCY_PIPELINE_HOLD=drawn)"
                 );
             }
+            {
+                let finished_now = done.load(Ordering::Relaxed);
+                match rate_sample {
+                    None => rate_sample = Some((Instant::now(), finished_now)),
+                    Some((at, from)) if at.elapsed() >= Duration::from_secs(5) => {
+                        rate_per_s = finished_now.saturating_sub(from) as f64
+                            / at.elapsed().as_secs_f64();
+                        rate_sample = Some((Instant::now(), finished_now));
+                    }
+                    Some(_) => {}
+                }
+            }
             let waiting = counted.load(Ordering::Relaxed);
             let made = done.load(Ordering::Relaxed).saturating_sub(batch_from);
             let of = made + waiting;
@@ -2432,6 +2506,7 @@ fn progress() {
                     super::blobs::PASSED_OVER.load(Ordering::Relaxed),
                     super::blobs::MADE.load(Ordering::Relaxed),
                 );
+                reuse_line(rate_per_s, waiting, eta_seconds(rate_per_s, waiting));
                 tracing::info!(
                     loaded_from_blob = report.loaded,
                     already_on_disk_skipped = report.skipped,
@@ -2502,6 +2577,7 @@ fn progress() {
                             "pipelines: every queued one is made, the title gets its input"
                         );
                     }
+                    reuse_line(rate_per_s, 0, None);
                     let (promo_pipes, promo_cands, promo_used, promo_legacy) =
                         super::host::promote_summary();
                     let scan_rewrites = clancy_shader::emit::scan_rewrites();
@@ -2543,9 +2619,13 @@ fn progress() {
             } else {
                 empty_since = None;
             }
-            if (hold || of >= SHOWN_FROM) && shown != Some((made, of, loading_cache)) {
-                shown = Some((made, of, loading_cache));
-                crate::overlay::show_at_top(progress_panel(made, of, loading_cache));
+            let eta = eta_seconds(rate_per_s, waiting);
+            // Repaint on count change, or when the ETA bucket
+            // (10 s) moves: a frozen ETA is a lie by omission.
+            let eta_bucket = eta.map_or(u64::MAX, |s| s / 10);
+            if (hold || of >= SHOWN_FROM) && shown != Some((made, of, loading_cache, eta_bucket)) {
+                shown = Some((made, of, loading_cache, eta_bucket));
+                crate::overlay::show_at_top(progress_panel(made, of, loading_cache, eta));
             }
         }
     });
@@ -2558,13 +2638,34 @@ fn progress() {
 
 /// The progress panel: the count, and a bar under it, the panel widened
 /// for a title longer than the English one ([`crate::overlay::Panel::fit`]).
-fn progress_panel(made: u64, of: u64, loading_cache: bool) -> crate::overlay::Panel {
+fn progress_panel(
+    made: u64,
+    of: u64,
+    loading_cache: bool,
+    eta_s: Option<u64>,
+)-> crate::overlay::Panel {
     use crate::overlay::{Band, Panel, Row, Span, Tone};
     const COLUMNS: u16 = 40;
     let key = if loading_cache { "overlay.loading_pipelines" } else { "overlay.compiling_pipelines" };
     let title = clancy_core::i18n::text(key);
-    const HINT: &str = "You can continue once the pipelines are compiled.";
-    let count = format!("{made} / {of}");
+    // V4.21: percent, ETA and the short reason on the panel;
+    // the hint is i18n now, not hardcoded English.
+    let hint = clancy_core::i18n::text("overlay.pipeline_hint");
+    let reason = super::manifest::reason_short();
+    let eta_text = eta_s.map_or_else(String::new, |s| {
+        if s >= 90 {
+            format!(" ~{} min", s.div_ceil(60))
+        } else {
+            format!(" ~{s} s")
+        }
+    });
+    let hint = if reason.is_empty() {
+        format!("{hint}{eta_text}")
+    } else {
+        format!("{hint} ({reason}){eta_text}")
+    };
+    let percent = (made * 100).checked_div(of).unwrap_or(0);
+    let count = format!("{made} / {of} ({percent}%)");
     let count_w = clancy_core::i18n::display_width(&count) as u16;
     let filled = (made * u64::from(u16::MAX)).checked_div(of).map_or(u16::MAX, |f| f as u16);
     Panel {
@@ -2578,7 +2679,7 @@ fn progress_panel(made: u64, of: u64, loading_cache: bool) -> crate::overlay::Pa
                 ],
             },
             Row { band: Band::Meter { parts: vec![(filled, [220, 36, 60])], mark: None, thick: 4 }, spans: Vec::new() },
-            Row { band: Band::Plain, spans: vec![Span { column: 0, text: HINT.into(), tone: Tone::Dim }] },
+            Row { band: Band::Plain, spans: vec![Span { column: 0, text: hint, tone: Tone::Dim }] },
         ],
     }
     .fit(COLUMNS)

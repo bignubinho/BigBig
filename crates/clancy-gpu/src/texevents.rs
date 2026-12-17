@@ -3346,6 +3346,13 @@ fn same_but_place(old_key: &[u32; 14], old: &[u32; 10], new_key: &[u32; 14], new
 /// written. A making that finds the texture cannot be shown takes the note
 /// back ([`unshown`]).
 pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
+    // V4.21 TTV first visible draw: bind-for-draw of a handle
+    // with an open episode (bloom-gated inside, try-lock,
+    // first-wins). Bind is not a pixel on screen -- declared
+    // in the `tex ttv v1` line.
+    if for_draw {
+        crate::mipgap::note_stage(handle, crate::mipgap::TtvStage::FirstDraw);
+    }
     let View::Placed(false, resource, desc) = view else { return Hold::Make(None, Found::none(Miss::Other, None)) };
     if HOLDING.load(Relaxed) > 0
         && let Some(h) = held().get(&handle)

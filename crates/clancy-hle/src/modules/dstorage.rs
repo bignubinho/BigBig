@@ -1213,6 +1213,8 @@ fn work(scheduler: &'static Scheduler) {
                         order: 0,
                     });
                     stats::landing_queued_bytes(landing.total_bytes());
+                    // V4.21 light counter, no DS_STATS needed.
+                    clancy_gpu::queues::ram_landing_queued(landing.total_bytes());
                     clancy_gpu::mipgap::set_stage(
                         clancy_gpu::mipgap::Stage::Landing,
                         landing.total_bytes(),
@@ -1225,12 +1227,16 @@ fn work(scheduler: &'static Scheduler) {
                     scheduler.landing_work.notify_one();
                     jobs_done += 1;
                     if ds_yield_due(yield_on, jobs_done) {
+                        clancy_gpu::queues::ram_ds_yield();
                         std::thread::yield_now();
                     }
                     lanes = scheduler.lock();
                     continue;
                 }
-                Landing::InlineFull => stats::landing_full_tier(job.tier),
+                Landing::InlineFull => {
+                    stats::landing_full_tier(job.tier);
+                    clancy_gpu::queues::ram_landing_full(job.tier);
+                }
                 Landing::Inline => {}
             }
         }
@@ -1247,6 +1253,7 @@ fn work(scheduler: &'static Scheduler) {
         finish_job(scheduler, &mut job, result, spent, false);
         jobs_done += 1;
         if ds_yield_due(yield_on, jobs_done) {
+            clancy_gpu::queues::ram_ds_yield();
             std::thread::yield_now();
         }
         lanes = scheduler.lock();

@@ -2219,6 +2219,15 @@ pub(crate) fn sweep() {
                 e.view.store(std::ptr::null_mut(), Release);
                 if let Some(kept) = held.take() {
                     count(let_go);
+                    // V4.21: range bytes where known, no-size apart.
+                    match kept.range {
+                        Some((from, to)) => crate::queues::ram_staged_let_go(
+                            1,
+                            to.saturating_sub(from),
+                            0,
+                        ),
+                        None => crate::queues::ram_staged_let_go(1, 0, 1),
+                    }
                     retire(Ended::Kept(kept));
                 }
                 // Under the entry's lock: a making of it inserts its range so.
@@ -2245,6 +2254,16 @@ pub(crate) fn sweep() {
                 unindexed.extend(gone.iter().filter(|view| view.range.is_some()).filter_map(|view| ranged.remove(view.key)));
             }
             count_n(N::LetGoPlaced, gone.len() as u64);
+            if !gone.is_empty() {
+                let (mut bytes, mut no_size) = (0u64, 0u64);
+                for view in &gone {
+                    match view.range {
+                        Some((from, to)) => bytes = bytes.saturating_add(to.saturating_sub(from)),
+                        None => no_size += 1,
+                    }
+                }
+                crate::queues::ram_staged_let_go(gone.len() as u64, bytes, no_size);
+            }
         }
         // Out of their map and its index, they end.
         retire_all(gone.into_iter().map(Ended::Kept));

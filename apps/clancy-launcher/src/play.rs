@@ -229,6 +229,17 @@ pub fn vram_saving_small_card(vram_gb: Option<f64>) -> Option<bool> {
 /// these, so "selected" and "running" can be compared at a glance.
 /// The last value `extra` sets for `name`, if any (the A/B mechanism's
 /// word, for the Quality page to name where it differs from a switch).
+/// V4.21 governor honesty: the cell asks for enforce but
+/// the preset extra writes `CLANCY_VRAM_GOVERNOR=shadow`,
+/// and extra is the last word -- so the effective mode is
+/// shadow. Named in a banner instead of silently not
+/// enforcing (enforce effective is a later, measured step;
+/// this changes nothing effective). Pure.
+pub fn governor_shadow_wins(s: &Settings) -> bool {
+    s.get("vram_governor_enforce") == "on"
+        && extra_value(s, "CLANCY_VRAM_GOVERNOR").as_deref() == Some("shadow")
+}
+
 pub fn extra_value(s: &Settings, name: &str) -> Option<String> {
     let (vars, _) = parse_extra(s.get("extra"));
     vars.iter().rev().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, v)| v.clone())
@@ -1649,6 +1660,40 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
         // shaders. Extra keeps the last word, as everywhere.
         set(&mut e, "CLANCY_RT_NO_HITS", "1".into());
     }
+    // V4.21 three-mission cells: counters and honest
+    // switches, off by default in code, the safe ones
+    // activated on Diego's install with the switch to
+    // turn off; extra keeps the last word and no preset
+    // sets them. async_saves and pipeline_cache_carry
+    // stay OFF on his install (declared exceptions:
+    // save/frame correlation + kill-test pending; carry
+    // needs its device gate and his ok). fast_bcpack
+    // was already on via the preset extra; the cell makes
+    // it honest. kept_mips below is the picker.
+    if s.on("tex_time_to_visible") {
+        set(&mut e, "CLANCY_TEX_TTV", "1".into());
+    }
+    if s.on("heap_hold_vec_shadow") {
+        set(&mut e, "CLANCY_HEAP_HOLD_VEC_SHADOW", "1".into());
+    }
+    if s.on("queue_ram_stats") {
+        set(&mut e, "CLANCY_QUEUE_RAM_STATS", "1".into());
+    }
+    if s.on("fast_bcpack") {
+        set(&mut e, "CLANCY_FAST_BCPACK", "1".into());
+    }
+    if s.on("async_saves") {
+        set(&mut e, "CLANCY_ASYNC_SAVES", "1".into());
+    }
+    if s.on("pipeline_reuse_diag") {
+        set(&mut e, "CLANCY_PIPELINE_REUSE_DIAG", "1".into());
+    }
+    if s.on("pipeline_cache_carry") {
+        set(&mut e, "CLANCY_PIPELINE_CACHE_CARRY", "1".into());
+    }
+    if matches!(s.get("kept_mips"), "2048" | "1536" | "1024") {
+        set(&mut e, "CLANCY_KEPT_MIPS_MB", s.get("kept_mips").into());
+    }
     if s.on("heap_kernel_emit") {
         // K1 emission: candidates from the kernel watch index
         // (no by_watch scan), refresh from its bulk spans, plain
@@ -1675,6 +1720,10 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
     for (flag, key, preset) in [
         ("CLANCY_DSTORAGE_WORKERS", "ryzen_ds", "6"),
         ("CLANCY_EARLY_THREADS", "ryzen_early", "4"),
+        // V4.21: a kept_mips step (1536/1024) beats only
+        // the preset's own 2048, never a user extra value;
+        // 2048 itself equals the preset, nothing to step.
+        ("CLANCY_KEPT_MIPS_MB", "kept_mips", "2048"),
     ] {
         let cell = s.get(key);
         let extra = extra_value(s, flag);
@@ -1744,9 +1793,10 @@ pub fn cell_overrides(s: &Settings) -> Vec<(String, String, String)> {
     for (flag, key, preset) in [
         ("CLANCY_DSTORAGE_WORKERS", "ryzen_ds", "6"),
         ("CLANCY_EARLY_THREADS", "ryzen_early", "4"),
+        ("CLANCY_KEPT_MIPS_MB", "kept_mips", "2048"),
     ] {
         let cell = s.get(key);
-        if cell != "off" && extra_value(s, flag).as_deref() == Some(preset) {
+        if cell != "off" && cell != preset && extra_value(s, flag).as_deref() == Some(preset) {
             out.push((flag.to_owned(), preset.to_owned(), cell.to_owned()));
         }
     }
@@ -2016,6 +2066,15 @@ pub struct PrepareProgress {
     pub phase: PreparePhase,
     pub made: u64,
     pub of: u64,
+    /// V4.21 done-line summary (0/0/0/0 until done): blobs
+    /// loaded, pipelines skipped on disk, made without a
+    /// blob, and the manifest reason code (0 unknown, 1
+    /// loaded, 2 stale, 3 absent_new_driver_dir, 4 absent,
+    /// 5 blobs_off, 6 other).
+    pub loaded: u64,
+    pub skipped: u64,
+    pub made_without: u64,
+    pub reason_code: u8,
 }
 
 impl PrepareProgress {
@@ -2035,7 +2094,16 @@ impl PrepareProgress {
     /// tasks write plain text there; the window tells this apart by
     /// the prefix and decodes it back).
     fn encode(&self) -> String {
-        format!("prepare:{}:{}:{}", self.phase.as_str(), self.made, self.of)
+        format!(
+            "prepare:{}:{}:{}:{}:{}:{}:{}",
+            self.phase.as_str(),
+            self.made,
+            self.of,
+            self.loaded,
+            self.skipped,
+            self.made_without,
+            self.reason_code
+        )
     }
 
     pub fn decode(s: &str) -> Option<PrepareProgress> {
@@ -2043,7 +2111,21 @@ impl PrepareProgress {
         let phase = PreparePhase::parse(fields.next()?)?;
         let made = fields.next()?.parse().ok()?;
         let of = fields.next()?.parse().ok()?;
-        fields.next().is_none().then_some(PrepareProgress { phase, made, of })
+        // Older strings carry no summary: zeros, not a failure.
+        let num = |f: Option<&str>| f.and_then(|v| v.parse().ok()).unwrap_or(0);
+        let loaded = num(fields.next());
+        let skipped = num(fields.next());
+        let made_without = num(fields.next());
+        let reason_code = num(fields.next()) as u8;
+        fields.next().is_none().then_some(PrepareProgress {
+            phase,
+            made,
+            of,
+            loaded,
+            skipped,
+            made_without,
+            reason_code,
+        })
     }
 }
 
@@ -2059,6 +2141,7 @@ fn parse_prepare_line(line: &str) -> Option<PrepareProgress> {
         None => (false, rest),
     };
     let (mut made, mut of, mut phase) = (None, None, None);
+    let (mut loaded, mut skipped, mut made_without, mut reason_code) = (0, 0, 0, 0u8);
     for field in rest.split_whitespace() {
         if let Some(n) = field.strip_prefix("made=") {
             made = n.parse().ok();
@@ -2066,6 +2149,21 @@ fn parse_prepare_line(line: &str) -> Option<PrepareProgress> {
             of = n.parse().ok();
         } else if let Some(step) = field.strip_prefix("phase=") {
             phase = Some(PreparePhase::parse(step)?);
+        } else if let Some(n) = field.strip_prefix("loaded=") {
+            loaded = n.parse().unwrap_or(0);
+        } else if let Some(n) = field.strip_prefix("skipped=") {
+            skipped = n.parse().unwrap_or(0);
+        } else if let Some(n) = field.strip_prefix("made_without=") {
+            made_without = n.parse().unwrap_or(0);
+        } else if let Some(word) = field.strip_prefix("reason=") {
+            reason_code = match word {
+                "loaded" => 1,
+                "stale" => 2,
+                "absent_new_driver_dir" => 3,
+                "absent" => 4,
+                "blobs_off" => 5,
+                _ => 6,
+            };
         }
     }
     let made = made?;
@@ -2075,7 +2173,27 @@ fn parse_prepare_line(line: &str) -> Option<PrepareProgress> {
     } else {
         phase.unwrap_or(if of == 0 { PreparePhase::Starting } else { PreparePhase::Compiling })
     };
-    Some(PrepareProgress { phase, made, of })
+    Some(PrepareProgress { phase, made, of, loaded, skipped, made_without, reason_code })
+}
+
+/// V4.21 prepare ETA from made/of samples (seconds, made,
+/// of): only over a stable total with a measured rate over
+/// at least 2 s; a growing total or no progress says none,
+/// never an invented number. Pure.
+pub fn prepare_eta_s(samples: &[(f64, u64, u64)]) -> Option<u64> {
+    let &(last_t, last_made, last_of) = samples.last()?;
+    if last_of == 0 || last_made >= last_of {
+        return None;
+    }
+    let &(first_t, first_made, _) = samples
+        .iter()
+        .find(|&&(_, made, of)| of == last_of && made < last_made)?;
+    let span = last_t - first_t;
+    if span < 2.0 {
+        return None;
+    }
+    let rate = (last_made - first_made) as f64 / span;
+    (rate > 0.0).then(|| ((last_of - last_made) as f64 / rate).ceil() as u64)
 }
 
 /// "Preparar shaders": `clancy.exe prepare-pipelines` with the very
@@ -2094,7 +2212,16 @@ pub fn prepare_pipelines(
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     if let Ok(mut p) = progress.lock() {
-        *p = PrepareProgress { phase: PreparePhase::Starting, made: 0, of: 0 }.encode();
+        *p = PrepareProgress {
+            phase: PreparePhase::Starting,
+            made: 0,
+            of: 0,
+            loaded: 0,
+            skipped: 0,
+            made_without: 0,
+            reason_code: 0,
+        }
+        .encode();
     }
     for d in ["data", "cache", "logs"] {
         std::fs::create_dir_all(layer.home.join(d)).map_err(|e| e.to_string())?;
@@ -2229,21 +2356,21 @@ mod tests {
 
     #[test]
     fn prepare_progress_lines_are_read_and_others_passed_over() {
-        let compiling = PrepareProgress { phase: PreparePhase::Compiling, made: 12, of: 340 };
+        let compiling = PrepareProgress { phase: PreparePhase::Compiling, made: 12, of: 340, loaded: 0, skipped: 0, made_without: 0, reason_code: 0 };
         assert_eq!(parse_prepare_line("prepare-pipelines phase=compiling made=12 of=340"), Some(compiling));
         // An older child's lines, without `phase=`: the step is read off the counts.
         assert_eq!(parse_prepare_line("prepare-pipelines made=12 of=340"), Some(compiling));
         assert_eq!(
             parse_prepare_line("prepare-pipelines made=0 of=0"),
-            Some(PrepareProgress { phase: PreparePhase::Starting, made: 0, of: 0 })
+            Some(PrepareProgress { phase: PreparePhase::Starting, made: 0, of: 0, loaded: 0, skipped: 0, made_without: 0, reason_code: 0 })
         );
         assert_eq!(
             parse_prepare_line("prepare-pipelines phase=saving made=340 of=340"),
-            Some(PrepareProgress { phase: PreparePhase::Saving, made: 340, of: 340 })
+            Some(PrepareProgress { phase: PreparePhase::Saving, made: 340, of: 340, loaded: 0, skipped: 0, made_without: 0, reason_code: 0 })
         );
         assert_eq!(
             parse_prepare_line("prepare-pipelines done made=340"),
-            Some(PrepareProgress { phase: PreparePhase::Done, made: 340, of: 340 })
+            Some(PrepareProgress { phase: PreparePhase::Done, made: 340, of: 340, loaded: 0, skipped: 0, made_without: 0, reason_code: 0 })
         );
         assert_eq!(parse_prepare_line("D3D12 runtime: asking Windows"), None);
         assert_eq!(parse_prepare_line("prepare-pipelines made=x of=3"), None);
@@ -2253,7 +2380,7 @@ mod tests {
 
     #[test]
     fn prepare_percent_is_the_real_count_and_none_at_a_zero_total() {
-        let at = |made, of| PrepareProgress { phase: PreparePhase::Compiling, made, of };
+        let at = |made, of| PrepareProgress { phase: PreparePhase::Compiling, made, of, loaded: 0, skipped: 0, made_without: 0, reason_code: 0 };
         // No total yet: no percent and no fill, never a made-up 0%.
         assert_eq!(at(0, 0).percent(), None);
         assert_eq!(at(0, 0).fraction(), None);
@@ -2269,7 +2396,7 @@ mod tests {
     #[test]
     fn prepare_progress_rides_the_progress_string_and_back() {
         for phase in [PreparePhase::Starting, PreparePhase::Compiling, PreparePhase::Saving, PreparePhase::Done] {
-            let report = PrepareProgress { phase, made: 12, of: 340 };
+            let report = PrepareProgress { phase, made: 12, of: 340, loaded: 0, skipped: 0, made_without: 0, reason_code: 0 };
             assert_eq!(PrepareProgress::decode(&report.encode()), Some(report));
         }
         // Another task's plain text is not a report.
@@ -3513,6 +3640,74 @@ mod tests {
         for preset in crate::profiles::ENGINE_PRESETS {
             assert!(!preset.extra.contains("CLANCY_RT_NO_HITS"), "{} ships no-hits", preset.id);
         }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn v421_cells_defaults_env_extra_stepdown_and_governor() {
+        // V4.21: seven toggles + kept_mips picker off by
+        // default in code; on writes exactly its flag;
+        // extra keeps the last word; kept_mips steps down
+        // only over the preset 2048 (named); the governor
+        // shadow-over-enforce case is named, not silent.
+        let d = scratch("v421");
+        let layer = layer_in(&d, false, false);
+        let mut s = Settings::default();
+        let cells = [
+            ("tex_time_to_visible", "CLANCY_TEX_TTV"),
+            ("heap_hold_vec_shadow", "CLANCY_HEAP_HOLD_VEC_SHADOW"),
+            ("queue_ram_stats", "CLANCY_QUEUE_RAM_STATS"),
+            ("fast_bcpack", "CLANCY_FAST_BCPACK"),
+            ("async_saves", "CLANCY_ASYNC_SAVES"),
+            ("pipeline_reuse_diag", "CLANCY_PIPELINE_REUSE_DIAG"),
+            ("pipeline_cache_carry", "CLANCY_PIPELINE_CACHE_CARRY"),
+        ];
+        for (key, _) in cells {
+            assert!(!s.on(key), "{key} must be off by default");
+        }
+        assert_eq!(s.get("kept_mips"), "off");
+        let get = |e: &Vec<(String, String)>, k: &str| {
+            e.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone())
+        };
+        let env = environment(&s, &layer, true, "0");
+        for (_, flag) in cells {
+            assert_eq!(get(&env, flag), None, "{flag} leaked while off");
+        }
+        assert_eq!(get(&env, "CLANCY_KEPT_MIPS_MB"), None);
+        for (key, flag) in cells {
+            s.set(key, "on");
+            let env = environment(&s, &layer, true, "0");
+            assert_eq!(get(&env, flag).as_deref(), Some("1"), "{flag}");
+            s.set("extra", &format!("{flag}=0"));
+            let env = environment(&s, &layer, true, "0");
+            assert_eq!(get(&env, flag).as_deref(), Some("0"), "extra wins {flag}");
+            s.set("extra", "");
+            s.set(key, "off");
+        }
+        s.set("kept_mips", "1536");
+        s.set("extra", "CLANCY_KEPT_MIPS_MB=2048");
+        let env = environment(&s, &layer, true, "0");
+        assert_eq!(get(&env, "CLANCY_KEPT_MIPS_MB").as_deref(), Some("1536"));
+        assert!(!cell_overrides(&s).is_empty(), "step-down is named");
+        s.set("extra", "CLANCY_KEPT_MIPS_MB=3072");
+        let env = environment(&s, &layer, true, "0");
+        assert_eq!(
+            get(&env, "CLANCY_KEPT_MIPS_MB").as_deref(),
+            Some("3072"),
+            "a user extra value is never stepped down"
+        );
+        s.set("kept_mips", "off");
+        s.set("vram_governor_enforce", "on");
+        s.set("extra", "CLANCY_VRAM_GOVERNOR=shadow");
+        assert!(governor_shadow_wins(&s));
+        let env = environment(&s, &layer, true, "0");
+        assert_eq!(get(&env, "CLANCY_VRAM_GOVERNOR").as_deref(), Some("shadow"));
+        s.set("extra", "");
+        assert!(!governor_shadow_wins(&s));
+        assert_eq!(prepare_eta_s(&[(0.0, 0, 100), (10.0, 50, 100)]), Some(10));
+        assert_eq!(prepare_eta_s(&[(0.0, 0, 100), (10.0, 50, 200)]), None);
+        assert_eq!(prepare_eta_s(&[(0.0, 50, 100), (10.0, 50, 100)]), None);
+        assert_eq!(prepare_eta_s(&[]), None);
         let _ = std::fs::remove_dir_all(&d);
     }
 

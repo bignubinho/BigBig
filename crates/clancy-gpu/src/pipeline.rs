@@ -1127,6 +1127,32 @@ pub(crate) fn prepare_host() {
 /// At the end of a run: the pipelines' blobs still queued are written
 /// (`blobs::end`), and the title's creations the lists on disk lack
 /// (`created::save`).
+/// V4.21 prepare summary fields for the launcher:
+/// `loaded=<n> skipped=<n> made_without=<n> reason=<word>`
+/// (reason is one word: loaded/stale/absent_new_driver_dir/
+/// absent/blobs_off/other; the full reason is in the log).
+pub fn reuse_summary() -> String {
+    let (loaded, skipped, ..) = blobs::reuse_counts();
+    let reason = manifest::reason();
+    let word = if reason.starts_with("absent_new_driver_dir") {
+        "absent_new_driver_dir"
+    } else if reason.starts_with("stale") {
+        "stale"
+    } else if reason == "loaded" {
+        "loaded"
+    } else if reason == "blobs_off" {
+        "blobs_off"
+    } else if reason.starts_with("absent") {
+        "absent"
+    } else {
+        "other"
+    };
+    format!(
+        "loaded={loaded} skipped={skipped} made_without={} reason={word}",
+        blobs::MADE.load(std::sync::atomic::Ordering::Relaxed)
+    )
+}
+
 pub fn save_pipeline_cache() {
     blobs::end();
     blobs::save_created();

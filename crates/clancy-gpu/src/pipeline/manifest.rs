@@ -163,6 +163,14 @@ const RUNTIME_ONLY: &[&str] = &[
     "CLANCY_CULL_FIRST_EXTRA",
     "CLANCY_QUEUE_WHY_STATS",
     "CLANCY_CULL_SUSPECT_STATS",
+    // V4.21 three-front cells: counters, a shadow and
+    // the cache carry change no pipeline description;
+    // toggling one never cools the manifest.
+    "CLANCY_TEX_TTV",
+    "CLANCY_HEAP_HOLD_VEC_SHADOW",
+    "CLANCY_QUEUE_RAM_STATS",
+    "CLANCY_PIPELINE_REUSE_DIAG",
+    "CLANCY_PIPELINE_CACHE_CARRY",
     "CLANCY_POOL_ZEROS",
     // BIGBIG streaming/texture admission (the launcher's `extra`): they
     // change where bytes wait and which thread detiles them, never a
@@ -591,6 +599,10 @@ struct Loaded {
     path: PathBuf,
     identity: [u8; IDENTITY],
     state: Mutex<State>,
+    /// V4.21: the blobs folder and this run's sidecar text
+    /// (part hashes, env name->value-hash; never values).
+    dir: PathBuf,
+    sidecar: String,
 }
 
 struct State {
@@ -600,6 +612,55 @@ struct State {
 }
 
 static MANIFEST: OnceLock<Loaded> = OnceLock::new();
+/// V4.21: why the manifest loaded or not, exact
+/// (`reason=` in the log and `pipeline reuse v1`).
+static REASON: OnceLock<String> = OnceLock::new();
+static CARRIED: AtomicU64 = AtomicU64::new(0);
+static ENTRIES_LOADED: AtomicU64 = AtomicU64::new(0);
+/// The previous driver folder a proven carry may import
+/// blobs from (`CLANCY_PIPELINE_CACHE_CARRY`, off on
+/// Diego's install until its device gate). Set only when
+/// the sidecar diff proves description/translation did
+/// not change; the driver still validates every blob.
+static CARRY_DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+
+pub(crate) fn reason() -> &'static str {
+    REASON.get().map_or("not_loaded", String::as_str)
+}
+
+/// Short reason for the overlay hint.
+pub(crate) fn reason_short() -> &'static str {
+    let r = reason();
+    if r.starts_with("absent_new_driver_dir") {
+        "new driver folder"
+    } else if r.starts_with("stale") {
+        "settings changed"
+    } else if r == "loaded" {
+        "cache"
+    } else {
+        ""
+    }
+}
+
+pub(crate) fn carried() -> u64 {
+    CARRIED.load(Ordering::Relaxed)
+}
+
+pub(crate) fn entries_loaded() -> u64 {
+    ENTRIES_LOADED.load(Ordering::Relaxed)
+}
+
+pub(crate) fn carry_dir() -> Option<PathBuf> {
+    CARRY_DIR.get().cloned().flatten()
+}
+
+fn diag_on() -> bool {
+    crate::perf_flags::pipeline_reuse_diag()
+}
+
+fn carry_on() -> bool {
+    crate::perf_flags::pipeline_cache_carry()
+}
 /// One save at a time, in the order their contents were taken.
 static FLUSHING: Mutex<()> = Mutex::new(());
 
@@ -621,14 +682,21 @@ pub(crate) fn load() {
         return;
     }
     let Some(dir) = super::blobs::entries_dir() else {
-        tracing::debug!("pipeline warm manifest: off, the pipelines' blobs are not kept on disk");
+        // V4.21: the reason is always said (a cold start with
+        // no line was the 16:32 rebuild's blind spot).
+        let _ = REASON.set("blobs_off".to_owned());
+        tracing::info!("pipeline warm manifest: off, reason=blobs_off, the pipelines' blobs are not kept on disk");
         return;
     };
+    let dir = dir.to_path_buf();
     let began = std::time::Instant::now();
-    let identity = identity_now(dir);
+    let parts = parts_now(&dir);
+    let identity = parts.identity();
+    let sidecar = sidecar_encode(&parts, &dir);
     let path = dir.join(FILE);
-    let (entries, found) = match std::fs::read(&path) {
-        Ok(bytes) => match decode(&bytes, &identity) {
+    let raw = std::fs::read(&path);
+    let (mut entries, found) = match &raw {
+        Ok(bytes) => match decode(bytes, &identity) {
             Some(entries) => (entries, "this build's"),
             None => (Entries::new(), STALE),
         },
@@ -638,27 +706,107 @@ pub(crate) fn load() {
             (Entries::new(), "unreadable")
         }
     };
+    // V4.21: name the exact reason, and -- only with the carry
+    // cell on and a sidecar diff proving nothing but the
+    // folder/modules changed -- import the previous entries
+    // as candidates. A candidate only ever skips warming
+    // when its blob is on disk; a draw redescribes, recalculates
+    // the name and the driver validates the blob, so a wrong
+    // candidate costs a hitch and a correction, never a wrong
+    // picture. Shader/blob identity is never relaxed.
+    let mut reason_text = "loaded".to_owned();
+    let mut dirty = false;
+    if entries.is_empty() && found != "this build's" {
+        let previous = previous_dir(&dir);
+        let (sidecar_dir, source) = if found == STALE {
+            (Some(dir.clone()), raw.as_ref().ok().and_then(|b| decode_any(b)))
+        } else if found == "none" {
+            match &previous {
+                Some(prev) => (
+                    Some(prev.clone()),
+                    std::fs::read(prev.join(FILE)).ok().and_then(|b| decode_any(&b)),
+                ),
+                None => (None, None),
+            }
+        } else {
+            (None, None)
+        };
+        let diff = sidecar_dir.as_ref().and_then(|d| {
+            std::fs::read_to_string(d.join(SIDECAR))
+                .ok()
+                .and_then(|text| sidecar_decode(&text))
+                .map(|old| diff_parts(&old, &parts))
+        });
+        reason_text = match (found, &previous, &diff) {
+            (STALE, _, Some(diff)) => format!("stale_parts={}", diff.join(",")),
+            (STALE, _, None) => "stale_no_sidecar".to_owned(),
+            ("none", Some(prev), Some(diff)) => format!(
+                "absent_new_driver_dir previous={} stale_parts={}",
+                prev.file_name().map_or_default(|n| n.to_string_lossy().into_owned()),
+                diff.join(",")
+            ),
+            ("none", Some(prev), None) => format!(
+                "absent_new_driver_dir previous={} no_sidecar",
+                prev.file_name().map_or_default(|n| n.to_string_lossy().into_owned())
+            ),
+            ("none", None, _) => "absent".to_owned(),
+            (other, _, _) => other.to_owned(),
+        };
+        if carry_on() {
+            match (&diff, source) {
+                (Some(diff), Some(source)) if carry_allowed(diff) && !source.is_empty() => {
+                    CARRIED.store(source.len() as u64, Ordering::Relaxed);
+                    entries = source;
+                    dirty = true;
+                    if found == "none" {
+                        let _ = CARRY_DIR.set(previous.clone());
+                    }
+                    reason_text = format!("{reason_text} carried={}", entries.len());
+                }
+                _ => {
+                    reason_text = format!("{reason_text} carry_refused");
+                }
+            }
+        }
+    }
+    let _ = REASON.set(reason_text.clone());
     let count = entries.len();
-    let loaded = Loaded { mode, path: path.clone(), identity, state: Mutex::new(State { entries, dirty: false }) };
+    ENTRIES_LOADED.store(count as u64, Ordering::Relaxed);
+    let loaded = Loaded {
+        mode,
+        path: path.clone(),
+        identity,
+        state: Mutex::new(State { entries, dirty }),
+        dir: dir.clone(),
+        sidecar: sidecar.clone(),
+    };
     if MANIFEST.set(loaded).is_err() {
         return;
     }
+    // The sidecar + last-identity index, only with the diag
+    // or carry cell on: without them behaviour is today's
+    // (plus the reason line). Written at load, not only at a
+    // dirty flush, or a warm start would never leave one.
+    if diag_on() || carry_on() {
+        write_sidecar(&dir, &sidecar);
+    }
     let ms = began.elapsed().as_millis() as u64;
     if count > 0 {
-        tracing::info!(entries = count, ?mode, ms, "pipeline warm manifest: loaded, pipelines with a blob on disk are passed over undescribed");
+        tracing::info!(entries = count, ?mode, ms, reason = %reason(), "pipeline warm manifest: loaded, pipelines with a blob on disk are passed over undescribed");
     } else if found == STALE {
         // Every pipeline is then described again (a minute or more): say
         // so where a release build's log shows it.
         tracing::info!(
             ?mode,
             ms,
+            reason = %reason(),
             "pipeline warm manifest: made under another build, driver or another setting a pipeline depends on; not used, written anew"
         );
     } else {
         // V4.19: info, not debug: a cold start with no
         // manifest is exactly the session whose log must
         // say so (the 16:32 cold rebuild had no line).
-        tracing::info!(file = found, ?mode, ms, path = %path.display(), "pipeline warm manifest: no entries, written anew");
+        tracing::info!(file = found, ?mode, ms, path = %path.display(), reason = %reason(), "pipeline warm manifest: no entries, written anew");
     }
 }
 
@@ -744,6 +892,9 @@ pub(crate) fn flush() -> Option<io::Result<usize>> {
         state.dirty = false;
         state.entries.iter().map(|(k, v)| (*k, *v)).collect()
     };
+    if diag_on() || carry_on() {
+        write_sidecar(&loaded.dir, &loaded.sidecar);
+    }
     let count = entries.len();
     let bytes = encode(&loaded.identity, entries);
     match write_whole(&loaded.path, &bytes) {
@@ -779,6 +930,179 @@ fn decode(bytes: &[u8], identity: &[u8; IDENTITY]) -> Option<Entries> {
     Some(entries)
 }
 
+/// Entries of a manifest file whatever its identity (V4.21
+/// carry candidates only; the magic still must hold, a torn
+/// last record is left out as in [`decode`]).
+fn decode_any(bytes: &[u8]) -> Option<Entries> {
+    if bytes.len() < HEADER || &bytes[..MAGIC.len()] != MAGIC {
+        return None;
+    }
+    let mut entries = Entries::new();
+    for record in bytes[HEADER..].chunks_exact(RECORD) {
+        let (key, name) = record.split_at(16);
+        if let (Ok(key), Ok(name)) = (key.try_into(), name.try_into()) {
+            entries.insert(key, name);
+        }
+    }
+    Some(entries)
+}
+
+/// The sidecar beside the manifest (V4.21): part hashes and
+/// env name -> value-hash, so a rejection can name the exact
+/// part/variable that changed, never a value.
+const SIDECAR: &str = "warm-manifest-v1.parts";
+
+fn hash16(bytes: &[u8]) -> [u8; 16] {
+    let hash = blake3::hash(bytes);
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&hash.as_bytes()[..16]);
+    out
+}
+
+impl Parts {
+    /// (name, hash) per identity part, in a stable order.
+    fn part_hashes(&self) -> Vec<(&'static str, [u8; 16])> {
+        let mut driver = vec![u8::from(self.driver.is_some())];
+        driver.extend_from_slice(&self.driver.unwrap_or(0).to_le_bytes());
+        driver.push(u8::from(self.blackwell));
+        let mut modules = Vec::new();
+        for module in &self.modules {
+            modules.extend_from_slice(&(module.len() as u64).to_le_bytes());
+            modules.extend_from_slice(module);
+        }
+        vec![
+            ("dir", hash16(&self.dir)),
+            ("description", hash16(&self.description)),
+            ("translation", hash16(&self.translation)),
+            ("diagnostics", hash16(&[u8::from(self.diagnostics)])),
+            ("replacements", hash16(&self.replacements)),
+            ("driver", hash16(&driver)),
+            ("samplers", hash16(&self.samplers)),
+            ("modules", hash16(&modules)),
+        ]
+    }
+
+    fn env_hashes(&self) -> Vec<(String, [u8; 16])> {
+        self.env
+            .iter()
+            .map(|(name, value)| {
+                (
+                    String::from_utf8_lossy(name).to_ascii_uppercase(),
+                    hash16(value),
+                )
+            })
+            .collect()
+    }
+}
+
+fn sidecar_encode(parts: &Parts, dir: &Path) -> String {
+    use std::fmt::Write;
+    let mut s = String::from("warm-manifest-parts v1\n");
+    let _ = writeln!(
+        s,
+        "dir_name {}",
+        dir.file_name().map_or_default(|n| n.to_string_lossy().into_owned())
+    );
+    for (name, hash) in parts.part_hashes() {
+        let _ = writeln!(s, "part {name} {}", to_hex(&hash));
+    }
+    for (name, hash) in parts.env_hashes() {
+        let _ = writeln!(s, "env {name} {}", to_hex(&hash));
+    }
+    s
+}
+
+/// (parts, env) name->hex from a sidecar; `None` if it is not
+/// one (absent/corrupt = today's behaviour).
+fn sidecar_decode(text: &str) -> Option<(Vec<(String, String)>, Vec<(String, String)>)> {
+    let mut lines = text.lines();
+    if lines.next()? != "warm-manifest-parts v1" {
+        return None;
+    }
+    let (mut parts, mut env) = (Vec::new(), Vec::new());
+    for line in lines {
+        let mut fields = line.split_whitespace();
+        match (fields.next(), fields.next(), fields.next()) {
+            (Some("part"), Some(name), Some(hash)) => {
+                parts.push((name.to_owned(), hash.to_owned()))
+            }
+            (Some("env"), Some(name), Some(hash)) => {
+                env.push((name.to_owned(), hash.to_owned()))
+            }
+            (Some("dir_name"), Some(_), None) => {}
+            _ => return None,
+        }
+    }
+    (!parts.is_empty()).then_some((parts, env))
+}
+
+/// What changed between a sidecar and now: part names, and
+/// `env:NAME` for variables added, removed or changed.
+fn diff_parts(
+    old: &(Vec<(String, String)>, Vec<(String, String)>),
+    parts: &Parts,
+)-> Vec<String> {
+    let mut diff = Vec::new();
+    for (name, hash) in parts.part_hashes() {
+        let now = to_hex(&hash);
+        if old.0.iter().find(|(n, _)| n == name).map(|(_, h)| h) != Some(&now) {
+            diff.push(name.to_owned());
+        }
+    }
+    let now_env = parts.env_hashes();
+    for (name, hash) in &now_env {
+        let now = to_hex(hash);
+        if old.1.iter().find(|(n, _)| n == name).map(|(_, h)| h) != Some(&now) {
+            diff.push(format!("env:{name}"));
+        }
+    }
+    for (name, _) in &old.1 {
+        if !now_env.iter().any(|(n, _)| n == name) {
+            diff.push(format!("env:{name}"));
+        }
+    }
+    diff
+}
+
+/// A carry is proven only when nothing but the folder and
+/// the runtime modules changed (or a variable that is
+/// runtime-only now left the identity). Description,
+/// translation, replacements, samplers or a description
+/// variable: no carry, redescribe as today. Pure.
+fn carry_allowed(diff: &[String]) -> bool {
+    diff.iter().all(|part| {
+        part == "dir"
+            || part == "modules"
+            || part
+                .strip_prefix("env:")
+                .is_some_and(|name| RUNTIME_ONLY.contains(&name))
+    })
+}
+
+/// The folder the last-identity index names, if it is a
+/// sibling blobs folder other than `dir`. The index holds a
+/// bare folder name; anything with a separator is refused.
+fn previous_dir(dir: &Path) -> Option<PathBuf> {
+    let parent = dir.parent()?;
+    let name = std::fs::read_to_string(parent.join("last-identity")).ok()?;
+    let name = name.trim();
+    if !name.starts_with("blobs") || name.contains(['/', '\\']) || name.contains("..") {
+        return None;
+    }
+    let prev = parent.join(name);
+    (prev != dir && prev.is_dir()).then_some(prev)
+}
+
+fn write_sidecar(dir: &Path, sidecar: &str) {
+    let _ = write_whole(&dir.join(SIDECAR), sidecar.as_bytes());
+    if let (Some(parent), Some(name)) = (dir.parent(), dir.file_name()) {
+        let _ = write_whole(
+            &parent.join("last-identity"),
+            name.to_string_lossy().as_bytes(),
+        );
+    }
+}
+
 /// The file of `entries` (in sorted order, so that one content is one file).
 fn encode(identity: &[u8; IDENTITY], mut entries: Vec<([u8; 16], [u8; 16])>) -> Vec<u8> {
     entries.sort_unstable();
@@ -795,7 +1119,11 @@ fn encode(identity: &[u8; IDENTITY], mut entries: Vec<([u8; 16], [u8; 16])>) -> 
 /// Writes `bytes` to a temporary name beside `path`, renamed over it when
 /// whole: the file under `path` is always a whole one.
 fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let tmp = path.with_file_name(format!("warm-manifest-v1.{}.tmp", std::process::id()));
+    let tmp = path.with_file_name(format!(
+        "{}.{}.tmp",
+        path.file_name().map_or_default(|n| n.to_string_lossy().into_owned()),
+        std::process::id()
+    ));
     let written = File::create(&tmp)
         .and_then(|mut file| {
             file.write_all(bytes)?;
@@ -957,7 +1285,7 @@ fn translator_identity() -> [u8; 32] {
     )
 }
 
-fn identity_now(dir: &Path) -> [u8; IDENTITY] {
+fn parts_now(dir: &Path) -> Parts {
     let description = translator_identity();
     // Before `translation_settings`/`blob_env`: making the host tells the
     // translator the device's vendor/generation/wave (`set_host_amd` and
@@ -976,7 +1304,7 @@ fn identity_now(dir: &Path) -> [u8; IDENTITY] {
         modules: [module("d3d12.dll"), module("D3D12Core.dll")],
         env: blob_env(std::env::vars_os()),
     };
-    parts.identity()
+    parts
 }
 
 /// The settings a translation runs with, as the shader cache's identity
@@ -1579,6 +1907,28 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn sidecar_diff_names_parts_and_env_and_carry_is_proven_only() {
+        let mut p = parts();
+        let text = sidecar_encode(&p, Path::new("cache/pipelines/blobs-x"));
+        let old = sidecar_decode(&text).expect("sidecar decodes");
+        assert!(diff_parts(&old, &p).is_empty());
+        assert!(carry_allowed(&[]));
+        assert!(carry_allowed(&["dir".into(), "modules".into()]));
+        assert!(carry_allowed(&["env:CLANCY_TEX_TTV".into()]));
+        assert!(!carry_allowed(&["translation".into()]));
+        assert!(!carry_allowed(&["description".into()]));
+        assert!(!carry_allowed(&["env:CLANCY_SHADER_OPT".into()]));
+        p.translation = [9; 32];
+        p.env.push((b"CLANCY_NEW".to_vec(), b"1".to_vec()));
+        let diff = diff_parts(&old, &p);
+        assert!(diff.contains(&"translation".to_owned()), "{diff:?}");
+        assert!(diff.contains(&"env:CLANCY_NEW".to_owned()), "{diff:?}");
+        assert!(!carry_allowed(&diff));
+        assert!(sidecar_decode("junk").is_none());
+        assert!(sidecar_decode("warm-manifest-parts v1\npart x").is_none());
     }
 
     #[test]

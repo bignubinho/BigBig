@@ -96,6 +96,10 @@ pub(crate) struct PassSample {
     pub hold_bulk_us: u64,
     pub holds_capacity: u64,
     pub slots_capacity: u64,
+    /// V4.21: wait for the whole-pass lock at entry, before
+    /// `started` -- contention that used to hide outside
+    /// `picked_ms` and the probe alike.
+    pub whole_pass_lock_us: u64,
 }
 
 // Pass aggregates, by index.
@@ -136,7 +140,9 @@ const P_REFRESH_LOOP: usize = 40;
 const P_HOLD_BULK: usize = 41;
 const P_HOLDS_CAP: usize = 42;
 const P_SLOTS_CAP: usize = 43;
-const P_N: usize = 44;
+const P_WHOLE_LOCK: usize = 44;
+const P_WHOLE_LOCK_MAX: usize = 45;
+const P_N: usize = 46;
 
 static PASS: [AtomicU64; P_N] = [const { AtomicU64::new(0) }; P_N];
 /// Phase histograms: collect, bywatch, resolve, spans, refresh, total.
@@ -150,7 +156,11 @@ const S_FLUSHES: usize = 9;
 const S_WIDE_FLUSHES: usize = 10;
 const S_WIDE_JOBS: usize = 11;
 const S_FLUSH_WALL_US: usize = 12;
-const S_N: usize = 13;
+/// V4.21: the `copies_held` key walk in `Touch::of`, the
+/// second hash pass at submission, outside `picked_ms`.
+const S_TOUCH_US: usize = 13;
+const S_TOUCH_LISTS: usize = 14;
+const S_N: usize = 15;
 
 static SUBMIT: [AtomicU64; S_N] = [const { AtomicU64::new(0) }; S_N];
 static PREP_HIST: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
@@ -214,7 +224,8 @@ pub(crate) fn record_pass(s: &PassSample) {
         add(&PASS[P_ALL_US], s.total_us);
         return;
     }
-    let pairs: [(usize, u64); 35] = [
+    PASS[P_WHOLE_LOCK_MAX].fetch_max(s.whole_pass_lock_us, Ordering::Relaxed);
+    let pairs: [(usize, u64); 36] = [
         (P_COLLECT, s.collect_us),
         (P_BYWATCH, s.bywatch_us),
         (P_RESOLVE, s.resolve_us),
@@ -250,6 +261,7 @@ pub(crate) fn record_pass(s: &PassSample) {
         (P_HOLD_BULK, s.hold_bulk_us),
         (P_HOLDS_CAP, s.holds_capacity),
         (P_SLOTS_CAP, s.slots_capacity),
+        (P_WHOLE_LOCK, s.whole_pass_lock_us),
     ];
     for (i, v) in pairs {
         add(&PASS[i], v);
@@ -274,6 +286,75 @@ pub(crate) fn record_pass(s: &PassSample) {
     let passes = PASS[P_PASSES].fetch_add(1, Ordering::Relaxed) + 1;
     if passes >= WINDOW {
         report();
+    }
+}
+
+/// One `Touch::of` walk of `copies_held` keys (V4.21, probe
+/// only; the caller gates on the flag and its clock).
+pub(crate) fn record_touch(us: u64, lists: u64) {
+    add(&SUBMIT[S_TOUCH_US], us);
+    add(&SUBMIT[S_TOUCH_LISTS], lists);
+}
+
+// ---- V4.21 heap hold-vec shadow (`CLANCY_HEAP_HOLD_VEC_SHADOW`) ----
+// Sampled 1/64 bulk holds also append their Arcs to a plain
+// list on the Deferred; at submission the list's pointer set
+// must be a subset of the authoritative map (the map also
+// holds individual `hold_copy` holds the bulk never saw, so
+// subset -- not equality -- is the honest equivalence for
+// the bulk path). A divergence disables the shadow for the
+// process and is logged at once; behaviour never changes.
+static SHADOW_DISABLED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static SHADOW_BULKS: AtomicU64 = AtomicU64::new(0);
+static SHADOW_COMPARES: AtomicU64 = AtomicU64::new(0);
+static SHADOW_DIVERGENCES: AtomicU64 = AtomicU64::new(0);
+static SHADOW_HOLDS: AtomicU64 = AtomicU64::new(0);
+static SHADOW_DUP: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn hold_vec_shadow_on() -> bool {
+    crate::perf_flags::heap_hold_vec_shadow()
+        && crate::perf_flags::heap_kernel_emit()
+        && !SHADOW_DISABLED.load(Ordering::Relaxed)
+}
+
+/// Whether this bulk hold is the sampled one (1/64). The
+/// caller only asks with the shadow on.
+pub(crate) fn hold_vec_shadow_sample() -> bool {
+    SHADOW_BULKS.fetch_add(1, Ordering::Relaxed).is_multiple_of(64)
+}
+
+/// The sampled list against the map at submission: `holds`
+/// appends, `unique` distinct pointers, `missing` of them not
+/// in the map. Pure decision, counted here.
+pub(crate) fn hold_vec_shadow_compare(holds: u64, unique: u64, missing: u64) {
+    let compares = SHADOW_COMPARES.fetch_add(1, Ordering::Relaxed) + 1;
+    add(&SHADOW_HOLDS, holds);
+    add(&SHADOW_DUP, holds.saturating_sub(unique));
+    if missing > 0 {
+        let divergences = SHADOW_DIVERGENCES.fetch_add(1, Ordering::Relaxed) + 1;
+        SHADOW_DISABLED.store(true, Ordering::Relaxed);
+        tracing::warn!(
+            compares,
+            divergences,
+            missing,
+            "heap hold vec shadow: divergence, shadow disabled for the process \
+             (CLANCY_HEAP_HOLD_VEC_SHADOW); the map stays authoritative"
+        );
+        return;
+    }
+    if compares.is_multiple_of(256) {
+        tracing::info!(
+            "heap hold vec shadow (CLANCY_HEAP_HOLD_VEC_SHADOW): sampled_bulks={} \
+             compares={} divergences={} disabled={} shadow_holds_avg={:.0} \
+             dup_avg={:.0} subset=bulk_only",
+            SHADOW_BULKS.load(Ordering::Relaxed),
+            compares,
+            SHADOW_DIVERGENCES.load(Ordering::Relaxed),
+            SHADOW_DISABLED.load(Ordering::Relaxed),
+            SHADOW_HOLDS.load(Ordering::Relaxed) as f64 / compares as f64,
+            SHADOW_DUP.load(Ordering::Relaxed) as f64 / compares as f64,
+        );
     }
 }
 
@@ -324,7 +405,8 @@ fn format_pass(p: &[u64; P_N], hist: &[[u64; 8]; 6]) -> String {
          skip_unwatched={:.1} owned={:.1} owned_first={:.1} defer={:.1} defer_dup={:.1} \
          bytes_defer_mb={:.2} bytes_owned_mb={:.2} \
          lock_us={:.1} spans_snapshot_us={:.1} spans_kernel_us={:.1} \
-         refresh_loop_us={:.1} hold_bulk_us={:.1} holds_cap={:.0} slots_cap={:.0}",
+         refresh_loop_us={:.1} hold_bulk_us={:.1} holds_cap={:.0} slots_cap={:.0} \
+         whole_pass_lock_us={:.1} whole_pass_lock_max_us={}",
         p[P_PASSES],
         p[P_FRAME_LAST],
         p[P_ALL_PASSES],
@@ -375,6 +457,8 @@ fn format_pass(p: &[u64; P_N], hist: &[[u64; 8]; 6]) -> String {
         avg(p[P_HOLD_BULK], n),
         avg(p[P_HOLDS_CAP], n),
         avg(p[P_SLOTS_CAP], n),
+        avg(p[P_WHOLE_LOCK], n),
+        p[P_WHOLE_LOCK_MAX],
     )
 }
 
@@ -399,7 +483,8 @@ fn format_submit(
          mixed={:.1} mixed_dirty={:.1} mixed_span_mb={:.2} mixed_copied_mb={:.3} mixed_update_us={:.1} \
          other_only={:.1} other_dirty={:.1} other_span_mb={:.2} other_copied_mb={:.3} other_update_us={:.1} \
          exact={:.1} exact_dirty={:.1} exact_span_mb={:.2} exact_copied_mb={:.3} exact_update_us={:.1} \
-         flushes={:.2} wide_flushes={:.2} wide_jobs={:.1} wide_wall_us={:.1}",
+         flushes={:.2} wide_flushes={:.2} wide_jobs={:.1} wide_wall_us={:.1} \
+         touch_us={:.1} touch_lists={:.1}",
         passes,
         avg(s[S_SUBMISSIONS], n),
         avg(s[S_PREP_US], s[S_SUBMISSIONS].max(1)),
@@ -441,6 +526,8 @@ fn format_submit(
         avg(s[S_WIDE_FLUSHES], n),
         avg(s[S_WIDE_JOBS], n),
         avg(s[S_FLUSH_WALL_US], n),
+        avg(s[S_TOUCH_US], s[S_TOUCH_LISTS].max(1)),
+        avg(s[S_TOUCH_LISTS], n),
     )
 }
 
@@ -509,5 +596,6 @@ mod tests {
         assert!(line.contains("heap_watched_dirty=1.0"), "{line}");
         assert!(line.contains("heap_watched_clean=9.0"), "{line}");
         assert!(line.contains("prep_hist=0,0,0,0,0,0,0,0,0,0,0,0"), "{line}");
+        assert!(line.contains("touch_us=0.0"), "{line}");
     }
 }

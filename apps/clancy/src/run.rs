@@ -427,7 +427,10 @@ pub fn prepare_pipelines(exe: &Path, console: Option<Console>) -> Result<()> {
     println!("prepare-pipelines phase=saving made={made} of={made}");
     let _ = std::io::stdout().flush();
     clancy_hle::modules::d3d12x::save_pipeline_cache();
-    println!("prepare-pipelines done made={made}");
+    println!(
+        "prepare-pipelines done made={made} {}",
+        clancy_hle::modules::d3d12x::reuse_summary()
+    );
     let _ = std::io::stdout().flush();
     Ok(())
 }

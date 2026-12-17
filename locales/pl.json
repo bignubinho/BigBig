@@ -238,6 +238,7 @@
         "menu.when.start": "nast. start",
         "overlay.compiling_pipelines": "Kompilacja shaderów",
         "overlay.loading_pipelines": "Wczytywanie shaderów z pamięci podręcznej",
+        "overlay.pipeline_hint": "You can continue once the pipelines are compiled.",
         "perf.01pct_low": "0,1% low",
         "perf.1pct_low": "1% low",
         "perf.compiling": "kompilacja",

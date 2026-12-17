@@ -5723,6 +5723,12 @@ struct Deferred {
     /// Host copies whose card buffer is the layer's that the list's commands
     /// read or write, each once, by pointer ([`HostList::hold_copy`]).
     copies_held: FastMap<usize, std::sync::Arc<crate::shadow::Shadow>>,
+    /// V4.21 hold-vec shadow: the sampled bulk hold's Arcs in a
+    /// plain list, compared against `copies_held` at
+    /// submission. Empty unless this recording was sampled;
+    /// same lifetime as the map, cleared in `clear`.
+    copies_held_shadow: Vec<std::sync::Arc<crate::shadow::Shadow>>,
+    copies_held_shadow_sampled: bool,
     /// What else the list's commands need alive until it has run: a DLSS
     /// feature it evaluated (`crate::dlss`).
     held: Vec<Box<dyn std::any::Any + Send>>,
@@ -5801,6 +5807,8 @@ impl Deferred {
             kept,
             kept_ids,
             copies_held,
+            copies_held_shadow,
+            copies_held_shadow_sampled,
             held,
             refreshed,
             textures,
@@ -5828,6 +5836,8 @@ impl Deferred {
         kept.reuse();
         kept_ids.reuse();
         copies_held.reuse();
+        copies_held_shadow.reuse();
+        *copies_held_shadow_sampled = false;
         held.reuse();
         refreshed.reuse();
         textures.reuse();
@@ -6515,8 +6525,34 @@ impl Touch {
                         _ => {}
                     }
                 }
+                // V4.21: touch_us clocks this walk (probe only);
+                // the hold-vec shadow compare rides the same
+                // visit, subset of the map, map authoritative.
+                let touch_began = crate::perf_flags::heap_probe().then(std::time::Instant::now);
                 for &key in deferred.copies_held.keys() {
                     t.held.insert(key);
+                }
+                if let Some(began) = touch_began {
+                    crate::heap_probe::record_touch(began.elapsed().as_micros() as u64, 1);
+                }
+                if deferred.copies_held_shadow_sampled {
+                    let mut ptrs: Vec<usize> = deferred
+                        .copies_held_shadow
+                        .iter()
+                        .map(|s| Arc::as_ptr(s) as usize)
+                        .collect();
+                    let holds = ptrs.len() as u64;
+                    ptrs.sort_unstable();
+                    ptrs.dedup();
+                    let missing = ptrs
+                        .iter()
+                        .filter(|p| !deferred.copies_held.contains_key(p))
+                        .count() as u64;
+                    crate::heap_probe::hold_vec_shadow_compare(
+                        holds,
+                        ptrs.len() as u64,
+                        missing,
+                    );
                 }
             }
             for (shadow, address, len) in list.card_declared.lock().unwrap_or_else(|e| e.into_inner()).iter() {
@@ -15640,6 +15676,16 @@ impl HostList {
         shadows: &[std::sync::Arc<crate::shadow::Shadow>],
     ) -> usize {
         let mut deferred = self.deferred();
+        // V4.21 hold-vec shadow, sampled 1/64: append the same
+        // Arcs to the plain list (extra clones only on the
+        // sampled recording, declared in the cell note). The
+        // map below is untouched and stays authoritative.
+        if crate::heap_probe::hold_vec_shadow_on()
+            && crate::heap_probe::hold_vec_shadow_sample()
+        {
+            deferred.copies_held_shadow_sampled = true;
+            deferred.copies_held_shadow.extend(shadows.iter().cloned());
+        }
         let mut first = 0usize;
         for shadow in shadows {
             let copy = std::sync::Arc::as_ptr(shadow) as usize;
@@ -17777,6 +17823,7 @@ impl Meter {
         }
         late_line(frames);
         crate::queues::why_stats_line(frames);
+        crate::queues::ram_stats_line();
         #[cfg(feature = "diagnostics")]
         crate::queues::line(frames);
         #[cfg(feature = "diagnostics")]

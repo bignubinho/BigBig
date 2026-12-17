@@ -254,6 +254,10 @@ const SEARCH_INDEX: &[(&str, usize)] = &[
     ("cell_thin_empty_skip", 5), ("cell_dispatch_clamp", 5), ("cell_made_ready", 5), ("cell_mips_visible_prio", 5), ("cell_mips_expected_boost", 5), ("cell_mips_take_unlocked", 5), ("cell_reaper_batch", 5),
     ("cell_pace_precise", 5), ("cell_card_compare_merge_runs", 5), ("cell_antiflash_count", 5), ("cell_compiler_guard", 5), ("cell_mip_bias", 5), ("cell_zlib_store", 5), ("cell_no_shader_replace", 5),
     ("cell_texture_distance_high_mat", 5), ("cell_ds_yield", 5), ("cell_inflate_libdeflate", 5), ("cell_ds_tex_prio", 5), ("cell_landing_prio", 5), ("cell_queue_why_stats", 5), ("cell_cull_suspect_stats", 5),
+    ("cell_tex_time_to_visible", 5), ("cell_heap_hold_vec_shadow", 5),
+    ("cell_queue_ram_stats", 5), ("cell_fast_bcpack", 5),
+    ("cell_async_saves", 5), ("cell_kept_mips", 5),
+    ("cell_pipeline_reuse_diag", 5), ("cell_pipeline_cache_carry", 5),
     ("mods_load", 6), ("store_ultimate", 6), ("store_vice_city", 6),
     ("spotify_title", 6), ("os_title", 6),
     ("t_ab", 7), ("t_zip", 7), ("t_logs", 7), ("t_cache", 7),
@@ -619,6 +623,8 @@ pub struct App {
     upd_close_warned: bool,
     /// "Preparar shaders" asked to stop: its process is ended.
     prepare_cancel: Arc<std::sync::atomic::AtomicBool>,
+    /// V4.21 prepare ETA samples (when, made, of).
+    prepare_samples: Vec<(std::time::Instant, u64, u64)>,
     /// The refused close during a preparation was already explained
     /// once this run of it.
     prepare_close_warned: bool,
@@ -753,6 +759,7 @@ impl App {
             upd_swapping: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             upd_close_warned: false,
             prepare_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            prepare_samples: Vec::new(),
             prepare_close_warned: false,
             task_close_warned: false,
             bg_rx: None,
@@ -892,6 +899,14 @@ impl App {
             "CLANCY_LANDING_PRIO" => Some("cell_landing_prio"),
             "CLANCY_QUEUE_WHY_STATS" => Some("cell_queue_why_stats"),
             "CLANCY_CULL_SUSPECT_STATS" => Some("cell_cull_suspect_stats"),
+            "CLANCY_KEPT_MIPS_MB" => Some("cell_kept_mips"),
+            "CLANCY_PIPELINE_CACHE_CARRY" => Some("cell_pipeline_cache_carry"),
+            "CLANCY_PIPELINE_REUSE_DIAG" => Some("cell_pipeline_reuse_diag"),
+            "CLANCY_ASYNC_SAVES" => Some("cell_async_saves"),
+            "CLANCY_FAST_BCPACK" => Some("cell_fast_bcpack"),
+            "CLANCY_QUEUE_RAM_STATS" => Some("cell_queue_ram_stats"),
+            "CLANCY_HEAP_HOLD_VEC_SHADOW" => Some("cell_heap_hold_vec_shadow"),
+            "CLANCY_TEX_TTV" => Some("cell_tex_time_to_visible"),
             _ => None,
         };
         match key {
@@ -1707,6 +1722,12 @@ impl App {
             "ryzen_thin" => vec![("off".into(), t("v_off_f")), ("5".into(), "5".into()), ("4".into(), "4".into())],
             "ryzen_ds" => vec![("off".into(), t("v_off_f")), ("4".into(), "4".into()), ("3".into(), "3".into())],
             "mip_bias" => vec![("off".into(), t("v_off_f")), ("auto-soft".into(), "auto-soft".into())],
+            "kept_mips" => vec![
+                ("off".into(), t("v_off_f")),
+                ("2048".into(), "2048 MB".into()),
+                ("1536".into(), "1536 MB".into()),
+                ("1024".into(), "1024 MB".into()),
+            ],
             "ryzen_early" => vec![("off".into(), t("v_off_f")), ("2".into(), "2".into()), ("3".into(), "3".into())],
             _ => Vec::new(),
         };
@@ -4271,6 +4292,14 @@ impl App {
                 "landing_prio" => "cell_landing_prio",
                 "queue_why_stats" => "cell_queue_why_stats",
                 "cull_suspect_stats" => "cell_cull_suspect_stats",
+                "kept_mips" => "cell_kept_mips",
+                "pipeline_cache_carry" => "cell_pipeline_cache_carry",
+                "pipeline_reuse_diag" => "cell_pipeline_reuse_diag",
+                "async_saves" => "cell_async_saves",
+                "fast_bcpack" => "cell_fast_bcpack",
+                "queue_ram_stats" => "cell_queue_ram_stats",
+                "heap_hold_vec_shadow" => "cell_heap_hold_vec_shadow",
+                "tex_time_to_visible" => "cell_tex_time_to_visible",
                 "pipeline_wait" => "wait",
                 "priority" => "prio",
                 "mods" => "mods_load",
@@ -4641,13 +4670,16 @@ impl App {
         // while the total is still 0), and cancel.
         {
             let preparing = matches!(self.task.as_ref().map(|t| &t.work), Some(Work::Prepare));
+            if !preparing && !self.prepare_samples.is_empty() {
+                self.prepare_samples.clear();
+            }
             let report = if preparing {
                 self.task
                     .as_ref()
                     .and_then(|t| t.progress.lock().ok().and_then(|p| play::PrepareProgress::decode(&p)))
-                    .unwrap_or(play::PrepareProgress { phase: play::PreparePhase::Starting, made: 0, of: 0 })
+                    .unwrap_or(play::PrepareProgress { phase: play::PreparePhase::Starting, made: 0, of: 0, loaded: 0, skipped: 0, made_without: 0, reason_code: 0 })
             } else {
-                play::PrepareProgress { phase: play::PreparePhase::Starting, made: 0, of: 0 }
+                play::PrepareProgress { phase: play::PreparePhase::Starting, made: 0, of: 0, loaded: 0, skipped: 0, made_without: 0, reason_code: 0 }
             };
             let cancelling = preparing && self.prepare_cancel.load(std::sync::atomic::Ordering::Relaxed);
             let mut note = self.t("t_prepare_note").to_owned();
@@ -4658,7 +4690,60 @@ impl App {
                     play::PreparePhase::Saving => "prepare_phase_saving",
                     play::PreparePhase::Done => "prepare_phase_saving",
                 });
-                note = format!("{note}\n{}", prepare_status_line(phase, report));
+                // V4.21: ETA from this run's samples (stable
+                // total only) and, at done, the reuse summary
+                // with the manifest reason in plain words.
+                if self.prepare_samples.last().map(|&(_, m, o)| (m, o))
+                    != Some((report.made, report.of))
+                {
+                    self.prepare_samples
+                        .push((std::time::Instant::now(), report.made, report.of));
+                }
+                let base = self.prepare_samples.first().map(|&(at, _, _)| at);
+                let samples: Vec<(f64, u64, u64)> = self
+                    .prepare_samples
+                    .iter()
+                    .map(|&(at, m, o)| {
+                        (base.map_or(0.0, |b| at.duration_since(b).as_secs_f64()), m, o)
+                    })
+                    .collect();
+                let eta = play::prepare_eta_s(&samples);
+                let eta_text = eta.map_or_else(String::new, |s| {
+                    if s >= 90 {
+                        fmt(self.t("prepare_eta_min"), &[&(s.div_ceil(60)).to_string()])
+                    } else {
+                        fmt(self.t("prepare_eta_s"), &[&s.to_string()])
+                    }
+                });
+                let summary = if report.phase == play::PreparePhase::Done
+                    && (report.loaded + report.skipped + report.made_without) > 0
+                {
+                    let reason = self.t(match report.reason_code {
+                        1 => "prepare_reason_loaded",
+                        2 => "prepare_reason_stale",
+                        3 => "prepare_reason_new_driver",
+                        4 => "prepare_reason_absent",
+                        5 => "prepare_reason_blobs_off",
+                        _ => "prepare_reason_other",
+                    });
+                    format!(
+                        "\n{} ({reason})",
+                        fmt(
+                            self.t("prepare_summary"),
+                            &[
+                                &report.loaded.to_string(),
+                                &report.skipped.to_string(),
+                                &report.made_without.to_string(),
+                            ],
+                        )
+                    )
+                } else {
+                    String::new()
+                };
+                note = format!(
+                    "{note}\n{}{eta_text}{summary}",
+                    prepare_status_line(phase, report)
+                );
             }
             let can = self.ok() && self.task.is_none() && !self.upd_installing && self.cache_clean_rx.is_none() && self.running.1.is_empty();
             let (mut start, mut cancel) = (false, false);
@@ -5018,6 +5103,12 @@ impl App {
                     true,
                 );
             }
+        }
+        // V4.21: name it when the preset extra keeps the
+        // VRAM governor in shadow over the enforce cell
+        // (effective stays shadow; enforce is a later step).
+        if play::governor_shadow_wins(&self.s) {
+            banner(ui, self.t("banner_governor_shadow"), true);
         }
         head(ui, self.t("grp_memory"), false);
         self.picker_card(ui, "texture_detail", "texture", "texture_note", true);
@@ -5398,6 +5489,19 @@ impl App {
         self.toggle_card(ui, "landing_prio", "cell_landing_prio", "cell_landing_prio_note", true);
         self.toggle_card(ui, "queue_why_stats", "cell_queue_why_stats", "cell_queue_why_stats_note", true);
         self.toggle_card(ui, "cull_suspect_stats", "cell_cull_suspect_stats", "cell_cull_suspect_stats_note", true);
+        // V4.21 three-mission cells. heap_hold_vec_shadow
+        // needs the heap kernel emit switch (disabled
+        // without it, never a dead button). async_saves and
+        // pipeline_cache_carry ship off on Diego's install
+        // (declared exceptions in their notes).
+        self.toggle_card(ui, "tex_time_to_visible", "cell_tex_time_to_visible", "cell_tex_time_to_visible_note", true);
+        self.toggle_card(ui, "heap_hold_vec_shadow", "cell_heap_hold_vec_shadow", "cell_heap_hold_vec_shadow_note", emit_on);
+        self.toggle_card(ui, "queue_ram_stats", "cell_queue_ram_stats", "cell_queue_ram_stats_note", true);
+        self.toggle_card(ui, "fast_bcpack", "cell_fast_bcpack", "cell_fast_bcpack_note", true);
+        self.toggle_card(ui, "async_saves", "cell_async_saves", "cell_async_saves_note", true);
+        self.picker_card(ui, "kept_mips", "cell_kept_mips", "cell_kept_mips_note", true);
+        self.toggle_card(ui, "pipeline_reuse_diag", "cell_pipeline_reuse_diag", "cell_pipeline_reuse_diag_note", true);
+        self.toggle_card(ui, "pipeline_cache_carry", "cell_pipeline_cache_carry", "cell_pipeline_cache_carry_note", true);
         head(ui, self.t("grp_extra"), false);
         let mut extra = self.s.get("extra").to_owned();
         let mut extra_focused = false;
@@ -6689,7 +6793,7 @@ mod ui_tests {
 
     #[test]
     fn prepare_status_line_shows_the_real_count_or_the_phase_alone() {
-        let at = |made, of| play::PrepareProgress { phase: play::PreparePhase::Compiling, made, of };
+        let at = |made, of| play::PrepareProgress { phase: play::PreparePhase::Compiling, made, of, loaded: 0, skipped: 0, made_without: 0, reason_code: 0 };
         assert_eq!(prepare_status_line("Compiling pipelines", at(12, 340)), "Compiling pipelines: 12 / 340 (3%)");
         assert_eq!(prepare_status_line("Compiling pipelines", at(340, 340)), "Compiling pipelines: 340 / 340 (100%)");
         // A zero total: no 0 / 0, no made-up percent.

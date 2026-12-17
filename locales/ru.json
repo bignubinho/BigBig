@@ -241,6 +241,7 @@
         "menu.when.start": "перезапуск",
         "overlay.compiling_pipelines": "Компиляция шейдеров",
         "overlay.loading_pipelines": "Загрузка кэша шейдеров",
+        "overlay.pipeline_hint": "You can continue once the pipelines are compiled.",
         "perf.01pct_low": "0.1% low",
         "perf.1pct_low": "1% low",
         "perf.compiling": "компиляция",

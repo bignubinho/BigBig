@@ -232,6 +232,264 @@ pub(crate) fn why_stats_line(frames: f64) {
     );
 }
 
+// ---- V4.21 queue/RAM counter (`CLANCY_QUEUE_RAM_STATS=1`) ----
+// One `queue ram v1` line on the report cadence beside
+// `queue why v1`: pager admission/refusal with streak,
+// governor/kept, DS landing/yields without the heavy diag
+// package, staged/shadow/upload idle bytes, and DXGI
+// used/budget/shared on the same line so it crosses with
+// mip-gap of the same minute. Counting only: every site is
+// one relaxed atomic behind the flag, no behaviour, order,
+// cap or wait changes. A gauge nobody fed says `na`, never
+// a measured zero. DS notes come from `clancy_hle`, so the
+// note functions are `pub` (like `crate::mipgap`).
+pub fn ram_on() -> bool {
+    crate::perf_flags::queue_ram_stats()
+}
+
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+static RAM_PAGER_REQUESTED: AtomicU64 = AtomicU64::new(0);
+static RAM_PAGER_ADMITTED: AtomicU64 = AtomicU64::new(0);
+static RAM_PAGER_ADMITTED_N: AtomicU64 = AtomicU64::new(0);
+static RAM_PAGER_REFUSED_BUDGET: AtomicU64 = AtomicU64::new(0);
+static RAM_PAGER_REFUSED_ROOM: AtomicU64 = AtomicU64::new(0);
+static RAM_PAGER_REFUSED_BUDGET_BYTES: AtomicU64 = AtomicU64::new(0);
+static RAM_PAGER_REFUSED_ROOM_BYTES: AtomicU64 = AtomicU64::new(0);
+static RAM_PAGER_STREAK: AtomicU64 = AtomicU64::new(0);
+static RAM_PAGER_STREAK_MAX: AtomicU64 = AtomicU64::new(0);
+static RAM_GOV_ZONE: AtomicU64 = AtomicU64::new(u64::MAX);
+static RAM_GOV_STREAK: AtomicU64 = AtomicU64::new(0);
+static RAM_GOV_WOULD_SHED: AtomicU64 = AtomicU64::new(0);
+static RAM_GOV_SHED: AtomicU64 = AtomicU64::new(0);
+static RAM_KEPT_BYTES: AtomicU64 = AtomicU64::new(u64::MAX);
+static RAM_KEPT_LIMIT: AtomicU64 = AtomicU64::new(0);
+static RAM_KEPT_PINNED: AtomicU64 = AtomicU64::new(0);
+static RAM_KEPT_RELEASABLE: AtomicU64 = AtomicU64::new(0);
+static RAM_KEPT_TRIM_CAPPED: AtomicU64 = AtomicU64::new(0);
+static RAM_LANDING_QUEUED: AtomicU64 = AtomicU64::new(u64::MAX);
+static RAM_LANDING_QUEUED_PEAK: AtomicU64 = AtomicU64::new(0);
+static RAM_LANDING_FULL: [AtomicU64; 3] =
+    [const { AtomicU64::new(0) }; 3];
+static RAM_DS_YIELDS: AtomicU64 = AtomicU64::new(0);
+static RAM_STAGED_LET_GO: AtomicU64 = AtomicU64::new(0);
+static RAM_STAGED_LET_GO_BYTES: AtomicU64 = AtomicU64::new(0);
+static RAM_STAGED_NO_SIZE: AtomicU64 = AtomicU64::new(0);
+static RAM_SHADOW_WINDOWS: AtomicU64 = AtomicU64::new(u64::MAX);
+static RAM_SHADOW_HELD_BYTES: AtomicU64 = AtomicU64::new(0);
+static RAM_UPLOAD_IDLE_BYTES: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// A pager hand-out admitted (`bytes` counted by the pool).
+/// Resets the refusal streak: streak is consecutive refusals
+/// with no admission between, what tells a strangled pool
+/// from sparse normal refusals. Races between streaming
+/// threads can blur the streak by an admission or two;
+/// declared, it is a counter, not a lock.
+pub fn ram_pager_admitted(bytes: u64) {
+    if !ram_on() {
+        return;
+    }
+    RAM_PAGER_REQUESTED.fetch_add(bytes, Relaxed);
+    RAM_PAGER_ADMITTED.fetch_add(bytes, Relaxed);
+    RAM_PAGER_ADMITTED_N.fetch_add(1, Relaxed);
+    RAM_PAGER_STREAK.store(0, Relaxed);
+}
+
+/// A pager hand-out refused: `budget` true for the budget,
+/// false for room. Requested counts it too, so admitted +
+/// refused bytes reconcile against requested.
+pub fn ram_pager_refused(bytes: u64, budget: bool) {
+    if !ram_on() {
+        return;
+    }
+    RAM_PAGER_REQUESTED.fetch_add(bytes, Relaxed);
+    if budget {
+        RAM_PAGER_REFUSED_BUDGET.fetch_add(1, Relaxed);
+        RAM_PAGER_REFUSED_BUDGET_BYTES.fetch_add(bytes, Relaxed);
+    } else {
+        RAM_PAGER_REFUSED_ROOM.fetch_add(1, Relaxed);
+        RAM_PAGER_REFUSED_ROOM_BYTES.fetch_add(bytes, Relaxed);
+    }
+    let streak = RAM_PAGER_STREAK.fetch_add(1, Relaxed) + 1;
+    RAM_PAGER_STREAK_MAX.fetch_max(streak, Relaxed);
+}
+
+/// Governor/kept state at a pressure look: zone, streak,
+/// what shadow would shed (accumulated), what enforce shed,
+/// kept bytes/limit, last trim pinned vs releasable, capped
+/// looks. Gauges overwrite; would/shed/capped accumulate
+/// over the window.
+#[allow(clippy::too_many_arguments)]
+pub fn ram_governor(
+    zone: u8,
+    streak: u32,
+    would_shed: u64,
+    shed: u64,
+    kept_bytes: u64,
+    kept_limit: u64,
+    pinned: u64,
+    releasable: u64,
+    trim_capped: u64,
+) {
+    if !ram_on() {
+        return;
+    }
+    // `u8::MAX`: a trim site with no zone of its own; the
+    // last pressure look's zone/streak stand.
+    if zone != u8::MAX {
+        RAM_GOV_ZONE.store(u64::from(zone), Relaxed);
+        RAM_GOV_STREAK.store(u64::from(streak), Relaxed);
+    }
+    RAM_GOV_WOULD_SHED.fetch_add(would_shed, Relaxed);
+    RAM_GOV_SHED.fetch_add(shed, Relaxed);
+    RAM_KEPT_BYTES.store(kept_bytes, Relaxed);
+    RAM_KEPT_LIMIT.store(kept_limit, Relaxed);
+    if pinned > 0 || releasable > 0 {
+        RAM_KEPT_PINNED.store(pinned, Relaxed);
+        RAM_KEPT_RELEASABLE.store(releasable, Relaxed);
+    }
+    RAM_KEPT_TRIM_CAPPED.fetch_add(trim_capped, Relaxed);
+}
+
+/// DS landing queue bytes now (peak kept for the window).
+pub fn ram_landing_queued(bytes: u64) {
+    if !ram_on() {
+        return;
+    }
+    RAM_LANDING_QUEUED.store(bytes, Relaxed);
+    RAM_LANDING_QUEUED_PEAK.fetch_max(bytes, Relaxed);
+}
+
+/// A landing that went inline because the queue was full,
+/// by urgency tier (0 first copy, 1 refill, 2 other).
+pub fn ram_landing_full(tier: u8) {
+    if ram_on() {
+        RAM_LANDING_FULL[(tier as usize).min(2)].fetch_add(1, Relaxed);
+    }
+}
+
+/// A DS worker yield executed (`CLANCY_DS_YIELD`).
+pub fn ram_ds_yield() {
+    if ram_on() {
+        RAM_DS_YIELDS.fetch_add(1, Relaxed);
+    }
+}
+
+/// Staged views let go by the sweep: count, the bytes of
+/// those with a known range, and how many had no size
+/// (counted apart, never as zero bytes).
+pub fn ram_staged_let_go(count: u64, bytes: u64, no_size: u64) {
+    if !ram_on() || count == 0 {
+        return;
+    }
+    RAM_STAGED_LET_GO.fetch_add(count, Relaxed);
+    RAM_STAGED_LET_GO_BYTES.fetch_add(bytes, Relaxed);
+    RAM_STAGED_NO_SIZE.fetch_add(no_size, Relaxed);
+}
+
+/// Host-copy windows retained/held bytes (sampled).
+pub fn ram_shadow_windows(windows: u64, held_bytes: u64) {
+    if !ram_on() {
+        return;
+    }
+    RAM_SHADOW_WINDOWS.store(windows, Relaxed);
+    RAM_SHADOW_HELD_BYTES.store(held_bytes, Relaxed);
+}
+
+/// Empty upload-heap bytes retained (sampled once a second).
+pub fn ram_upload_idle(bytes: u64) {
+    if ram_on() {
+        RAM_UPLOAD_IDLE_BYTES.store(bytes, Relaxed);
+    }
+}
+
+fn ram_mb(bytes: u64) -> f64 {
+    bytes as f64 / 1_048_576.0
+}
+
+fn ram_gauge(bytes: u64) -> String {
+    if bytes == u64::MAX {
+        "na".to_owned()
+    } else {
+        format!("{:.1}", ram_mb(bytes))
+    }
+}
+
+/// The `queue ram v1` line, on the report cadence; nothing
+/// while the flag is off. Window counters restart; gauges
+/// and the streak carry.
+pub(crate) fn ram_stats_line() {
+    if !ram_on() {
+        return;
+    }
+    let pool = crate::pager::pool_minute();
+    let figures = crate::cardmem::figures();
+    let (resident, pool_budget) = match pool {
+        Some(p) => (format!("{:.1}", ram_mb(p.used)), format!("{:.1}", ram_mb(p.budget))),
+        None => ("na".to_owned(), "na".to_owned()),
+    };
+    let (used, budget, shared) = match figures {
+        Some(f) => (
+            format!("{:.1}", ram_mb(f.used)),
+            format!("{:.1}", ram_mb(f.budget)),
+            format!("{:.1}", ram_mb(f.shared)),
+        ),
+        None => ("na".to_owned(), "na".to_owned(), "na".to_owned()),
+    };
+    let zone = RAM_GOV_ZONE.load(Relaxed);
+    let zone = if zone == u64::MAX { "na".to_owned() } else { zone.to_string() };
+    tracing::info!(
+        "queue ram v1 (CLANCY_QUEUE_RAM_STATS) pager_requested_mb={:.1} \
+         pager_admitted_mb={:.1} pager_admitted_n={} \
+         pager_refused_budget={} pager_refused_budget_mb={:.1} \
+         pager_refused_room={} pager_refused_room_mb={:.1} \
+         pager_streak={} pager_streak_max={} resident_mb={} pool_budget_mb={} \
+         governor_zone={} governor_streak={} would_shed_mb={:.1} shed_mb={:.1} \
+         kept_mb={} kept_limit_mb={:.1} kept_pinned_mb={:.1} \
+         kept_releasable_mb={:.1} kept_trim_capped={} \
+         landing_queued_mb={} landing_queued_peak_mb={:.1} \
+         landing_inline_full={}/{}/{} ds_yields={} \
+         staged_let_go={} staged_let_go_mb={:.1} staged_no_size={} \
+         shadow_windows={} shadow_held_mb={:.1} upload_idle_mb={} \
+         dxgi_used_mb={} dxgi_budget_mb={} dxgi_shared_mb={}",
+        ram_mb(RAM_PAGER_REQUESTED.swap(0, Relaxed)),
+        ram_mb(RAM_PAGER_ADMITTED.swap(0, Relaxed)),
+        RAM_PAGER_ADMITTED_N.swap(0, Relaxed),
+        RAM_PAGER_REFUSED_BUDGET.swap(0, Relaxed),
+        ram_mb(RAM_PAGER_REFUSED_BUDGET_BYTES.swap(0, Relaxed)),
+        RAM_PAGER_REFUSED_ROOM.swap(0, Relaxed),
+        ram_mb(RAM_PAGER_REFUSED_ROOM_BYTES.swap(0, Relaxed)),
+        RAM_PAGER_STREAK.load(Relaxed),
+        RAM_PAGER_STREAK_MAX.swap(0, Relaxed),
+        resident,
+        pool_budget,
+        zone,
+        RAM_GOV_STREAK.load(Relaxed),
+        ram_mb(RAM_GOV_WOULD_SHED.swap(0, Relaxed)),
+        ram_mb(RAM_GOV_SHED.swap(0, Relaxed)),
+        ram_gauge(RAM_KEPT_BYTES.load(Relaxed)),
+        ram_mb(RAM_KEPT_LIMIT.load(Relaxed)),
+        ram_mb(RAM_KEPT_PINNED.load(Relaxed)),
+        ram_mb(RAM_KEPT_RELEASABLE.load(Relaxed)),
+        RAM_KEPT_TRIM_CAPPED.swap(0, Relaxed),
+        ram_gauge(RAM_LANDING_QUEUED.load(Relaxed)),
+        ram_mb(RAM_LANDING_QUEUED_PEAK.swap(0, Relaxed)),
+        RAM_LANDING_FULL[0].swap(0, Relaxed),
+        RAM_LANDING_FULL[1].swap(0, Relaxed),
+        RAM_LANDING_FULL[2].swap(0, Relaxed),
+        RAM_DS_YIELDS.swap(0, Relaxed),
+        RAM_STAGED_LET_GO.swap(0, Relaxed),
+        ram_mb(RAM_STAGED_LET_GO_BYTES.swap(0, Relaxed)),
+        RAM_STAGED_NO_SIZE.swap(0, Relaxed),
+        ram_gauge(RAM_SHADOW_WINDOWS.load(Relaxed)),
+        ram_mb(RAM_SHADOW_HELD_BYTES.load(Relaxed)),
+        ram_gauge(RAM_UPLOAD_IDLE_BYTES.load(Relaxed)),
+        used,
+        budget,
+        shared,
+    );
+}
+
 /// Diagnostics, since the last report, per host queue: the title's
 /// submissions prepared for it, the `ExecuteCommandLists` of their lists,
 /// of them those sent with work of the other queue the card may still run

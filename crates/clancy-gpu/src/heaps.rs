@@ -580,6 +580,9 @@ pub(crate) fn second() {
         let mut pools = pools();
         let pool = &mut pools[Kind::Upload as usize];
         let empty = pool.heaps.iter().flatten().filter(|h| h.empty()).count();
+        // V4.21: retained empty upload bytes, sampled here
+        // (once a second), never per allocation.
+        crate::queues::ram_upload_idle(empty as u64 * heap_size());
         for slot in &mut pool.heaps {
             if slot.as_ref().is_some_and(|h| h.empty() && trim_upload(empty, h.empty_since, now, pressure)) {
                 retired.extend(slot.take());

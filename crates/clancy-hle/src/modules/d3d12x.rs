@@ -66,7 +66,8 @@ pub fn use_shader_cache(dir: std::path::PathBuf, pipelines: std::path::PathBuf) 
 }
 
 pub use clancy_gpu::pipeline::{
-    configure_graphics_pipeline_residency, prepare_listed, render_phases_hooked, save_pipeline_cache,
+    configure_graphics_pipeline_residency, prepare_listed, render_phases_hooked, reuse_summary,
+    save_pipeline_cache,
     stacks_at_stall, wait_until_all_made,
 };
 /// Our own compiled shaders in place of translations, for the run's start and the offline

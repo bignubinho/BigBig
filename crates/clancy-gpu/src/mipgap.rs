@@ -32,8 +32,20 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 /// Whether the mip-gap episodes are counted (`CLANCY_MIP_GAP=1`).
+/// V4.21: `CLANCY_TEX_TTV=1` alone also turns the episodes on
+/// (the stages live on the same episode; the mip-gap line then
+/// comes out too, declared in the cell note) -- a TTV switch
+/// that counted nothing alone would be a dead button.
 pub fn on() -> bool {
-    crate::perf_flags::mip_gap()
+    crate::perf_flags::mip_gap() || crate::perf_flags::tex_ttv()
+}
+
+/// Whether the time-to-visible stages are stamped
+/// (`CLANCY_TEX_TTV=1`, V4.21): decode/detile/admitted/
+/// recorded/resident/first-draw deltas of visible episodes,
+/// counted apart in the `tex ttv v1` line. Counters only.
+pub fn ttv_on() -> bool {
+    crate::perf_flags::tex_ttv()
 }
 
 /// Whether the bytes-in-flight photo is taken (`CLANCY_BYTES_FLIGHT=1`).
@@ -99,6 +111,11 @@ struct Episode {
     deficit_bytes: u64,
     visible: bool,
     layer_done: bool,
+    /// V4.21 TTV stamps, ms on `clock()`: decode, detile,
+    /// admitted, first draw. Missing is `n/a`, never zero.
+    stage_ms: [Option<u64>; 4],
+    layer_ms: Option<u64>,
+    buffers: u32,
     started_ms: u64,
     last_ms: u64,
 }
@@ -133,12 +150,64 @@ pub struct Tracker {
     pub proxy_deficit_level_ms: [u64; PROXIES],
     /// Cumulative deficit level-ms by content, for the top-n dump.
     pub by_content: HashMap<(u32, u32), u64>,
+    /// Content -> open texinfos, so a stage stamp by handle is
+    /// O(1) instead of a scan of every open episode.
+    by_content_open: HashMap<(u32, u32), Vec<u64>>,
+    /// V4.21 TTV window aggregates over visible episodes closed
+    /// sharp: per delta count/sum/buckets/`na` (a missing stamp
+    /// is counted apart, never as zero), plus the censored and
+    /// no-draw counts. Delta order: request->decode,
+    /// decode->detile, detile->admitted, admitted->recorded,
+    /// recorded->resident, request->first_draw,
+    /// resident->first_draw (only when the draw came after
+    /// resident; a draw before sharp is `draw_before_sharp`).
+    pub ttv_count: [u64; TTV_DELTAS],
+    pub ttv_sum_ms: [u64; TTV_DELTAS],
+    pub ttv_buckets: [[u64; BUCKETS]; TTV_DELTAS],
+    pub ttv_na: [u64; TTV_DELTAS],
+    pub ttv_closed_visible: u64,
+    pub ttv_closed_no_draw: u64,
+    pub ttv_draw_before_sharp: u64,
+    pub ttv_censored_visible: u64,
+    pub ttv_admitted_requeued: u64,
+    pub ttv_buffers: u64,
+}
+
+const TTV_DELTAS: usize = 7;
+const TTV_NAMES: [&str; TTV_DELTAS] = [
+    "request_decode", "decode_detile", "detile_admitted",
+    "admitted_recorded", "recorded_resident",
+    "request_first_draw", "resident_first_draw",
+];
+/// Stage stamp kinds (`stage_ms` order).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TtvStage {
+    Decode = 0,
+    Detile = 1,
+    Admitted = 2,
+    FirstDraw = 3,
 }
 
 const HANDLES_CAP: usize = 65_536;
 const CONTENT_CAP: usize = 65_536;
 
 impl Tracker {
+    fn index_add(&mut self, path: u32, index: u32, texinfo: u64) {
+        let v = self.by_content_open.entry((path, index)).or_default();
+        if !v.contains(&texinfo) {
+            v.push(texinfo);
+        }
+    }
+
+    fn index_remove(&mut self, path: u32, index: u32, texinfo: u64) {
+        if let Some(v) = self.by_content_open.get_mut(&(path, index)) {
+            v.retain(|&t| t != texinfo);
+            if v.is_empty() {
+                self.by_content_open.remove(&(path, index));
+            }
+        }
+    }
+
     fn integrate(&mut self, ep: &Episode, now_ms: u64) {
         let dt = now_ms.saturating_sub(ep.last_ms);
         if dt == 0 {
@@ -176,6 +245,44 @@ impl Tracker {
         }
         self.sharp_sum_ms = self.sharp_sum_ms.saturating_add(ms);
         self.sharp_max_ms = self.sharp_max_ms.max(ms);
+        if ep.visible {
+            self.ttv_closed_visible += 1;
+            self.ttv_buffers = self.ttv_buffers.saturating_add(u64::from(ep.buffers));
+            let [decode, detile, admitted, first_draw] = ep.stage_ms;
+            let deltas: [Option<u64>; TTV_DELTAS] = [
+                decode.map(|t| t.saturating_sub(ep.started_ms)),
+                match (decode, detile) {
+                    (Some(a), Some(b)) => Some(b.saturating_sub(a)),
+                    _ => None,
+                },
+                match (detile, admitted) {
+                    (Some(a), Some(b)) => Some(b.saturating_sub(a)),
+                    _ => None,
+                },
+                match (admitted, ep.layer_ms) {
+                    (Some(a), Some(b)) => Some(b.saturating_sub(a)),
+                    _ => None,
+                },
+                ep.layer_ms.map(|t| now_ms.saturating_sub(t)),
+                first_draw.map(|t| t.saturating_sub(ep.started_ms)),
+                first_draw.and_then(|t| t.checked_sub(now_ms)),
+            ];
+            for (i, delta) in deltas.into_iter().enumerate() {
+                match delta {
+                    Some(ms) => {
+                        self.ttv_count[i] += 1;
+                        self.ttv_sum_ms[i] = self.ttv_sum_ms[i].saturating_add(ms);
+                        self.ttv_buckets[i][bucket(ms)] += 1;
+                    }
+                    None => self.ttv_na[i] += 1,
+                }
+            }
+            match first_draw {
+                None => self.ttv_closed_no_draw += 1,
+                Some(t) if t < now_ms => self.ttv_draw_before_sharp += 1,
+                Some(_) => {}
+            }
+        }
     }
 
     /// One observation of a texinfo: wanted vs shown levels now.
@@ -193,13 +300,18 @@ impl Tracker {
         born_drop: bool,
     ) {
         let deficit = wanted.saturating_sub(shown);
-        match self.open.remove(&texinfo) {
+        let existing = self.open.remove(&texinfo);
+        if let Some(ep) = &existing {
+            self.index_remove(ep.path, ep.index, texinfo);
+        }
+        match existing {
             None => {
                 if deficit > 0 {
                     self.opened += 1;
                     if born_drop {
                         self.opened_drop += 1;
                     }
+                    self.index_add(path, index, texinfo);
                     self.open.insert(
                         texinfo,
                         Episode {
@@ -211,6 +323,9 @@ impl Tracker {
                             deficit_bytes,
                             visible: false,
                             layer_done: false,
+                            stage_ms: [None; 4],
+                            layer_ms: None,
+                            buffers: 0,
                             started_ms: now_ms,
                             last_ms: now_ms,
                         },
@@ -223,11 +338,15 @@ impl Tracker {
                     // Slot/texinfo reused for another content: the old
                     // episode never sharpened.
                     self.censored[Censor::Reused as usize] += 1;
+                    if ep.visible {
+                        self.ttv_censored_visible += 1;
+                    }
                     if deficit > 0 {
                         self.opened += 1;
                         if born_drop {
                             self.opened_drop += 1;
                         }
+                        self.index_add(path, index, texinfo);
                         self.open.insert(
                             texinfo,
                             Episode {
@@ -239,6 +358,9 @@ impl Tracker {
                                 deficit_bytes,
                                     visible: false,
                                 layer_done: false,
+                                stage_ms: [None; 4],
+                                layer_ms: None,
+                                buffers: 0,
                                 started_ms: now_ms,
                                 last_ms: now_ms,
                             },
@@ -250,6 +372,9 @@ impl Tracker {
                     if wanted < ep.wanted && shown <= ep.shown {
                         // It sharpened because the title gave up.
                         self.censored[Censor::WantedDown as usize] += 1;
+                        if ep.visible {
+                            self.ttv_censored_visible += 1;
+                        }
                     } else {
                         self.close_sharp(&ep, now_ms);
                     }
@@ -259,6 +384,9 @@ impl Tracker {
                     // A moving target: censor the old episode, open a
                     // new one at the new target.
                     self.censored[Censor::WantedUp as usize] += 1;
+                    if ep.visible {
+                        self.ttv_censored_visible += 1;
+                    }
                     self.opened += 1;
                     ep = Episode {
                         path,
@@ -269,9 +397,13 @@ impl Tracker {
                         deficit_bytes,
                         visible: ep.visible,
                         layer_done: false,
+                        stage_ms: [None; 4],
+                        layer_ms: None,
+                        buffers: 0,
                         started_ms: now_ms,
                         last_ms: now_ms,
                     };
+                    self.index_add(path, index, texinfo);
                     self.open.insert(texinfo, ep);
                     return;
                 }
@@ -280,6 +412,7 @@ impl Tracker {
                 ep.deficit_bytes = deficit_bytes;
                 ep.proxy = proxy;
                 ep.last_ms = now_ms;
+                self.index_add(ep.path, ep.index, texinfo);
                 self.open.insert(texinfo, ep);
             }
         }
@@ -287,8 +420,12 @@ impl Tracker {
 
     pub fn censor(&mut self, now_ms: u64, texinfo: u64, why: Censor) {
         if let Some(ep) = self.open.remove(&texinfo) {
+            self.index_remove(ep.path, ep.index, texinfo);
             self.integrate(&ep, now_ms);
             self.censored[why as usize] += 1;
+            if ep.visible {
+                self.ttv_censored_visible += 1;
+            }
         }
     }
 
@@ -326,13 +463,111 @@ impl Tracker {
         let Some(content) = self.handles.get(&handle).copied() else {
             return;
         };
-        for ep in self.open.values_mut() {
-            if (ep.path, ep.index) == content && !ep.layer_done {
+        let texinfos = self.by_content_open.get(&content).cloned().unwrap_or_default();
+        for texinfo in texinfos {
+            if let Some(ep) = self.open.get_mut(&texinfo)
+                && !ep.layer_done
+            {
                 ep.layer_done = true;
+                ep.layer_ms = Some(now_ms);
                 let ms = now_ms.saturating_sub(ep.started_ms);
                 self.layer_buckets[bucket(ms)] += 1;
             }
         }
+    }
+
+    /// A TTV stage stamp for the open episodes of `handle`'s
+    /// content (V4.21). Decode/detile are last-wins (sharp needs
+    /// every buffer; buffers counted), admitted/first-draw
+    /// first-wins. No open episode: nothing (the stamp is not
+    /// kept for a future episode of the same content).
+    pub fn note_stage(&mut self, now_ms: u64, handle: u64, stage: TtvStage) {
+        let Some(content) = self.handles.get(&handle).copied() else {
+            return;
+        };
+        let texinfos = self.by_content_open.get(&content).cloned().unwrap_or_default();
+        for texinfo in texinfos {
+            if let Some(ep) = self.open.get_mut(&texinfo) {
+                match stage {
+                    TtvStage::Decode => {
+                        ep.stage_ms[0] = Some(now_ms);
+                        ep.buffers = ep.buffers.saturating_add(1);
+                    }
+                    TtvStage::Detile => ep.stage_ms[1] = Some(now_ms),
+                    TtvStage::Admitted => {
+                        if ep.stage_ms[2].is_none() {
+                            ep.stage_ms[2] = Some(now_ms);
+                        }
+                    }
+                    TtvStage::FirstDraw => {
+                        if ep.stage_ms[3].is_none() {
+                            ep.stage_ms[3] = Some(now_ms);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// An admitted group was given back by the drain budget
+    /// (V4.21): counted, and the admitted stamp is cleared so
+    /// the admission that records is the one that stands --
+    /// otherwise `detile_admitted` would flatter the drain.
+    pub fn note_admitted_requeued(&mut self, handle: u64) {
+        let Some(content) = self.handles.get(&handle).copied() else {
+            return;
+        };
+        let texinfos = self.by_content_open.get(&content).cloned().unwrap_or_default();
+        let mut any = false;
+        for texinfo in texinfos {
+            if let Some(ep) = self.open.get_mut(&texinfo)
+                && ep.stage_ms[2].take().is_some()
+            {
+                any = true;
+            }
+        }
+        if any {
+            self.ttv_admitted_requeued += 1;
+        }
+    }
+
+    /// The `tex ttv v1` line: visible episodes closed sharp in
+    /// the window, per-delta count/mean/buckets/`na`. The delta
+    /// means do not promise to sum to the total (the `na`
+    /// populations differ); the counts say so. `decode` is
+    /// bytes landed ready to detile (the DS split stays the
+    /// DS_STATS aggregate), `first_draw` is bind-for-draw, not
+    /// a pixel on screen -- both declared in the line.
+    fn ttv_line(&self, skipped: u64) -> String {
+        use std::fmt::Write;
+        let mut s = format!(
+            "tex ttv v1 (CLANCY_TEX_TTV), 1000 submissions: closed_visible={} \
+             closed_no_draw={} draw_before_sharp={} censored_visible={} \
+             admitted_requeued={} buffers={} skipped={}",
+            self.ttv_closed_visible,
+            self.ttv_closed_no_draw,
+            self.ttv_draw_before_sharp,
+            self.ttv_censored_visible,
+            self.ttv_admitted_requeued,
+            self.ttv_buffers,
+            skipped,
+        );
+        for i in 0..TTV_DELTAS {
+            let mean = if self.ttv_count[i] > 0 {
+                self.ttv_sum_ms[i] as f64 / self.ttv_count[i] as f64
+            } else {
+                0.0
+            };
+            let _ = write!(
+                s,
+                " {}_n={} {}_mean_ms={mean:.0} {}_na={} {}_buckets={:?}",
+                TTV_NAMES[i], self.ttv_count[i],
+                TTV_NAMES[i], TTV_NAMES[i], self.ttv_na[i],
+                TTV_NAMES[i], self.ttv_buckets[i],
+            );
+        }
+        s.push_str(" decode=landed_ready_to_detile first_draw=bind_for_draw_not_pixel");
+        s
     }
 
     /// The top-n contents by cumulative deficit level-ms.
@@ -470,6 +705,9 @@ pub fn note_handle(handle: u64, path: u32, index: u32) {
     if !on() {
         return;
     }
+    if ttv_on() {
+        bloom_set(handle);
+    }
     with_tracker(|t| t.note_handle(handle, path, index));
 }
 
@@ -488,6 +726,58 @@ pub fn note_layer_recorded(handle: u64) {
     }
     let now = clock();
     with_tracker(|t| t.note_layer_recorded(now, handle));
+}
+
+/// Lock-free bloom of handles handed out while TTV is on, so
+/// the draw bind path pays one atomic load, not a tracker
+/// lookup, for the overwhelming majority of binds. A false
+/// positive only costs the lookup; bits are cleared when the
+/// tracker empties (a handle handed out before that and drawn
+/// after may miss its first-draw stamp: counted `na`,
+/// declared, never a wait).
+static TTV_BLOOM: [AtomicU64; 128] = [const { AtomicU64::new(0) }; 128];
+
+fn bloom_bit(handle: u64) -> (usize, u64) {
+    let h = handle.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32;
+    ((h % (128 * 64)) as usize / 64, 1u64 << (h % 64))
+}
+
+fn bloom_set(handle: u64) {
+    let (at, bit) = bloom_bit(handle);
+    TTV_BLOOM[at].fetch_or(bit, Relaxed);
+}
+
+fn bloom_contains(handle: u64) -> bool {
+    let (at, bit) = bloom_bit(handle);
+    TTV_BLOOM[at].load(Relaxed) & bit != 0
+}
+
+fn bloom_clear() {
+    for cell in &TTV_BLOOM {
+        cell.store(0, Relaxed);
+    }
+}
+
+/// A TTV stage stamp by handle (V4.21). Try-lock like every
+/// tracker note: a busy tracker skips (counted), never waits
+/// on landing, the drain or a draw.
+pub fn note_stage(handle: u64, stage: TtvStage) {
+    if !ttv_on() {
+        return;
+    }
+    if stage == TtvStage::FirstDraw && !bloom_contains(handle) {
+        return;
+    }
+    let now = clock();
+    with_tracker(|t| t.note_stage(now, handle, stage));
+}
+
+/// An admitted group given back by the drain budget (V4.21).
+pub fn note_admitted_requeued(handle: u64) {
+    if !ttv_on() {
+        return;
+    }
+    with_tracker(|t| t.note_admitted_requeued(handle));
 }
 
 // ---- Bytes in flight (F3) ----
@@ -603,7 +893,14 @@ pub fn window_tick() {
         if let Ok(mut guard) = TRACKER.try_lock() {
             if let Some(t) = guard.as_ref() {
                 deficit = Some(t.open_deficit_bytes());
-                tracing::info!("{}", t.line(top_n, SKIPPED.swap(0, Relaxed)));
+                let skipped = SKIPPED.swap(0, Relaxed);
+                tracing::info!("{}", t.line(top_n, skipped));
+                if ttv_on() {
+                    tracing::info!("{}", t.ttv_line(skipped));
+                }
+                if t.open_count() == 0 {
+                    bloom_clear();
+                }
             }
             // Window counters restart; open episodes and the
             // cumulative top-n carry over.
@@ -622,6 +919,16 @@ pub fn window_tick() {
                 t.deficit_byte_ms = 0;
                 t.placeholder_ms = 0;
                 t.proxy_deficit_level_ms = [0; PROXIES];
+                t.ttv_count = [0; TTV_DELTAS];
+                t.ttv_sum_ms = [0; TTV_DELTAS];
+                t.ttv_buckets = [[0; BUCKETS]; TTV_DELTAS];
+                t.ttv_na = [0; TTV_DELTAS];
+                t.ttv_closed_visible = 0;
+                t.ttv_closed_no_draw = 0;
+                t.ttv_draw_before_sharp = 0;
+                t.ttv_censored_visible = 0;
+                t.ttv_admitted_requeued = 0;
+                t.ttv_buffers = 0;
             }
         }
     }
@@ -751,6 +1058,60 @@ mod tests {
         assert_eq!(t.layer_buckets.iter().sum::<u64>(), 1);
         t.observe(300, 10, 7, 8, 4, 4, 0, 3, false);
         assert_eq!(t.closed_visible, 1);
+    }
+
+    #[test]
+    fn ttv_stages_decompose_a_visible_episode() {
+        let mut t = Tracker::default();
+        t.observe(0, 10, 7, 8, 4, 2, 10, 3, false);
+        t.note_handle(100, 7, 8);
+        t.mark_visible(&[100]);
+        t.note_stage(40, 100, TtvStage::Decode);
+        t.note_stage(55, 100, TtvStage::Decode); // last wins, 2 buffers
+        t.note_stage(70, 100, TtvStage::Detile);
+        t.note_stage(90, 100, TtvStage::Admitted);
+        t.note_admitted_requeued(100); // stamp cleared, counted
+        t.note_stage(120, 100, TtvStage::Admitted);
+        t.note_stage(130, 100, TtvStage::Admitted); // first wins
+        t.note_layer_recorded(150, 100);
+        t.note_stage(180, 100, TtvStage::FirstDraw);
+        t.observe(200, 10, 7, 8, 4, 4, 0, 3, false);
+        assert_eq!(t.ttv_closed_visible, 1);
+        assert_eq!(t.ttv_buffers, 2);
+        assert_eq!(t.ttv_admitted_requeued, 1);
+        // 55, 15, 50, 30, 50, 180; draw before resident: na apart.
+        assert_eq!(t.ttv_sum_ms, [55, 15, 50, 30, 50, 180, 0]);
+        assert_eq!(t.ttv_count, [1, 1, 1, 1, 1, 1, 0]);
+        assert_eq!(t.ttv_na, [0, 0, 0, 0, 0, 0, 1]);
+        assert_eq!(t.ttv_draw_before_sharp, 1);
+        assert_eq!(t.ttv_closed_no_draw, 0);
+        let line = t.ttv_line(3);
+        assert!(line.starts_with("tex ttv v1 (CLANCY_TEX_TTV)"), "{line}");
+        assert!(line.contains("request_decode_mean_ms=55"), "{line}");
+        assert!(line.contains("skipped=3"), "{line}");
+        // Index cleaned on close: no stale content entry.
+        assert!(t.by_content_open.is_empty());
+    }
+
+    #[test]
+    fn ttv_missing_stamps_are_na_never_zero_and_reuse_does_not_inherit() {
+        let mut t = Tracker::default();
+        t.observe(0, 10, 7, 8, 4, 2, 10, 3, false);
+        t.note_handle(100, 7, 8);
+        t.mark_visible(&[100]);
+        t.observe(300, 10, 7, 8, 4, 4, 0, 3, false);
+        assert_eq!(t.ttv_count, [0; TTV_DELTAS]);
+        assert_eq!(t.ttv_na, [1; TTV_DELTAS]);
+        assert_eq!(t.ttv_closed_no_draw, 1);
+        // Reused texinfo, another content: old stamps do not carry.
+        t.observe(400, 10, 7, 8, 4, 2, 10, 3, false);
+        t.note_stage(450, 100, TtvStage::Decode);
+        t.observe(500, 10, 9, 9, 4, 2, 10, 3, false);
+        assert_eq!(t.censored[Censor::Reused as usize], 1);
+        t.note_handle(101, 9, 9);
+        t.mark_visible(&[101]);
+        t.observe(900, 10, 9, 9, 4, 4, 0, 3, false);
+        assert_eq!(t.ttv_count[0], 0, "decode stamp inherited across reuse");
     }
 
     #[test]

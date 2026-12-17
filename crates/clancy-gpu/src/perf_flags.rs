@@ -166,6 +166,13 @@ pub(crate) const FLAGS: &[&str] = &[
     // V4.19 GPT audit counters: counting only, runtime-only.
     "CLANCY_QUEUE_WHY_STATS",
     "CLANCY_CULL_SUSPECT_STATS",
+    // V4.21 three-front cells: counters/shadow only,
+    // opt-in, runtime-only.
+    "CLANCY_TEX_TTV",
+    "CLANCY_HEAP_HOLD_VEC_SHADOW",
+    "CLANCY_QUEUE_RAM_STATS",
+    "CLANCY_PIPELINE_REUSE_DIAG",
+    "CLANCY_PIPELINE_CACHE_CARRY",
 ];
 
 fn format_flag_log(var: &str, label: &str) -> String {
@@ -200,6 +207,14 @@ v418_flag!(reaper_batch, "CLANCY_REAPER_BATCH", "hand retired objects to the rea
 v418_flag!(keep_shown_stats, "CLANCY_KEEP_SHOWN_STATS", "count refused views shown as null (anti-flash sizing)");
 v418_flag!(queue_why_stats, "CLANCY_QUEUE_WHY_STATS", "count host queue waits by reason");
 v418_flag!(cull_suspect_stats, "CLANCY_CULL_SUSPECT_STATS", "count culling suspects outside the chain");
+// V4.21 three-front flags, same rules: opt-in (=1 on),
+// runtime-only, counters/shadow only except carry
+// (off on Diego's install until its device gate).
+v418_flag!(tex_ttv, "CLANCY_TEX_TTV", "count texture time-to-visible by stage");
+v418_flag!(heap_hold_vec_shadow, "CLANCY_HEAP_HOLD_VEC_SHADOW", "shadow-compare heap holds kept in a plain list");
+v418_flag!(queue_ram_stats, "CLANCY_QUEUE_RAM_STATS", "count queue and memory pressure in one line");
+v418_flag!(pipeline_reuse_diag, "CLANCY_PIPELINE_REUSE_DIAG", "count pipeline cache reuse and misses by reason");
+v418_flag!(pipeline_cache_carry, "CLANCY_PIPELINE_CACHE_CARRY", "carry the pipeline cache across a driver folder change");
 
 /// Each dispatch dimension clamped to the host limit of
 /// 65,535 groups (V4.18, Tequila audit): only ever changes

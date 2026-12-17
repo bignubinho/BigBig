@@ -11,6 +11,31 @@ Base: Clancy oficial v1.8.3, fork lado a lado, oficial intacto como rollback.
 Hardware de medição: RX 9070 16 GB + Ryzen 5 5600 + 32 GB DDR4-3200,
 2560×1440. Meta: tudo no full, 35 fps nativos, sem gráfico feio.
 
+## V4.21 - tres missoes: textura, filas/memoria, cache de pipelines
+
+- Textura: contador novo do tempo ate a textura aparecer
+  nitida, etapa por etapa (decodificar, detile, admissao,
+  gravacao, residencia, primeiro desenho), so no registro.
+  Sombra amostrada conferindo a lista simples de copias do
+  heap contra o mapa atual; contadores de toque e de espera
+  do passe atras do probe existente. Nada muda no jogo.
+- Filas/memoria: uma linha de contadores (pedidos/admissoes/
+  recusas, governador, copias guardadas, chegada, memoria
+  da placa). Interruptores honestos para descompactador
+  rapido e copias guardadas (2048/1536/1024 MB); salvar em
+  segundo plano existe mas nasce desligado. O preset mantem
+  o governador em sombra sobre a celula de impor: agora a
+  tela diz isso, sem mudar o efetivo.
+- Cache de pipelines: motivo exato quando o cache nao e
+  reaproveitado (inclusive pasta de driver nova), contador
+  de reaproveitamento/falta por motivo, ritmo e tempo
+  restante no registro, no overlay e no Preparar shaders,
+  com resumo final. Levar o cache entre pastas de driver
+  existe mas nasce desligado, esperando teste na placa.
+- Nenhum ganho de FPS declarado: contadores, sombra e
+  interruptores; o teste e dirigir a mesma area densa e
+  ler as linhas novas no registro.
+
 ## V4.20 - launcher organizado: Avancado no topo
 
 - Avancado saiu de dentro de Suporte/Apoio: agora e area

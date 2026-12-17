@@ -1863,6 +1863,9 @@ struct Span<T = crate::shadow::Shadow> {
 struct HeapPass<'a> {
     completed: &'a AtomicU64,
     stamp: u64,
+    /// V4.21 probe: microseconds waiting for the whole-pass
+    /// lock (0 with the probe off, no clock read then).
+    wait_us: u64,
     _lock: std::sync::MutexGuard<'a, ()>,
 }
 
@@ -1872,9 +1875,12 @@ impl<'a> HeapPass<'a> {
         if completed.load(Ordering::Acquire) >= stamp {
             return None;
         }
+        let began = crate::perf_flags::heap_probe().then(std::time::Instant::now);
         let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let wait_us = began.map_or(0, |at| at.elapsed().as_micros() as u64);
         // A recorder for this frame or a newer one may have finished while we waited.
-        (completed.load(Ordering::Relaxed) < stamp).then_some(Self { completed, stamp, _lock: guard })
+        (completed.load(Ordering::Relaxed) < stamp)
+            .then_some(Self { completed, stamp, wait_us, _lock: guard })
     }
 
     fn finish(self) {
@@ -4377,7 +4383,11 @@ impl State {
         let mut kernel_on =
             crate::perf_flags::heap_kernel() && !crate::heap_kernel::kernel_disabled();
         let mut emit_on = kernel_on && crate::perf_flags::heap_kernel_emit();
-        let mut sample = crate::heap_probe::PassSample { frame, ..Default::default() };
+        let mut sample = crate::heap_probe::PassSample {
+            frame,
+            whole_pass_lock_us: pass.wait_us,
+            ..Default::default()
+        };
         let mut t_collect = None;
         let mut t_resolve = None;
         let mut t_spans = None;

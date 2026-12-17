@@ -1384,6 +1384,16 @@ fn take_from(
     // arrives next (the caller puts it back, or merges it ahead of
     // arrivals under the unlocked take).
     let remaining: Vec<QueuedOp> = slots.into_iter().flatten().collect();
+    // V4.21 TTV admitted stamp, first-wins per episode; a
+    // group the budget gives back clears it in
+    // `requeue_front`, so the recording admission stands.
+    if crate::mipgap::ttv_on() {
+        for group in &taken_groups {
+            if let Some(first) = group.first() {
+                crate::mipgap::note_stage(first.handle, crate::mipgap::TtvStage::Admitted);
+            }
+        }
+    }
     if crate::mipgap::bytes_on() {
         // What waits after this take is the mip_queue stage; what was
         // taken leaves it (recorded chunk bytes are said apart), so
@@ -1401,6 +1411,13 @@ fn take_from(
 pub(crate) fn requeue_front(groups: Vec<Vec<QueuedOp>>) {
     if groups.is_empty() {
         return;
+    }
+    if crate::mipgap::ttv_on() {
+        for group in &groups {
+            if let Some(first) = group.first() {
+                crate::mipgap::note_admitted_requeued(first.handle);
+            }
+        }
     }
     let front: Vec<QueuedOp> = groups.into_iter().flatten().collect();
     let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
@@ -2035,6 +2052,9 @@ pub fn landed(into: Destination, ok: bool) {
     });
     let Some((b, work)) = complete else { return };
     let handle = b.handle;
+    // V4.21 TTV decode stamp: bytes landed, ready to detile
+    // (the DS read/inflate/unpack split stays DS_STATS).
+    crate::mipgap::note_stage(handle, crate::mipgap::TtvStage::Decode);
     let shifted_image = |image: Image| match image {
         Some((Some(layout), first)) => Some((layout, first)),
         Some((None, first)) => {
@@ -2086,6 +2106,10 @@ pub fn landed(into: Destination, ok: bool) {
     // to its memory with it, which the memory outlives while a request still
     // holds it.
     drop(b);
+    // V4.21 TTV detile stamp: detile done, uploads about to
+    // queue (a GPU detile dispatch itself is recorded later,
+    // in the admitted/recorded stages -- declared).
+    crate::mipgap::note_stage(handle, crate::mipgap::TtvStage::Detile);
     with_mips(|m| {
         let Ok(r) = record_in(&mut m.slots, handle) else { return };
         // Queued under the handles' lock, before a completion it allows.
@@ -3147,6 +3171,10 @@ impl Store {
                 }
             }
             self.gov_streak = if zone >= 2 { self.gov_streak + 1 } else { 0 };
+            crate::queues::ram_governor(
+                zone, self.gov_streak, 0, 0,
+                self.kept_bytes, self.limit, 0, 0, 0,
+            );
             if zone != self.gov_zone {
                 tracing::info!(
                     zone,
@@ -3171,6 +3199,7 @@ impl Store {
                     while self.kept_bytes > target && shed < max_shed {
                         if dropped >= TRIM_MAX_ENTRIES {
                             crate::cardmem::add(crate::cardmem::KEPT_TRIM_CAPPED, 1);
+                            crate::queues::ram_governor(u8::MAX, 0, 0, 0, self.kept_bytes, self.limit, 0, 0, 1);
                             break;
                         }
                         let Some(d) = self.drop_oldest(frame) else { break };
@@ -3181,6 +3210,10 @@ impl Store {
                         }
                     }
                     if dropped > 0 {
+                        crate::queues::ram_governor(
+                            zone, self.gov_streak, 0, shed,
+                            self.kept_bytes, self.limit, pinned, shed, 0,
+                        );
                         self.gov_last_shed_frame = frame;
                         tracing::info!(
                             zone,
@@ -3196,6 +3229,10 @@ impl Store {
                     // Shadow: say once per streak what enforce would
                     // shed, so the ladder step is decidable.
                     let would = self.kept_bytes.saturating_sub(target).min(max_shed);
+                    crate::queues::ram_governor(
+                        zone, self.gov_streak, would, 0,
+                        self.kept_bytes, self.limit, 0, 0, 0,
+                    );
                     tracing::info!(
                         zone,
                         would_shed_mb = would >> 20,
@@ -3220,6 +3257,7 @@ impl Store {
         while free < asked {
             if dropped >= TRIM_MAX_ENTRIES || counted >= TRIM_MAX_COUNTED {
                 crate::cardmem::add(crate::cardmem::KEPT_TRIM_CAPPED, 1);
+                            crate::queues::ram_governor(u8::MAX, 0, 0, 0, self.kept_bytes, self.limit, 0, 0, 1);
                 break;
             }
             let Some(d) = self.drop_oldest(frame) else { break };
@@ -3239,6 +3277,7 @@ impl Store {
         while self.limit == 0 || self.kept_bytes > self.limit {
             if capped && trim_cap_reached(dropped, counted) {
                 crate::cardmem::add(crate::cardmem::KEPT_TRIM_CAPPED, 1);
+                            crate::queues::ram_governor(u8::MAX, 0, 0, 0, self.kept_bytes, self.limit, 0, 0, 1);
                 break;
             }
             let Some(d) = self.drop_oldest(frame) else { break };
@@ -3308,6 +3347,10 @@ impl Store {
         add(DROPPED_BYTES, s.bytes);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED, 1);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, s.bytes);
+        crate::queues::ram_governor(
+            u8::MAX, 0, 0, 0, self.kept_bytes, self.limit,
+            if releasable == 0 { s.bytes } else { 0 }, releasable, 0,
+        );
         let dropped = Dropped { bytes: s.bytes, releasable };
         if crate::perf_flags::kept_trim_outside() {
             // Accounting above is immediate; only the release
