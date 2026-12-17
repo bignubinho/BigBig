@@ -11,6 +11,10 @@ Base: Clancy oficial v1.8.3, fork lado a lado, oficial intacto como rollback.
 Hardware de medição: RX 9070 16 GB + Ryzen 5 5600 + 32 GB DDR4-3200,
 2560×1440. Meta: tudo no full, 35 fps nativos, sem gráfico feio.
 
+## V4.01 - restante Bogdy/LARP opt-in OFF
+
+- DirectSlab geometrico em scratch GPU_UPLOAD (`CLANCY_DIRECT_SLAB`), contador heap direto, sendprep seguro decisao/vetos (`CLANCY_SENDPREP_SPLIT`), prebind bind-only (`CLANCY_PIPELINE_PREBIND`), VRAM guard histerese 90/88/85 (`CLANCY_VRAM_GUARD`, shadow primeiro), contador compilacao shader, `CLANCY_CORES=reserve1/2/3`. Equivalentes ja existentes nao duplicados. Tudo OFF, nenhum ganho declarado sem A/B.
+
 ## V4.00 - grande virada: launcher que reflete o jogo + motor opt-in OFF (integracao impl322, renomeada de V3.22 pelo Diego)
 
 - Integracao das frentes A-E: diagnostico V3.21 do GPT, launcher

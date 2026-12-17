@@ -3023,6 +3023,7 @@ impl Store {
             crate::perf_flags::vram_saving_target_pct(),
         );
         crate::motor322::note_vram_saving(saving);
+        crate::impl401::note_vram_guard(f.used, f.budget);
         self.limit = saving.limit;
         self.trim_to_limit(frame);
         // STR-04 + V3.8: say the effective ceiling and its source.

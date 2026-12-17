@@ -1901,6 +1901,47 @@ pub(crate) fn bogdy_audit_stats() -> bool {
     env_flag(&ON, "CLANCY_BOGDY_AUDIT_STATS", "perf: Bogdy/LARP audit counters (CLANCY_BOGDY_AUDIT_STATS)", false)
 }
 
+
+/// Direct slab cell (`CLANCY_DIRECT_SLAB=1`, opt-in OFF, V4.01):
+/// small scratch reservations take a geometric class (256 B..48 KiB)
+/// inside the standing GPU_UPLOAD scratch chunks; lifetime/fence
+/// unchanged, no new pool. Runtime-only.
+#[inline]
+pub(crate) fn direct_slab() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_flag(&ON, "CLANCY_DIRECT_SLAB", "perf: direct slab scratch classes (CLANCY_DIRECT_SLAB)", false)
+}
+/// Sendprep split cell (`CLANCY_SENDPREP_SPLIT=1`, opt-in OFF):
+/// decision/counters only until disjointness is proven per group;
+/// texture/flush/descriptor publication always vetoed. Runtime-only.
+#[inline]
+pub(crate) fn sendprep_split() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_flag(&ON, "CLANCY_SENDPREP_SPLIT", "perf: sendprep split candidates (CLANCY_SENDPREP_SPLIT)", false)
+}
+/// Pipeline prebind word (`CLANCY_PIPELINE_PREBIND=graphics|compute|all`,
+/// opt-in OFF): bind-only warm on the worker, never executed.
+pub(crate) fn pipeline_prebind() -> &'static str {
+    static W: OnceLock<&'static str> = OnceLock::new();
+    *W.get_or_init(|| match std::env::var("CLANCY_PIPELINE_PREBIND").ok().as_deref().map(str::trim) {
+        Some("graphics") => "graphics", Some("compute") => "compute", Some("all") => "all", _ => "off",
+    })
+}
+/// VRAM guard word (`CLANCY_VRAM_GUARD=shadow|enforce`, opt-in OFF):
+/// AMD hysteresis enter 90 / target 88 / exit 85; shadow logs only.
+pub(crate) fn vram_guard() -> &'static str {
+    static W: OnceLock<&'static str> = OnceLock::new();
+    *W.get_or_init(|| match std::env::var("CLANCY_VRAM_GUARD").ok().as_deref().map(str::trim) {
+        Some("shadow") => "shadow", Some("enforce") => "enforce", _ => "off",
+    })
+}
+/// Shader compile counters (`CLANCY_SHADER_COMPILE_STATS=1`, OFF).
+#[inline]
+pub(crate) fn shader_compile_stats() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_flag(&ON, "CLANCY_SHADER_COMPILE_STATS", "perf: shader compile counters (CLANCY_SHADER_COMPILE_STATS)", false)
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

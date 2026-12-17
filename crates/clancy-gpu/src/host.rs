@@ -14510,7 +14510,8 @@ impl HostList {
         };
         let host = host()?;
         let mut s = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
-        let len = len.max(1).next_multiple_of(256);
+        let len = crate::impl401::slab_alloc(len, crate::perf_flags::direct_slab());
+        if crate::perf_flags::direct_slab() { crate::impl401::note_slab(len, len); }
         if len > SCRATCH_CHUNK {
             let (buffer, data, _) = scratch_buffer(host, len)?;
             name(&buffer, || format!("list scratch {len:#x}"));

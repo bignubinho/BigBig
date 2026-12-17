@@ -12,6 +12,10 @@ rollback. Measurement hardware: RX 9070 16 GB + Ryzen 5 5600 + 32 GB
 DDR4-3200, 2560×1440. Goal: everything on full, 35 native fps, no ugly
 picture.
 
+## V4.01 - remaining Bogdy/LARP opt-in OFF
+
+- Geometric DirectSlab in GPU_UPLOAD scratch (`CLANCY_DIRECT_SLAB`), heap-direct ratio counter, safe sendprep decision/vetoes (`CLANCY_SENDPREP_SPLIT`), bind-only prebind (`CLANCY_PIPELINE_PREBIND`), VRAM guard hysteresis 90/88/85 (`CLANCY_VRAM_GUARD`, shadow first), shader compile counter, `CLANCY_CORES=reserve1/2/3`. Existing equivalents not duplicated. All OFF, no gain claimed without A/B.
+
 ## V4.00 - the big turn: a launcher that reflects the game + opt-in OFF engine (impl322 integration, renamed from V3.22 by Diego)
 
 - Integration of fronts A-E: the GPT V3.21 diagnostics, the

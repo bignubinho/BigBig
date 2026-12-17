@@ -2371,6 +2371,7 @@ impl Shadow {
         let mapped = crate::perf_flags::fed_mapped()
             .then(|| host.uav_buffer_in_mapped_heap(crate::hostmem::Pool::FedHeap, size, LEAD))
             .flatten();
+        crate::impl401::note_fed(mapped.is_some());
         let (buffer, heap, mapped) = match mapped {
             Some((buffer, heap, data)) => (buffer, heap, data as usize),
             None => {

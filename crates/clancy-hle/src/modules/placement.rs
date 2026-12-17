@@ -249,6 +249,8 @@ enum Mode {
     Ccd,
     Title,
     Free,
+    /// V4.01: title/frame bound off the highest core(s). OFF unless asked.
+    Reserve(u8),
 }
 
 /// The mode, read when first asked ([`start`]).
@@ -266,10 +268,13 @@ fn mode() -> Mode {
 /// `CLANCY_CORES` (`fast`, `title` or `free`), as [`clancy_core::switch::word`]
 /// reads it: anything else is [`Mode::Fast`].
 fn parse_mode(value: Option<&std::ffi::OsStr>) -> Mode {
-    match clancy_core::switch::word_in("CLANCY_CORES", value, &["fast", "ccd", "title", "free"]) {
+    match clancy_core::switch::word_in("CLANCY_CORES", value, &["fast", "ccd", "title", "free", "reserve1", "reserve2", "reserve3"]) {
         Some("ccd") => Mode::Ccd,
         Some("title") => Mode::Title,
         Some("free") => Mode::Free,
+        Some("reserve1") => Mode::Reserve(1),
+        Some("reserve2") => Mode::Reserve(2),
+        Some("reserve3") => Mode::Reserve(3),
         _ => Mode::Fast,
     }
 }
@@ -291,9 +296,26 @@ pub fn start() {
 /// otherwise none, and nothing is bound.
 fn bound_to() -> Option<usize> {
     static BOUND: OnceLock<Option<usize>> = OnceLock::new();
-    *BOUND.get_or_init(|| if matches!(mode(), Mode::Fast | Mode::Ccd) { chosen() } else { None })
+    *BOUND.get_or_init(|| match mode() { Mode::Fast | Mode::Ccd => chosen(), Mode::Reserve(n) => chosen_reserve(n), _ => None })
 }
 
+/// V4.01 reserve: allowed processors minus the highest `n` cores'
+/// processors (SMT siblings together); None if that leaves <4
+/// logical or cores undescribed. Background threads stay free.
+fn chosen_reserve(n: u8) -> Option<usize> {
+    let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
+    let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
+    let (mut allowed, mut system) = (0usize, 0usize);
+    if get(process, &mut allowed, &mut system) == 0 { return None; }
+    let mut cores: Vec<u64> = classed_cores().ok()?.into_iter().map(|c| c.1 & allowed as u64).filter(|m| *m != 0).collect();
+    cores.sort_unstable_by_key(|m| m.trailing_zeros());
+    if cores.len() <= n as usize { return None; }
+    let reserved: u64 = cores.iter().rev().take(n as usize).fold(0, |a, m| a | m);
+    let wanted = allowed as u64 & !reserved;
+    if wanted.count_ones() < 4 { return None; }
+    tracing::info!(bound = listed(wanted), reserved = listed(reserved), "thread placement: CLANCY_CORES reserve (V4.01 opt-in)");
+    Some(wanted as usize)
+}
 fn chosen() -> Option<usize> {
     let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
     let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);

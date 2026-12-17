@@ -318,6 +318,10 @@ impl Pending {
             // `CLANCY_MESH_WARM=1`; off, this is one flag read).
             if let Some(p) = made.as_ref() {
                 crate::motor322::note_bogdy_prebind(p.mesh, on_worker(), holding_input());
+                crate::impl401::note_compile();
+                if crate::impl401::prebind_wanted(crate::perf_flags::pipeline_prebind(), p.mesh, compute, on_worker(), holding_input()) {
+                    warm_prebind(p, compute);
+                }
                 if mesh_warm_wanted(p.mesh, on_worker(), holding_input(), crate::perf_flags::mesh_warm()) {
                     warm_mesh(p);
                 }
@@ -3857,6 +3861,34 @@ static MESH_WARMED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// the list is reset onto an allocator at the next use and its allocator
 /// lease given back at once (a closed list that never runs does not hold
 /// its allocator).
+
+/// V4.01 prebind: bind-only warm (heaps, root, PSO, Close), never
+/// executed, no draw/dispatch. Hypothesis the cell measures.
+fn warm_prebind(p: &HostPipeline, compute: bool) {
+    let Some(host) = crate::host::host() else { return };
+    let _ = WARM_LIST.try_with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let opened = match slot.take() {
+            Some(warm) => {
+                use windows::core::Interface;
+                warm.list.cast::<windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList>()
+                    .and_then(|list| crate::allocators::open(crate::allocators::DIRECT, &list))
+                    .map(|lease| (lease, warm))
+            }
+            None => WarmList::new(&host.device),
+        };
+        let Ok((lease, warm)) = opened else { return };
+        // SAFETY: worker's own open list, closed, never executed.
+        let closed = unsafe {
+            warm.list.SetDescriptorHeaps(&warm.heaps);
+            if compute { warm.list.SetComputeRootSignature(&p.root); } else { warm.list.SetGraphicsRootSignature(&p.root); }
+            warm.list.SetPipelineState(&p.pso);
+            warm.list.Close()
+        };
+        lease.closed(); drop(lease);
+        if closed.is_ok() { *slot = Some(warm); }
+    });
+}
 fn warm_mesh(p: &HostPipeline) {
     let Some(host) = crate::host::host() else { return };
     let began = Instant::now();
