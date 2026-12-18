@@ -11,6 +11,43 @@ Base: Clancy oficial v1.8.3, fork lado a lado, oficial intacto como rollback.
 Hardware de medição: RX 9070 16 GB + Ryzen 5 5600 + 32 GB DDR4-3200,
 2560×1440. Meta: tudo no full, 35 fps nativos, sem gráfico feio.
 
+## V4.26 - aba AMD e neural externo (suite AMDNR, baixada do autor)
+
+- Aba nova **AMD** entre Gráfico e Controles (Ctrl+9): os controles
+  AMD num lugar só, com as mesmas chaves de sempre (nada muda no
+  `launcher.ini` nem nos perfis). Vieram para ela: chão/placas
+  nítidos de longe (16x), texturas distantes AMD, farol sem brilho
+  quebrado, quadros gerados pela placa AMD (FSR) e raio de luz
+  reduzido. Em placa que não é AMD a aba mostra o aviso e desliga
+  os controles, sem sumir.
+- **Anti-Lag 2** virou interruptor na aba AMD: escrito no arquivo
+  do jogo a cada abrir (a mesma loja do F10, uma verdade só) e
+  some da página Opções do jogo para não ter duas telas. Desliga
+  sozinho enquanto a geração de quadros roda.
+- **Neural externo**: integração com a suite **AMDNR by 3zwr1**
+  (sobre o OptiScaler), que **não vem no pacote do BIGBIG** nem é
+  distribuída por ele. O botão na aba AMD baixa os três arquivos
+  oficiais do autor (suite, componente Mochi e o programa do
+  autor, guardado sem executar), conferidos por SHA-256, para a
+  pasta `amdnr`. Nada baixa sozinho nem ao apertar Play.
+- Com o interruptor ligado, a cada abrir o launcher coloca o
+  ajudante da suite ao lado do jogo (`winmm.dll` + `OptiScaler.ini`
+  gerado do modelo da suite, com manifesto e SHA-256 por arquivo)
+  e pede o multiplicador escolhido (3× a 6×) e o preset de
+  qualidade (3/2/1 passes). Desligar remove só o que está
+  inalterado; arquivo estranho no lugar ou o OptiScaler da página
+  Mods instalado recusam sem sobrescrever, avisam, e o jogo abre
+  sem o ajudante. Falha no meio desfaz o que foi colocado.
+- Honesto: quadro gerado **não é FPS nativo** (base de 20 FPS em
+  4× mostra ~80 quadros, só 20 reais, com borrão e atraso
+  possíveis), cada passe neural custa placa de vídeo, o antivírus
+  pode perguntar sobre o ajudante, e os **pesos da rede não vêm
+  junto**: são gerados no seu PC pelo programa do autor a partir
+  do seu `nvngx_dlssnr.dll`, que o BIGBIG não fornece. O registro
+  do jogo diz o multiplicador que realmente rodou. Nenhum preset
+  liga nada disso e nenhum ganho de FPS é declarado sem o teste
+  dirigindo na mesma área densa.
+
 ## V4.25 - auditoria Jaxe: cortes baratos e contadores antes de mexer
 
 - Avisos repetidos sem conferir à toa: a conferência

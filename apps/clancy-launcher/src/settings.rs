@@ -281,6 +281,17 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("empty_list_stats", "off"),
     ("fsr_barrier_stats", "off"),
     ("tlas_reuse_stats", "off"),
+    // V4.26 AMD tab: Anti-Lag 2 as a launcher switch (written to the
+    // title file at each Play, like vsync) and the external AMDNR suite
+    // (AMDNR by 3zwr1, downloaded only from the AMD tab, never shipped):
+    // the switch, its generated-frames multiplier and its neural preset.
+    // All off/default in code, activated on Diego's install with the
+    // switch to turn off; no preset sets them, extra keeps the last word
+    // on the variables.
+    ("antilag2", "off"),
+    ("amd_neural", "off"),
+    ("amd_neural_fg", "off"),
+    ("amd_neural_preset", "quality"),
 ];
 
 /// The keys a Reset puts back to their defaults: every choice of the pages (the game folder is
@@ -350,6 +361,7 @@ pub const PROFILE_KEYS: &[&str] = &[
     "heap_batch_resolve", "dropped_reason_stats", "join_wait_stats",
     "barrier_dedup_conditional", "route_lru_sampled", "tex_footprint_cache",
     "ds_store_reserve", "empty_list_stats", "fsr_barrier_stats", "tlas_reuse_stats",
+    "antilag2", "amd_neural", "amd_neural_fg", "amd_neural_preset",
 ];
 
 /// The keys a profile never carries: folders, the launcher's language,
@@ -403,6 +415,7 @@ const CHOICE_KEYS: &[&str] = &[
     "heap_batch_resolve", "dropped_reason_stats", "join_wait_stats",
     "barrier_dedup_conditional", "route_lru_sampled", "tex_footprint_cache",
     "ds_store_reserve", "empty_list_stats", "fsr_barrier_stats", "tlas_reuse_stats",
+    "antilag2", "amd_neural", "amd_neural_fg", "amd_neural_preset",
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]

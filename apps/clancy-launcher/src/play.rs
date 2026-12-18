@@ -489,6 +489,12 @@ pub fn menu_choices(s: &Settings, layer: Option<&Layer>) -> (Values, Values) {
     file.push(("first_person", s.get("first_person").into()));
     // V-Sync: the F10 menu's own switch (each present waits for the screen's refresh).
     file.push(("vsync", s.get("vsync").into()));
+    // V4.26 AMD Anti-Lag 2 (the AMD tab's switch): written on/off at
+    // every Play, the same store F10 edits, so there is one truth and
+    // turning it off restores off. The engine turns it off by itself
+    // while frame generation runs; no variable carries it, so `extra`
+    // has no word here.
+    file.push(("antilag2", if s.on("antilag2") { "on" } else { "off" }.into()));
     // V4.16 quality groups (visible image decision, off by
     // default): on raises only that group to high; ultra
     // above it in write_title_inis still wins, so the groups
@@ -1809,6 +1815,23 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
     if matches!(s.get("kept_mips"), "2048" | "1536" | "1024") {
         set(&mut e, "CLANCY_KEPT_MIPS_MB", s.get("kept_mips").into());
     }
+    // V4.26 AMD Neural externo (suite AMDNR by 3zwr1, staged as the
+    // winmm.dll proxy by `amdneural::reconcile` at Play): the switch
+    // asks the engine for the XeSS multiplier the picker chose (the
+    // proxy is what can raise it past 2x on this card; the log's
+    // effective multiplier is the truth) and names the external suite
+    // in CLANCY_AMD_NEURAL. Off, or multiplier off, writes neither
+    // (the base XeSS choice above stands). Before `extra`, as every
+    // cell: extra keeps the last word. No preset sets these.
+    if s.on("amd_neural") {
+        set(&mut e, "CLANCY_AMD_NEURAL", "1".into());
+        if let Some(n) = crate::amdneural::fg_factor(s.get("amd_neural_fg")) {
+            set(&mut e, "CLANCY_XESS_FG", n.to_string());
+            if has_xess(Some(layer)) {
+                set(&mut e, "CLANCY_XESS_PATH", bin.join("xess").display().to_string());
+            }
+        }
+    }
     if s.on("heap_kernel_emit") {
         // K1 emission: candidates from the kernel watch index
         // (no by_watch scan), refresh from its bulk spans, plain
@@ -2049,6 +2072,21 @@ pub fn start(s: &Settings, layer: &Layer) -> anyhow::Result<Vec<String>> {
             eprintln!("saves not backed up: {e}");
         }
         unwritten = write_title_inis(s, layer, id)?;
+    }
+    // V4.26 AMD Neural staging reconcile: after the title inis, before
+    // the spawn, every Play (on or off), so a proxy left by a closed
+    // launcher is put right. It never blocks the Play and never
+    // downloads: a refusal/failure is named in the unwritten list the
+    // launcher shows, and the game opens without the proxy.
+    for warning in crate::amdneural::reconcile(
+        &layer.home,
+        &layer.bin,
+        s.on("amd_neural"),
+        crate::amdneural::fg_factor(s.get("amd_neural_fg")),
+        s.get("amd_neural_preset"),
+    ) {
+        eprintln!("{warning}");
+        unwritten.push(warning);
     }
     let stamp = crate::paths::stamp_now();
     let env = environment(s, layer, id.is_some(), &stamp);
@@ -4525,4 +4563,64 @@ mod tests {
         assert!(e.iter().any(|(n, v)| n == "CLANCY_CRASH_MINIDUMP" && v == "1"));
         let _ = std::fs::remove_dir_all(&d);
     }
+    #[test]
+    fn amd_tab_antilag2_and_neural_env_extra_wins_no_preset() {
+        // V4.26: antilag2 written on/off always (one truth with F10);
+        // amd_neural on + multiplier emits CLANCY_AMD_NEURAL and
+        // CLANCY_XESS_FG, extra keeps the last word, off emits neither,
+        // and no preset (engine or image) turns any of them on.
+        let mut s = Settings::default();
+        let (file, _) = menu_choices(&s, None);
+        assert_eq!(
+            file.iter().filter(|(n, _)| *n == "antilag2").map(|(_, v)| v.as_str()).collect::<Vec<_>>(),
+            ["off"]
+        );
+        s.set("antilag2", "on");
+        let (file, _) = menu_choices(&s, None);
+        assert_eq!(
+            file.iter().filter(|(n, _)| *n == "antilag2").map(|(_, v)| v.as_str()).collect::<Vec<_>>(),
+            ["on"]
+        );
+        assert!(crate::options::managed(&s).contains(&"antilag2"));
+        let d = scratch("amd-tab");
+        let layer = layer_in(&d, false, false);
+        let get = |e: &[(String, String)], name: &str| {
+            e.iter().find(|(n, _)| n == name).map(|(_, v)| v.clone())
+        };
+        let e = environment(&s, &layer, true, "0");
+        assert_eq!(get(&e, "CLANCY_AMD_NEURAL"), None);
+        s.set("amd_neural", "on");
+        s.set("amd_neural_fg", "4x");
+        let e = environment(&s, &layer, true, "0");
+        assert_eq!(get(&e, "CLANCY_AMD_NEURAL").as_deref(), Some("1"));
+        assert_eq!(get(&e, "CLANCY_XESS_FG").as_deref(), Some("4"));
+        s.set("amd_neural_fg", "6x");
+        let e = environment(&s, &layer, true, "0");
+        assert_eq!(get(&e, "CLANCY_XESS_FG").as_deref(), Some("6"));
+        s.set("extra", "CLANCY_XESS_FG=2;CLANCY_AMD_NEURAL=0");
+        let e = environment(&s, &layer, true, "0");
+        assert_eq!(get(&e, "CLANCY_XESS_FG").as_deref(), Some("2"), "extra wins");
+        assert_eq!(get(&e, "CLANCY_AMD_NEURAL").as_deref(), Some("0"), "extra wins");
+        s.set("extra", "");
+        s.set("amd_neural_fg", "off");
+        let e = environment(&s, &layer, true, "0");
+        assert_eq!(get(&e, "CLANCY_AMD_NEURAL").as_deref(), Some("1"));
+        assert_eq!(get(&e, "CLANCY_XESS_FG"), None, "multiplier off: base choice stands");
+        for preset in crate::profiles::ENGINE_PRESETS {
+            for flag in ["CLANCY_AMD_NEURAL", "CLANCY_XESS_FG", "CLANCY_ANTILAG2"] {
+                assert!(!preset.extra.contains(flag), "{} sets {flag}", preset.id);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&d);
+        for preset in crate::profiles::IMAGE_PRESETS {
+            for (key, _) in preset.settings {
+                assert!(
+                    !["antilag2", "amd_neural", "amd_neural_fg", "amd_neural_preset"].contains(key),
+                    "{} sets {key}",
+                    preset.id
+                );
+            }
+        }
+    }
+
 }

@@ -1,7 +1,7 @@
 //! The BIGBIG launcher (`BIGBIG.exe`): what `launcher.ps1` did, as a native window with
 //! no script behind it.
 //!
-//! Arguments: `--lang en|pt` (the launcher's language, over `launcher.ini`); `--page 0..7` (the
+//! Arguments: `--lang en|pt` (the launcher's language, over `launcher.ini`); `--page 0..8` (the
 //! page it opens on); `--dry-run` (no window: prints what PLAY would write and start, to the
 //! console it was started from); `--update` (no window: checks the BIGBIG repository's
 //! releases and says whether a newer BIGBIG is out; never the upstream Clancy); `--get-deps` (no window:
@@ -11,6 +11,7 @@
 #![windows_subsystem = "windows"]
 
 mod ab_compare;
+mod amdneural;
 mod cachesize;
 mod deps;
 mod donors;

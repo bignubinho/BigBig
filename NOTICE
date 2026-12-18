@@ -225,3 +225,15 @@ affiliated with or endorsed by any game's developer or publisher.
   AMD distant-texture launcher switches and the once-per-session RT
   hold (1.9.5 form), reimplemented in BIGBIG V4.02 from the release
   notes. GPL-3.0-or-later.
+
+External component, not in this tree and not distributed with BIGBIG:
+the AMDNR suite (AMDNR by 3zwr1, https://github.com/3zwr1/AMD-NR---OptiScaler,
+GPL-3.0 with its additional terms, built on OptiScaler, GPL-3.0), which
+the BIGBIG launcher can download from the author's official release at
+the player's click on the AMD tab (V4.26) and stage beside the game
+while its switch is on. Its components keep their own licences (Mochi
+by mochizuki0323, MIT; Intel XeSS parts under Intel's licence, which
+accompanies the suite). No AMDNR/OptiScaler code or binary is copied
+into this repository, and the neural network weights are not included
+anywhere: they are generated locally by the author's program from the
+player's own nvngx_dlssnr.dll.

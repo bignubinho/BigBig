@@ -1,4 +1,4 @@
-//! Intel XeSS frame generation (`CLANCY_XESS_FG=<2..4>`, the multiplier: 2x to 4x, within what the card offers) from
+//! Intel XeSS frame generation (`CLANCY_XESS_FG=<2..6>`, the multiplier: 2x to 6x, within what the card offers; past 2x off Intel only with the external AMDNR proxy staged, V4.26) from
 //! Intel's `libxess_fg.dll` and `libxell.dll` in `CLANCY_XESS_PATH`. Unlike [`crate::dlssfg`], whose own pacer shows
 //! the frames it generates, XeSS FG is a swap chain: Intel's proxy is made in place of ours ([`swap_chain`]) and
 //! generates and paces the frames itself at each present. It needs Intel's latency library (XeLL) beside it, whose
@@ -141,10 +141,22 @@ struct Api {
 static API: OnceLock<Result<Api, String>> = OnceLock::new();
 static VERSION: OnceLock<String> = OnceLock::new();
 
-/// The multiplier asked for (`CLANCY_XESS_FG`: 2 to 4; anything else: off).
+/// The multiplier asked for (`CLANCY_XESS_FG`: 2 to 6; anything else: off).
+/// 3x-4x are Intel's on its own cards; 5x-6x only exist with the external
+/// AMDNR proxy raising the library's cap (V4.26) -- the effective
+/// multiplier is still clamped to what the card/library offers and logged.
 fn asked() -> u32 {
     static ASKED: OnceLock<u32> = OnceLock::new();
-    *ASKED.get_or_init(|| std::env::var("CLANCY_XESS_FG").ok().and_then(|v| v.trim().trim_end_matches(['x', 'X']).parse().ok()).filter(|n| (2..=4).contains(n)).unwrap_or(0))
+    *ASKED.get_or_init(|| parse_asked(std::env::var("CLANCY_XESS_FG").ok().as_deref()))
+}
+
+/// `CLANCY_XESS_FG` as a multiplier: 2 to 6 (a trailing `x` allowed),
+/// anything else off. Pure, for the test.
+fn parse_asked(value: Option<&str>) -> u32 {
+    value
+        .and_then(|v| v.trim().trim_end_matches(['x', 'X']).parse().ok())
+        .filter(|n| (2..=6).contains(n))
+        .unwrap_or(0)
 }
 
 /// XeSS frame generation is asked for in this run (the upscaler dispatch then gathers its inputs).
@@ -589,5 +601,22 @@ pub(crate) fn after_present() {
             tracing::info!(shown = status.frames_presented, "XeSS frame generation: generating");
         }
         SHOWN_EACH.store(status.frames_presented, Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_asked;
+
+    #[test]
+    fn asked_multiplier_clamps_2_to_6() {
+        assert_eq!(parse_asked(None), 0);
+        assert_eq!(parse_asked(Some("1")), 0);
+        assert_eq!(parse_asked(Some("2")), 2);
+        assert_eq!(parse_asked(Some("4x")), 4);
+        assert_eq!(parse_asked(Some("5")), 5);
+        assert_eq!(parse_asked(Some("6X")), 6);
+        assert_eq!(parse_asked(Some("7")), 0);
+        assert_eq!(parse_asked(Some("junk")), 0);
     }
 }

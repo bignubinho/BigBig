@@ -162,6 +162,8 @@ pub fn managed(s: &Settings) -> Vec<&'static str> {
         "traffic_density",
         "first_person",
         "vsync",
+        // V4.26: Anti-Lag 2 is the AMD tab's switch, written at each Play.
+        "antilag2",
         // menu_style.ini, at each Play.
         "display_mode",
         "output",

@@ -29,7 +29,7 @@ use crate::settings::Settings;
 use crate::system::{self, Hardware, RES_SIZES};
 use crate::texts::{Lang, fmt, text};
 use crate::services::Progress;
-use crate::{ab_compare, cachesize, deps, donors, mods, optiscaler, options, play, preflight, profiles, services, update};
+use crate::{ab_compare, amdneural, cachesize, deps, donors, mods, optiscaler, options, play, preflight, profiles, services, update};
 
 mod ui_colors {
     use eframe::egui::Color32;
@@ -183,9 +183,10 @@ fn icon(points: f32) -> FontId {
     FontId::new(pt(points), FontFamily::Name("icons".into()))
 }
 
-/// The eight functional pages underneath the areas: id, text key, glyph. Their ids are
-/// what `last_tab` stores and Ctrl+1..8 reaches, so they never change with the layout.
-const PAGES: [(&str, &str, char); 8] = [
+/// The nine functional pages underneath the areas: id, text key, glyph. Their ids are
+/// what `last_tab` stores and Ctrl+1..9 reaches, so they never change with the layout.
+/// V4.26: the AMD page joins at the end (index 8), so no existing index moves.
+const PAGES: [(&str, &str, char); 9] = [
     ("game", "tab_game", '\u{E7FC}'),
     ("display", "tab_display", '\u{E7F4}'),
     ("quality", "tab_quality", '\u{E91B}'),
@@ -194,15 +195,17 @@ const PAGES: [(&str, &str, char); 8] = [
     ("advanced", "tab_advanced", '\u{E9E9}'),
     ("mods", "tab_mods", '\u{EA86}'),
     ("tools", "tab_tools", '\u{E90F}'),
+    ("amd", "tab_amd", '\u{E950}'),
 ];
 
 /// BIGBIG's own areas on the tab bar: id, label key, description key and the first
 /// functional page each one opens. Grafico joins Display+Quality, Controles joins
 /// Controls+Options, Jogo e Mod is Mods and Suporte/Apoio joins Tools with Advanced
 /// behind an explicit gate.
-const AREAS: [(&str, &str, &str, usize); 6] = [
+const AREAS: [(&str, &str, &str, usize); 7] = [
     ("inicio", "area_start", "area_start_desc", 0),
     ("grafico", "area_image", "area_image_desc", 1),
+    ("amd", "area_amd", "area_amd_desc", 8),
     ("controles", "area_drive", "area_drive_desc", 3),
     ("jogo_mod", "area_workshop", "area_workshop_desc", 6),
     ("avancado", "tab_advanced", "area_advanced_desc", 5),
@@ -214,10 +217,11 @@ fn area_of(page: usize) -> usize {
     match page {
         0 => 0,
         1 | 2 => 1,
-        3 | 4 => 2,
-        6 => 3,
-        5 => 4,
-        _ => 5,
+        8 => 2,
+        3 | 4 => 3,
+        6 => 4,
+        5 => 5,
+        _ => 6,
     }
 }
 
@@ -246,11 +250,11 @@ const SEARCH_INDEX: &[(&str, usize)] = &[
     ("cell_card_fetch_one_barrier", 5), ("cell_card_state_hoist", 5),
     ("cell_shader_opt_scan", 5), ("cell_shader_licm_probe", 5),
     ("cell_recording_order", 5), ("cell_recording_boost", 5),
-    ("cell_lens_prepass_skip", 5), ("cell_stream_pool_12g", 5),
+    ("cell_stream_pool_12g", 5),
     ("cell_xma_simd", 5), ("cell_hybrid_um_shadow", 5),
     ("cell_barrier_batch", 5), ("cell_slab_reuse", 5), ("cell_async_log", 5), ("cell_heap_compare_sample", 5), ("cell_card_before_lazy", 5), ("cell_send_early_out", 5), ("cell_pipeline4", 5), ("cell_drain_carry", 5),
-    ("cell_fsr_fg_proxy", 5), ("cell_recording_time_sample", 5), ("cell_vram_governor_enforce", 5), ("cell_denoiser_raw", 5), ("cell_quality_shadows", 5), ("cell_quality_rt", 5), ("cell_quality_reflection", 5),
-    ("cell_rt_reduced", 5), ("cell_rt_no_hits", 5),
+    ("cell_recording_time_sample", 5), ("cell_vram_governor_enforce", 5), ("cell_denoiser_raw", 5), ("cell_quality_shadows", 5), ("cell_quality_rt", 5), ("cell_quality_reflection", 5),
+    ("cell_rt_no_hits", 5),
     ("cell_thin_empty_skip", 5), ("cell_dispatch_clamp", 5), ("cell_made_ready", 5), ("cell_mips_visible_prio", 5), ("cell_mips_expected_boost", 5), ("cell_mips_take_unlocked", 5), ("cell_reaper_batch", 5),
     ("cell_pace_precise", 5), ("cell_card_compare_merge_runs", 5), ("cell_antiflash_count", 5), ("cell_compiler_guard", 5), ("cell_mip_bias", 5), ("cell_zlib_store", 5), ("cell_no_shader_replace", 5),
     ("cell_texture_distance_high_mat", 5), ("cell_ds_yield", 5), ("cell_inflate_libdeflate", 5), ("cell_ds_tex_prio", 5), ("cell_landing_prio", 5), ("cell_queue_why_stats", 5), ("cell_cull_suspect_stats", 5),
@@ -266,6 +270,9 @@ const SEARCH_INDEX: &[(&str, usize)] = &[
     ("cell_barrier_dedup_conditional", 5), ("cell_route_lru_sampled", 5),
     ("cell_tex_footprint_cache", 5), ("cell_ds_store_reserve", 5),
     ("cell_empty_list_stats", 5), ("cell_fsr_barrier_stats", 5), ("cell_tlas_reuse_stats", 5),
+    ("amd_neural", 8), ("amd_neural_fg", 8), ("amd_neural_preset", 8),
+    ("amd_suite", 8), ("amd_antilag", 8), ("aniso16", 8), ("amd_texdist", 8),
+    ("cell_lens_prepass_skip", 8), ("cell_fsr_fg_proxy", 8), ("cell_rt_reduced", 8),
     ("mods_load", 6), ("store_ultimate", 6), ("store_vice_city", 6),
     ("spotify_title", 6), ("os_title", 6),
     ("t_ab", 7), ("t_zip", 7), ("t_logs", 7), ("t_cache", 7),
@@ -433,6 +440,9 @@ enum Work {
     MoveCache(PathBuf, PathBuf),
     /// OptiScaler (or MFG Unlocker) installed in `bin`; NVIDIA Streamline fetched first (`true`).
     OptiScaler(optiscaler::Part, bool),
+    /// The external AMDNR suite downloaded into `amdnr\` (the AMD tab's
+    /// button only, never at Play).
+    AmdNeural,
 }
 
 struct Task {
@@ -482,6 +492,8 @@ enum Then {
     VirtualMemory,
     /// OptiScaler (or MFG Unlocker) downloaded and installed (the Mods page).
     OptiScaler(optiscaler::Part),
+    /// The external AMDNR suite downloaded (the AMD tab, asked first).
+    AmdNeural,
     /// A newer BIGBIG release, downloaded and installed over this folder.
     Update(update::Release),
     /// The kept previous version, restored over this folder (one click
@@ -936,6 +948,8 @@ impl App {
             "CLANCY_EMPTY_LIST_STATS" => Some("cell_empty_list_stats"),
             "CLANCY_FSR_BARRIER_STATS" => Some("cell_fsr_barrier_stats"),
             "CLANCY_TLAS_REUSE_STATS" => Some("cell_tlas_reuse_stats"),
+            "CLANCY_AMD_NEURAL" => Some("amd_neural"),
+            "CLANCY_XESS_FG" => Some("amd_neural_fg"),
             _ => None,
         };
         match key {
@@ -1363,6 +1377,13 @@ impl App {
                     self.start_task(Work::OptiScaler(part, streamline));
                 }
             }
+            Then::AmdNeural => {
+                if let Some(info) = paths::game_running_info() {
+                    self.say(format!("{} {}", self.t("m_close_game"), info.describe()), Kind::Warning);
+                } else {
+                    self.start_task(Work::AmdNeural);
+                }
+            }
         }
     }
 
@@ -1776,6 +1797,19 @@ impl App {
                 ("shadow".into(), t("v_shadow")),
                 ("enforce".into(), t("v_enforce")),
             ],
+            // V4.26 AMD Neural externo: multiplier and neural preset.
+            "amd_neural_fg" => vec![
+                ("off".into(), t("v_off_f")),
+                ("3x".into(), "3\u{d7}".into()),
+                ("4x".into(), "4\u{d7}".into()),
+                ("5x".into(), "5\u{d7}".into()),
+                ("6x".into(), "6\u{d7}".into()),
+            ],
+            "amd_neural_preset" => vec![
+                ("quality".into(), t("v_amd_preset_quality")),
+                ("balanced".into(), t("v_amd_preset_balanced")),
+                ("lowlatency".into(), t("v_amd_preset_lowlatency")),
+            ],
             _ => Vec::new(),
         };
         pairs.into_iter().unzip()
@@ -1969,6 +2003,11 @@ impl App {
                 let (from, to) = (from.clone(), to.clone());
                 std::thread::spawn(move || {
                     let _ = tx.send(paths::move_cache(&from, &to, &p).map(|()| Vec::new()).map_err(|e| e.to_string()));
+                });
+            }
+            Work::AmdNeural => {
+                std::thread::spawn(move || {
+                    let _ = tx.send(amdneural::download(&layer.home, &p).map_err(told));
                 });
             }
             Work::OptiScaler(part, streamline) => {
@@ -2220,6 +2259,12 @@ impl App {
                         (_, Err(e)) => self.say(fmt(self.t("m_os_failed"), &[&e]), Kind::Warning),
                     }
                 }
+                (Some(Work::AmdNeural), Ok(_)) => {
+                    self.say(fmt(self.t("m_amdneural_done"), &[amdneural::SUITE_VERSION]), Kind::Info);
+                }
+                (Some(Work::AmdNeural), Err(e)) => {
+                    self.say(fmt(self.t("m_amdneural_failed"), &[&e]), Kind::Warning);
+                }
                 (Some(Work::Deps(_)), Ok(lines)) => {
                     self.say(fmt(self.t("m_deps_done"), &[&lines.join("
 ")]), Kind::Info);
@@ -2272,7 +2317,7 @@ impl App {
         let mut play = false;
         ctx.input(|i| {
             if i.modifiers.ctrl && !i.modifiers.alt {
-                let keys = [egui::Key::Num1, egui::Key::Num2, egui::Key::Num3, egui::Key::Num4, egui::Key::Num5, egui::Key::Num6, egui::Key::Num7, egui::Key::Num8];
+                let keys = [egui::Key::Num1, egui::Key::Num2, egui::Key::Num3, egui::Key::Num4, egui::Key::Num5, egui::Key::Num6, egui::Key::Num7, egui::Key::Num8, egui::Key::Num9];
                 for (n, k) in keys.iter().enumerate() {
                     if i.key_pressed(*k) {
                         self.page = n;
@@ -3357,8 +3402,9 @@ impl App {
         let mut chips: Vec<String> = match area {
             0 => vec![self.label_of("console", self.s.get("console")), self.label_of("resolution", self.s.get("resolution"))],
             1 => vec![self.label_of("upscaler", self.s.get("upscaler")), self.label_of("frame_generation", self.s.get("frame_generation")), self.label_of("texture_detail", self.s.get("texture_detail"))],
-            2 => vec![self.label_of("input", self.s.get("input")), self.label_of("prompts", self.s.get("prompts"))],
-            3 => vec![if self.s.on("mods") { self.t("mods_load").to_owned() } else { self.t("off").to_owned() }],
+            2 => vec![self.t("amd_neural").to_owned(), self.label_of("amd_neural_fg", self.s.get("amd_neural_fg"))],
+            3 => vec![self.label_of("input", self.s.get("input")), self.label_of("prompts", self.s.get("prompts"))],
+            4 => vec![if self.s.on("mods") { self.t("mods_load").to_owned() } else { self.t("off").to_owned() }],
             _ => vec![self.t("t_logs").to_owned(), self.t("t_cache").to_owned(), self.t("extra_title").to_owned()],
         };
         let changed = self.s.diff(&self.session_start).len();
@@ -4102,13 +4148,14 @@ impl App {
                 ui.add_space(18.0);
                 self.page_quality(ui);
             }
-            2 => {
+            2 => self.page_amd(ui),
+            3 => {
                 self.page_controls(ui);
                 ui.add_space(18.0);
                 self.page_options(ui);
             }
-            3 => self.page_mods(ui),
-            4 => self.page_advanced(ui),
+            4 => self.page_mods(ui),
+            5 => self.page_advanced(ui),
             _ => self.page_tools(ui),
         }
     }
@@ -4259,6 +4306,10 @@ impl App {
                 "weather_fix" => "weather",
                 "anisotropy_16x" => "aniso16",
                 "amd_texture_distance" => "amd_texdist",
+                "antilag2" => "amd_antilag",
+                "amd_neural" => "amd_neural",
+                "amd_neural_fg" => "amd_neural_fg",
+                "amd_neural_preset" => "amd_neural_preset",
                 "drain_visible_extra" => "cell_drain_extra",
                 "diag_counters" => "cell_diag",
                 "detile_joblist" => "cell_detile_joblist",
@@ -5191,12 +5242,9 @@ impl App {
         // the measured cost in the note, and where `extra` (a preset)
         // already sets the variable the page says so -- the switch is
         // never silently not the truth.
-        head(ui, self.t("grp_image"), false);
-        self.toggle_card(ui, "anisotropy_16x", "aniso16", "aniso16_note", true);
-        let gpu = self.hw.as_ref().map(|h| (h.gpu.as_str(), h.vram_gb));
-        if play::amd_texture_distance_visible(gpu) {
-            self.toggle_card(ui, "amd_texture_distance", "amd_texdist", "amd_texdist_note", true);
-        }
+        // V4.26: the AMD image switches (AF 16x, distant texture) moved
+        // to the AMD tab, same keys; the extra-override banner below
+        // stays here where the preset chips are.
         let mut image_extra: Vec<String> = Vec::new();
         for (name, screen) in [
             ("CLANCY_ANISOTROPY", if self.s.on("anisotropy_16x") { "16" } else { "off" }),
@@ -5243,6 +5291,91 @@ impl App {
             && let Err(e) = play::ultra_off(layer, self.s.get("game_dir"))
         {
             eprintln!("ultra quality not put back: {e}");
+        }
+    }
+
+
+    /// V4.26 AMD tab: the AMD controls in one place -- the external
+    /// AMDNR suite (AMDNR by 3zwr1, downloaded only by the button here,
+    /// never shipped, never at Play), Anti-Lag 2, and the cards moved
+    /// from Grafico/Avançado with the same keys (AF 16x, distant
+    /// texture, lens pre-pass skip, FSR FG proxy, reduced RT). On a
+    /// known non-AMD card the area stays visible (search and last_tab
+    /// keep working) with a banner and the cards disabled.
+    fn page_amd(&mut self, ui: &mut egui::Ui) {
+        let gpu_name = self.hw.as_ref().map(|h| h.gpu.to_ascii_uppercase());
+        let known_non_amd = gpu_name
+            .as_deref()
+            .is_some_and(|n| !n.contains("AMD") && !n.contains("RADEON"));
+        let amd = !known_non_amd;
+        if known_non_amd {
+            banner(ui, self.t("amd_not_amd"), true);
+        }
+        head(ui, self.t("grp_amd_neural"), true);
+        // Suite status + the only download button (asked first, with
+        // size, source, licence and antivirus said out loud).
+        let (state, present) = match &self.root.layer {
+            Some(layer) => {
+                let st = amdneural::status(&layer.home);
+                let dir = amdneural::suite_dir(&layer.home).display().to_string();
+                let state = match (&st.version, st.present) {
+                    (Some(v), true) => fmt(self.t("amd_suite_state_on"), &[v, &dir]),
+                    (None, true) => fmt(self.t("amd_suite_state_present"), &[&dir]),
+                    _ => fmt(self.t("amd_suite_state_none"), &[&dir]),
+                };
+                (state, st.present)
+            }
+            None => (self.t("m_no_layer").to_owned(), false),
+        };
+        let note = format!("{}\n{state}", self.t("amd_suite_note"));
+        let busy = self.task.is_some();
+        let mut get = false;
+        card(ui, self.t("amd_suite"), &note, amd && !busy && self.root.layer.is_some(), |ui| {
+            if button(ui, self.t("amd_suite_get"), !present, 220.0, 38.0).clicked() {
+                get = true;
+            }
+        });
+        if let Some(task) = &self.task
+            && let Work::AmdNeural = task.work
+        {
+            let p = task.progress.lock().map(|p| p.clone()).unwrap_or_default();
+            banner(ui, &format!("\u{2026} {p}"), false);
+        }
+        if get {
+            if let Some(info) = paths::game_running_info() {
+                self.say(format!("{} {}", self.t("m_close_game"), info.describe()), Kind::Warning);
+            } else if let Some(layer) = &self.root.layer {
+                let dir = amdneural::suite_dir(&layer.home).display().to_string();
+                let mb = (amdneural::TOTAL_BYTES >> 20).to_string();
+                let ask = fmt(
+                    self.t("m_amdneural_get"),
+                    &[amdneural::SUITE_VERSION, &mb, &dir, amdneural::PAGE],
+                );
+                self.ask(ask, Kind::Question, Then::AmdNeural);
+            }
+        }
+        self.toggle_card(ui, "amd_neural", "amd_neural", "amd_neural_note", amd);
+        let neural_on = self.s.on("amd_neural");
+        self.picker_card(ui, "amd_neural_fg", "amd_neural_fg", "amd_neural_fg_note", amd && neural_on);
+        self.picker_card(ui, "amd_neural_preset", "amd_neural_preset", "amd_neural_preset_note", amd && neural_on);
+        head(ui, self.t("grp_amd_latency"), false);
+        self.toggle_card(ui, "antilag2", "amd_antilag", "amd_antilag_note", amd);
+        head(ui, self.t("grp_amd_image"), false);
+        self.toggle_card(ui, "anisotropy_16x", "aniso16", "aniso16_note", amd);
+        let gpu = self.hw.as_ref().map(|h| (h.gpu.as_str(), h.vram_gb));
+        if play::amd_texture_distance_visible(gpu) {
+            self.toggle_card(ui, "amd_texture_distance", "amd_texdist", "amd_texdist_note", amd);
+        }
+        self.toggle_card(ui, "lens_prepass_skip", "cell_lens_prepass_skip", "cell_lens_prepass_skip_note", amd);
+        head(ui, self.t("grp_amd_frames"), false);
+        self.toggle_card(ui, "fsr_fg_proxy", "cell_fsr_fg_proxy", "cell_fsr_fg_proxy_note", amd);
+        head(ui, self.t("grp_amd_rt"), false);
+        let was_rt_reduced = self.s.on("rt_reduced");
+        self.toggle_card(ui, "rt_reduced", "cell_rt_reduced", "cell_rt_reduced_note", amd);
+        if was_rt_reduced && !self.s.on("rt_reduced") && let Some(layer) = &self.root.layer
+            && let Err(e) = play::rt_reduced_off(layer, self.s.get("game_dir"))
+        {
+            eprintln!("reduced ray tracing not put back: {e}");
         }
     }
 
@@ -5482,7 +5615,7 @@ impl App {
         self.toggle_card(ui, "recording_order", "cell_recording_order", "cell_recording_order_note", true);
         let order_on = self.s.on("recording_order");
         self.toggle_card(ui, "recording_boost", "cell_recording_boost", "cell_recording_boost_note", order_on);
-        self.toggle_card(ui, "lens_prepass_skip", "cell_lens_prepass_skip", "cell_lens_prepass_skip_note", true);
+        // V4.26: lens_prepass_skip moved to the AMD tab, same key.
         self.toggle_card(ui, "stream_pool_12g", "cell_stream_pool_12g", "cell_stream_pool_12g_note", true);
         self.toggle_card(ui, "xma_simd", "cell_xma_simd", "cell_xma_simd_note", true);
         self.toggle_card(ui, "hybrid_um_shadow", "cell_hybrid_um_shadow", "cell_hybrid_um_shadow_note", true);
@@ -5497,7 +5630,7 @@ impl App {
         self.toggle_card(ui, "send_early_out", "cell_send_early_out", "cell_send_early_out_note", true);
         self.toggle_card(ui, "pipeline_inworld_4", "cell_pipeline4", "cell_pipeline4_note", true);
         self.toggle_card(ui, "drain_carry", "cell_drain_carry", "cell_drain_carry_note", true);
-        self.toggle_card(ui, "fsr_fg_proxy", "cell_fsr_fg_proxy", "cell_fsr_fg_proxy_note", true);
+        // V4.26: fsr_fg_proxy moved to the AMD tab, same key.
         self.toggle_card(ui, "recording_time_sample", "cell_recording_time_sample", "cell_recording_time_sample_note", true);
         self.toggle_card(ui, "vram_governor_enforce", "cell_vram_governor_enforce", "cell_vram_governor_enforce_note", true);
         self.toggle_card(ui, "denoiser_raw", "cell_denoiser_raw", "cell_denoiser_raw_note", true);
@@ -5522,17 +5655,9 @@ impl App {
         {
             eprintln!("quality group not put back: {e}");
         }
-        // V4.17 RT cells: reduced ray tracing puts its low
-        // keys back to default when turned off; the no-hits
-        // diagnostic is a plain variable switch, off by
-        // default, picture broken on purpose.
-        let was_rt_reduced = self.s.on("rt_reduced");
-        self.toggle_card(ui, "rt_reduced", "cell_rt_reduced", "cell_rt_reduced_note", true);
-        if was_rt_reduced && !self.s.on("rt_reduced") && let Some(layer) = &self.root.layer
-            && let Err(e) = play::rt_reduced_off(layer, self.s.get("game_dir"))
-        {
-            eprintln!("reduced ray tracing not put back: {e}");
-        }
+        // V4.17 RT cells: the no-hits diagnostic is a plain variable
+        // switch, off by default, picture broken on purpose. V4.26:
+        // rt_reduced moved to the AMD tab, same key and same put-back.
         self.toggle_card(ui, "rt_no_hits", "cell_rt_no_hits", "cell_rt_no_hits_note", true);
         self.toggle_card(ui, "thin_empty_skip", "cell_thin_empty_skip", "cell_thin_empty_skip_note", true);
         self.toggle_card(ui, "dispatch_clamp", "cell_dispatch_clamp", "cell_dispatch_clamp_note", true);
@@ -6783,7 +6908,7 @@ impl eframe::App for App {
         }
         self.s.set("last_tab", PAGES[self.page].0);
         // The mods folders read again when Jogo e Mod is next shown.
-        if area_of(self.page) != 3 {
+        if area_of(self.page) != 4 {
             self.mods_view = None;
         }
         if enter && self.root.layer.is_some() {
@@ -7028,8 +7153,8 @@ mod ui_tests {
     #[test]
     fn areas_group_every_functional_page_once() {
         let grouped: Vec<usize> = (0..PAGES.len()).map(area_of).collect();
-        assert_eq!(grouped, vec![0, 1, 1, 2, 2, 4, 3, 5]);
-        assert_eq!(AREAS.len(), 6);
+        assert_eq!(grouped, vec![0, 1, 1, 3, 3, 5, 4, 6, 2]);
+        assert_eq!(AREAS.len(), 7);
         for (_, _, _, first) in AREAS {
             assert!(first < PAGES.len());
         }
