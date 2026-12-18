@@ -4653,6 +4653,7 @@ mod tests {
         let shader = Arc::new(Shader {
             stage,
             cull: false,
+            night_window_cull: false,
             hash: name.to_owned(),
             container: Default::default(),
             translated: OnceLock::new(),
@@ -4667,6 +4668,7 @@ mod tests {
         Arc::new(Shader {
             stage,
             cull: false,
+            night_window_cull: false,
             hash: name.to_owned(),
             container: Default::default(),
             translated: OnceLock::new(),

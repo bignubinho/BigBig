@@ -5255,6 +5255,34 @@ impl State {
             // SAFETY: an open list with everything set.
             _ => unsafe { list.list.Dispatch(x, y, z) },
         }
+        // V4.29 night window barrier (Bogdy 2.6.0 idea, our own
+        // code): right after the lit-window emissives cull
+        // dispatch (in parts too: one barrier), order its UAV
+        // writes before the shading that reads them. AMD only,
+        // switchable (`CLANCY_NIGHT_WINDOW_BARRIER=0`); a dropped
+        // dispatch never reaches here, so nothing is ordered for
+        // a dispatch that did not run. The counter is the judge
+        // of presence beside the night A/B: dispatches seen of
+        // this program against barriers recorded.
+        if p.stages.iter().any(|s| s.shader.night_window_cull) {
+            static NIGHT_DISPATCHES: AtomicU64 = AtomicU64::new(0);
+            static NIGHT_BARRIERS: AtomicU64 = AtomicU64::new(0);
+            let dispatches = NIGHT_DISPATCHES.fetch_add(1, Ordering::Relaxed) + 1;
+            let mut barriers = NIGHT_BARRIERS.load(Ordering::Relaxed);
+            if crate::perf_flags::night_window_barrier()
+                && crate::host::host().is_some_and(|h| h.is_amd())
+            {
+                crate::barriers::wait(list, crate::barriers::Wait::NightWindowCull);
+                barriers = NIGHT_BARRIERS.fetch_add(1, Ordering::Relaxed) + 1;
+            }
+            if dispatches == 1 || dispatches % 1_000 == 0 {
+                tracing::info!(
+                    dispatches,
+                    barriers,
+                    "night barrier v1: lit-window cull dispatches seen, barriers recorded (CLANCY_NIGHT_WINDOW_BARRIER, AMD only)"
+                );
+            }
+        }
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]

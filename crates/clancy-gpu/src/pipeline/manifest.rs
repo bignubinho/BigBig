@@ -163,6 +163,9 @@ const RUNTIME_ONLY: &[&str] = &[
     "CLANCY_CULL_FIRST_EXTRA",
     "CLANCY_QUEUE_WHY_STATS",
     "CLANCY_CULL_SUSPECT_STATS",
+    // V4.29: the night window barrier orders a dispatch, it
+    // changes no pipeline description.
+    "CLANCY_NIGHT_WINDOW_BARRIER",
     // V4.21 three-front cells: counters, a shadow and
     // the cache carry change no pipeline description;
     // toggling one never cools the manifest.

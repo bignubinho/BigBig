@@ -11,6 +11,43 @@ Base: Clancy oficial v1.8.3, fork lado a lado, oficial intacto como rollback.
 Hardware de medição: RX 9070 16 GB + Ryzen 5 5600 + 32 GB DDR4-3200,
 2560×1440. Meta: tudo no full, 35 fps nativos, sem gráfico feio.
 
+## V4.29 - menos engasgo e correções visuais (ideias do Bogdy 2.6.0)
+
+- **Janelas acesas à noite sem piscar (só AMD)**: depois de
+  calcular quais janelas estão acesas, o jogo agora espera essa
+  conta terminar antes de desenhar a luz — contra a piscada das
+  janelas e luzes de prédio à noite. Interruptor no Avançado
+  ("Janelas acesas à noite sem piscar (AMD)"), ligado e
+  desligável; em placa que não é AMD não faz nada. O registro
+  conta quantas vezes a conta rodou e quantas esperas entraram
+  (`night barrier v1`), para o teste noturno comparar ligado e
+  desligado na mesma área. É hipótese em teste, não correção
+  provada, e nenhum ganho de FPS é declarado.
+- **Guardar textura por uso virou interruptor**: textura guardada
+  que nunca foi reusada sai primeiro da memória e a que já foi
+  reusada fica protegida — já estava ligado escondido no ajuste
+  manual, agora é o interruptor "Guardar textura por uso" no
+  Avançado, ligado e desligável, sem duas fontes mandando.
+- **Proteção pós-falha segura também o reaproveitar espaço
+  livre**: nas 3 aberturas protegidas depois que a placa ou o
+  driver para, o reaproveitamento de espaço de cópias também
+  fica desligado, junto dos ajustes arriscados que já ficavam.
+- **Entrada sem entidade não derruba mais**: uma entrada da
+  lista de instâncias sem entidade podia fazer o jogo ler
+  endereço inválido ao montar o aviso de objeto não segurado;
+  agora é contada no registro (junto das entradas puladas com
+  objeto não segurado, sem spam) e nunca lida.
+- **XeSS não recebe nitidez, e agora está escrito**: o F10 e o
+  launcher dizem que a nitidez do upscaler vale só para FSR e
+  DLSS; com XeSS ela não é aplicada.
+- **Aviso de memória da placa ocupada**: se outro programa
+  estiver usando mais de 1 GB da memória da placa, o Início
+  avisa o nome e quanto (e o preflight registra). Só avisa,
+  não bloqueia o Play; interruptor no Avançado, ligado e
+  desligável.
+- Crédito das ideias ao Bogdy 2.6.0 no NOTICE; nenhum código
+  do Bogdy foi lido ou copiado, tudo reimplementado no nosso.
+
 ## V4.28 - proteção depois que a placa de vídeo para
 
 - **Proteção pós-falha (ideia do Bogdy 2.6.0, código nosso)**:

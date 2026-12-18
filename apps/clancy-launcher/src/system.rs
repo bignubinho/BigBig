@@ -162,6 +162,155 @@ fn power_reason(saver: bool, battery: bool, on_ac: bool, plan: &str, overlay: &s
     }
 }
 
+/// Another program holding more than this much dedicated card
+/// memory is named in the launcher (V4.29, Bogdy 2.6.0 idea, our
+/// own code): 1 GiB, strictly over.
+pub const VRAM_OTHER_MIN_BYTES: f64 = 1_073_741_824.0;
+
+/// The pid a `GPU Process Memory` instance names
+/// (`pid_<n>_luid_..._phys_<n>`), if it names one. Pure.
+fn vram_pid(instance: &str) -> Option<u32> {
+    let rest = instance.strip_prefix("pid_")?;
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    (!digits.is_empty()).then(|| digits.parse().ok()).flatten()
+}
+
+/// The other program over the line, from per-instance dedicated
+/// bytes summed by process: `(name, bytes)` of the largest,
+/// excluding this launcher (`own`), the game/launcher image
+/// itself (`BigBig.exe`, ours either way) and the system pids.
+/// An unnamed pid is said as `pid <n>`, never invented. Pure.
+fn vram_hog_from(
+    instances: &[(String, f64)],
+    names: &std::collections::HashMap<u32, String>,
+    own: u32,
+) -> Option<(String, f64)> {
+    let mut by_pid: std::collections::HashMap<u32, f64> = std::collections::HashMap::new();
+    for (instance, bytes) in instances {
+        if let Some(pid) = vram_pid(instance)
+            && pid > 4
+            && pid != own
+            && bytes.is_finite()
+            && *bytes > 0.0
+        {
+            *by_pid.entry(pid).or_default() += bytes;
+        }
+    }
+    by_pid
+        .into_iter()
+        .filter(|(pid, bytes)| {
+            *bytes > VRAM_OTHER_MIN_BYTES
+                && !names.get(pid).is_some_and(|n| n.eq_ignore_ascii_case("BigBig.exe"))
+        })
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(pid, bytes)| (names.get(&pid).cloned().unwrap_or_else(|| format!("pid {pid}")), bytes))
+}
+
+/// `(program, GB with one decimal)` of the other program holding
+/// over 1 GiB of dedicated card memory, read from the PDH counter
+/// `\GPU Process Memory(*)\Dedicated Usage` summed by process;
+/// `None` where none is over the line or the counter cannot be
+/// read (said as none, never a made-up number). Read on demand
+/// and cached by the caller: this opens a PDH query and a process
+/// snapshot, so it is not for every frame. It blocks nothing.
+pub fn other_vram_hog() -> Option<(String, String)> {
+    let instances = vram_instances();
+    if instances.is_empty() {
+        return None;
+    }
+    let (name, bytes) = vram_hog_from(&instances, &process_names(), std::process::id())?;
+    Some((name, format!("{:.1}", bytes / VRAM_OTHER_MIN_BYTES)))
+}
+
+/// Every process's image name by pid, from one snapshot.
+fn process_names() -> std::collections::HashMap<u32, String> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+    let mut names = std::collections::HashMap::new();
+    // SAFETY: a snapshot of our own, walked with a sized entry and closed.
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == INVALID_HANDLE_VALUE {
+            return names;
+        }
+        let mut entry =
+            PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        let mut more = Process32FirstW(snap, &mut entry) != 0;
+        while more {
+            let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
+            names.insert(entry.th32ProcessID, String::from_utf16_lossy(&entry.szExeFile[..len]));
+            more = Process32NextW(snap, &mut entry) != 0;
+        }
+        CloseHandle(snap);
+    }
+    names
+}
+
+/// The wildcard counter's values by instance, as doubles (an
+/// instance without a valid value left out); empty where PDH or
+/// the counter is unavailable.
+fn vram_instances() -> Vec<(String, f64)> {
+    use windows_sys::Win32::System::Performance::{
+        PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE, PDH_MORE_DATA, PdhAddEnglishCounterW,
+        PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterArrayW, PdhOpenQueryW,
+    };
+    let mut query = std::ptr::null_mut();
+    // SAFETY: a query of our own on this machine, closed below.
+    if unsafe { PdhOpenQueryW(std::ptr::null(), 0, &mut query) } != 0 {
+        return Vec::new();
+    }
+    let path: Vec<u16> = r"\GPU Process Memory(*)\Dedicated Usage"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut counter = std::ptr::null_mut();
+    // SAFETY: an open query, a terminated path.
+    let added = unsafe { PdhAddEnglishCounterW(query, path.as_ptr(), 0, &mut counter) } == 0;
+    let mut out = Vec::new();
+    if added {
+        // SAFETY: an open query; a gauge, collected before reading.
+        unsafe { PdhCollectQueryData(query) };
+        let (mut bytes, mut count) = (0u32, 0u32);
+        // SAFETY: the size asked first, with no buffer.
+        let first = unsafe {
+            PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &mut bytes, &mut count, std::ptr::null_mut())
+        };
+        if first == PDH_MORE_DATA && bytes > 0 {
+            // The items, then the names they point to, in one buffer
+            // of the size asked (as u64s, for the items' alignment).
+            let mut buffer = vec![0u64; (bytes as usize).div_ceil(8)];
+            let items = buffer.as_mut_ptr().cast::<PDH_FMT_COUNTERVALUE_ITEM_W>();
+            // SAFETY: a buffer of at least `bytes` bytes, aligned for the items.
+            let ok = unsafe {
+                PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &mut bytes, &mut count, items)
+            } == 0;
+            if ok {
+                out = (0..count as usize)
+                    .filter_map(|i| {
+                        // SAFETY: `count` items filled in the buffer; each
+                        // name a terminated string in it.
+                        unsafe {
+                            let item = &*items.add(i);
+                            if item.FmtValue.CStatus != 0 || item.szName.is_null() {
+                                return None;
+                            }
+                            let len = (0..).take_while(|&k| *item.szName.add(k) != 0).count();
+                            let name = String::from_utf16_lossy(std::slice::from_raw_parts(item.szName, len));
+                            Some((name, item.FmtValue.Anonymous.doubleValue))
+                        }
+                    })
+                    .collect();
+            }
+        }
+    }
+    // SAFETY: our open query, closed once; its counter goes with it.
+    unsafe { PdhCloseQuery(query) };
+    out
+}
+
 const DISPLAY_CLASS: &str = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}";
 
 /// The display adapters the registry lists: (name, provider, memory bytes).
@@ -595,6 +744,47 @@ pub fn memory_check(lang: Lang) -> Option<(String, bool)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn another_program_over_a_gib_of_vram_is_named() {
+        // V4.29: instances summed by pid, strictly over 1 GiB,
+        // ours (own pid, BigBig.exe) and the system left out, an
+        // unnamed pid said as its pid.
+        let gib = VRAM_OTHER_MIN_BYTES;
+        let names: std::collections::HashMap<u32, String> = [
+            (100, "chrome.exe".to_owned()),
+            (200, "BigBig.exe".to_owned()),
+            (300, "obs64.exe".to_owned()),
+        ]
+        .into_iter()
+        .collect();
+        let inst = |pid: u32, bytes: f64| (format!("pid_{pid}_luid_0x00000000_0x0000abcd_phys_0"), bytes);
+        assert_eq!(vram_pid("pid_123_luid_x"), Some(123));
+        assert_eq!(vram_pid("_Total"), None);
+        assert_eq!(vram_pid("pid__luid_x"), None);
+        // Under the line, and exactly on it: nothing said.
+        assert_eq!(vram_hog_from(&[inst(100, gib)], &names, 999), None);
+        assert_eq!(vram_hog_from(&[inst(100, gib / 2.0), inst(100, gib / 2.0)], &names, 999), None);
+        // Two instances of one process sum over the line.
+        assert_eq!(
+            vram_hog_from(&[inst(100, gib * 0.7), inst(100, gib * 0.7)], &names, 999),
+            Some(("chrome.exe".to_owned(), gib * 1.4))
+        );
+        // Ours and the system never count, however large.
+        assert_eq!(
+            vram_hog_from(&[inst(200, gib * 8.0), inst(999, gib * 8.0), inst(4, gib * 8.0)], &names, 999),
+            None
+        );
+        // The largest other program wins; unnamed is its pid.
+        assert_eq!(
+            vram_hog_from(&[inst(100, gib * 2.0), inst(300, gib * 3.0)], &names, 999).map(|(n, _)| n),
+            Some("obs64.exe".to_owned())
+        );
+        assert_eq!(
+            vram_hog_from(&[inst(777, gib * 2.0)], &names, 999).map(|(n, _)| n),
+            Some("pid 777".to_owned())
+        );
+    }
 
     #[test]
     fn power_limits_are_said_from_saver_battery_plan_and_mode() {

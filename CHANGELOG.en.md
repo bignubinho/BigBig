@@ -12,6 +12,43 @@ rollback. Measurement hardware: RX 9070 16 GB + Ryzen 5 5600 + 32 GB
 DDR4-3200, 2560×1440. Goal: everything on full, 35 native fps, no ugly
 picture.
 
+## V4.29 - less stutter and visual fixes (Bogdy 2.6.0 ideas)
+
+- **Lit windows at night without flicker (AMD only)**: after
+  working out which windows are lit, the game now waits for
+  that work before drawing the light -- against night window
+  and building-light flicker. Switch on the Advanced page
+  ("Lit windows at night without flicker (AMD)"), on and
+  switchable off; on a non-AMD card it does nothing. The log
+  counts how often the work ran and how many waits were
+  recorded (`night barrier v1`), so the night test can compare
+  on and off in the same area. A hypothesis under test, not a
+  proven fix, and no FPS gain is claimed.
+- **Keeping textures by use is a switch now**: a kept texture
+  never reused leaves memory first and one already reused
+  stays protected -- it was already on, hidden in the manual
+  setting; now it is the "Keep textures by use" switch on the
+  Advanced page, on and switchable off, with no second source
+  giving orders.
+- **The post-failure guard also holds free-space reuse off**:
+  in the 3 guarded starts after the card or its driver stops,
+  copy free-space reuse stays off too, beside the risky
+  switches it already held.
+- **An entry with no entity no longer crashes**: an instance
+  list entry with entity 0 could make the game read an invalid
+  address while building the unheld-object warning; now it is
+  counted in the log (beside skipped entries with an unheld
+  object, without spam) and never read.
+- **XeSS gets no sharpening, and now it says so**: F10 and the
+  launcher say upscaler sharpening applies to FSR and DLSS
+  only; with XeSS it is not applied.
+- **Card-memory-in-use warning**: if another program holds
+  over 1 GB of card memory, Home names it and how much (and
+  the preflight records it). Warning only, Play is not
+  blocked; switch on the Advanced page, on and switchable off.
+- Ideas credited to Bogdy 2.6.0 in NOTICE; no Bogdy code was
+  read or copied, everything reimplemented in our own code.
+
 ## V4.28 - protection after the graphics card stops
 
 - **Post-failure guard (Bogdy 2.6.0 idea, our own code)**: after

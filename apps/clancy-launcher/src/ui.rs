@@ -273,6 +273,7 @@ const SEARCH_INDEX: &[(&str, usize)] = &[
     ("cell_barrier_dedup_conditional", 5), ("cell_route_lru_sampled", 5),
     ("cell_tex_footprint_cache", 5), ("cell_ds_store_reserve", 5),
     ("cell_empty_list_stats", 5), ("cell_fsr_barrier_stats", 5), ("cell_tlas_reuse_stats", 5), ("cell_gpu_crash_guard", 5),
+    ("cell_night_window_barrier", 5), ("cell_kept_lru2", 5), ("cell_vram_other_warn", 5),
     ("amd_neural", 8), ("amd_neural_fg", 8), ("amd_neural_preset", 8),
     ("amd_neural_runtime", 8), ("amd_neural_passes", 8), ("amd_neural_scale", 8),
     ("amd_weights", 8), ("fsr_fg_pacing", 8), ("detail_lod", 2), ("detail_post", 2),
@@ -627,6 +628,10 @@ pub struct App {
     folder_rx: Option<(Receiver<Option<PathBuf>>, &'static str)>,
     /// When the power state was last read, and why Windows holds the PC back (`power_r_*`).
     power: (Option<std::time::Instant>, Option<&'static str>),
+    /// When another program's card memory was last read, and the
+    /// one over 1 GiB as `(program, GB)` (V4.29; read at most
+    /// every 30 s, never every frame).
+    vram_other: (Option<std::time::Instant>, Option<(String, String)>),
     /// The Mods page's list, read when the page is shown (again after a change or Refresh).
     mods_view: Option<ModsView>,
     /// The Game options page: what it shows, and the catalogue being asked for.
@@ -780,6 +785,7 @@ impl App {
             dialogs: VecDeque::new(),
             folder_rx: None,
             power: (None, None),
+            vram_other: (None, None),
             mods_view: None,
             opts: OptionsView::default(),
             running: (None, Vec::new()),
@@ -952,6 +958,8 @@ impl App {
             "CLANCY_SHADER_CENSUS" => Some("cell_shader_census"),
             "CLANCY_AUDIO_DECODE_THREAD" => Some("cell_audio_decode"),
             "CLANCY_GPU_CRASH_GUARD" => Some("cell_gpu_crash_guard"),
+            "CLANCY_NIGHT_WINDOW_BARRIER" => Some("cell_night_window_barrier"),
+            "CLANCY_KEPT_LRU2" => Some("cell_kept_lru2"),
             "CLANCY_DSTORAGE_CACHE_GB" => Some("cell_ds_cache_gb"),
             "CLANCY_HEAP_BATCH_RESOLVE" => Some("cell_heap_batch_resolve"),
             "CLANCY_DROPPED_REASON_STATS" => Some("cell_dropped_reason_stats"),
@@ -4550,6 +4558,9 @@ impl App {
                 "ds_cache_gb" => "cell_ds_cache_gb",
                 "audio_decode" => "cell_audio_decode",
                 "gpu_crash_guard" => "cell_gpu_crash_guard",
+                "night_window_barrier" => "cell_night_window_barrier",
+                "kept_lru2" => "cell_kept_lru2",
+                "vram_other_warn" => "cell_vram_other_warn",
                 "shader_census" => "cell_shader_census",
                 "join_wait_stats" => "cell_join_wait_stats",
                 "dropped_reason_stats" => "cell_dropped_reason_stats",
@@ -4882,6 +4893,18 @@ impl App {
         }
         if let Some(why) = self.power.1 {
             banner(ui, &fmt(self.t("power_note"), &[self.t(why)]), true);
+        }
+        // V4.29: another program holding over 1 GiB of the card,
+        // named with its GB; a warning only, Play is never
+        // blocked. Read at most every 30 s (a PDH query and a
+        // process snapshot), and not at all with the switch off.
+        if self.s.on("vram_other_warn") {
+            if self.vram_other.0.is_none_or(|t| t.elapsed() > std::time::Duration::from_secs(30)) {
+                self.vram_other = (Some(std::time::Instant::now()), system::other_vram_hog());
+            }
+            if let Some((name, gb)) = &self.vram_other.1 {
+                banner(ui, &fmt(self.t("vram_other_note"), &[name, gb]), true);
+            }
         }
         head(ui, self.t("grp_game"), true);
         // The game folder: a field and Browse.
@@ -6124,6 +6147,14 @@ impl App {
         if play::gpu_guard_active(&self.s) {
             banner(ui, &fmt(self.t("gpu_guard_active"), &[&play::gpu_guard_left(&self.s).to_string()]), true);
         }
+        // V4.29 Bogdy 2.6.0 ideas, our own code: the night
+        // window barrier (AMD only, on by default), kept
+        // textures by use as a switch of its own, and the
+        // other-program card-memory warning. All on by default
+        // with the switch to turn off; no preset sets them.
+        self.toggle_card(ui, "night_window_barrier", "cell_night_window_barrier", "cell_night_window_barrier_note", true);
+        self.toggle_card(ui, "kept_lru2", "cell_kept_lru2", "cell_kept_lru2_note", true);
+        self.toggle_card(ui, "vram_other_warn", "cell_vram_other_warn", "cell_vram_other_warn_note", true);
         head(ui, self.t("grp_extra"), false);
         let mut extra = self.s.get("extra").to_owned();
         let mut extra_focused = false;

@@ -161,6 +161,25 @@ pub(crate) fn of_container(stage: &str, container: &[u8]) -> bool {
     false
 }
 
+/// Whether `name` is the lit-window emissives cull itself
+/// (`CS_DistanceWindowEmissivesCulling`), the producer whose writes
+/// the window passes read. The consumer (`CS_WindowEmissives`) and
+/// the distant-window pixel programs are not it. Pure.
+pub(crate) fn is_window_cull_name(name: &str) -> bool {
+    bare(name).contains("WindowEmissivesCulling")
+}
+
+/// Whether a `stage` shader with `container` is the lit-window
+/// emissives cull compute program (V4.29 night window barrier,
+/// Bogdy 2.6.0 idea, our own code). Deliberately NOT gated by
+/// [`on`]: the barrier has its own switch
+/// (`CLANCY_NIGHT_WINDOW_BARRIER`), so turning the cull-first chain
+/// off must not silently turn the ordering off, nor the reverse.
+pub(crate) fn is_window_cull(stage: &str, container: &[u8]) -> bool {
+    stage == "compute"
+        && program_name(container).is_some_and(is_window_cull_name)
+}
+
 /// `CLANCY_CULL_FIRST` (on by default; `0` / `off` disables it).
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -226,5 +245,20 @@ mod tests {
         for n in ["CS_Tonemap", "CS_BatchCullMeshlets", "CS_Visibility"] {
             assert!(!suspect(n), "{n}");
         }
+    }
+
+    #[test]
+    fn the_window_cull_is_known_by_name_alone() {
+        // V4.29: the producer only, by name, compute only; the
+        // consumers that read its writes are not it.
+        assert!(is_window_cull_name("CS_DistanceWindowEmissivesCulling_0123abcd"));
+        assert!(is_window_cull_name("g:CS_DistanceWindowEmissivesCulling_0123abcd"));
+        for n in ["CS_WindowEmissives", "PS_DistantWindowEmissives", "PS_DistantWindowEmissivesDeferred", "CS_BatchCullMeshlets"] {
+            assert!(!is_window_cull_name(n), "{n}");
+        }
+        assert!(is_window_cull("compute", b"a:CS_DistanceWindowEmissivesCulling_0123abcd_Wrapped"));
+        assert!(!is_window_cull("pixel", b"a:CS_DistanceWindowEmissivesCulling_0123abcd_Wrapped"));
+        assert!(!is_window_cull("compute", b"a:CS_WindowEmissives_0123abcd_Wrapped"));
+        assert!(!is_window_cull("compute", b"nothing here"));
     }
 }
