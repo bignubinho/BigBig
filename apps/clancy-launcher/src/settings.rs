@@ -540,6 +540,21 @@ impl Settings {
         }
     }
 
+    /// A cheap fingerprint of every choice (FNV-1a over key=value):
+    /// the Graphics page caches its settings.ini warnings under it,
+    /// so a changed choice re-reads at once and an unchanged frame
+    /// touches no disk (V4.34).
+    pub fn fingerprint(&self) -> u64 {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for (key, value) in &self.values {
+            for byte in key.bytes().chain([b'=']).chain(value.bytes()).chain([0]) {
+                hash ^= u64::from(byte);
+                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+        hash
+    }
+
     pub fn on(&self, key: &str) -> bool {
         self.get(key).trim().eq_ignore_ascii_case("on")
     }
@@ -695,6 +710,36 @@ mod tests {
         assert_eq!(s.get("prompts"), "auto");
         s.set("prompts", "xbox");
         assert_eq!(Settings::parse(&s.text()).get("prompts"), "xbox");
+    }
+
+    #[test]
+    fn v434_prompts_version_persists_and_xbox_survives_restarts() {
+        // Regression lock (V4.34 audit): `prompts_version` lives in
+        // DEFAULTS as the PROMPTS_VERSION constant, so it is written
+        // on every save and an Xbox choice is never re-read as the
+        // pre-1.7.4 default. Parse -> save -> parse, twice.
+        assert!(DEFAULTS.contains(&("prompts_version", PROMPTS_VERSION)));
+        let mut s = Settings::parse("prompts = xbox\r\nprompts_version = 2\r\n");
+        assert_eq!(s.get("prompts"), "xbox");
+        for _ in 0..2 {
+            let text = s.text();
+            assert!(text.contains("prompts_version = 2\r\n"), "{text}");
+            s = Settings::parse(&text);
+            assert_eq!(s.get("prompts"), "xbox");
+            assert_eq!(s.get("prompts_version"), "2");
+        }
+        // A pre-version file converts once, then the written version
+        // keeps a later Xbox choice.
+        let mut old = Settings::parse("prompts = xbox\r\n");
+        assert_eq!(old.get("prompts"), "auto");
+        old.set("prompts", "xbox");
+        assert_eq!(Settings::parse(&old.text()).get("prompts"), "xbox");
+        // Fingerprint: same choices, same value; one change differs.
+        let a = Settings::default();
+        let mut b = Settings::default();
+        assert_eq!(a.fingerprint(), b.fingerprint());
+        b.set("vsync", "on");
+        assert_ne!(a.fingerprint(), b.fingerprint());
     }
 
     #[test]

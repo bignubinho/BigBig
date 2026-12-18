@@ -647,6 +647,14 @@ pub struct App {
     /// AMD suite status as last read (sidebar badges + inspector do
     /// not touch the disk every frame); refreshed every few seconds.
     amd_cache: Option<(std::time::Instant, amdneural::Status)>,
+    /// V4.34 display-only IO caches (2 s, `system::io_cache_fresh`):
+    /// the ready state inspector/bar/hero paint, keyed by the game
+    /// folder, and the Graphics page's backend files + settings.ini
+    /// warnings, keyed by the choices' fingerprint. PLAY and
+    /// Prepare re-read fresh; nothing that starts the game rides
+    /// on these.
+    ok_cache: Option<(std::time::Instant, String, bool)>,
+    gfx_cache: Option<(std::time::Instant, u64, bool, bool, bool, Vec<String>)>,
     /// When the window opened: the V4.05 entrance stagger clock (once
     /// per session, never re-run on returning to Inicio).
     opened_at: std::time::Instant,
@@ -822,6 +830,8 @@ impl App {
             page,
             section,
             amd_cache: None,
+            ok_cache: None,
+            gfx_cache: None,
             opened_at: std::time::Instant::now(),
             hero_par: (0.0, 0.0),
             area_changed_at: std::time::Instant::now(),
@@ -948,15 +958,29 @@ impl App {
     }
 
     /// The effective frame generation as words: the suite multiplier
-    /// when the suite is on, else the native choice. The summary
-    /// never shows the native base while 6x is what will run.
-    fn fg_effective_label(&self) -> String {
-        match fgpick::current(self.s.get("frame_generation"), self.s.on("amd_neural"), self.s.get("amd_neural_fg")) {
+    /// when the suite is on AND downloaded, else what will really
+    /// run. V4.34: without the suite the summaries showed "XeSS 6x
+    /// (AMD-NR)" over a game that starts at the native 2x base;
+    /// now they show the fallback with the missing suite named.
+    fn fg_effective_label(&mut self) -> String {
+        let pick = fgpick::current(
+            self.s.get("frame_generation"),
+            self.s.on("amd_neural"),
+            self.s.get("amd_neural_fg"),
+        );
+        let suite_present = self.amd_status().is_some_and(|st| st.present);
+        let effective = fgpick::effective(&pick, suite_present, self.s.get("frame_generation"));
+        let label = match effective {
             fgpick::FgPick::Off => self.t("v_off_f").to_owned(),
             fgpick::FgPick::Native(v) => self.label_of("frame_generation", &v),
             fgpick::FgPick::SuiteXe(n) if n >= 5 => format!("XeSS {n}\u{d7} (AMD-NR)"),
             fgpick::FgPick::SuiteXe(n) => format!("XeSS {n}\u{d7} (OptiScaler)"),
             fgpick::FgPick::SuiteFsr2 => format!("FSR 2\u{d7} ({})", self.t("fg_suite_word")),
+        };
+        if pick.needs_suite() && !suite_present {
+            format!("{label} \u{b7} {}", self.t("fg_suite_missing"))
+        } else {
+            label
         }
     }
 
@@ -1563,9 +1587,62 @@ impl App {
         paths::game_exe(self.s.get("game_dir"))
     }
 
-    fn ok(&self) -> bool {
+    /// The ready state read fresh from disk (Agility file + game
+    /// exe): Prepare and PLAY decide on this, never on the cache.
+    fn ok_fresh(&self) -> bool {
         let layer = self.root.layer.as_ref();
         layer.is_some() && play::has_agility(layer) && self.game_state() == GameExe::Ok
+    }
+
+    /// The ready state for painting (inspector, bar, hero, cover):
+    /// cached 2 s per game folder, so a 30 fps hero is not ~90
+    /// stats a second (V4.34). A changed folder re-reads at once.
+    fn ok(&mut self) -> bool {
+        let dir = self.s.get("game_dir").to_owned();
+        if let Some((at, cached_dir, ok)) = &self.ok_cache
+            && *cached_dir == dir
+            && system::io_cache_fresh(at.elapsed())
+        {
+            return *ok;
+        }
+        let ok = self.ok_fresh();
+        self.ok_cache = Some((std::time::Instant::now(), dir, ok));
+        ok
+    }
+
+    /// The Graphics page's disk answers in one cached read (V4.34):
+    /// FSR/DLSS files present, the denoiser warning and the F10
+    /// divergence -- the last two each read `settings.ini` whole,
+    /// per frame, before. Keyed by the choices' fingerprint (a
+    /// changed choice re-reads at once) and fresh for 2 s (an F10
+    /// change shows within that window).
+    fn gfx_io(&mut self) -> (bool, bool, bool, Vec<String>) {
+        let fingerprint = self.s.fingerprint();
+        if let Some((at, cached, fsr, dlss, warn, divergence)) = &self.gfx_cache
+            && *cached == fingerprint
+            && system::io_cache_fresh(at.elapsed())
+        {
+            return (*fsr, *dlss, *warn, divergence.clone());
+        }
+        let layer = self.root.layer.as_ref();
+        let fsr = play::has_fsr(layer);
+        let dlss = play::has_dlss(layer);
+        let (warn, divergence) = match layer {
+            Some(layer) => (
+                play::denoiser_warning(&self.s, layer),
+                play::settings_divergence(&self.s, layer),
+            ),
+            None => (false, Vec::new()),
+        };
+        self.gfx_cache = Some((
+            std::time::Instant::now(),
+            fingerprint,
+            fsr,
+            dlss,
+            warn,
+            divergence.clone(),
+        ));
+        (fsr, dlss, warn, divergence)
     }
 
     /// The work of the first frames: the window's title bar, the saves of a folder beside,
@@ -2368,7 +2445,7 @@ impl App {
             self.say(format!("{} {}", self.t("m_close_game"), info.describe()), Kind::Warning);
             return;
         }
-        if !self.ok() {
+        if !self.ok_fresh() {
             self.say(self.t("m_folder"), Kind::Warning);
             return;
         }
@@ -3323,6 +3400,18 @@ fn suggested_preset(vram_gb: Option<f64>) -> &'static str {
     }
 }
 
+/// V4.34 minidump rollback: a changed switch whose Windows Error
+/// Reporting arm/disarm failed goes back to the value it had, so
+/// the screen never claims a dump Windows was not told to write
+/// (or hides one still armed). Pure.
+fn minidump_rollback(was: bool, now: bool, armed_ok: bool) -> Option<&'static str> {
+    if now != was && !armed_ok {
+        Some(if was { "on" } else { "off" })
+    } else {
+        None
+    }
+}
+
 impl App {
     fn toggle_card(&mut self, ui: &mut egui::Ui, key: &str, title: &str, note: &str, enabled: bool) {
         let (on, off) = (self.t("on"), self.t("off"));
@@ -3331,6 +3420,29 @@ impl App {
             if toggle(ui, &mut v, on, off) {}
         });
         self.s.set(key, if v { "on" } else { "off" });
+    }
+
+    /// The one crash-minidump card (V4.34): Fixes and Advanced both
+    /// render this, so both arm/disarm Windows Error Reporting at
+    /// once and both roll the switch back on failure. Before, the
+    /// Fixes copy was a plain toggle: the ini changed and Windows
+    /// was never told, in either direction.
+    fn minidump_card(&mut self, ui: &mut egui::Ui) {
+        let was = self.s.on("crash_minidump");
+        self.toggle_card(ui, "crash_minidump", "crash_minidump", "crash_minidump_note", true);
+        let now = self.s.on("crash_minidump");
+        if now != was {
+            let armed = match &self.root.layer {
+                Some(layer) => services::set_minidump(now, layer),
+                None => Err(std::io::Error::new(std::io::ErrorKind::NotFound, self.t("m_no_layer"))),
+            };
+            if let Err(e) = armed {
+                if let Some(back) = minidump_rollback(was, now, false) {
+                    self.s.set("crash_minidump", back);
+                }
+                self.say(fmt(self.t("m_minidump_failed"), &[&e.to_string()]), Kind::Warning);
+            }
+        }
     }
 
     fn picker_card(&mut self, ui: &mut egui::Ui, key: &str, title: &str, note: &str, enabled: bool) -> bool {
@@ -5536,7 +5648,7 @@ impl App {
             PresetSummary::Custom => self.t("preset_summary_custom").to_owned(),
         };
         banner(ui, &summary, false);
-        let fsr = play::has_fsr(self.root.layer.as_ref());
+        let (fsr, dlss, denoiser_warn, divergence) = self.gfx_io();
         // Title left, presets right; in the minimum window's column they
         // stack instead of painting over each other.
         let narrow = ui.available_width() < 560.0;
@@ -5567,7 +5679,6 @@ impl App {
         // Clancy's upscaler at PLAY (`play::menu_choices`): DLSS where its DLL is here, else the
         // same mode by FSR; FSR where its DLLs are. Frame generation needs one of them: its inputs
         // come with the upscaler's dispatch. DLSS alone is enough (1.7.7: it asked for FSR).
-        let dlss = play::has_dlss(self.root.layer.as_ref());
         let chosen = self.s.get("upscaler").to_owned();
         let upscaled = if chosen.starts_with("dlss ") { dlss || fsr } else { chosen.starts_with("fsr ") && fsr };
         self.picker_card(ui, "fsr_version", "fsr_version", "fsr_version_note", uses_fsr);
@@ -5587,9 +5698,7 @@ impl App {
         // DLSS Ray Reconstruction replacing it: said out
         // loud, never restored in silence. Restoring is a
         // decision with a cost (F10 / preset), not ours.
-        if let Some(layer) = &self.root.layer
-            && play::denoiser_warning(&self.s, layer)
-        {
+        if denoiser_warn {
             banner(ui, self.t("denoiser_off_warn"), true);
         }
         // The game's menu (F10) changed the upscaler, vsync
@@ -5598,15 +5707,12 @@ impl App {
         // overwritten in silence (the audited case was FSR
         // Quality in the launcher, Ultra Quality in F10 --
         // a third more pixels with the card already full).
-        if let Some(layer) = &self.root.layer {
-            let divergence = play::settings_divergence(&self.s, layer);
-            if !divergence.is_empty() {
-                banner(
-                    ui,
-                    &fmt(self.t("settings_divergence_warn"), &[&divergence.join(", ")]),
-                    true,
-                );
-            }
+        if !divergence.is_empty() {
+            banner(
+                ui,
+                &fmt(self.t("settings_divergence_warn"), &[&divergence.join(", ")]),
+                true,
+            );
         }
         // V4.21: name it when the preset extra keeps the
         // VRAM governor in shadow over the enforce cell
@@ -5838,7 +5944,7 @@ impl App {
         self.picker_card(ui, "fsr_fg_pacing", "fsr_fg_pacing", "fsr_fg_pacing_note", amd);
         self.toggle_card(ui, "fsr_fg_proxy", "cell_fsr_fg_proxy", "cell_fsr_fg_proxy_note", amd);
         self.toggle_card(ui, "even_pacing", "pacing", "pacing_note", true);
-        if self.s.on("even_pacing") && play::effective_frame_generation(&self.s).starts_with("xess ") {
+        if play::even_pacing_paused(&self.s) {
             banner(ui, self.t("pacing_xess_warn"), true);
         }
         // OptiScaler of Mods: installation status here, never a
@@ -6077,7 +6183,7 @@ impl App {
         self.toggle_card(ui, "weather_fix", "weather", "weather_note", true);
         self.toggle_card(ui, "rt_omm", "rt_omm", "rt_omm_note", true);
         self.toggle_card(ui, "compiler_guard", "cell_compiler_guard", "cell_compiler_guard_note", true);
-        self.toggle_card(ui, "crash_minidump", "crash_minidump", "crash_minidump_note", true);
+        self.minidump_card(ui);
         self.toggle_card(ui, "memory_check", "mem_check", "mem_check_note", true);
     }
 
@@ -6336,22 +6442,9 @@ impl App {
         head(ui, self.t("grp_debug"), true);
         self.toggle_card(ui, "perf_panel", "perf", "perf_note", true);
         self.toggle_card(ui, "metrics", "metrics", "metrics_note", true);
-        // The crash minidump opt-in: turning it arms/disarms Windows
-        // Error Reporting for the game's exe at once; a failure puts
-        // the switch back, so the screen never claims a dump that
-        // Windows was not told to write.
-        let minidump_was = self.s.on("crash_minidump");
-        self.toggle_card(ui, "crash_minidump", "crash_minidump", "crash_minidump_note", true);
-        if self.s.on("crash_minidump") != minidump_was {
-            let armed = match &self.root.layer {
-                Some(layer) => services::set_minidump(self.s.on("crash_minidump"), layer),
-                None => Err(std::io::Error::new(std::io::ErrorKind::NotFound, self.t("m_no_layer"))),
-            };
-            if let Err(e) = armed {
-                self.s.set("crash_minidump", if minidump_was { "on" } else { "off" });
-                self.say(fmt(self.t("m_minidump_failed"), &[&e.to_string()]), Kind::Warning);
-            }
-        }
+        // The crash minidump opt-in: the same card Fixes renders
+        // (arm/disarm + rollback in one place, V4.34).
+        self.minidump_card(ui);
         head(ui, self.t("grp_audio"), false);
         self.picker_card(ui, "audio_lock", "audio_lock", "audio_lock_note", true);
         head(ui, self.t("grp_weather"), false);
@@ -6443,10 +6536,16 @@ impl App {
         self.toggle_card(ui, "card_before_lazy", "cell_card_before_lazy", "cell_card_before_lazy_note", true);
         self.toggle_card(ui, "send_early_out", "cell_send_early_out", "cell_send_early_out_note", true);
         self.toggle_card(ui, "pipeline_inworld_4", "cell_pipeline4", "cell_pipeline4_note", true);
+        if play::pipeline_workers_conflict(&self.s) {
+            banner(ui, self.t("banner_pipeline_conflict"), true);
+        }
         self.toggle_card(ui, "drain_carry", "cell_drain_carry", "cell_drain_carry_note", true);
         // V4.26: fsr_fg_proxy moved to the AMD tab, same key.
         self.toggle_card(ui, "recording_time_sample", "cell_recording_time_sample", "cell_recording_time_sample_note", true);
         self.toggle_card(ui, "vram_governor_enforce", "cell_vram_governor_enforce", "cell_vram_governor_enforce_note", true);
+        if play::governor_shadow_wins(&self.s) {
+            banner(ui, self.t("banner_governor_shadow"), true);
+        }
         self.toggle_card(ui, "denoiser_raw", "cell_denoiser_raw", "cell_denoiser_raw_note", true);
         // V4.27: quality_shadows/rt/reflection moved to Grafico >
         // Detail, same keys and same put-back; not duplicated here.
@@ -6518,6 +6617,9 @@ impl App {
         self.toggle_card(ui, "shader_census", "cell_shader_census", "cell_shader_census_note", true);
         self.toggle_card(ui, "audio_decode", "cell_audio_decode", "cell_audio_decode_note", true);
         self.picker_card(ui, "ds_cache_gb", "cell_ds_cache_gb", "cell_ds_cache_gb_note", true);
+        if play::zlib_cache_conflict(&self.s) {
+            banner(ui, self.t("banner_zlib_cache_conflict"), true);
+        }
         // V4.24 downtown-CPU cells: heap bulk in a plain
         // list (needs the heap kernel emit switch, like
         // its shadow) and two reason counters; activated
@@ -7823,6 +7925,21 @@ mod ui_tests {
             assert_ne!(text(Lang::En, key), *key, "{key}: no English text");
             assert!(seen.insert(*key), "{key}: indexed twice");
         }
+    }
+
+    #[test]
+    fn v434_minidump_rollback_and_io_cache_ttl() {
+        // A failed arm/disarm puts the switch back, both ways; a
+        // success or an untouched switch changes nothing.
+        assert_eq!(minidump_rollback(false, true, false), Some("off"));
+        assert_eq!(minidump_rollback(true, false, false), Some("on"));
+        assert_eq!(minidump_rollback(false, true, true), None);
+        assert_eq!(minidump_rollback(true, true, false), None);
+        assert_eq!(minidump_rollback(false, false, false), None);
+        // Display IO cache: fresh inside 2 s, stale past it.
+        assert!(system::io_cache_fresh(std::time::Duration::ZERO));
+        assert!(system::io_cache_fresh(std::time::Duration::from_secs(2)));
+        assert!(!system::io_cache_fresh(std::time::Duration::from_millis(2001)));
     }
 
     #[test]

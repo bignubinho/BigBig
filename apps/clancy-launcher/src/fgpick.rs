@@ -55,6 +55,25 @@ pub fn current(frame_generation: &str, amd_neural_on: bool, amd_neural_fg: &str)
     }
 }
 
+/// What will really run (V4.34): a suite pick without the suite
+/// downloaded falls back to the native base the keys already name
+/// (`xess 2x` as `apply` writes it), never to the multiplier on
+/// screen. The summaries show this, with the missing suite named
+/// beside it, so inspector/bar/hero cannot promise 6x over a 2x
+/// start. Pure.
+pub fn effective(pick: &FgPick, suite_present: bool, native: &str) -> FgPick {
+    if pick.needs_suite() && !suite_present {
+        let native = native.trim().to_ascii_lowercase();
+        if native.is_empty() || native == "off" {
+            FgPick::Off
+        } else {
+            FgPick::Native(native)
+        }
+    } else {
+        pick.clone()
+    }
+}
+
 /// The three keys a picker entry writes:
 /// (`frame_generation`, `amd_neural` on, `amd_neural_fg`).
 /// `amd_neural_on` is the switch as it stands, kept for native and
@@ -130,5 +149,30 @@ mod tests {
         assert!(FgPick::SuiteFsr2.needs_suite());
         assert!(!FgPick::Native("xess 2x".into()).needs_suite());
         assert!(!FgPick::Off.needs_suite());
+    }
+
+    #[test]
+    fn v434_suite_pick_without_the_suite_falls_back_to_the_native_base() {
+        // The lying-summary case: 6x chosen, suite absent, 2x runs.
+        assert_eq!(
+            effective(&FgPick::SuiteXe(6), false, "xess 2x"),
+            FgPick::Native("xess 2x".into())
+        );
+        assert_eq!(
+            effective(&FgPick::SuiteFsr2, false, "xess 2x"),
+            FgPick::Native("xess 2x".into())
+        );
+        // No native base either: off, never the suite number.
+        assert_eq!(effective(&FgPick::SuiteXe(3), false, "off"), FgPick::Off);
+        assert_eq!(effective(&FgPick::SuiteXe(3), false, ""), FgPick::Off);
+        // Suite present: the pick stands, exactly as chosen.
+        assert_eq!(effective(&FgPick::SuiteXe(6), true, "xess 2x"), FgPick::SuiteXe(6));
+        assert_eq!(effective(&FgPick::SuiteFsr2, true, "xess 2x"), FgPick::SuiteFsr2);
+        // Native and off never need the suite.
+        assert_eq!(
+            effective(&FgPick::Native("mvfg 3x".into()), false, "xess 2x"),
+            FgPick::Native("mvfg 3x".into())
+        );
+        assert_eq!(effective(&FgPick::Off, false, "xess 2x"), FgPick::Off);
     }
 }

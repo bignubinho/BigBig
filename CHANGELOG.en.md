@@ -12,6 +12,32 @@ rollback. Measurement hardware: RX 9070 16 GB + Ryzen 5 5600 + 32 GB
 DDR4-3200, 2560×1440. Goal: everything on full, 35 native fps, no ugly
 picture.
 
+## V4.34 - fine tuning: honest screen, single minidump, lighter window
+
+- **Honest frame generation without the suite**: inspector, bar
+  and cover showed "XeSS 6x (AMD-NR)" even with the suite not
+  downloaded, when the game starts at native XeSS 2x. They now
+  show what will run, with "suite not downloaded" beside it.
+- **Single minidump**: the Fixes switch only changed the ini and
+  never armed/disarmed Windows; Fixes and Advanced now render
+  the same card, with the switch rolling back if Windows refuses.
+- **Lighter window**: the ready state (inspector/bar/cover), the
+  Graphics warnings that read settings.ini whole and the monitor
+  list no longer touch disk every frame (2 s cache; PLAY and
+  Prepare read fresh). No behavior change.
+- **Pacing and governor named**: the paused-pacing warning under
+  XeSS now uses the environment's own criterion (a suite 5x/6x
+  multiplier does not pause pacing), and the governor-in-shadow
+  warning also shows beside its Advanced switch, in 11 languages.
+- **Conflicts named**: pipeline 1+4 both on (4 wins) and the zlib
+  store forcing a 32 GB cache over the picker get an Advanced
+  banner, in 11 languages. Same precedence, nothing silent.
+- **prompts_version checked**: it was already in the defaults (as
+  a constant); a regression test locks Xbox surviving restarts.
+- No FPS gain declared: a launcher tune-up, no engine change.
+  FPS is decided by the same warm route, frame generation off,
+  Diego driving and saying "terminei".
+
 ## V4.33 - V4.32 regression fix: readers back to 4/4, combo FSR and DRED out of playing
 
 - **Readers back to 4/4 on the Performance card**: V4.32 put

@@ -11,6 +11,34 @@ Base: Clancy oficial v1.8.3, fork lado a lado, oficial intacto como rollback.
 Hardware de medição: RX 9070 16 GB + Ryzen 5 5600 + 32 GB DDR4-3200,
 2560×1440. Meta: tudo no full, 35 fps nativos, sem gráfico feio.
 
+## V4.34 - ajuste fino: tela honesta, minidump unico e janela leve
+
+- **Geracao de quadros honesta sem a suite**: inspector, barra e
+  capa mostravam "XeSS 6x (AMD-NR)" mesmo sem a suite baixada,
+  quando o jogo abre no XeSS 2x nativo. Agora mostram o que vai
+  rodar, com "suite nao baixada" ao lado.
+- **Minidump unico**: o interruptor em Correcoes so mudava o ini e
+  nao armava/desarmava o Windows; agora Correcoes e Avancado usam
+  o mesmo card, com o interruptor voltando se o Windows recusar.
+- **Janela leve**: o estado "pronto" (inspector/barra/capa), os
+  avisos de Graficos que liam o settings.ini inteiro e a lista de
+  monitores nao tocam mais o disco a cada frame (cache de 2 s;
+  PLAY e Preparar leem fresco). Sem mudanca de comportamento.
+- **Ritmo e governador nomeados**: o aviso de ritmo pausado sob
+  XeSS agora usa o mesmo criterio do ambiente (multiplicador da
+  suite 5x/6x nao pausa o ritmo), e o aviso do governador em
+  shadow aparece tambem junto do interruptor no Avancado, nos
+  11 idiomas.
+- **Conflitos nomeados**: pipeline 1+4 ligados (o 4 vence) e loja
+  zlib forcando cache de 32 GB sobre o seletor ganham aviso no
+  Avancado, nos 11 idiomas. Precedencia igual, nada silencioso.
+- **prompts_version conferido**: ja estava nos padroes (como
+  constante); teste de regressao trava Xbox sobrevivendo a
+  reinicios.
+- Nenhum ganho de FPS declarado: ajuste de launcher, sem mudanca
+  de motor. Quem decide FPS e a mesma rota aquecida, sem frame
+  generation, Diego dirigindo e avisando "terminei".
+
 ## V4.33 - correcao da regressao V4.32: leitores de volta a 4/4, FSR do combo e DRED fora do jogar
 
 - **Leitores de volta a 4/4 no card Performance**: a V4.32 pos

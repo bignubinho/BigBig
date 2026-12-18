@@ -397,8 +397,38 @@ pub struct Display {
     pub primary: bool,
 }
 
-/// The monitors of the desktop, in Windows' order.
+/// How long a display-only IO answer stays fresh (V4.34): the
+/// inspector/bar/hero ready state, the Graphics warnings and the
+/// monitor list are re-read at most this often, never per frame.
+/// PLAY and Prepare always re-read fresh, so no start decision
+/// rides on a cached answer.
+pub fn io_cache_fresh(age: std::time::Duration) -> bool {
+    age <= std::time::Duration::from_secs(2)
+}
+
+/// The monitors of the desktop, in Windows' order, cached for
+/// [`io_cache_fresh`]'s window: enumerating displays (and the
+/// resolution choice resolving through here) was Win32 work on
+/// every frame of the Display/Graphics pages.
 pub fn displays() -> Vec<Display> {
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<Option<(std::time::Instant, Vec<Display>)>>> =
+        OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock()
+        && let Some((at, list)) = guard.as_ref()
+        && io_cache_fresh(at.elapsed())
+    {
+        return list.clone();
+    }
+    let list = displays_uncached();
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((std::time::Instant::now(), list.clone()));
+    }
+    list
+}
+
+fn displays_uncached() -> Vec<Display> {
     use windows_sys::Win32::Graphics::Gdi::{
         DEVMODEW, DISPLAY_DEVICE_ATTACHED_TO_DESKTOP, DISPLAY_DEVICE_PRIMARY_DEVICE, DISPLAY_DEVICEW,
         ENUM_CURRENT_SETTINGS, EnumDisplayDevicesW, EnumDisplaySettingsW,

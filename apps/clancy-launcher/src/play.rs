@@ -308,6 +308,32 @@ pub fn pressure_holds_governor(s: &Settings) -> bool {
     s.get("pressure_governor") == "enforce" && s.get("vram_governor_enforce") == "on"
 }
 
+/// V4.34 even-pacing honesty: the pacer stands down only under a
+/// native XeSS factor (2x-4x, Intel's swapchain paces). A suite
+/// multiplier (5x/6x) or FSR keeps `CLANCY_EVEN_PACING` -- the
+/// banner and the environment read this one predicate, so the
+/// screen cannot say "paused" over a pacer that was emitted.
+/// Pure.
+pub fn even_pacing_paused(s: &Settings) -> bool {
+    s.on("even_pacing") && xess_factor(&effective_frame_generation(s)).is_some()
+}
+
+/// V4.34 named conflict: both pipeline-worker cells on write the
+/// same variable and the later one (4) wins in `environment`; the
+/// 1 switch then does nothing. Named in a banner, precedence
+/// unchanged. Pure.
+pub fn pipeline_workers_conflict(s: &Settings) -> bool {
+    s.on("pipeline_inworld_1") && s.on("pipeline_inworld_4")
+}
+
+/// V4.34 named conflict: `zlib_store` forces
+/// `CLANCY_DSTORAGE_CACHE_GB=32` after the cache-size picker, so a
+/// picker value other than 32 is not what runs. Named in a banner,
+/// precedence unchanged. Pure.
+pub fn zlib_cache_conflict(s: &Settings) -> bool {
+    s.on("zlib_store") && matches!(s.get("ds_cache_gb"), "8" | "16" | "64")
+}
+
 pub fn extra_value(s: &Settings, name: &str) -> Option<String> {
     let (vars, _) = parse_extra(s.get("extra"));
     vars.iter().rev().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, v)| v.clone())
@@ -1376,7 +1402,7 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
     // Even pacing is the layer's own pacer: under XeSS frame
     // generation (Intel's swapchain paces) it stands down, and the
     // Display page says so where the switch is (V4.27).
-    if s.on("even_pacing") && xess_factor(&effective_frame_generation(s)).is_none() {
+    if s.on("even_pacing") && !even_pacing_paused(s) {
         set(&mut e, "CLANCY_EVEN_PACING", "1".into());
     }
     if s.on("metrics") {
@@ -4619,6 +4645,63 @@ mod tests {
         assert_eq!(prepare_eta_s(&[(0.0, 0, 100), (10.0, 50, 200)]), None);
         assert_eq!(prepare_eta_s(&[(0.0, 50, 100), (10.0, 50, 100)]), None);
         assert_eq!(prepare_eta_s(&[]), None);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn v434_honesty_and_named_conflicts_match_the_environment() {
+        let d = scratch("v434");
+        let layer = layer_in(&d, false, false);
+        let get = |e: &Vec<(String, String)>, k: &str| {
+            e.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone())
+        };
+        let mut s = Settings::default();
+        // Even pacing: paused only under a native XeSS factor; the
+        // banner predicate and the emitted variable always agree.
+        s.set("even_pacing", "on");
+        for (fg, neural, suite_fg, paused) in [
+            ("xess 2x", "off", "off", true),
+            ("fsr 2x", "off", "off", false),
+            ("off", "off", "off", false),
+            ("xess 2x", "on", "6x", false),
+            ("xess 2x", "on", "3x", true),
+        ] {
+            s.set("frame_generation", fg);
+            s.set("amd_neural", neural);
+            s.set("amd_neural_fg", suite_fg);
+            assert_eq!(even_pacing_paused(&s), paused, "{fg}/{suite_fg}");
+            let e = environment(&s, &layer, true, "0");
+            assert_eq!(
+                get(&e, "CLANCY_EVEN_PACING").as_deref(),
+                if paused { None } else { Some("1") },
+                "{fg}/{suite_fg}"
+            );
+        }
+        s.set("even_pacing", "off");
+        s.set("frame_generation", "xess 2x");
+        s.set("amd_neural", "off");
+        s.set("amd_neural_fg", "off");
+        assert!(!even_pacing_paused(&s));
+        // Pipeline conflict: both on -> 4 is what runs, named.
+        assert!(!pipeline_workers_conflict(&s));
+        s.set("pipeline_inworld_1", "on");
+        assert!(!pipeline_workers_conflict(&s));
+        s.set("pipeline_inworld_4", "on");
+        assert!(pipeline_workers_conflict(&s));
+        let e = environment(&s, &layer, true, "0");
+        assert_eq!(get(&e, "CLANCY_IN_WORLD_PIPELINE_WORKERS").as_deref(), Some("4"));
+        // Zlib conflict: the store forces 32 over the picker.
+        assert!(!zlib_cache_conflict(&s));
+        s.set("ds_cache_gb", "64");
+        assert!(!zlib_cache_conflict(&s));
+        s.set("zlib_store", "on");
+        assert!(zlib_cache_conflict(&s));
+        let e = environment(&s, &layer, true, "0");
+        assert_eq!(get(&e, "CLANCY_DSTORAGE_CACHE_GB").as_deref(), Some("32"));
+        s.set("ds_cache_gb", "32");
+        assert!(!zlib_cache_conflict(&s), "32 is what the store forces");
+        s.set("ds_cache_gb", "off");
+        assert!(!zlib_cache_conflict(&s));
         let _ = std::fs::remove_dir_all(&d);
     }
 
