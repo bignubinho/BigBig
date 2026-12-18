@@ -8032,7 +8032,12 @@ pub(crate) fn settle_now(why: usize) {
         return;
     };
     let locking = crate::submitzones::within(crate::submitzones::Kind::Lock);
-    let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
+    let lock_wait = crate::census::lock_timer();
+    let mut submitted = crate::census::SubmittedGuard::new(
+        host.submitted.lock().unwrap_or_else(|e| e.into_inner()),
+        crate::census::LOCK_SETTLE_NOW,
+        lock_wait,
+    );
     drop(locking);
     host.settle(&mut submitted, why);
 }
@@ -8061,9 +8066,13 @@ pub(crate) fn settle_for_descriptor_slots() {
     let Some(host) = host() else {
         return;
     };
-    let Ok(mut submitted) = host.submitted.try_lock() else {
+    let lock_wait = crate::census::lock_timer();
+    let Ok(guard) = host.submitted.try_lock() else {
+        crate::census::lock_try_miss();
         return;
     };
+    let mut submitted =
+        crate::census::SubmittedGuard::new(guard, crate::census::LOCK_SETTLE_TRY_HIT, lock_wait);
     host.settle(&mut submitted, WHY_SYNC);
 }
 
@@ -9812,11 +9821,9 @@ impl Host {
                             emit_run(&list, r_idx, &mut local);
                         }
                         list.Close()?;
-                        crate::census::copy_run();
+                        crate::census::copy_runs(count);
                         crate::census::execute(crate::census::EXEC_COPY_RUNS, 1);
-                        crate::census::copy_run();
-                crate::census::execute(crate::census::EXEC_COPY_RUNS, 1);
-                self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                        self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                         Ok(())
                     })
                 };
@@ -9853,6 +9860,8 @@ impl Host {
                 crate::submitzones::host(|| -> windows::core::Result<()> {
                     emit_run(&list, r_idx, &mut local);
                     list.Close()?;
+                    crate::census::copy_runs(1);
+                    crate::census::execute(crate::census::EXEC_COPY_RUNS, 1);
                     self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                     Ok(())
                 })
@@ -11390,8 +11399,8 @@ impl Host {
                     crate::cardzones::layer_close(list);
                     crate::submitzones::host(|| -> windows::core::Result<()> {
                         list.Close()?;
-                        crate::census::execute(crate::census::EXEC_LAYER_OTHER, 1);
-            self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                        crate::census::execute(crate::census::EXEC_CARD_DIRTY, 1);
+                        self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
                         Ok(())
                     })?;
                     Ok(())
@@ -11429,6 +11438,7 @@ impl Host {
                     crate::cardzones::layer_close(list);
                     crate::submitzones::host(|| -> windows::core::Result<()> {
                         list.Close()?;
+                        crate::census::execute(crate::census::EXEC_CARD_COPIES, 1);
                         self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
                         Ok(())
                     })?;
@@ -12270,6 +12280,7 @@ impl Host {
                         list.CopyBufferRegion(fetched, at, &plan.ranges[i].shadow.buffer, lo as u64, (hi - lo) as u64);
                     }
                     list.Close()?;
+                    crate::census::execute(crate::census::EXEC_LAYER_OTHER, 1);
                     self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
                     self.card_sent(crate::queues::GRAPHICS);
                     let value = self.signal(submitted, crate::queues::GRAPHICS)?;
@@ -12473,6 +12484,7 @@ impl Host {
         // (None where every list of the submission was left out: then only
         // the signal is sent.)
         if !lists.is_empty() {
+            crate::census::execute(crate::census::EXEC_SEND_LISTS, lists.len());
             crate::cardzones::sending(self, queue);
             // SAFETY: closed lists and our queue.
             unsafe { self.queues[queue].ExecuteCommandLists(lists) };
@@ -12508,6 +12520,7 @@ impl Host {
         let mut marks = Vec::with_capacity(ends.len());
         let mut start = 0;
         for &end in ends {
+            crate::census::execute(crate::census::EXEC_SEND_GROUPS, end - start);
             crate::cardzones::sending(self, queue);
             // SAFETY: closed lists and our queue.
             unsafe { self.queues[queue].ExecuteCommandLists(&lists[start..end]) };
@@ -12599,6 +12612,7 @@ impl Host {
             if PRE_SENDS.with(|sends| sends.borrow_mut().push(Some(cast.clone()))) {
                 return Ok(true);
             }
+            crate::census::execute(crate::census::EXEC_PRESEND_SINGLE, 1);
             // SAFETY: a closed list and our queue.
             unsafe { self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(cast)]) };
             Ok(false)
@@ -13003,6 +13017,7 @@ impl Host {
     /// lands, so it is no flight and nothing settles for it.
     pub(crate) fn run_own(&self, list: &ID3D12GraphicsCommandList, fence: &ID3D12Fence, value: u64) -> windows::core::Result<()> {
         // SAFETY: a closed list, our queue and the caller's fence.
+        crate::census::execute(crate::census::EXEC_LAYER_OTHER, 1);
         unsafe {
             self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
             self.queues[crate::queues::GRAPHICS].Signal(fence, value)?;
@@ -13097,7 +13112,7 @@ impl Host {
         own: bool,
         queue: usize,
         after: [u64; 2],
-    ) -> Option<(std::sync::MutexGuard<'a, [u64; 2]>, Sent)> {
+    ) -> Option<(crate::census::SubmittedGuard<'a>, Sent)> {
         let queue = if late { queue } else { crate::queues::GRAPHICS };
         // Diagnostics, with the fed heap's check: the lists' host queue,
         // for its lines (`crate::heapfeed::Reads::check`).
@@ -13113,7 +13128,22 @@ impl Host {
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::Begin);
         // One submission at a time from preparation to copy-back: snapshots
         // and the ranges shaders write are per host copy, not per submission.
-        let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        // The guard is timed by caller (P0-1 census) and, with `late`,
+        // goes back to the caller: its hold ends at the caller's drop,
+        // after the join, not at this return.
+        let lock_caller = if own {
+            crate::census::LOCK_SUBMIT_OWN
+        } else if late {
+            crate::census::LOCK_SUBMIT_LATE
+        } else {
+            crate::census::LOCK_SUBMIT_SYNC
+        };
+        let lock_wait = crate::census::lock_timer();
+        let mut submitted = crate::census::SubmittedGuard::new(
+            self.submitted.lock().unwrap_or_else(|e| e.into_inner()),
+            lock_caller,
+            lock_wait,
+        );
         // The graphics pre-sends of this submission in one call at
         // their flush below (`CLANCY_OPT_SUBMIT_COALESCE`); collected
         // under the submission lock, on this thread, so nothing else

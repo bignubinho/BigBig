@@ -12,6 +12,40 @@ rollback. Measurement hardware: RX 9070 16 GB + Ryzen 5 5600 + 32 GB
 DDR4-3200, 2560×1440. Goal: everything on full, 35 native fps, no ugly
 picture.
 
+## V4.38 - submission-lock judge and a completed submit census
+
+- **Counters only, off for playing**: the existing Count
+  passes and submissions cell (`pass_submit_census`, OFF for
+  playing, a declared diagnostic) now measures submission
+  lock wait and hold by caller (late title, own/FG, sync,
+  settle and try-lock), with hold counted until the guard
+  drops in the caller - the join after submit is inside the
+  number, not undercounted. New `lock census v1` line with
+  mean, max and bucket tails; an aggregated window has no
+  honest P95 and the line does not claim one.
+- **Submit census closed in the host**: the sites that were
+  declared but never counted (pre-send single, title groups,
+  card dirty/copies) and the `send_lists` tail now count;
+  the line gains `exec_total_host`, `lists_per_exec`,
+  `coalesced_saved` and `coalesce_ratio` (`n/a` with no
+  flush, never a measured zero). Copy-run census fixed: it
+  double-counted on the barrier path and did not count on
+  the fallback. Executes owned by other modules (detile,
+  DLSS, RT) stay outside the total and the name says so.
+- **No new behaviour, no gain claimed**: off, no clock is
+  read; on, it only counts. This is the new core's P0-1
+  judge: lock and coalesce mass only decides a redesign
+  after a separate session, same warmed route, frame
+  generation off to measure, one factor at a time. Impact:
+  NOT QUANTIFIABLE WITHOUT A BENCHMARK.
+- **Standard executables are back**: the standard build
+  replaces the x86-64-v3 one installed for the A/B. The v3
+  build was not promoted: the sandwich stayed incomplete
+  and contaminated (frame generation on, different
+  route/duration, a GPU crash on the standard leg and
+  different crash-guard/DRED/slab on the v3 leg) and did
+  not meet the pre-registered threshold in the dense cut.
+
 ## V4.37 - FSR Balanced in the playable preset
 
 - **Playable weekend card corrected**: FSR Performance was

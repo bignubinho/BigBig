@@ -11,6 +11,39 @@ Base: Clancy oficial v1.8.3, fork lado a lado, oficial intacto como rollback.
 Hardware de medição: RX 9070 16 GB + Ryzen 5 5600 + 32 GB DDR4-3200,
 2560×1440. Meta: tudo no full, 35 fps nativos, sem gráfico feio.
 
+## V4.38 - juiz do lock de submissao e censo de submits completo
+
+- **So contadores, desligado para jogar**: a celula existente
+  Contar passes e submissoes (`pass_submit_census`, OFF para
+  jogar, diagnostico declarado) passa a medir espera e posse
+  do lock de submissao por chamador (titulo atrasado, proprio/
+  FG, sincrono, settle e try-lock), com a posse contada ate o
+  drop no chamador - o join depois do submit entra na conta,
+  nao fica de fora. Linha nova `lock census v1` com media,
+  maximo e cauda por baldes; janela agregada nao tem P95
+  honesto e a linha nao promete um.
+- **Censo de submits fechado no host**: os sitios que
+  existiam declarados e nunca contavam (pre-send single,
+  grupos do titulo, card dirty/copies) e a cauda `send_lists`
+  agora contam; a linha ganha `exec_total_host`,
+  `lists_per_exec`, `coalesced_saved` e `coalesce_ratio`
+  (`n/a` sem flush, nunca zero medido). Correcao do censo de
+  copy runs: contava dobrado no caminho com barreira e nao
+  contava no fallback. Executes de outros modulos (detile,
+  DLSS, RT) ficam fora do total e o nome diz isso.
+- **Nenhum comportamento novo, nenhum ganho declarado**:
+  desligado, nenhum relogio e lido; ligado, so conta. E o
+  juiz P0-1 do nucleo novo: massa do lock e do coalesce so
+  decide redesenho depois de sessao separada, mesma rota
+  aquecida, FG desligado para medir, um fator por vez.
+  Impacto: NAO QUANTIFICAVEL SEM BENCHMARK.
+- **Executaveis padrao de volta**: o build padrao substitui
+  o x86-64-v3 que estava instalado para o A/B. O v3 nao foi
+  promovido: o sanduiche ficou incompleto e contaminado
+  (FG ligado, rota/duracao diferentes, crash de GPU na volta
+  padrao e crash-guard/DRED/slab diferentes na volta v3) e
+  nao bateu o limiar pre-registrado no recorte denso.
+
 ## V4.37 - FSR Equilibrado no preset jogavel
 
 - **Card Fim de semana jogavel corrigido**: FSR Performance foi
