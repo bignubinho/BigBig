@@ -684,6 +684,13 @@ impl Stage {
     }
 }
 
+/// Whether any target of `blend` blends (the independent-blend
+/// switch decides whether per-target entries beyond the first count).
+fn blend_on(blend: &D3D12_BLEND_DESC) -> bool {
+    let n = if blend.IndependentBlendEnable.as_bool() { 8 } else { 1 };
+    blend.RenderTarget[..n].iter().any(|t| t.BlendEnable.as_bool())
+}
+
 pub(crate) struct HostPipeline {
     /// A compute pipeline (else graphics).
     pub(crate) compute: bool,
@@ -715,6 +722,11 @@ pub(crate) struct HostPipeline {
     /// A quad mask variant (`super::quad_pipeline`) of a title pipeline with
     /// no pixel stage, which it was given (`super::quad_mask_stage`).
     pub(crate) quad_stage: bool,
+    /// Whether any render target blends, from the title's own blend
+    /// description (V4.35 draw-packet census: a blending draw is
+    /// order-dependent and never strict packet mass). `None` for
+    /// compute, whose draws do not exist; graphics/mesh always know.
+    pub(crate) blend_on: Option<bool>,
     /// What the card's time spent in it goes under (`crate::cardzones::pipeline`): made at its
     /// first mark and kept for the run.
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
@@ -1358,6 +1370,7 @@ impl HostPipeline {
                 samples: 1,
                 sample_mask: u32::MAX,
                 quad_stage: false,
+                blend_on: None,
                 card_name: std::sync::OnceLock::new(),
                 omm_hook: None,
             });
@@ -1417,6 +1430,7 @@ impl HostPipeline {
                 samples: g.samples.Count.max(1),
                 sample_mask: g.sample_mask,
                 quad_stage: quad_stage.is_some(),
+                blend_on: Some(blend_on(&g.blend)),
                 card_name: std::sync::OnceLock::new(),
                 omm_hook,
             });
@@ -1546,6 +1560,7 @@ impl HostPipeline {
             samples: g.samples.Count.max(1),
             sample_mask: g.sample_mask,
             quad_stage: quad_stage.is_some(),
+            blend_on: Some(blend_on(&g.blend)),
             card_name: std::sync::OnceLock::new(),
             omm_hook,
             state: {

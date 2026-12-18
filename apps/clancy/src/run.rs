@@ -342,6 +342,7 @@ pub fn run(
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { clancy_hle::joinwake::install(&hash, image.base()) };
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
+    crate::hooks::stream_title_counts(&hash, image.base());
     #[cfg(feature = "diagnostics")]
     crate::hooks::mip_counts(&hash, image.base());
     #[cfg(feature = "diagnostics")]

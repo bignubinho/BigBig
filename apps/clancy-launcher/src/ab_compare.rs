@@ -263,6 +263,98 @@ fn worst_tail_mean(sorted: &[f64], fraction: f64) -> f64 {
     tail.iter().sum::<f64>() / count as f64
 }
 
+
+/// Gameplay frames a session needs before the last-session card
+/// shows a number (about 20 s at 30 FPS): below it the card says
+/// the session was too short, never a number from a handful of
+/// frames.
+pub const LAST_SESSION_MIN_FRAMES: usize = 600;
+
+/// The recorded context of a session (its sibling), for the
+/// last-session card. Every field is as recorded; a missing
+/// sibling is `None` whole, never invented field by field.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionContext {
+    pub version: String,
+    pub resolution: String,
+    pub upscaler: String,
+    pub frame_generation: String,
+    pub vsync: String,
+}
+
+/// V4.35 last session (idea of the Bogdy Launcher 2.1.0's
+/// post-session summary, reimplemented): the newest metrics CSV
+/// summarized once, its recorded context, and -- only when the
+/// previous session recorded the same context -- the delta
+/// against it. The headline FPS is the base rate; frame
+/// generation is a mode in the context, never multiplied in.
+/// A free session, not a benchmark.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LastSession {
+    /// The CSV stamp (`metrics-<stamp>.csv`), the dismissal key.
+    pub stamp: String,
+    /// `None`: too short / no gameplay frames to judge.
+    pub summary: Option<RunSummary>,
+    pub context: Option<SessionContext>,
+    /// Present only with no divergence from the previous session.
+    pub delta: Option<Delta>,
+    /// Why no delta: the recorded differences, named (empty when
+    /// there is no previous session to compare at all).
+    pub diverged: Vec<String>,
+}
+
+fn stamp_of(csv: &Path) -> String {
+    csv.file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|n| n.strip_prefix("metrics-"))
+        .and_then(|n| n.strip_suffix(".csv"))
+        .unwrap_or_default()
+        .to_owned()
+}
+
+fn context_of(snap: &crate::preflight::Snapshot) -> SessionContext {
+    let get = |k: &str| snap.get(k).unwrap_or("").to_owned();
+    let mode = get("session.upscaler_mode");
+    let upscaler = if mode.is_empty() {
+        get("session.upscaler")
+    } else {
+        format!("{} {mode}", get("session.upscaler"))
+    };
+    SessionContext {
+        version: get("meta.display_version"),
+        resolution: get("session.resolution"),
+        upscaler,
+        frame_generation: get("session.frame_generation"),
+        vsync: get("session.vsync"),
+    }
+}
+
+/// Reads the newest session in `logs_dir` (and the one before it,
+/// for the delta) exactly once; the caller caches it and re-reads
+/// only when the game closes. `None`: no metrics CSV at all.
+pub fn last_session(logs_dir: &Path) -> Option<LastSession> {
+    let files = list_csvs(logs_dir);
+    let newest = files.first()?;
+    let summary = summarize_csv(newest)
+        .ok()
+        .filter(|s| s.frames >= LAST_SESSION_MIN_FRAMES);
+    let sibling = session_sibling(newest);
+    let context = sibling.as_ref().map(context_of);
+    let (mut delta, mut diverged) = (None, Vec::new());
+    if let (Some(now), Some(snap), Some(prev_csv)) = (&summary, &sibling, files.get(1))
+        && let Some(prev_snap) = session_sibling(prev_csv)
+    {
+        diverged = session_divergence(&prev_snap, snap);
+        if diverged.is_empty()
+            && let Ok(prev) = summarize_csv(prev_csv)
+            && prev.frames >= LAST_SESSION_MIN_FRAMES
+        {
+            delta = Some(compare(&prev, now));
+        }
+    }
+    Some(LastSession { stamp: stamp_of(newest), summary, context, delta, diverged })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -344,6 +436,75 @@ mod tests {
         let list = list_csvs(&dir);
         let names: Vec<&str> = list.iter().filter_map(|p| p.file_name().and_then(|n| n.to_str())).collect();
         assert_eq!(names, vec!["metrics-20261214-120000.csv", "metrics-20261213-100000.csv"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn write_session(dir: &Path, stamp: &str, ms: f64, frames: usize, sibling: Option<&str>) {
+        let mut csv = String::from("frame_ms,draws,vram_used_mb\n");
+        for _ in 0..frames {
+            csv.push_str(&format!("{ms},4000,10000\n"));
+        }
+        std::fs::write(dir.join(format!("metrics-{stamp}.csv")), csv).unwrap();
+        if let Some(sibling) = sibling {
+            std::fs::write(dir.join(format!("metrics-{stamp}.session.txt")), sibling).unwrap();
+        }
+    }
+
+    const SIBLING: &str = "meta.display_version = V4.35\nsession.resolution = monitor\n\
+        session.upscaler = fsr\nsession.upscaler_mode = balanced\n\
+        session.frame_generation = xess 2x\nsession.vsync = off\n";
+
+    #[test]
+    fn last_session_base_fps_never_multiplies_frame_generation() {
+        let dir = std::env::temp_dir().join(format!("bigbig-last-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        write_session(&dir, "20261218-120000", 40.0, 900, Some(SIBLING));
+        write_session(&dir, "20261218-110000", 50.0, 900, Some(SIBLING));
+        let last = last_session(&dir).expect("a session");
+        assert_eq!(last.stamp, "20261218-120000");
+        let s = last.summary.expect("long enough");
+        // 40 ms base is 25 FPS even with XeSS 2x recorded: the
+        // mode is named in the context, never multiplied in.
+        assert!((s.avg_fps - 25.0).abs() < 0.01, "{}", s.avg_fps);
+        let ctx = last.context.expect("sibling recorded");
+        assert_eq!(ctx.frame_generation, "xess 2x");
+        assert_eq!(ctx.version, "V4.35");
+        let delta = last.delta.expect("same context compares");
+        assert!((delta.avg_fps - 5.0).abs() < 0.01, "{}", delta.avg_fps);
+        assert!(last.diverged.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn last_session_divergence_suppresses_the_delta_and_names_it() {
+        let dir = std::env::temp_dir().join(format!("bigbig-lastdiv-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let changed = SIBLING.replace("balanced", "performance");
+        write_session(&dir, "20261218-120000", 40.0, 900, Some(&changed));
+        write_session(&dir, "20261218-110000", 50.0, 900, Some(SIBLING));
+        let last = last_session(&dir).expect("a session");
+        assert!(last.delta.is_none());
+        assert!(
+            last.diverged.iter().any(|d| d.contains("upscaler_mode")),
+            "{:?}",
+            last.diverged
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn last_session_short_or_contextless_says_so_without_a_number() {
+        let dir = std::env::temp_dir().join(format!("bigbig-lastshort-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(last_session(&dir).is_none(), "no CSV, no card");
+        write_session(&dir, "20261218-120000", 40.0, 100, None);
+        let last = last_session(&dir).expect("a session");
+        assert!(last.summary.is_none(), "100 frames is too short to judge");
+        assert!(last.context.is_none(), "no sibling, no invented context");
+        assert!(last.delta.is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

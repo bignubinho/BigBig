@@ -505,6 +505,9 @@ pub(crate) struct State {
     /// the copy, the address and bytes asked): a draw that records nothing
     /// again still notes its use of each ([`crate::shadow::Shadow::used_by`]).
     input_copies: Vec<(bool, std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
+    /// V4.35 Draw Packet census (counting only, opt-in OFF): this
+    /// list's open run of identical recorded draws.
+    packets: crate::draw_packets::Census,
 }
 
 /// What a recording of the vertex buffers or the index buffer on a host list
@@ -2722,7 +2725,9 @@ impl State {
             input_vertex,
             input_index,
             input_copies,
+            packets,
         } = self;
+        packets.frame_end();
         for &(heap, first, n, owner) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
             crate::motor322::note_desc_released(owner, n);
@@ -3492,6 +3497,95 @@ impl State {
     /// V4.24: one dropped draw/dispatch counted with its
     /// reason (the census is counting only; `DROPPED`
     /// itself is unchanged).
+    /// V4.35 Draw Packet census: the effectively applied host state
+    /// of the draw just recorded, as the census key. Only called
+    /// while the census is on. `extra` folds draw-path facts the
+    /// state does not hold (rectangle expansion, HUD/frontend
+    /// viewport override) into `misc`, so such draws never group
+    /// with plain ones.
+    fn packet_key(&self, kind: u8, extra: u64) -> crate::draw_packets::Key {
+        fn mix(mut h: u64, v: u64) -> u64 {
+            h ^= v.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            h ^ (h >> 27)
+        }
+        let (mut tables, mut args) = (0x243f_6a88_85a3_08d3u64, 0x1319_8a2e_0370_7344u64);
+        for (slot, root) in self.graphics.iter().enumerate() {
+            match root {
+                Root::None => tables = mix(tables, slot as u64),
+                Root::Table(at) => tables = mix(mix(tables, slot as u64 + 0x100), *at),
+                Root::Constants(words) => {
+                    args = mix(args, slot as u64 + 0x200);
+                    for w in words {
+                        args = mix(args, u64::from(*w));
+                    }
+                }
+                Root::View(at, size) => args = mix(mix(mix(args, slot as u64 + 0x300), *at), *size),
+            }
+        }
+        for v in &self.vertex {
+            args = mix(mix(mix(args, v.address), u64::from(v.size)), u64::from(v.stride));
+        }
+        args = mix(mix(mix(args, self.index.address), u64::from(self.index.size)), u64::from(self.index.format));
+        let mut rt = mix(self.targets_key, self.depth as u64);
+        rt = mix(rt, self.depth_handle);
+        for h in &self.target_handles {
+            rt = mix(rt, *h);
+        }
+        let mut viewport = self.viewports.len() as u64;
+        for v in &self.viewports {
+            for f in [v.TopLeftX, v.TopLeftY, v.Width, v.Height, v.MinDepth, v.MaxDepth] {
+                viewport = mix(viewport, u64::from(f.to_bits()));
+            }
+        }
+        viewport = mix(viewport, self.scissors.len() as u64);
+        for s in &self.scissors {
+            for i in [s.left, s.top, s.right, s.bottom] {
+                viewport = mix(viewport, i as i64 as u64);
+            }
+        }
+        let mut misc = mix(u64::from(self.topology), extra);
+        misc = mix(misc, u64::from(self.depth_state));
+        misc = mix(misc, self.quad_mask.unwrap_or(u64::MAX));
+        misc = mix(misc, u64::from(self.quad_bits));
+        misc = mix(misc, self.stencil.map_or(u64::MAX, u64::from));
+        match self.blend {
+            None => misc = mix(misc, u64::MAX),
+            Some(f) => {
+                for x in f {
+                    misc = mix(misc, u64::from(x.to_bits()));
+                }
+            }
+        }
+        match self.depth_bounds {
+            None => misc = mix(misc, u64::MAX - 1),
+            Some(b) => {
+                for x in b {
+                    misc = mix(misc, u64::from(x.to_bits()));
+                }
+            }
+        }
+        let blend = match crate::pipeline::host_pipeline(self.host_pipeline as *const _)
+            .and_then(|p| p.blend_on)
+        {
+            Some(false) => 0,
+            Some(true) => 1,
+            None => 2,
+        };
+        crate::draw_packets::Key {
+            kind,
+            pso: self.host_pipeline as u64,
+            root: self.host_roots[0] as u64,
+            heaps: [self.host_heaps[0] as u64, self.host_heaps[1] as u64],
+            tables,
+            rt,
+            viewport,
+            misc,
+            args,
+            blend,
+        }
+    }
+
     fn note_dropped(&self, reason: crate::dropped::Reason) {
         DROPPED.fetch_add(1, Ordering::Relaxed);
         crate::dropped::note(reason, self.pipeline, || {
@@ -5223,6 +5317,9 @@ impl State {
     /// (`DispatchX` with the hardware's `USE_THREAD_DIMENSIONS`), else
     /// thread groups.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, threads: bool) {
+        if crate::draw_packets::shadow_on() {
+            self.packets.break_event(crate::draw_packets::Break::Dispatch);
+        }
         if crate::pipeline::is_skipped(self.pipeline as This) {
             self.note_dropped(crate::dropped::Reason::Skipped);
             #[cfg(feature = "diagnostics")]
@@ -6139,6 +6236,9 @@ impl State {
     /// Runs a mesh dispatch of `x` groups on the host (the title's mesh
     /// programs are one-dimensional).
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
+        if crate::draw_packets::shadow_on() {
+            self.packets.break_event(crate::draw_packets::Break::Dispatch);
+        }
         if self.masked_out() {
             return;
         }
@@ -7639,6 +7739,9 @@ impl State {
         first_instance: u32,
     ) {
         if self.masked_out() {
+            if crate::draw_packets::shadow_on() {
+                self.packets.dropped();
+            }
             return;
         }
         #[cfg(feature = "diagnostics")]
@@ -7701,12 +7804,21 @@ impl State {
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
             DRAWN.fetch_add(1, Ordering::Relaxed);
+            if crate::draw_packets::shadow_on() {
+                let began = std::time::Instant::now();
+                let extra = u64::from(rects) | (u64::from(frontend.is_some()) << 1);
+                let key = self.packet_key(0, extra);
+                self.packets.draw(key, began);
+            }
             if !rects {
                 self.capture_omm_for_draw(first);
             }
         }
         self.queried(list, ran);
         if !ran {
+            if crate::draw_packets::shadow_on() {
+                self.packets.dropped();
+            }
             self.note_dropped(prepared.err().unwrap_or(crate::dropped::Reason::Rectangles));
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
@@ -7964,6 +8076,9 @@ impl State {
         first_instance: u32,
     ) {
         if self.masked_out() {
+            if crate::draw_packets::shadow_on() {
+                self.packets.dropped();
+            }
             return;
         }
         #[cfg(feature = "diagnostics")]
@@ -8022,10 +8137,19 @@ impl State {
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
             DRAWN.fetch_add(1, Ordering::Relaxed);
+            if crate::draw_packets::shadow_on() {
+                let began = std::time::Instant::now();
+                let extra = u64::from(hud.is_some()) << 1;
+                let key = self.packet_key(1, extra);
+                self.packets.draw(key, began);
+            }
             self.capture_omm_for_draw(base.max(0) as u32);
         }
         self.queried(list, ran);
         if !ran {
+            if crate::draw_packets::shadow_on() {
+                self.packets.dropped();
+            }
             self.note_dropped(prepared.err().unwrap_or(crate::dropped::Reason::Unknown));
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
@@ -8047,6 +8171,9 @@ impl State {
         arguments: u64,
         count: Option<u64>,
     ) -> bool {
+        if crate::draw_packets::shadow_on() {
+            self.packets.break_event(crate::draw_packets::Break::Dispatch);
+        }
         // Skip before the argument clamp can mutate the indirect buffer.
         if crate::pipeline::is_skipped(self.pipeline as This) {
             crate::motor322::note_indirect(crate::motor322::Indirect::SkippedPipeline);

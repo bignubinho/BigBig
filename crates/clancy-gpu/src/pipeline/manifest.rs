@@ -200,6 +200,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "CLANCY_FSR_BARRIER_STATS",
     "CLANCY_TLAS_REUSE_STATS",
     "CLANCY_HEAP_DELTA",
+    "CLANCY_DRAW_PACKETS",
     "CLANCY_POOL_ZEROS",
     // BIGBIG streaming/texture admission (the launcher's `extra`): they
     // change where bytes wait and which thread detiles them, never a

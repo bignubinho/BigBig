@@ -11,6 +11,49 @@ Base: Clancy oficial v1.8.3, fork lado a lado, oficial intacto como rollback.
 Hardware de medição: RX 9070 16 GB + Ryzen 5 5600 + 32 GB DDR4-3200,
 2560×1440. Meta: tudo no full, 35 fps nativos, sem gráfico feio.
 
+## V4.35 - juizes da massinha, censo de pacotes e ultima sessao
+
+- **Registro de streaming com interruptor + pressao do titulo**:
+  o `CLANCY_STREAM_LOG` que ja existia vira interruptor no
+  Avancado (ligado na instalacao, desligavel) e a linha de
+  minuto passa a amostrar, em release, o estado do proprio
+  jogo: quadros sem textura (starved), quadros sob pressao e
+  a reserva. So leitura, nada muda no jogo. E o estagio 0 da
+  pergunta do stream-pool-calm: primeiro medir se a pressao
+  fica alta depois do pico, so depois pensar em acalmar.
+- **Censo de pacotes de desenho (so conta)**: seletor novo
+  Desligado|Só contar, desligado para jogar (diagnostico).
+  Conta quantos desenhos seguidos iguais dariam para juntar
+  num pacote so, com motivos de quebra, histograma e
+  `unknown` obrigatorio em 0. Nenhum ExecuteIndirect novo,
+  nenhum enforce: `on` editado a mao coage para so contar e
+  registra. Sessao de medicao propria, sozinho, sem empilhar
+  com o Heap rapido.
+- **Cartao Ultima sessao na Jogar** (ideia do Bogdy Launcher
+  2.1.0, reimplementada; ver NOTICE): recolhido, FPS base no
+  titulo, 1% low, p95 e configuracao gravada. Geracao de
+  quadros aparece como modo, nunca multiplicada. Comparacao
+  com a sessao anterior so quando nada da configuracao
+  divergiu; divergiu, nomeia o que mudou e nao compara.
+  Sessao livre, nao e benchmark. O x esconde aquela sessao,
+  o interruptor no Avancado esconde o cartao, e o botao de
+  voltar versao reusa o rollback que ja existia. O
+  `session.txt` agora e gravado tambem com o cartao ligado,
+  mesmo sem o relatorio de sessao.
+- **Pacote A/B da massinha/flicker documentado, sem padrao
+  cego**: contadores identicos nos dois lados (antiflash,
+  tempo-ate-visivel, detile bytes, diag, stream log), um
+  fator por vez, na ordem XeSS off, vsync on, FSR Quality,
+  mip_bias off, texture_upgrades, night barrier off,
+  barrier_batch off, rt_reduced off, governador por ultimo.
+  Nenhum padrao novo foi ligado por chute.
+- Fora desta versao, de proposito: enforce do Heap rapido,
+  ExecuteIndirect, RT off fingido, port preventivo do Jaxe.7
+  e o build x86-64-v3 (segue isolado, sem promover).
+- Nenhum ganho de FPS declarado: contadores e leitura. Quem
+  decide FPS e a mesma rota aquecida, sem frame generation,
+  Diego dirigindo e avisando "terminei".
+
 ## V4.34 - ajuste fino: tela honesta, minidump unico e janela leve
 
 - **Geracao de quadros honesta sem a suite**: inspector, barra e

@@ -12,6 +12,48 @@ rollback. Measurement hardware: RX 9070 16 GB + Ryzen 5 5600 + 32 GB
 DDR4-3200, 2560×1440. Goal: everything on full, 35 native fps, no ugly
 picture.
 
+## V4.35 - mush judges, packet census and last session
+
+- **Streaming log switch + title pressure**: the existing
+  `CLANCY_STREAM_LOG` becomes an Advanced switch (on on the
+  install, switchable off) and its minute line now samples,
+  in release, the title's own stream state: starved frames,
+  pressure frames and the reserve. Read-only, nothing in the
+  game changes. Stage 0 of the stream-pool-calm question:
+  first measure whether pressure stays high after the peak,
+  only then think about calming it.
+- **Draw packet census (count only)**: new Off|Count only
+  picker, off for playing (diagnostic). Counts how many
+  identical consecutive draws could join into one packet,
+  with break reasons, a histogram and `unknown` required to
+  stay 0. No new ExecuteIndirect, no enforce: a hand-edited
+  `on` coerces to count-only and logs it. Its own measurement
+  session, alone, never stacked with Fast heap.
+- **Last session card on Play** (idea of the Bogdy Launcher
+  2.1.0, reimplemented; see NOTICE): collapsed, base FPS in
+  the title, 1% low, p95 and the recorded settings. Frame
+  generation is named as a mode, never multiplied in. The
+  comparison with the previous session shows only when no
+  recorded setting diverged; diverged, it names what changed
+  and does not compare. A free session, not a benchmark. The
+  x hides that session, the Advanced switch hides the card,
+  and the go-back button reuses the existing rollback. The
+  `session.txt` sibling is now also written with the card on,
+  even without the session report.
+- **Mush/flicker A/B pack documented, no blind default**:
+  identical counters on both sides (antiflash,
+  time-to-visible, detile bytes, diag, stream log), one
+  factor at a time, in the order XeSS off, vsync on, FSR
+  Quality, mip_bias off, texture_upgrades, night barrier
+  off, barrier_batch off, rt_reduced off, governor last. No
+  new default was switched on by guessing.
+- Deliberately out of this version: Fast heap enforce, a new
+  ExecuteIndirect, a faked RT off, a preventive Jaxe.7 port
+  and the x86-64-v3 build (still isolated, not promoted).
+- No FPS gain declared: counters and reading. FPS is decided
+  by the same warm route, frame generation off, Diego
+  driving and saying "terminei".
+
 ## V4.34 - fine tuning: honest screen, single minidump, lighter window
 
 - **Honest frame generation without the suite**: inspector, bar

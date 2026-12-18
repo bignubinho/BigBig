@@ -113,6 +113,8 @@ mod perf_flags;
 mod heap_probe;
 /// T1-sombra Heap Delta Journal + descriptor census (counting only, opt-in).
 mod heap_delta;
+/// V4.35 Draw Packet census (counting only, opt-in, off for playing).
+mod draw_packets;
 mod heap_k2shadow;
 mod heap_kernel;
 mod record_stats;

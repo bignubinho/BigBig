@@ -439,6 +439,74 @@ pub fn stream_log() -> bool {
     *ON.get_or_init(|| clancy_core::switch::flag("CLANCY_STREAM_LOG", false))
 }
 
+/// V4.35 stage 0 of the stream-pool-calm question (Clancy 1.9.9
+/// item 51b, idea only): the title's own stream-pressure state,
+/// sampled in release on the same minute line. Until now
+/// `g_mem_stream_starved`/`g_mem_stream_pressure`/
+/// `g_mem_stream_pressure_reserve` were read only by the
+/// diagnostics build (`texevents::mips`), so no playing session
+/// could say whether pressure stays high after a memory peak --
+/// the number that decides whether a calm exists at all. This
+/// only reads three title globals once a frame while
+/// [`stream_log`] is on; nothing is written, no behaviour changes.
+/// Addresses are registered before the title runs
+/// (`stream_title_hooked`, from the same hash table the
+/// diagnostics counts use); without them the line says so.
+static STREAM_TITLE: OnceLock<(usize, usize, usize)> = OnceLock::new();
+/// Sampled frames, of them starved, of them under pressure, and
+/// the reserve last read (bytes).
+static STREAM_SAMPLE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// The sample totals at the last minute's line.
+static STREAM_SEEN: Mutex<[u64; 3]> = Mutex::new([0; 3]);
+
+/// The title's stream-pressure globals are at these absolute
+/// addresses (`starved`/`pressure` bytes, `reserve` u64 bytes).
+pub fn stream_title_hooked(starved: usize, pressure: usize, reserve: usize) {
+    let _ = STREAM_TITLE.set((starved, pressure, reserve));
+}
+
+/// Once a frame while [`stream_log`] is on (the texture events'
+/// first drain of the frame): sample the title's bytes. Off or
+/// unregistered, nothing is read.
+pub(crate) fn stream_sample_frame() {
+    let Some(&(starved, pressure, reserve)) = STREAM_TITLE.get() else {
+        return;
+    };
+    // SAFETY: the title's globals, registered from the table for
+    // this exact image before the title ran.
+    let (starved, pressure, reserve) = unsafe {
+        (
+            std::ptr::read_volatile(starved as *const u8),
+            std::ptr::read_volatile(pressure as *const u8),
+            std::ptr::read_volatile(reserve as *const u64),
+        )
+    };
+    STREAM_SAMPLE[0].fetch_add(1, Relaxed);
+    STREAM_SAMPLE[1].fetch_add(u64::from(starved != 0), Relaxed);
+    STREAM_SAMPLE[2].fetch_add(u64::from(pressure != 0), Relaxed);
+    STREAM_SAMPLE[3].store(reserve, Relaxed);
+}
+
+/// The minute's title-pressure sample: (sampled frames, starved
+/// frames, pressure frames, reserve bytes last read); `None`
+/// where the addresses were never registered for this build.
+fn stream_title_minute() -> Option<(u64, u64, u64, u64)> {
+    STREAM_TITLE.get()?;
+    let now = [
+        STREAM_SAMPLE[0].load(Relaxed),
+        STREAM_SAMPLE[1].load(Relaxed),
+        STREAM_SAMPLE[2].load(Relaxed),
+    ];
+    let mut seen = STREAM_SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let d = [
+        now[0].saturating_sub(seen[0]),
+        now[1].saturating_sub(seen[1]),
+        now[2].saturating_sub(seen[2]),
+    ];
+    *seen = now;
+    Some((d[0], d[1], d[2], STREAM_SAMPLE[3].load(Relaxed)))
+}
+
 /// DirectStorage requests done since the start, of them failed, the
 /// nanoseconds from Submit to done of the timed ones, and how many were
 /// timed ([`storage_request_done`]).
@@ -491,6 +559,10 @@ pub(crate) struct StreamMinute {
     pub(crate) storage_ms: f64,
     /// The texture upgrades a frame, and whether the player chose it.
     pub(crate) upgrades: Option<(u32, bool)>,
+    /// The title's stream pressure this minute (V4.35 stage 0):
+    /// sampled frames, starved frames, pressure frames, reserve
+    /// bytes last read; `None` where unregistered for this build.
+    pub(crate) title: Option<(u64, u64, u64, u64)>,
 }
 
 impl StreamMinute {
@@ -513,10 +585,18 @@ impl StreamMinute {
             Some((v, true)) => format!("{v} (asked)"),
             Some((v, false)) => format!("{v} (the title's)"),
         };
+        let title = match self.title {
+            None => "title pressure not registered for this build".to_owned(),
+            Some((frames, starved, pressure, reserve)) => format!(
+                "title starved {starved} of {frames} sampled frames, pressure {pressure} \
+                 frames, reserve {} MB",
+                mb(reserve)
+            ),
+        };
         format!(
             "streaming: {pool}, {} refused this minute ({} for the budget, {} for room), \
              pressure zone {zone}, DirectStorage {} requests done{failed} at {:.1} ms mean \
-             from submit, texture upgrades a frame {upgrades}",
+             from submit, texture upgrades a frame {upgrades}, {title}",
             self.refused[0].saturating_add(self.refused[1]),
             self.refused[0],
             self.refused[1],
@@ -560,6 +640,7 @@ pub(crate) fn stream_minute() -> String {
         },
         upgrades: (upgrades != UPGRADES_UNREAD)
             .then_some((upgrades as u32, upgrades >> 32 != 0)),
+        title: stream_title_minute(),
     }
     .text()
 }
@@ -1106,6 +1187,7 @@ mod stream_minute_tests {
             storage: [51_234, 0],
             storage_ms: 3.42,
             upgrades: Some((5, false)),
+            title: Some((1800, 12, 300, 512 << 20)),
         };
         let line = m.text();
         assert_eq!(
@@ -1113,7 +1195,8 @@ mod stream_minute_tests {
             "streaming: pool 2999 of 3064 MB (automatic for this card's memory), \
              13072305 refused this minute (13072300 for the budget, 5 for room), \
              pressure zone 2 of 3, DirectStorage 51234 requests done at 3.4 ms mean \
-             from submit, texture upgrades a frame 5 (the title's)"
+             from submit, texture upgrades a frame 5 (the title's), title starved 12 of \
+             1800 sampled frames, pressure 300 frames, reserve 512 MB"
         );
         assert!(!line.contains('\n'));
         let m = StreamMinute {
@@ -1129,8 +1212,10 @@ mod stream_minute_tests {
         assert!(line.contains("0 refused this minute"), "{line}");
         assert!(line.contains("pressure zone n/a (no card figures)"), "{line}");
         assert!(line.contains("10 requests done (2 failed)"), "{line}");
-        assert!(line.ends_with("texture upgrades a frame not read"), "{line}");
-        let m = StreamMinute { upgrades: Some((20, true)), ..m };
-        assert!(m.text().ends_with("texture upgrades a frame 20 (asked)"));
+        assert!(line.contains("texture upgrades a frame not read"), "{line}");
+        let m = StreamMinute { upgrades: Some((20, true)), title: None, ..m };
+        assert!(m.text().ends_with(
+            "texture upgrades a frame 20 (asked), title pressure not registered for this build"
+        ));
     }
 }

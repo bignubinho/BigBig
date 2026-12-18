@@ -312,6 +312,7 @@ const SEARCH_INDEX: &[(&str, usize, &str)] = &[
     ("cell_dropped_reason_stats", 5, ""), ("cell_join_wait_stats", 5, ""), ("cell_barrier_dedup_conditional", 5, ""), ("cell_route_lru_sampled", 5, ""),
     ("cell_tex_footprint_cache", 5, ""), ("cell_ds_store_reserve", 5, ""), ("cell_empty_list_stats", 5, ""), ("cell_fsr_barrier_stats", 5, ""),
     ("cell_tlas_reuse_stats", 5, ""), ("cell_heap_delta", 5, ""), ("cell_gpu_crash_guard", 5, ""), ("amd_neural", 8, ""), ("amd_neural_fg", 2, "fg"),
+    ("cell_stream_log", 5, ""), ("cell_draw_packets", 5, ""), ("cell_show_last_session", 5, ""),
     ("cell_night_window_barrier", 5, ""), ("cell_kept_lru2", 5, ""), ("cell_vram_other_warn", 5, ""),
     ("amd_neural_preset", 8, ""), ("amd_neural_runtime", 8, ""), ("amd_neural_passes", 8, ""), ("amd_neural_scale", 8, ""),
     ("amd_weights", 8, ""), ("fsr_fg_pacing", 2, "fg"), ("detail_lod", 2, ""), ("detail_post", 2, ""),
@@ -749,6 +750,10 @@ pub struct App {
     ab_res_a: Option<Result<ab_compare::RunSummary, String>>,
     ab_res_b: Option<Result<ab_compare::RunSummary, String>>,
     ab_loaded: bool,
+    /// V4.35 last-session card data: read once when the window
+    /// opens and once when the game closes (running -> closed),
+    /// never per frame.
+    last_session: Option<ab_compare::LastSession>,
 }
 
 /// The Game options page's state: F10's catalogue (asked of `clancy.exe` once a language) and
@@ -878,6 +883,10 @@ impl App {
             ab_res_a: None,
             ab_res_b: None,
             ab_loaded: false,
+            last_session: root
+                .layer
+                .as_ref()
+                .and_then(|l| ab_compare::last_session(&l.home.join("logs"))),
             root,
         };
         // V4.03 persistence: launcher.ini is the source of truth on
@@ -1102,6 +1111,8 @@ impl App {
             "CLANCY_FSR_BARRIER_STATS" => Some("cell_fsr_barrier_stats"),
             "CLANCY_TLAS_REUSE_STATS" => Some("cell_tlas_reuse_stats"),
             "CLANCY_HEAP_DELTA" => Some("cell_heap_delta"),
+            "CLANCY_STREAM_LOG" => Some("cell_stream_log"),
+            "CLANCY_DRAW_PACKETS" => Some("cell_draw_packets"),
             "CLANCY_AMD_NEURAL" => Some("amd_neural"),
             "CLANCY_XESS_FG" => Some("amd_neural_fg"),
             "CLANCY_XESS_FG_UNCAPPED" => Some("amd_neural_fg"),
@@ -2101,6 +2112,13 @@ impl App {
                 ("off".into(), t("v_off_f")),
                 ("shadow".into(), t("v_count_only")),
             ],
+            // V4.35 Draw Packet census: no "Ligado" until an
+            // ExecuteIndirect enforce exists and is approved;
+            // counting only.
+            "draw_packets" => vec![
+                ("off".into(), t("v_off_f")),
+                ("shadow".into(), t("v_count_only")),
+            ],
             // V4.26/V4.27 AMD Neural externo: runtime, multiplier
             // (2x-6x and FSR-FG 2x), preset and custom passes/scale.
             "amd_neural_runtime" => vec![
@@ -2705,7 +2723,14 @@ impl App {
         if let Some(layer) = &self.root.layer
             && self.running.0.is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(poll))
         {
+            let was_running = !self.running.1.is_empty();
             self.running = (Some(std::time::Instant::now()), paths::game_processes_of(&layer.exe));
+            // V4.35: the game just closed -- re-read the last
+            // session once for its card (never per frame).
+            if was_running && self.running.1.is_empty() {
+                self.last_session = ab_compare::last_session(&layer.home.join("logs"));
+                self.upd_previous = update::previous(&self.root).map(|p| p.version);
+            }
         }
         ctx.request_repaint_after(std::time::Duration::from_secs(poll));
         if self.task.is_some() || self.hw_rx.is_some() || self.folder_rx.is_some() || self.tdr.1.is_some() || self.upd_rx.is_some() || self.donors_rx.is_some() || self.bg_rx.is_some() || self.cache_sizes_rx.is_some() || self.cache_clean_rx.is_some() {
@@ -4873,6 +4898,9 @@ impl App {
                 "fsr_barrier_stats" => "cell_fsr_barrier_stats",
                 "tlas_reuse_stats" => "cell_tlas_reuse_stats",
                 "heap_delta" => "cell_heap_delta",
+                "stream_log" => "cell_stream_log",
+                "draw_packets" => "cell_draw_packets",
+                "show_last_session" => "cell_show_last_session",
                 "pipeline_reuse_diag" => "cell_pipeline_reuse_diag",
                 "async_saves" => "cell_async_saves",
                 "fast_bcpack" => "cell_fast_bcpack",
@@ -5142,6 +5170,101 @@ impl App {
         }
     }
 
+    /// V4.35 last-session card (idea of the Bogdy Launcher
+    /// 2.1.0's post-session summary + one-click rollback,
+    /// reimplemented): collapsed on Play, base FPS in the title,
+    /// frame generation named as a mode and never multiplied in,
+    /// delta only when nothing recorded diverged, x dismisses
+    /// this session, the Advanced switch hides the card for
+    /// good, and the rollback button reuses the update page's
+    /// exact flow. Data is read once on open / on game close.
+    fn last_session_card(&mut self, ui: &mut egui::Ui) {
+        if !self.s.on("show_last_session") {
+            return;
+        }
+        let Some(last) = self.last_session.clone() else { return };
+        if self.s.get("last_session_dismissed") == last.stamp {
+            return;
+        }
+        let title = match &last.summary {
+            Some(s) => fmt(
+                self.t("last_session_title_fps"),
+                &[&format!("{:.1}", s.avg_fps)],
+            ),
+            None => self.t("last_session_title").to_owned(),
+        };
+        let (mut dismiss, mut rollback) = (false, false);
+        egui::CollapsingHeader::new(RichText::new(title).font(strong()).color(c::TEXT))
+            .default_open(false)
+            .show(ui, |ui| {
+                ui.add(egui::Label::new(
+                    RichText::new(self.t("last_session_note")).font(desc()).color(c::SUB),
+                ).wrap());
+                ui.add_space(6.0);
+                match &last.summary {
+                    Some(s) => {
+                        ui.label(RichText::new(fmt(
+                            self.t("last_session_line"),
+                            &[
+                                &format!("{:.1}", s.avg_fps),
+                                &format!("{:.1}", s.low1_fps),
+                                &format!("{:.1}", s.p95_ms),
+                                &s.frames.to_string(),
+                            ],
+                        )).font(body()).color(c::TEXT));
+                    }
+                    None => {
+                        ui.label(RichText::new(self.t("last_session_short")).font(body()).color(c::TEXT));
+                    }
+                }
+                match &last.context {
+                    Some(ctx) => {
+                        ui.label(RichText::new(fmt(
+                            self.t("last_session_context"),
+                            &[&ctx.version, &ctx.resolution, &ctx.upscaler, &ctx.frame_generation, &ctx.vsync],
+                        )).font(desc()).color(c::SUB));
+                    }
+                    None => {
+                        ui.label(RichText::new(self.t("last_session_no_context")).font(desc()).color(c::SUB));
+                    }
+                }
+                if let Some(d) = &last.delta {
+                    ui.label(RichText::new(fmt(
+                        self.t("last_session_delta"),
+                        &[&format!("{:+.1}", d.avg_fps), &format!("{:+.1}", d.low1_fps)],
+                    )).font(body()).color(c::TEXT));
+                } else if !last.diverged.is_empty() {
+                    let shown = last.diverged.iter().take(3).cloned().collect::<Vec<_>>().join("; ");
+                    let more = last.diverged.len().saturating_sub(3);
+                    let shown = if more > 0 { format!("{shown}; +{more}") } else { shown };
+                    ui.add(egui::Label::new(RichText::new(fmt(
+                        self.t("last_session_diverged"),
+                        &[&shown],
+                    )).font(desc()).color(c::SUB)).wrap());
+                }
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    if let Some(prev) = self.upd_previous.clone()
+                        && self.running.1.is_empty()
+                        && button(ui, &fmt(self.t("upd_rollback"), &[&prev]), false, 220.0, 32.0).clicked()
+                    {
+                        rollback = true;
+                    }
+                    if button(ui, self.t("last_session_dismiss"), false, 160.0, 32.0).clicked() {
+                        dismiss = true;
+                    }
+                });
+            });
+        ui.add_space(10.0);
+        if dismiss {
+            self.s.set("last_session_dismissed", last.stamp.as_str());
+        }
+        if rollback && let Some(prev) = self.upd_previous.clone() {
+            let text = fmt(self.t("upd_rollback_ask"), &[&prev, &self.root.display_version]);
+            self.ask(text, Kind::Question, Then::Rollback);
+        }
+    }
+
     fn page_game(&mut self, ui: &mut egui::Ui) {
         // V4.05 launch order: Quality cards, readiness strip, then
         // the engine presets, This PC and the rest below the fold in
@@ -5166,6 +5289,7 @@ impl App {
     }
 
     fn page_game_rest(&mut self, ui: &mut egui::Ui) {
+        self.last_session_card(ui);
         self.picker_card(ui, "console", "console", "console_note", true);
         self.preset_cards(ui);
         // A driver of the card older than half a year: said, with the maker's page, until the
@@ -6648,6 +6772,13 @@ impl App {
         // V4.33 DRED diagnostic: off for playing, on only to
         // diagnose a device-removed crash (declared exception).
         self.toggle_card(ui, "dred_diag", "cell_dred_diag", "cell_dred_diag_note", true);
+        // V4.35: the stream minute log as a switch (activated on
+        // Diego's install, switch to turn off), the Draw Packet
+        // census (counting only, diagnostic, off for playing)
+        // and the last-session card switch.
+        self.toggle_card(ui, "stream_log", "cell_stream_log", "cell_stream_log_note", true);
+        self.picker_card(ui, "draw_packets", "cell_draw_packets", "cell_draw_packets_note", true);
+        self.toggle_card(ui, "show_last_session", "cell_show_last_session", "cell_show_last_session_note", true);
         // V4.28 graphics-card guard: turning it off cancels a
         // running guard at once; while armed the banner counts
         // the guarded starts left, so the hold-down below is

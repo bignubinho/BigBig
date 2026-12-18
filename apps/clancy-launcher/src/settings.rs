@@ -360,6 +360,20 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("frame_warp_fov", "70"),
     ("amd_neural_dynamic_mfg", "off"),
     ("amd_neural_mfg_target", "auto"),
+    // V4.35: the stream minute log as a switch (the engine flag
+    // already existed; off by default in code, activated on
+    // Diego's install with the switch to turn off, now also
+    // sampling the title's starved/pressure/reserve in release),
+    // the Draw Packet census (counting only, diagnostic cost,
+    // declared exception: off for playing, count-only for its
+    // measurement session; no enforce exists), and the last
+    // session card on Play (idea of the Bogdy Launcher 2.1.0,
+    // reimplemented; on by default in code, switch to hide,
+    // plus the hidden stamp of the session dismissed with x).
+    ("stream_log", "off"),
+    ("draw_packets", "off"),
+    ("show_last_session", "on"),
+    ("last_session_dismissed", ""),
 ];
 
 /// The keys a Reset puts back to their defaults: every choice of the pages (the game folder is
@@ -387,6 +401,7 @@ pub const RESET_KEEPS: &[&str] = &[
     "crash_minidump",
     "prompts_version",
     "cache_old_seen",
+    "last_session_dismissed",
 ];
 
 /// The keys a configuration profile (`crate::profiles`) carries: the
@@ -439,6 +454,7 @@ pub const PROFILE_KEYS: &[&str] = &[
     "frame_warp_smoothing", "frame_warp_pad_dps", "frame_warp_overscan",
     "frame_warp_strength", "frame_warp_max_deg", "frame_warp_fov",
     "amd_neural_dynamic_mfg", "amd_neural_mfg_target",
+    "stream_log", "draw_packets", "show_last_session",
 ];
 
 /// The keys a profile never carries: folders, the launcher's language,
@@ -448,7 +464,7 @@ pub const PROFILE_NEVER: &[&str] = &[
     "ui_language", "game_dir", "prompts_version", "cache_dir", "cache_old_seen", "store_owned",
     "reco_version", "driver_dismissed", "shaders_seen", "rebar_seen", "last_tab", "profile",
     "nv_heap", "nv_heap_crash", "saves_import", "crash_seen", "check_updates", "crash_minidump",
-    "gpu_guard_left", "gpu_guard_crash",
+    "gpu_guard_left", "gpu_guard_crash", "last_session_dismissed",
 ];
 
 /// Keys whose value is a choice of the pages, written lower-case by the
@@ -501,6 +517,7 @@ const CHOICE_KEYS: &[&str] = &[
     "frame_warp_smoothing", "frame_warp_pad_dps", "frame_warp_overscan",
     "frame_warp_strength", "frame_warp_max_deg", "frame_warp_fov",
     "amd_neural_dynamic_mfg", "amd_neural_mfg_target",
+    "stream_log", "draw_packets", "show_last_session",
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]

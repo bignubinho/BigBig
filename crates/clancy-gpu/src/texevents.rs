@@ -5367,6 +5367,15 @@ pub(crate) fn take() -> Option<Drained> {
             mips::frame();
         }
     }
+    // V4.35: the title's stream pressure, sampled once a frame in
+    // release for the STREAM_LOG minute line (stage 0; read-only).
+    if crate::cardmem::stream_log() {
+        static STREAM_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+        let frame = crate::frame::current();
+        if STREAM_FRAME.swap(frame, Relaxed) != frame {
+            crate::cardmem::stream_sample_frame();
+        }
+    }
     #[cfg(feature = "diagnostics")]
     let began = std::time::Instant::now();
     #[cfg(not(feature = "diagnostics"))]

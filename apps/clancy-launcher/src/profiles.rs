@@ -948,7 +948,7 @@ mod tests {
         for preset in IMAGE_PRESETS {
             for (key, _) in preset.settings {
                 assert!(
-                    !["rt_no_hits", "cores_reserve1", "heap_delta", "ds_priority", "dred_diag"].contains(key),
+                    !["rt_no_hits", "cores_reserve1", "heap_delta", "ds_priority", "dred_diag", "stream_log", "draw_packets", "show_last_session"].contains(key),
                     "{} sets cell {key}", preset.id
                 );
                 if preset.id != "performance" {

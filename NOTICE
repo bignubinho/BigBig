@@ -276,3 +276,15 @@ reimplemented in BIGBIG's own code; no Jaxe code or binary is copied
 here. Dynamic MFG itself runs in the external AMDNR/OptiScaler suite
 above, which stays external and is not distributed with BIGBIG; the
 launcher only writes its DynamicMFG/FramerateTargetDMFG ini keys.
+
+Last session card (V4.35): the idea of a post-session summary
+with a one-click rollback on the Play surface was read in the
+Bogdy Launcher 2.1.0 release notes and reimplemented in
+BIGBIG's own code over the metrics CSV, session sibling and
+rollback BIGBIG already had; no Bogdy code or binary is copied
+here. The stream minute line's title starved/pressure/reserve
+sampling (V4.35) is stage 0 measurement toward the
+stream-pool-calm question raised by Clancy 1.9.9's notes: only
+the title's own globals are read, no calm is implemented and
+no Clancy code beyond this fork's base is copied. The Draw
+Packet census is BIGBIG's own counting-only technology.

@@ -17933,6 +17933,7 @@ impl Meter {
         crate::queues::ram_stats_line();
         // V4.22 census + route minute, same cadence.
         crate::census::lines(frames);
+        crate::draw_packets::line();
         crate::route::second();
         #[cfg(feature = "diagnostics")]
         crate::queues::line(frames);

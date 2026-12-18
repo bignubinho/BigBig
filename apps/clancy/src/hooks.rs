@@ -2993,6 +2993,20 @@ extern "system" fn mip_set_band(owner: u64, band: u64) -> u64 {
     original(owner, band)
 }
 
+/// Every build (V4.35 stage 0): registers only the title's
+/// stream-pressure global addresses for the release STREAM_LOG
+/// minute line (`clancy_gpu::cardmem::stream_sample_frame` reads
+/// them once a frame while the log is on). No detour is placed
+/// here; the diagnostics detours stay in `mip_counts`. Call
+/// before the title runs.
+pub fn stream_title_counts(blake3_hex: &str, base: usize) {
+    let Some(m) = clancy_game::hooks::hooks(blake3_hex).and_then(|h| h.mip_counts) else {
+        tracing::debug!("hook: none for this build (stream title counts): title pressure not sampled");
+        return;
+    };
+    clancy_hle::cardmem::stream_title_hooked(base + m.starved, base + m.pressure, base + m.reserve);
+}
+
 /// Diagnostics builds: detours mip streaming's decisions and the stream
 /// records' life in the image at `base`, if it is a build we have them
 /// for, for the counts that follow each mip slot and the stream memory's

@@ -1669,6 +1669,20 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
         "on" => set(&mut e, "CLANCY_HEAP_DELTA", "on".into()),
         _ => {}
     }
+    // V4.35: the stream minute log (now with the title's
+    // starved/pressure/reserve sampled in release) and the Draw
+    // Packet census picker (off / count-only; a hand-edited "on"
+    // passes through and the engine coerces it to shadow and
+    // logs it -- no ExecuteIndirect enforce exists). Extra last
+    // word, no preset sets them.
+    if s.on("stream_log") {
+        set(&mut e, "CLANCY_STREAM_LOG", "1".into());
+    }
+    match s.get("draw_packets") {
+        "shadow" => set(&mut e, "CLANCY_DRAW_PACKETS", "shadow".into()),
+        "on" => set(&mut e, "CLANCY_DRAW_PACKETS", "on".into()),
+        _ => {}
+    }
     if s.on("heap_kernel_shadow") || s.on("heap_kernel_emit") {
         // C++ heap-buffer kernel K0: shadow-compare, Rust stays
         // synchronized. Cost: extra CPU per heap pass; it proves
@@ -2403,7 +2417,10 @@ pub fn start(s: &Settings, layer: &Layer) -> anyhow::Result<Vec<String>> {
     // CSV, same stamp, written before the spawn so the
     // session is comparable from its first frame. A write
     // failure never blocks the start.
-    if s.on("session_report")
+    // V4.35: the sibling also feeds the last-session card, so it
+    // is written whenever either consumer is on; the engine's
+    // CLANCY_SESSION_REPORT stays behind session_report alone.
+    if (s.on("session_report") || s.on("show_last_session"))
         && let Err(e) = write_session_sibling(s, layer, &env, &stamp)
     {
         eprintln!("session report sibling not written: {e}");
@@ -4236,6 +4253,62 @@ mod tests {
             assert!(
                 !preset.extra.contains("CLANCY_HEAP_DELTA"),
                 "{} ships heap delta",
+                preset.id
+            );
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn v435_cells_defaults_env_and_extra_wins() {
+        // V4.35: stream_log and draw_packets off by default in
+        // code (the census is a declared diagnostic exception),
+        // show_last_session on; on/shadow write exactly their
+        // flag, a hand-edited draw_packets=on passes through for
+        // the engine to coerce, extra keeps the last word, no
+        // preset sets any of them.
+        let d = scratch("v435");
+        let layer = layer_in(&d, false, false);
+        let mut s = Settings::default();
+        assert_eq!(s.get("stream_log"), "off");
+        assert_eq!(s.get("draw_packets"), "off");
+        assert_eq!(s.get("show_last_session"), "on");
+        let get = |e: &Vec<(String, String)>, k: &str| {
+            e.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone())
+        };
+        let env = environment(&s, &layer, true, "0");
+        assert_eq!(get(&env, "CLANCY_STREAM_LOG"), None);
+        assert_eq!(get(&env, "CLANCY_DRAW_PACKETS"), None);
+        s.set("stream_log", "on");
+        s.set("draw_packets", "shadow");
+        let env = environment(&s, &layer, true, "0");
+        assert_eq!(get(&env, "CLANCY_STREAM_LOG").as_deref(), Some("1"));
+        assert_eq!(get(&env, "CLANCY_DRAW_PACKETS").as_deref(), Some("shadow"));
+        s.set("draw_packets", "on");
+        let env = environment(&s, &layer, true, "0");
+        assert_eq!(
+            get(&env, "CLANCY_DRAW_PACKETS").as_deref(),
+            Some("on"),
+            "engine coerces on to shadow and logs it"
+        );
+        s.set("extra", "CLANCY_STREAM_LOG=0;CLANCY_DRAW_PACKETS=off");
+        let env = environment(&s, &layer, true, "0");
+        assert_eq!(get(&env, "CLANCY_STREAM_LOG").as_deref(), Some("0"), "extra wins");
+        assert_eq!(get(&env, "CLANCY_DRAW_PACKETS").as_deref(), Some("off"), "extra wins");
+        for preset in crate::profiles::IMAGE_PRESETS {
+            for (key, _) in preset.settings {
+                assert!(
+                    !["stream_log", "draw_packets", "show_last_session"].contains(key),
+                    "{} sets {key}",
+                    preset.id
+                );
+            }
+        }
+        for preset in crate::profiles::ENGINE_PRESETS {
+            assert!(
+                !preset.extra.contains("CLANCY_STREAM_LOG")
+                    && !preset.extra.contains("CLANCY_DRAW_PACKETS"),
+                "{} ships a V4.35 flag",
                 preset.id
             );
         }
