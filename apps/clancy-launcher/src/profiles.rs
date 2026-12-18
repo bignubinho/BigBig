@@ -276,7 +276,9 @@ pub fn find_preset(id: &str) -> Option<&'static EnginePreset> {
 /// weekend (same id `performance`, so seals and profiles keep
 /// working) and is the whole playing combo: it also sets XeSS 2x
 /// frame generation, `stream_log` on and the two count-only
-/// diagnostics (`draw_packets`, `heap_delta`) off. Other cards do
+/// diagnostics (`draw_packets`, `heap_delta`) off. V4.37: FSR
+/// Balanced (~58% per axis) is the visual floor -- Diego rejected
+/// FSR Performance as too ugly to play. Other cards do
 /// not move those four keys back; Undo restores the exact
 /// previous ini, byte for byte.
 /// so applying the card is the whole effective combo, named
@@ -310,7 +312,7 @@ pub const IMAGE_PRESETS: &[ImagePreset] = &[
         label_key: "img_weekend",
         note_key: "img_weekend_note",
         settings: &[
-            ("upscaler", "fsr performance"),
+            ("upscaler", "fsr balanced"),
             ("fsr_version", "newest"),
             ("sharpening", "default"),
             ("texture_detail", "full"),
@@ -1032,7 +1034,7 @@ mod tests {
         let (backup, _) = apply_image_preset(&ini, &mut s, "performance", "20261218-130000").unwrap();
         assert!(backup.is_file());
         assert!(image_preset_active(&s, find_image_preset("performance").unwrap()));
-        assert_eq!(s.get("upscaler"), "fsr performance");
+        assert_eq!(s.get("upscaler"), "fsr balanced");
         assert_eq!(s.get("crowd_density"), "50%");
         assert_eq!(s.get("traffic_density"), "50%");
         assert_eq!(s.get("rt_reduced"), "on");

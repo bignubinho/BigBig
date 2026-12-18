@@ -12,6 +12,18 @@ rollback. Measurement hardware: RX 9070 16 GB + Ryzen 5 5600 + 32 GB
 DDR4-3200, 2560×1440. Goal: everything on full, 35 native fps, no ugly
 picture.
 
+## V4.37 - FSR Balanced in the playable preset
+
+- **Playable weekend card corrected**: FSR Performance was
+  rejected in visual testing (too ugly to play), so the preset
+  uses **FSR Balanced (~58% per axis)** as the acceptable visual
+  floor. Full texture, 50/50 density, ray tracing at its full
+  minimum (not RT off), XeSS 2x for playing, readers 4/4,
+  streaming log on and diagnostics off stay. Named diff, backup
+  and exact Undo stay. No FPS promise: gains only in A/B on the
+  same warmed route, frame generation off to measure, one factor
+  at a time.
+
 ## V4.36 - playable weekend and separate v3 build
 
 - **Playable weekend card** (the old Performance, same id): the

@@ -11,6 +11,19 @@ Base: Clancy oficial v1.8.3, fork lado a lado, oficial intacto como rollback.
 Hardware de medição: RX 9070 16 GB + Ryzen 5 5600 + 32 GB DDR4-3200,
 2560×1440. Meta: tudo no full, 35 fps nativos, sem gráfico feio.
 
+## V4.37 - FSR Equilibrado no preset jogavel
+
+- **Card Fim de semana jogavel corrigido**: FSR Performance foi
+  rejeitado no teste visual (imagem feia para jogar), entao o
+  preset usa **FSR Equilibrado (~58% por eixo)** como piso
+  visual aceitavel. Textura continua cheia, densidade 50/50,
+  RT no minimo completo (nao e RT desligado), XeSS 2x para
+  jogar, leitores 4/4, registro de streaming ligado e
+  diagnosticos desligados. Diff nomeado, backup e Desfazer
+  exato continuam. Sem promessa de FPS: ganho so em A/B na
+  mesma rota aquecida, Frame Generation desligado para medir,
+  um fator por vez.
+
 ## V4.36 - fim de semana jogavel e build v3 separado
 
 - **Card Fim de semana jogavel** (o antigo Performance, mesmo
