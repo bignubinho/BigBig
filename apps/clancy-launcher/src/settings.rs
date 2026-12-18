@@ -281,6 +281,12 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("empty_list_stats", "off"),
     ("fsr_barrier_stats", "off"),
     ("tlas_reuse_stats", "off"),
+    // T1-sombra heap delta journal + descriptor census: counting
+    // only, diagnostic CPU cost. Declared exception to "activated
+    // to test": off in the playing combo (it would perturb the
+    // measurement it feeds), on as "So contar" for the measurement
+    // session. No enforce value exists in this stage.
+    ("heap_delta", "off"),
     // V4.26 AMD tab: Anti-Lag 2 as a launcher switch (written to the
     // title file at each Play, like vsync) and the external AMDNR suite
     // (AMDNR by 3zwr1, downloaded only from the AMD tab, never shipped):
@@ -426,6 +432,7 @@ pub const PROFILE_KEYS: &[&str] = &[
     "heap_batch_resolve", "dropped_reason_stats", "join_wait_stats",
     "barrier_dedup_conditional", "route_lru_sampled", "tex_footprint_cache",
     "ds_store_reserve", "empty_list_stats", "fsr_barrier_stats", "tlas_reuse_stats",
+    "heap_delta",
     "antilag2", "amd_neural", "amd_neural_fg", "amd_neural_preset", "amd_neural_runtime",
     "amd_neural_passes", "amd_neural_scale", "fsr_fg_pacing", "detail_lod", "detail_post", "amd_neural_runtime",
     "amd_neural_passes", "amd_neural_scale", "fsr_fg_pacing", "detail_lod", "detail_post",
@@ -488,6 +495,7 @@ const CHOICE_KEYS: &[&str] = &[
     "heap_batch_resolve", "dropped_reason_stats", "join_wait_stats",
     "barrier_dedup_conditional", "route_lru_sampled", "tex_footprint_cache",
     "ds_store_reserve", "empty_list_stats", "fsr_barrier_stats", "tlas_reuse_stats",
+    "heap_delta",
     "antilag2", "amd_neural", "amd_neural_fg", "amd_neural_preset", "amd_neural_runtime",
     "amd_neural_passes", "amd_neural_scale", "fsr_fg_pacing", "detail_lod", "detail_post", "amd_neural_runtime",
     "amd_neural_passes", "amd_neural_scale", "fsr_fg_pacing", "detail_lod", "detail_post",

@@ -1627,6 +1627,15 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
     if s.on("tlas_reuse_stats") {
         set(&mut e, "CLANCY_TLAS_REUSE_STATS", "1".into());
     }
+    // T1-sombra heap delta: the picker offers off / count-only; a
+    // hand-edited "on" is passed through and the engine coerces it
+    // to shadow and logs it (no enforce exists yet). Extra last
+    // word, no preset sets it.
+    match s.get("heap_delta") {
+        "shadow" => set(&mut e, "CLANCY_HEAP_DELTA", "shadow".into()),
+        "on" => set(&mut e, "CLANCY_HEAP_DELTA", "on".into()),
+        _ => {}
+    }
     if s.on("heap_kernel_shadow") || s.on("heap_kernel_emit") {
         // C++ heap-buffer kernel K0: shadow-compare, Rust stays
         // synchronized. Cost: extra CPU per heap pass; it proves
@@ -4112,6 +4121,54 @@ mod tests {
         }
         for preset in crate::profiles::ENGINE_PRESETS {
             assert!(!preset.extra.contains("CLANCY_RT_NO_HITS"), "{} ships no-hits", preset.id);
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn heap_delta_picker_defaults_off_and_extra_wins() {
+        // T1-sombra: off by default (diagnostic exception), the
+        // picker writes only shadow, a hand-edited on passes
+        // through for the engine to coerce, extra keeps the last
+        // word, no preset sets it.
+        let d = scratch("heapdelta");
+        let layer = layer_in(&d, false, false);
+        let mut s = Settings::default();
+        assert_eq!(s.get("heap_delta"), "off");
+        let get = |e: &Vec<(String, String)>| {
+            e.iter()
+                .find(|(n, _)| n == "CLANCY_HEAP_DELTA")
+                .map(|(_, v)| v.clone())
+        };
+        assert_eq!(get(&environment(&s, &layer, true, "0")), None);
+        s.set("heap_delta", "shadow");
+        assert_eq!(
+            get(&environment(&s, &layer, true, "0")).as_deref(),
+            Some("shadow")
+        );
+        s.set("heap_delta", "on");
+        assert_eq!(
+            get(&environment(&s, &layer, true, "0")).as_deref(),
+            Some("on"),
+            "engine coerces on to shadow and logs it"
+        );
+        s.set("extra", "CLANCY_HEAP_DELTA=off");
+        assert_eq!(
+            get(&environment(&s, &layer, true, "0")).as_deref(),
+            Some("off"),
+            "extra wins"
+        );
+        for preset in crate::profiles::IMAGE_PRESETS {
+            for (key, _) in preset.settings {
+                assert_ne!(*key, "heap_delta", "{} sets heap_delta", preset.id);
+            }
+        }
+        for preset in crate::profiles::ENGINE_PRESETS {
+            assert!(
+                !preset.extra.contains("CLANCY_HEAP_DELTA"),
+                "{} ships heap delta",
+                preset.id
+            );
         }
         let _ = std::fs::remove_dir_all(&d);
     }

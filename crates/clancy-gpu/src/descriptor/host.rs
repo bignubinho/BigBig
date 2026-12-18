@@ -60,7 +60,23 @@ fn null_kind_buf_uav(view: &View) -> u8 {
     }
 }
 
+/// Monotonic host-heap ids: identity that is never a pointer and
+/// never reused, so per-heap state keyed by it cannot alias a
+/// recycled heap address (the heap-delta shadow's `heap_id`).
+fn next_heap_id() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+impl HostHeap {
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+}
+
 pub(crate) struct HostHeap {
+    /// Monotonic identity from [`next_heap_id`], minted at creation.
+    id: u64,
     pub(crate) heap: ID3D12DescriptorHeap,
     cpu: usize,
     /// The heap's first shader-visible handle (`GetGPUDescriptorHandleForHeapStart`).
@@ -674,6 +690,7 @@ impl HostHeap {
             .unwrap_or(0);
         let stripes = Stripes::new(count as usize, mode);
         let h = HostHeap {
+            id: next_heap_id(),
             heap,
             cpu,
             gpu,

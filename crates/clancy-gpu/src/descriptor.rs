@@ -1505,11 +1505,18 @@ pub(crate) fn ended_in(after: u64, upto: u64) -> Option<Vec<u32>> {
 /// a resource object, which that resource's release ends ([`forget`]). A
 /// view its record holds whole is of no resource object.
 pub(crate) fn entry_at(handle: u64) -> Option<u32> {
+    entry_generation_at(handle).map(|(entry, _)| entry)
+}
+
+/// The table entry and its generation the record at `handle` names:
+/// the identity a slot's view was made from, read from the record
+/// itself (the heap-delta shadow's independent generation source).
+pub(crate) fn entry_generation_at(handle: u64) -> Option<(u32, u32)> {
     if handle == 0 {
         return None;
     }
     let [tag, i, generation] = read_record::<3>(handle);
-    (tag == VIEW_TAG && generation >> KIND_SHIFT == 0).then_some(i)
+    (tag == VIEW_TAG && generation >> KIND_SHIFT == 0).then_some((i, generation))
 }
 
 /// The title released `resource`: the views naming it go stale.

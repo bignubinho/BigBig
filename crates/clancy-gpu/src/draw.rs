@@ -1899,6 +1899,7 @@ static HEAP_PICKS: std::sync::Mutex<Option<std::collections::HashMap<usize, Pick
 /// Drops the per-heap buffer-view cache when a title descriptor heap's
 /// `HostHeap` is destroyed (`crate::descriptor::Heap::drop`).
 pub(crate) fn forget_heap(host: &crate::descriptor::host::HostHeap) {
+    crate::heap_delta::forget_heap(host.id());
     forget_heap_at(std::ptr::from_ref(host) as usize);
 }
 
@@ -4390,12 +4391,21 @@ impl State {
         static WHOLE_PASS: Mutex<()> = Mutex::new(());
         let frame = crate::frame::current();
         let Some(pass) = HeapPass::begin(&FRAME, &WHOLE_PASS, frame) else {
+            crate::heap_delta::record_loser(host.id());
             return Some(gpu);
         };
         let started = std::time::Instant::now();
         // Heap probe (`CLANCY_HEAP_PROBE`): phase marks and locals, summed
         // once at the end of the pass; off, no clock beyond `started`.
         let probe = crate::perf_flags::heap_probe();
+        // T1-sombra heap delta (`CLANCY_HEAP_DELTA=shadow`, counting
+        // only, off for playing): phase marks are read in shadow too
+        // (the probe's own sample stays probe-only), and the pass
+        // collects plain slot notes judged after `pass.finish()`.
+        // Off: one OnceLock load, no clock, no allocation.
+        let delta = crate::heap_delta::shadow_on();
+        let marks = probe || delta;
+        let mut delta_notes: Vec<crate::heap_delta::SlotNote> = Vec::new();
         let k2shadow = crate::perf_flags::heap_k2_shadow();
         // Kernel K0/K1 (`crate::heap_kernel`): shadow-compare, or emit
         // from the kernel with this Rust pass as the fallback. A
@@ -4556,8 +4566,13 @@ impl State {
         }
         if probe {
             sample.named = slots.len() as u64;
+        }
+        if marks {
             t_collect = Some(std::time::Instant::now());
         }
+        // The event-named set the shadow judges against (a complete
+        // pass's naming is incomplete and counted apart there).
+        let delta_named: Vec<u32> = if delta && !all { slots.clone() } else { Vec::new() };
         if all {
             why[3] = slots.len() as u64;
         }
@@ -4706,6 +4721,20 @@ impl State {
             if let (Some(a), Some(b)) = (t_update, t_queue) {
                 sample.resolve_update_ns += b.duration_since(a).as_nanos() as u64;
             }
+            if delta {
+                delta_notes.push(crate::heap_delta::SlotNote {
+                    entry_id: index,
+                    generation: crate::heap_delta::pack_generation(
+                        handle.and_then(crate::descriptor::entry_generation_at),
+                    ),
+                    changed,
+                    copy_id: picks
+                        .slots
+                        .get(&index)
+                        .and_then(|picked| picked.copy.as_ref())
+                        .map_or(0, |(shadow, _, _)| shadow.id()),
+                });
+            }
             if changed {
                 if probe {
                     sample.resolve_changed += 1;
@@ -4726,6 +4755,8 @@ impl State {
             sample.views = u64::from(views);
             sample.slots_total = picks.slots.len() as u64;
             sample.spans_rebuild = u64::from(picks.published.is_none());
+        }
+        if marks {
             t_resolve = Some(std::time::Instant::now());
         }
         // B2 cell: the Rust checksum rides the cached
@@ -4820,6 +4851,8 @@ impl State {
             >> 20;
         if probe {
             sample.copies = copies_count as u64;
+        }
+        if marks {
             t_spans = Some(std::time::Instant::now());
         }
         let slots_len = slots.len();
@@ -4918,8 +4951,10 @@ impl State {
             }
         }
         }
-        if probe {
+        if marks {
             t_refresh_loop = Some(std::time::Instant::now());
+        }
+        if probe {
             sample.holds_capacity = holds.capacity() as u64;
             sample.slots_capacity = slots.capacity() as u64;
         }
@@ -4981,6 +5016,27 @@ impl State {
         }
         if k2shadow {
             crate::heap_k2shadow::record_pass(all);
+        }
+        if delta {
+            // Judged after the stamp, outside every pass lock; the
+            // comparison clock is the shadow's own phase.
+            let total = started.elapsed().as_micros() as u64;
+            let at = |t: Option<std::time::Instant>| {
+                t.map_or(total, |t| t.duration_since(started).as_micros() as u64)
+            };
+            let collect = at(t_collect);
+            let resolve = at(t_resolve).saturating_sub(collect);
+            let spans_us = at(t_spans).saturating_sub(at(t_resolve));
+            let refresh = total.saturating_sub(at(t_spans));
+            crate::heap_delta::record_pass(&crate::heap_delta::PassFeed {
+                heap_id: host.id(),
+                frame,
+                all,
+                named: &delta_named,
+                notes: &delta_notes,
+                copies_refreshed: copies_count as u64,
+                phases_us: [collect, resolve, spans_us, refresh, total],
+            });
         }
         HEAP_PASS_VIEWS[0].fetch_add(slots_len as u64, Ordering::Relaxed);
         HEAP_PASS_VIEWS[1].fetch_add(copies_count as u64, Ordering::Relaxed);

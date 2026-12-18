@@ -201,6 +201,7 @@ pub(crate) const FLAGS: &[&str] = &[
     "CLANCY_EMPTY_LIST_STATS",
     "CLANCY_FSR_BARRIER_STATS",
     "CLANCY_TLAS_REUSE_STATS",
+    "CLANCY_HEAP_DELTA",
     // V4.29 Bogdy 2.6.0 ideas, our own code: the night window
     // barrier (on by default on AMD, =0 off) is runtime-only, so
     // its A/B never cools the manifest.
