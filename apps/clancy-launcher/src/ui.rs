@@ -2716,7 +2716,7 @@ fn content_width_for(window_width: f32) -> f32 {
 fn inicio_hero_h(content_w: f32) -> f32 {
     if content_w >= 1100.0 { 300.0 } else if content_w >= 760.0 { 248.0 } else { 216.0 }
 }
-const INICIO_CARD_H: f32 = 196.0;
+const INICIO_CARD_H: f32 = 172.0;
 fn inicio_card_cols(content_w: f32, count: usize) -> usize {
     if content_w >= 980.0 {
         count.max(1)
@@ -2733,7 +2733,6 @@ fn inicio_first_screen_h(window_w: f32, window_h: f32) -> f32 {
     let rows = 5usize.div_ceil(cols) as f32;
     chrome_height(window_w)
         + playbar_height()
-        + 16.0
         + inicio_hero_h(content_w)
         + 16.0
         + 54.0
@@ -2741,8 +2740,7 @@ fn inicio_first_screen_h(window_w: f32, window_h: f32) -> f32 {
         + rows * INICIO_CARD_H
         + (rows - 1.0) * 14.0
         + 14.0
-        + 58.0
-        + 16.0
+        + 120.0
 }
 
 /// `text` cut with an ellipsis until it measures at most `max_width` in
@@ -4124,25 +4122,13 @@ impl App {
         paint_text(ui, pos2(x, sub_y), Align2::LEFT_CENTER, &sub, body(), c::TEXT);
         let ok = self.ok();
         let ending = !self.running.1.is_empty();
+        // One status line only: ready or missing, plus the
+        // effective generation (XeSS 6x included). Console and
+        // upscaler already live in the inspector and bottom bar.
         let ready_line = if ending {
             self.t("chip_running").to_owned()
         } else if ok {
-            if width < 900.0 {
-                format!(
-                    "{} \u{b7} {} \u{b7} {}",
-                    self.t("ready"),
-                    self.label_of("console", self.s.get("console")),
-                    self.label_of("upscaler", self.s.get("upscaler"))
-                )
-            } else {
-                format!(
-                    "{} \u{b7} {} \u{b7} {} \u{b7} {}",
-                    self.t("ready"),
-                    self.label_of("console", self.s.get("console")),
-                    self.label_of("upscaler", self.s.get("upscaler")),
-                    self.fg_effective_label()
-                )
-            }
+            format!("{} \u{b7} {}", self.t("ready"), self.fg_effective_label())
         } else {
             self.t("dock_missing").to_owned()
         };
@@ -4220,12 +4206,21 @@ impl App {
         paint_text(ui, pos2(head_rect.left(), head_rect.top() + 40.0), Align2::LEFT_CENTER, &note, small(), c::SUB);
         ui.add_space(8.0);
         let fsr = play::has_fsr(self.root.layer.as_ref());
-        let (active_label, apply_label, cost_label, axis_ref) = (
+        let (active_label, apply_label, cost_label, axis_ref, rec_label) = (
             self.t("preset_active").to_owned(),
             self.t("preset_apply").to_owned(),
             self.t("img_cost").to_owned(),
             self.t("img_axis_ref").to_owned(),
+            self.t("cover_recommended").to_owned(),
         );
+        // Suggested for this card by VRAM (the same bands the
+        // recommendation explains): detail on 11 GB+, balanced in
+        // the middle, performance below 9 GB. A label only.
+        let recommended_id = match self.hw.as_ref().map(|h| h.vram_gb) {
+            Some(gb) if gb >= 11.0 => "detail",
+            Some(gb) if gb < 9.0 => "performance",
+            _ => "balanced",
+        };
         // Display order: Performance, Balanced, Detail, PS5 Pro, Max.
         let order = ["performance", "balanced", "detail", "ps5pro_amd", "max"];
         let meta = |id: &str| -> (&'static str, &'static str, usize, Color32) {
@@ -4243,6 +4238,7 @@ impl App {
             tag: String,
             short: String,
             active: bool,
+            recommended: bool,
         }
         let cards: Vec<CardData> = order
             .iter()
@@ -4254,6 +4250,7 @@ impl App {
                 tag: self.t(&format!("{}_tag", preset.label_key)).to_owned(),
                 short: self.t(&format!("{}_short", preset.label_key)).to_owned(),
                 active: profiles::image_preset_active(&self.s, preset),
+                recommended: preset.id == recommended_id,
             })
             .collect();
         let cols = inicio_card_cols(row_w, cards.len());
@@ -4291,27 +4288,36 @@ impl App {
                 }
                 // Accent tick at the top, in the card's own colour.
                 p.rect_filled(
-                    Rect::from_min_size(pos2(rect.left() + 16.0, rect.top() + 14.0), vec2(26.0, 4.0)),
+                    Rect::from_min_size(pos2(rect.left() + 16.0, rect.top() + 12.0), vec2(26.0, 4.0)),
                     CornerRadius::same(2),
                     accent,
                 );
                 let ix = rect.left() + 16.0;
                 let iw = rect.width() - 32.0;
                 let name = fit_label(ui, &card.label, semi(17.0), iw - if card.active { 74.0 } else { 0.0 });
-                paint_text(ui, pos2(ix, rect.top() + 34.0), Align2::LEFT_CENTER, &name, semi(17.0), c::TEXT);
+                paint_text(ui, pos2(ix, rect.top() + 30.0), Align2::LEFT_CENTER, &name, semi(17.0), c::TEXT);
                 if card.active {
                     let pill_w = ui.fonts_mut(|f| f.layout_no_wrap(active_label.clone(), semi(11.0), c::TEXT).size().x) + 22.0;
-                    let pill = Rect::from_min_size(pos2(rect.right() - pill_w - 14.0, rect.top() + 22.0), vec2(pill_w, 24.0));
+                    let pill = Rect::from_min_size(pos2(rect.right() - pill_w - 14.0, rect.top() + 18.0), vec2(pill_w, 24.0));
                     gradient_fill_colors(&p, pill, 12.0, c::PLAY_GRAD_A, c::PLAY_GRAD_B, 1.0);
                     paint_text(ui, pill.center(), Align2::CENTER_CENTER, &active_label, semi(11.0), c::WHITE);
                 }
-                let tag = fit_label(ui, &card.tag, semi(12.0), iw);
-                paint_text(ui, pos2(ix, rect.top() + 52.0), Align2::LEFT_CENTER, &tag, semi(12.0), accent);
+                let rec_w = if card.recommended {
+                    ui.fonts_mut(|f| f.layout_no_wrap(rec_label.clone(), semi(12.0), c::TEXT).size().x) + 10.0
+                } else {
+                    0.0
+                };
+                let tag = fit_label(ui, &card.tag, semi(12.0), (iw - rec_w).max(40.0));
+                paint_text(ui, pos2(ix, rect.top() + 48.0), Align2::LEFT_CENTER, &tag, semi(12.0), accent);
+                if card.recommended {
+                    let tag_w = ui.fonts_mut(|f| f.layout_no_wrap(tag.clone(), semi(12.0), c::TEXT).size().x);
+                    paint_text(ui, pos2(ix + tag_w + 10.0, rect.top() + 48.0), Align2::LEFT_CENTER, &rec_label, semi(12.0), c::CYAN);
+                }
                 // Internal render: the comparable number.
-                let pct_rect = paint_text(ui, pos2(ix, rect.top() + 80.0), Align2::LEFT_CENTER, pct, semi(31.0), c::WHITE);
+                let pct_rect = paint_text(ui, pos2(ix, rect.top() + 72.0), Align2::LEFT_CENTER, pct, semi(26.0), c::WHITE);
                 paint_text(
                     ui,
-                    pos2(pct_rect.right() + 8.0, rect.top() + 87.0),
+                    pos2(pct_rect.right() + 8.0, rect.top() + 78.0),
                     Align2::LEFT_CENTER,
                     &format!("{axis} {axis_ref}"),
                     small(),
@@ -4320,23 +4326,23 @@ impl App {
                 // Two-line short note, clipped to its slot so every
                 // card keeps the same anatomy.
                 let galley = ui.fonts_mut(|f| f.layout(card.short.clone(), small(), c::SUB, iw));
-                p.with_clip_rect(Rect::from_min_size(pos2(ix, rect.top() + 98.0), vec2(iw, 32.0)))
-                    .galley(pos2(ix, rect.top() + 98.0), galley, c::SUB);
+                p.with_clip_rect(Rect::from_min_size(pos2(ix, rect.top() + 88.0), vec2(iw, 26.0)))
+                    .galley(pos2(ix, rect.top() + 88.0), galley, c::SUB);
                 // GPU cost segments, above the button.
-                paint_text(ui, pos2(ix, rect.top() + 140.0), Align2::LEFT_CENTER, &cost_label, small(), c::DIM);
+                paint_text(ui, pos2(ix, rect.top() + 120.0), Align2::LEFT_CENTER, &cost_label, small(), c::DIM);
                 let seg_w = 24.0;
                 let seg_total = seg_w * 5.0 + 4.0 * 4.0;
                 for s_i in 0..5 {
                     let sx = rect.right() - 16.0 - seg_total + s_i as f32 * (seg_w + 4.0);
                     p.rect_filled(
-                        Rect::from_min_size(pos2(sx, rect.top() + 137.0), vec2(seg_w, 6.0)),
+                        Rect::from_min_size(pos2(sx, rect.top() + 117.0), vec2(seg_w, 6.0)),
                         CornerRadius::same(3),
                         if s_i < cost { accent } else { c::FIELD },
                     );
                 }
                 // Apply, full inner width; the active card says so.
-                let btn = Rect::from_min_size(pos2(ix, rect.bottom() - 48.0), vec2(iw, 36.0));
-                let btn_hit = Rect::from_min_size(pos2(base.left() + 16.0, base.bottom() - 48.0), vec2(iw, 36.0));
+                let btn = Rect::from_min_size(pos2(ix, rect.bottom() - 44.0), vec2(iw, 34.0));
+                let btn_hit = Rect::from_min_size(pos2(base.left() + 16.0, base.bottom() - 44.0), vec2(iw, 34.0));
                 let enabled = fsr && !card.active;
                 let bresp = ui.interact(btn_hit, ui.scope_id().with(("img_apply", card.id)), Sense::click());
                 let bdown = enabled && bresp.is_pointer_button_down_on();
@@ -4805,9 +4811,9 @@ impl App {
                     .fill(c::CARD)
                     .stroke(Stroke::new(if *active { 1.5 } else { 1.0 }, if *active { c::ACCENT } else { c::BORDER }))
                     .corner_radius(CornerRadius::same(10))
-                    .inner_margin(egui::Margin::same(14))
+                    .inner_margin(egui::Margin::same(12))
                     .show(ui, |ui| {
-                        ui.set_width(w - 28.0);
+                        ui.set_width(w - 24.0);
                         ui.vertical(|ui| {
                             ui.horizontal_wrapped(|ui| {
                                 ui.label(RichText::new(label).font(strong()).color(c::TEXT));
@@ -4952,11 +4958,12 @@ impl App {
         // V4.05 launch order: Quality cards, readiness strip, then
         // the engine presets, This PC and the rest below the fold in
         // a centred column (forms do not stretch to hero width).
+        // Clean cover: image presets, then console + engine
+        // settings. Everything else is folded into "Mais opcoes"
+        // in page_game_rest; nothing was removed.
         ui.add_space(16.0);
         self.image_preset_cards(ui);
-        ui.add_space(14.0);
-        self.readiness_chips(ui);
-        ui.add_space(22.0);
+        ui.add_space(18.0);
         let avail = ui.available_width();
         let col_w = avail.min(980.0);
         let inset = ((avail - col_w) / 2.0).max(0.0);
@@ -4973,7 +4980,6 @@ impl App {
     fn page_game_rest(&mut self, ui: &mut egui::Ui) {
         self.picker_card(ui, "console", "console", "console_note", true);
         self.preset_cards(ui);
-        self.this_pc(ui);
         // A driver of the card older than half a year: said, with the maker's page, until the
         // player dismisses it for that driver (a laptop maker's driver may be all there is).
         if let Some(d) = self.hw.as_ref().and_then(|h| h.driver.clone())
@@ -5013,190 +5019,208 @@ impl App {
                 banner(ui, &fmt(self.t("vram_other_note"), &[name, gb]), true);
             }
         }
-        head(ui, self.t("grp_game"), true);
-        // The game folder: a field and Browse.
-        let mut dir = self.s.get("game_dir").to_owned();
-        let mut browse = false;
-        let mut dir_focused = false;
-        egui::Frame::new().fill(c::CARD).stroke(Stroke::new(1.0, c::BORDER)).corner_radius(CornerRadius::same(10)).inner_margin(egui::Margin::symmetric(18, 14)).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(RichText::new(self.t("game_folder")).font(title_font()));
-            ui.add_space(4.0);
-            ui.label(RichText::new(self.t("browse_desc")).font(desc()).color(c::SUB));
+        // Folded away, not removed: Este PC, game folder,
+        // recommendation, prepare shaders, saved profiles,
+        // readiness chips, status and session. It opens by
+        // itself when something is missing or shaders are
+        // preparing, so nobody gets stuck looking for it.
+        let cover_force_open = !self.ok()
+            || matches!(self.task.as_ref().map(|t| &t.work), Some(Work::Prepare));
+        ui.add_space(6.0);
+        egui::CollapsingHeader::new(RichText::new(self.t("cover_more")).font(strong()).color(c::TEXT))
+            .open(if cover_force_open { Some(true) } else { None })
+            .show(ui, |ui| {
+                ui.add(egui::Label::new(RichText::new(self.t("cover_more_note")).font(desc()).color(c::SUB)).wrap());
+                ui.add_space(10.0);
+                self.readiness_chips(ui);
+                ui.add_space(14.0);
+            self.this_pc(ui);
+            head(ui, self.t("grp_game"), true);
+            // The game folder: a field and Browse.
+            let mut dir = self.s.get("game_dir").to_owned();
+            let mut browse = false;
+            let mut dir_focused = false;
+            egui::Frame::new().fill(c::CARD).stroke(Stroke::new(1.0, c::BORDER)).corner_radius(CornerRadius::same(10)).inner_margin(egui::Margin::symmetric(18, 14)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new(self.t("game_folder")).font(title_font()));
+                ui.add_space(4.0);
+                ui.label(RichText::new(self.t("browse_desc")).font(desc()).color(c::SUB));
+                ui.add_space(10.0);
+                ui.horizontal_wrapped(|ui| {
+                    let bw = ui.fonts_mut(|f| f.layout_no_wrap(self.t("browse").to_owned(), body(), c::TEXT).size().x) + 36.0;
+                    dir_focused = ui
+                        .add_sized(vec2((ui.available_width() - bw - 10.0).max(200.0), 36.0), egui::TextEdit::singleline(&mut dir).font(body()).align(Align2::LEFT_CENTER).margin(vec2(10.0, 6.0)))
+                        .has_focus();
+                    browse = button(ui, self.t("browse"), false, bw, 36.0).clicked();
+                });
+            });
             ui.add_space(10.0);
-            ui.horizontal_wrapped(|ui| {
-                let bw = ui.fonts_mut(|f| f.layout_no_wrap(self.t("browse").to_owned(), body(), c::TEXT).size().x) + 36.0;
-                dir_focused = ui
-                    .add_sized(vec2((ui.available_width() - bw - 10.0).max(200.0), 36.0), egui::TextEdit::singleline(&mut dir).font(body()).align(Align2::LEFT_CENTER).margin(vec2(10.0, 6.0)))
-                    .has_focus();
-                browse = button(ui, self.t("browse"), false, bw, 36.0).clicked();
-            });
-        });
-        ui.add_space(10.0);
-        if browse && self.folder_rx.is_none() {
-            let (tx, rx) = channel();
-            let (title, start) = (self.t("browse_desc"), dir.clone());
-            std::thread::spawn(move || {
-                let _ = tx.send(paths::pick_folder(title, &start, false));
-            });
-            self.folder_rx = Some((rx, "game_dir"));
-        }
-        // As typed while the field has focus (trimming the trailing
-        // backslash each frame made "D:\\Games" impossible to type).
-        self.s.set("game_dir", if dir_focused { dir.as_str() } else { dir.trim_end_matches('\\') });
-        // The suggestion for this PC.
-        let note = match &self.hw {
-            Some(hw) => fmt(
-                self.t("reco_note"),
-                &[&hw.gpu, &format!("{:.0}", hw.vram_gb), &hw.screen_w.to_string(), &hw.screen_h.to_string(), &hw.hz.to_string(), &format!("{:.0}", hw.ram_gb)],
-            ),
-            None => self.t("reco_wait").to_owned(),
-        };
-        let mut reco = false;
-        let has_hw = self.hw.is_some();
-        card(ui, self.t("reco"), &note, true, |ui| {
-            ui.add_enabled_ui(has_hw, |ui| reco = button(ui, self.t("b_reco"), false, 120.0, 32.0).clicked());
-        });
-        if reco {
-            self.recommend(false, false);
-        }
-        // "Preparar shaders": make the pipelines earlier runs listed
-        // now, without opening the game, so the next start skips the
-        // compiling bar. On the card itself: the phase, the real
-        // made / total count with its percent and bar (a spinner
-        // while the total is still 0), and cancel.
-        {
-            let preparing = matches!(self.task.as_ref().map(|t| &t.work), Some(Work::Prepare));
-            if !preparing && !self.prepare_samples.is_empty() {
-                self.prepare_samples.clear();
+            if browse && self.folder_rx.is_none() {
+                let (tx, rx) = channel();
+                let (title, start) = (self.t("browse_desc"), dir.clone());
+                std::thread::spawn(move || {
+                    let _ = tx.send(paths::pick_folder(title, &start, false));
+                });
+                self.folder_rx = Some((rx, "game_dir"));
             }
-            let report = if preparing {
-                self.task
-                    .as_ref()
-                    .and_then(|t| t.progress.lock().ok().and_then(|p| play::PrepareProgress::decode(&p)))
-                    .unwrap_or(play::PrepareProgress { phase: play::PreparePhase::Starting, made: 0, of: 0, loaded: 0, skipped: 0, made_without: 0, reason_code: 0 })
-            } else {
-                play::PrepareProgress { phase: play::PreparePhase::Starting, made: 0, of: 0, loaded: 0, skipped: 0, made_without: 0, reason_code: 0 }
+            // As typed while the field has focus (trimming the trailing
+            // backslash each frame made "D:\\Games" impossible to type).
+            self.s.set("game_dir", if dir_focused { dir.as_str() } else { dir.trim_end_matches('\\') });
+            // The suggestion for this PC.
+            let note = match &self.hw {
+                Some(hw) => fmt(
+                    self.t("reco_note"),
+                    &[&hw.gpu, &format!("{:.0}", hw.vram_gb), &hw.screen_w.to_string(), &hw.screen_h.to_string(), &hw.hz.to_string(), &format!("{:.0}", hw.ram_gb)],
+                ),
+                None => self.t("reco_wait").to_owned(),
             };
-            let cancelling = preparing && self.prepare_cancel.load(std::sync::atomic::Ordering::Relaxed);
-            let mut note = self.t("t_prepare_note").to_owned();
-            if preparing {
-                let phase = self.t(match report.phase {
-                    play::PreparePhase::Starting => "prepare_phase_starting",
-                    play::PreparePhase::Compiling => "prepare_phase_compiling",
-                    play::PreparePhase::Saving => "prepare_phase_saving",
-                    play::PreparePhase::Done => "prepare_phase_saving",
-                });
-                // V4.21: ETA from this run's samples (stable
-                // total only) and, at done, the reuse summary
-                // with the manifest reason in plain words.
-                if self.prepare_samples.last().map(|&(_, m, o)| (m, o))
-                    != Some((report.made, report.of))
-                {
-                    self.prepare_samples
-                        .push((std::time::Instant::now(), report.made, report.of));
-                }
-                let base = self.prepare_samples.first().map(|&(at, _, _)| at);
-                let samples: Vec<(f64, u64, u64)> = self
-                    .prepare_samples
-                    .iter()
-                    .map(|&(at, m, o)| {
-                        (base.map_or(0.0, |b| at.duration_since(b).as_secs_f64()), m, o)
-                    })
-                    .collect();
-                let eta = play::prepare_eta_s(&samples);
-                let eta_text = eta.map_or_else(String::new, |s| {
-                    if s >= 90 {
-                        fmt(self.t("prepare_eta_min"), &[&(s.div_ceil(60)).to_string()])
-                    } else {
-                        fmt(self.t("prepare_eta_s"), &[&s.to_string()])
-                    }
-                });
-                let summary = if report.phase == play::PreparePhase::Done
-                    && (report.loaded + report.skipped + report.made_without) > 0
-                {
-                    let reason = self.t(match report.reason_code {
-                        1 => "prepare_reason_loaded",
-                        2 => "prepare_reason_stale",
-                        3 => "prepare_reason_new_driver",
-                        4 => "prepare_reason_absent",
-                        5 => "prepare_reason_blobs_off",
-                        _ => "prepare_reason_other",
-                    });
-                    format!(
-                        "\n{} ({reason})",
-                        fmt(
-                            self.t("prepare_summary"),
-                            &[
-                                &report.loaded.to_string(),
-                                &report.skipped.to_string(),
-                                &report.made_without.to_string(),
-                            ],
-                        )
-                    )
-                } else {
-                    String::new()
-                };
-                note = format!(
-                    "{note}\n{}{eta_text}{summary}",
-                    prepare_status_line(phase, report)
-                );
+            let mut reco = false;
+            let has_hw = self.hw.is_some();
+            card(ui, self.t("reco"), &note, true, |ui| {
+                ui.add_enabled_ui(has_hw, |ui| reco = button(ui, self.t("b_reco"), false, 120.0, 32.0).clicked());
+            });
+            if reco {
+                self.recommend(false, false);
             }
-            let can = self.ok() && self.task.is_none() && !self.upd_installing && self.cache_clean_rx.is_none() && self.running.1.is_empty();
-            let (mut start, mut cancel) = (false, false);
-            let (prepare_label, busy_label, cancel_label) = (
-                self.t("b_prepare").to_owned(),
-                self.t(if cancelling { "b_prepare_cancelling" } else { "b_prepare_busy" }).to_owned(),
-                self.t("b_prepare_cancel").to_owned(),
-            );
-            card(ui, self.t("t_prepare"), &note, true, |ui| {
+            // "Preparar shaders": make the pipelines earlier runs listed
+            // now, without opening the game, so the next start skips the
+            // compiling bar. On the card itself: the phase, the real
+            // made / total count with its percent and bar (a spinner
+            // while the total is still 0), and cancel.
+            {
+                let preparing = matches!(self.task.as_ref().map(|t| &t.work), Some(Work::Prepare));
+                if !preparing && !self.prepare_samples.is_empty() {
+                    self.prepare_samples.clear();
+                }
+                let report = if preparing {
+                    self.task
+                        .as_ref()
+                        .and_then(|t| t.progress.lock().ok().and_then(|p| play::PrepareProgress::decode(&p)))
+                        .unwrap_or(play::PrepareProgress { phase: play::PreparePhase::Starting, made: 0, of: 0, loaded: 0, skipped: 0, made_without: 0, reason_code: 0 })
+                } else {
+                    play::PrepareProgress { phase: play::PreparePhase::Starting, made: 0, of: 0, loaded: 0, skipped: 0, made_without: 0, reason_code: 0 }
+                };
+                let cancelling = preparing && self.prepare_cancel.load(std::sync::atomic::Ordering::Relaxed);
+                let mut note = self.t("t_prepare_note").to_owned();
                 if preparing {
-                    ui.vertical(|ui| {
-                        match (report.fraction(), report.percent()) {
-                            (Some(fill), Some(percent)) => {
-                                ui.add(egui::ProgressBar::new(fill).desired_width(320.0).text(format!("{percent}%")));
-                            }
-                            _ => {
-                                ui.horizontal(|ui| {
-                                    ui.spinner();
-                                });
-                            }
+                    let phase = self.t(match report.phase {
+                        play::PreparePhase::Starting => "prepare_phase_starting",
+                        play::PreparePhase::Compiling => "prepare_phase_compiling",
+                        play::PreparePhase::Saving => "prepare_phase_saving",
+                        play::PreparePhase::Done => "prepare_phase_saving",
+                    });
+                    // V4.21: ETA from this run's samples (stable
+                    // total only) and, at done, the reuse summary
+                    // with the manifest reason in plain words.
+                    if self.prepare_samples.last().map(|&(_, m, o)| (m, o))
+                        != Some((report.made, report.of))
+                    {
+                        self.prepare_samples
+                            .push((std::time::Instant::now(), report.made, report.of));
+                    }
+                    let base = self.prepare_samples.first().map(|&(at, _, _)| at);
+                    let samples: Vec<(f64, u64, u64)> = self
+                        .prepare_samples
+                        .iter()
+                        .map(|&(at, m, o)| {
+                            (base.map_or(0.0, |b| at.duration_since(b).as_secs_f64()), m, o)
+                        })
+                        .collect();
+                    let eta = play::prepare_eta_s(&samples);
+                    let eta_text = eta.map_or_else(String::new, |s| {
+                        if s >= 90 {
+                            fmt(self.t("prepare_eta_min"), &[&(s.div_ceil(60)).to_string()])
+                        } else {
+                            fmt(self.t("prepare_eta_s"), &[&s.to_string()])
                         }
-                        ui.add_space(8.0);
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing = vec2(10.0, 8.0);
-                            // The busy label is a state, not a button.
-                            ui.add_enabled_ui(false, |ui| {
-                                let _ = button(ui, &busy_label, true, 190.0, 32.0);
-                            });
-                            ui.add_enabled_ui(!cancelling, |ui| {
-                                cancel = button(ui, &cancel_label, false, 120.0, 32.0).clicked();
+                    });
+                    let summary = if report.phase == play::PreparePhase::Done
+                        && (report.loaded + report.skipped + report.made_without) > 0
+                    {
+                        let reason = self.t(match report.reason_code {
+                            1 => "prepare_reason_loaded",
+                            2 => "prepare_reason_stale",
+                            3 => "prepare_reason_new_driver",
+                            4 => "prepare_reason_absent",
+                            5 => "prepare_reason_blobs_off",
+                            _ => "prepare_reason_other",
+                        });
+                        format!(
+                            "\n{} ({reason})",
+                            fmt(
+                                self.t("prepare_summary"),
+                                &[
+                                    &report.loaded.to_string(),
+                                    &report.skipped.to_string(),
+                                    &report.made_without.to_string(),
+                                ],
+                            )
+                        )
+                    } else {
+                        String::new()
+                    };
+                    note = format!(
+                        "{note}\n{}{eta_text}{summary}",
+                        prepare_status_line(phase, report)
+                    );
+                }
+                let can = self.ok() && self.task.is_none() && !self.upd_installing && self.cache_clean_rx.is_none() && self.running.1.is_empty();
+                let (mut start, mut cancel) = (false, false);
+                let (prepare_label, busy_label, cancel_label) = (
+                    self.t("b_prepare").to_owned(),
+                    self.t(if cancelling { "b_prepare_cancelling" } else { "b_prepare_busy" }).to_owned(),
+                    self.t("b_prepare_cancel").to_owned(),
+                );
+                card(ui, self.t("t_prepare"), &note, true, |ui| {
+                    if preparing {
+                        ui.vertical(|ui| {
+                            match (report.fraction(), report.percent()) {
+                                (Some(fill), Some(percent)) => {
+                                    ui.add(egui::ProgressBar::new(fill).desired_width(320.0).text(format!("{percent}%")));
+                                }
+                                _ => {
+                                    ui.horizontal(|ui| {
+                                        ui.spinner();
+                                    });
+                                }
+                            }
+                            ui.add_space(8.0);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(10.0, 8.0);
+                                // The busy label is a state, not a button.
+                                ui.add_enabled_ui(false, |ui| {
+                                    let _ = button(ui, &busy_label, true, 190.0, 32.0);
+                                });
+                                ui.add_enabled_ui(!cancelling, |ui| {
+                                    cancel = button(ui, &cancel_label, false, 120.0, 32.0).clicked();
+                                });
                             });
                         });
-                    });
-                } else {
-                    ui.add_enabled_ui(can, |ui| {
-                        start = button(ui, &prepare_label, true, 190.0, 32.0).clicked();
-                    });
+                    } else {
+                        ui.add_enabled_ui(can, |ui| {
+                            start = button(ui, &prepare_label, true, 190.0, 32.0).clicked();
+                        });
+                    }
+                });
+                if start {
+                    self.prepare_click();
                 }
-            });
-            if start {
-                self.prepare_click();
+                if cancel {
+                    self.prepare_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
             }
-            if cancel {
-                self.prepare_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-            }
-        }
 
-        // Saved profiles/slots live on Jogar now (same card, same files).
-        let bw = ["b_profile_save", "b_profile_delete", "b_preset_undo"]
-            .iter()
-            .map(|k| ui.fonts_mut(|f| f.layout_no_wrap(self.t(k).to_owned(), body(), c::TEXT).size().x) + 36.0)
-            .fold(120.0, f32::max);
-        self.profiles_card(ui, bw);
-        head(ui, self.t("grp_status"), false);
-        self.status(ui);
-        self.session_card(ui);
+            // Saved profiles/slots live on Jogar now (same card, same files).
+            let bw = ["b_profile_save", "b_profile_delete", "b_preset_undo"]
+                .iter()
+                .map(|k| ui.fonts_mut(|f| f.layout_no_wrap(self.t(k).to_owned(), body(), c::TEXT).size().x) + 36.0)
+                .fold(120.0, f32::max);
+            self.profiles_card(ui, bw);
+            head(ui, self.t("grp_status"), false);
+            self.status(ui);
+            self.session_card(ui);
+            });
+        ui.add_space(10.0);
     }
 
     /// Sistema: game language/prompts/intro (from Jogar), update
