@@ -12,6 +12,36 @@ rollback. Measurement hardware: RX 9070 16 GB + Ryzen 5 5600 + 32 GB
 DDR4-3200, 2560×1440. Goal: everything on full, 35 native fps, no ugly
 picture.
 
+## V4.31 - clean cover, light Performance combo and readers up to 12
+
+- **Clean cover**: hero with one status line, compact image
+  cards with a "Recommended" seal by card memory, and the rest
+  (game folder, profiles, prepare shaders, status) under "More
+  options", which opens by itself when something is missing to
+  play. No function was removed; applying still shows the diff,
+  with backup and Undo.
+- **Performance is now the light combo** (the configuration
+  that made Bogdy feel better, no engine magic): FSR
+  Performance, full texture, vsync off, reduced ray tracing on,
+  quality groups and ultra off, and half the crowd and traffic.
+  The apply dialog shows every key that changes; going back is
+  one click on another card (full density back, reduced RT off)
+  or Undo, which restores the exact choices. No card turns on
+  an engine cell.
+- **File readers (DirectStorage) up to 12** and **translator
+  helpers fixed at 6** in the Advanced pickers, off by default
+  as before. The value that ran already goes to the log
+  (`dstorage: workers started`); a manual `extra` value keeps
+  the last word, and the cell beating the preset is named on
+  the page.
+- Out, named: direct heap in mapped VRAM and the VRAM guard
+  enforce are large work and stay for the next version, with
+  plan and proof defined; a main thread with its own core did
+  not go in (current placement has no such mode and wrong
+  affinity makes it worse). No FPS gain declared: the driving
+  test on the same area decides, frame generation off to
+  measure native.
+
 ## V4.29 - new Jaxe-style launcher, Frame Warp and Dynamic MFG
 
 - **Launcher rebuilt (Jaxe replica, BIGBIG colours)**: side menu

@@ -63,6 +63,11 @@ code came from:
   card-memory warning) likewise follow the ideas announced
   for Bogdy v2.6.0, reimplemented in our own code from the
   announcement alone; no Bogdy v2.6.0 code was read or copied.
+  The V4.31 light Performance combo (reduced ray tracing, half
+  crowd/traffic, vsync off) and the wider DirectStorage/
+  translator picker ranges (up to 12 workers, 6 translators)
+  follow the configuration observed in a Bogdy session log,
+  reimplemented in our own code; no Bogdy code was copied.
 - The weather fix (crates/clancy-hle/src/weather.rs, the `weather_fix`
   option), carried from larp: after lowbit's ps5-gta6-weather (GPL-3.0,
   ported by boludoz), FIocker's single-hook form, and sov87's larp-weather-fix

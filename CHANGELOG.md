@@ -11,6 +11,37 @@ Base: Clancy oficial v1.8.3, fork lado a lado, oficial intacto como rollback.
 Hardware de medição: RX 9070 16 GB + Ryzen 5 5600 + 32 GB DDR4-3200,
 2560×1440. Meta: tudo no full, 35 fps nativos, sem gráfico feio.
 
+## V4.31 - capa limpa, combo leve Performance e leitores até 12
+
+- **Capa limpa**: hero com uma linha de status, cards de imagem
+  compactos com selo "Recomendado" pela memória da placa, e o
+  resto (pasta do jogo, perfis, preparar shaders, status) em
+  "Mais opções", que abre sozinho quando falta algo para jogar.
+  Nenhuma função saiu; aplicar segue com diferença, backup e
+  Desfazer.
+- **Performance virou o combo leve** (a configuração que fez o
+  Bogdy parecer mais gostoso, sem mágica de motor): FSR
+  Performance, textura cheia, vsync desligado, ray tracing
+  reduzido ligado, grupos de qualidade e ultra desligados e
+  metade da multidão e do tráfego. A janela de aplicar mostra
+  cada chave que muda; voltar é um clique em outro card (que
+  religa a densidade cheia e desliga o RT reduzido) ou Desfazer,
+  que restaura as escolhas exatas. Nenhum card liga célula de
+  motor.
+- **Leitores de arquivo (DirectStorage) até 12** e **ajudantes
+  de tradução fixos em 6** nos seletores do Avançado, desligados
+  por padrão como antes. O valor que rodou já vai ao log
+  (`dstorage: workers started`); um valor manual no `extra`
+  continua tendo a última palavra, e a célula vencendo o preset
+  aparece nomeada na página.
+- Fora, nomeado: heap direto em VRAM mapeada e guard de VRAM
+  enforce são trabalho grande e ficam para a próxima versão,
+  com plano e prova definidos; thread principal com núcleo
+  próprio não entrou (o placement atual não tem esse modo e
+  afinidade errada piora). Nenhum ganho de FPS declarado: vale o
+  teste dirigindo na mesma área, com geração de quadros
+  desligada para medir o nativo.
+
 ## V4.29 - launcher novo estilo Jaxe, Frame Warp e Dynamic MFG
 
 - **Launcher refeito (réplica do Jaxe, cores do BIGBIG)**: menu

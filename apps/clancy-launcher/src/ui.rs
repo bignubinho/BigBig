@@ -1390,8 +1390,10 @@ impl App {
                 if let Some(info) = paths::game_running_info() {
                     self.say(format!("{} {}", self.t("m_close_game"), info.describe()), Kind::Warning);
                 } else {
+                    let before = self.quality_switches();
                     match profiles::apply_image_preset(&self.root.ini(), &mut self.s, &id, &paths::stamp_now()) {
                         Ok((backup, preset)) => {
+                            self.quality_switches_off(&before);
                             let name = self.t(preset.label_key).to_owned();
                             let done = fmt(self.t("m_profile_done"), &[&name]);
                             self.last_preset_backup = Some(backup.clone());
@@ -1405,8 +1407,10 @@ impl App {
                 if let Some(info) = paths::game_running_info() {
                     self.say(format!("{} {}", self.t("m_close_game"), info.describe()), Kind::Warning);
                 } else {
+                    let before = self.quality_switches();
                     match profiles::restore_backup(&self.root.ini(), &mut self.s, &backup, &paths::stamp_now()) {
                         Ok(safety) => {
+                            self.quality_switches_off(&before);
                             // The undo is itself undoable from its safety backup.
                             self.last_preset_backup = Some(safety);
                             self.say(self.t("m_preset_undone").to_owned(), Kind::Info);
@@ -1812,7 +1816,17 @@ impl App {
     /// The label a picker shows for `value` of `key`.
     fn label_of(&self, key: &str, value: &str) -> String {
         let (values, labels) = self.choices(key);
-        values.iter().position(|v| v == value).map_or_else(|| value.to_owned(), |i| labels[i].clone())
+        if let Some(i) = values.iter().position(|v| v == value) {
+            return labels[i].clone();
+        }
+        // Toggle keys have no picker choices: say on/off in the
+        // player's language, never the raw ini word (the preset
+        // diff names rt_reduced/quality_* this way).
+        match value {
+            "on" => self.t("v_on").to_owned(),
+            "off" => self.t("v_off").to_owned(),
+            other => other.to_owned(),
+        }
     }
 
     /// A picker's values and labels.
@@ -1968,8 +1982,13 @@ impl App {
             "audio_lock" => vec![("auto".into(), t("v_auto")), ("on".into(), t("v_on")), ("off".into(), t("v_off"))],
             "pipeline_wait" => vec![("off".into(), t("v_off_f")), ("4".into(), "4 ms".into()), ("8".into(), "8 ms".into()), ("16".into(), "16 ms".into())],
             // V4.08 stepped cells: `off` = the engine/preset value.
-            "ryzen_thin" => vec![("off".into(), t("v_off_f")), ("5".into(), "5".into()), ("4".into(), "4".into())],
-            "ryzen_ds" => vec![("off".into(), t("v_off_f")), ("4".into(), "4".into()), ("3".into(), "3".into())],
+            // V4.31: the Bogdy counts are reachable -- thin
+            // translators fixed at 6 (already the engine
+            // default on 12 threads; fixing it makes the A/B
+            // explicit) and DirectStorage up to 12 workers.
+            // Off stays the default and writes nothing.
+            "ryzen_thin" => vec![("off".into(), t("v_off_f")), ("4".into(), "4".into()), ("5".into(), "5".into()), ("6".into(), "6".into())],
+            "ryzen_ds" => vec![("off".into(), t("v_off_f")), ("3".into(), "3".into()), ("4".into(), "4".into()), ("6".into(), "6".into()), ("8".into(), "8".into()), ("12".into(), "12".into())],
             // V4.23 texture sharpness: original / sharper /
             // very sharp (the engine values stay in the ini).
             "mip_bias" => vec![
@@ -4153,6 +4172,42 @@ impl App {
         }
     }
 
+    /// The quality switches whose off transition must also put
+    /// the title's `settings.ini` keys back to `default` (the
+    /// same cleanup their toggles do): snapshot before a preset
+    /// apply/undo, compared after by [`Self::quality_switches_off`].
+    fn quality_switches(&self) -> [(&'static str, bool); 5] {
+        [
+            ("quality_shadows", self.s.on("quality_shadows")),
+            ("quality_rt", self.s.on("quality_rt")),
+            ("quality_reflection", self.s.on("quality_reflection")),
+            ("quality_ultra", self.s.on("quality_ultra")),
+            ("rt_reduced", self.s.on("rt_reduced")),
+        ]
+    }
+
+    /// After a preset apply/undo: every quality switch that went
+    /// on -> off gets its title-file cleanup, so a `high`/`low`/
+    /// `ultra` written earlier does not survive the card that
+    /// turned it off. On transitions need nothing here: Play
+    /// writes them at each start.
+    fn quality_switches_off(&self, before: &[(&'static str, bool); 5]) {
+        let Some(layer) = &self.root.layer else { return };
+        for (key, was) in before {
+            if !was || self.s.on(key) {
+                continue;
+            }
+            let done = match *key {
+                "quality_ultra" => play::ultra_off(layer, self.s.get("game_dir")),
+                "rt_reduced" => play::rt_reduced_off(layer, self.s.get("game_dir")),
+                other => play::quality_group_off(layer, self.s.get("game_dir"), other),
+            };
+            if let Err(e) = done {
+                eprintln!("preset: {key} not put back: {e}");
+            }
+        }
+    }
+
     /// Ask before applying an image preset, diff first: exactly the
     /// keys that change, the card's own cost note, backup and undo.
     fn ask_image_preset(&mut self, id: &str) {
@@ -4169,6 +4224,15 @@ impl App {
                 "texture_detail" => "texture",
                 "anisotropy_16x" => "aniso16",
                 "amd_texture_distance" => "amd_texdist",
+                // V4.31 light combo keys, named in plain words
+                // in the diff, never as raw ini keys.
+                "crowd_density" => "dens_crowd",
+                "traffic_density" => "dens_traffic",
+                "rt_reduced" => "cell_rt_reduced",
+                "quality_shadows" => "cell_quality_shadows",
+                "quality_rt" => "cell_quality_rt",
+                "quality_reflection" => "cell_quality_reflection",
+                "quality_ultra" => "ultra",
                 other => other,
             } };
             let mut ask = fmt(self.t("m_img_apply_ask"), &[&label]);

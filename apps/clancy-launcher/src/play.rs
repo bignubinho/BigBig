@@ -3910,8 +3910,14 @@ mod tests {
         let (file, _) = menu_choices(&s, Some(&layer));
         assert!(!file.iter().any(|(k, _)| *k == "directional_shadow_quality"), "ultra wins");
         for preset in crate::profiles::IMAGE_PRESETS {
-            for (key, _) in preset.settings {
-                assert!(!keys.contains(key), "{} sets a V4.16 cell", preset.id);
+            for (key, value) in preset.settings {
+                // V4.31 exception, declared: the Performance
+                // light combo turns the quality groups off
+                // (never on, never another V4.16 cell).
+                let light_off = preset.id == "performance"
+                    && ["quality_shadows", "quality_rt", "quality_reflection"].contains(key)
+                    && *value == "off";
+                assert!(light_off || !keys.contains(key), "{} sets a V4.16 cell", preset.id);
             }
         }
         for preset in crate::profiles::ENGINE_PRESETS {
@@ -4093,9 +4099,15 @@ mod tests {
         assert!(now.contains("reflection_quality = high"), "hand-set level stays: {now}");
         assert!(now.contains("local_shadow_quality = default"), "{now}");
         assert!(now.contains("mirror_quality = low"), "outside the switch: {now}");
+        // V4.31: Performance sets rt_reduced on (the light
+        // combo, said on the card), every other card sets it
+        // off; rt_no_hits stays in no preset, ever.
         for preset in crate::profiles::IMAGE_PRESETS {
-            for (key, _) in preset.settings {
-                assert!(!["rt_reduced", "rt_no_hits"].contains(key), "{} sets a V4.17 cell", preset.id);
+            for (key, value) in preset.settings {
+                assert_ne!(*key, "rt_no_hits", "{} sets no-hits", preset.id);
+                if *key == "rt_reduced" {
+                    assert_eq!(*value, if preset.id == "performance" { "on" } else { "off" }, "{}", preset.id);
+                }
             }
         }
         for preset in crate::profiles::ENGINE_PRESETS {
@@ -4773,6 +4785,24 @@ mod tests {
         assert_eq!(get("CLANCY_EARLY_THREADS"), Some("3"));
         assert_eq!(get("CLANCY_THIN_THREADS"), Some("8"));
         assert!(cell_overrides(&s).is_empty());
+        // V4.31: the pickers reach Bogdy's counts -- DS up to
+        // 12 workers, thin translators fixed at 6. The DS cell
+        // at 12 still wins only over the preset's shipped 6,
+        // visibly; a manual extra value keeps the last word.
+        s.set("ryzen_ds", "12");
+        s.set("ryzen_thin", "6");
+        s.set("extra", "CLANCY_DSTORAGE_WORKERS=6");
+        let env = environment(&s, &layer, true, "0");
+        let get = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("CLANCY_DSTORAGE_WORKERS"), Some("12"));
+        assert_eq!(get("CLANCY_THIN_THREADS"), Some("6"));
+        assert!(cell_overrides(&s).iter().any(|(n, was, now)| {
+            n == "CLANCY_DSTORAGE_WORKERS" && was == "6" && now == "12"
+        }));
+        s.set("extra", "CLANCY_DSTORAGE_WORKERS=5");
+        let env = environment(&s, &layer, true, "0");
+        let get = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("CLANCY_DSTORAGE_WORKERS"), Some("5"), "manual extra wins over 12");
         // Pure decision.
         assert!(preset_cell_wins("4", Some("6"), "6"));
         assert!(preset_cell_wins("4", None, "6"));

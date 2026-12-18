@@ -260,7 +260,19 @@ pub fn find_preset(id: &str) -> Option<&'static EnginePreset> {
 /// of internal render scale, said on the card with its cost. Every
 /// card keeps `texture_detail = full` (a lower render with lower
 /// texture is the massinha), and none touches frame generation,
-/// output resolution, `extra`, folders or saves. The PS5 Pro (AMD)
+/// output resolution, `extra`, folders or saves. V4.31: the
+/// Performance card is also the light combo the Bogdy session
+/// analysis named (config, not engine magic): reduced ray
+/// tracing on, the quality groups and ultra off (they would
+/// otherwise win over the low keys), crowd/traffic at 50% (the
+/// title's steps are 25/50/75/100; Bogdy ran 60%) and vsync off.
+/// Every other card writes the inverse of the light-only keys
+/// (`rt_reduced` off, density back to 100%), so returning is one
+/// click on another card; the quality groups/ultra are not
+/// raised back by a card (that would invent quality nobody
+/// asked for) -- the backup/undo restores the exact choices.
+/// No card sets an engine cell (`ryzen_ds`, `ryzen_thin`, ...)
+/// or `rt_no_hits`. The PS5 Pro (AMD)
 /// card is a diagnostic pixel cell -- FSR Balanced, ~58% per axis,
 /// ~1506x847 inside 1440p -- with no Ray Reconstruction and no
 /// equivalence promise; it is never a default and never suggested
@@ -285,6 +297,13 @@ pub const IMAGE_PRESETS: &[ImagePreset] = &[
             ("sharpening", "default"),
             ("texture_detail", "full"),
             ("vsync", "off"),
+            ("rt_reduced", "on"),
+            ("quality_shadows", "off"),
+            ("quality_rt", "off"),
+            ("quality_reflection", "off"),
+            ("quality_ultra", "off"),
+            ("crowd_density", "50%"),
+            ("traffic_density", "50%"),
         ],
     },
     ImagePreset {
@@ -297,6 +316,9 @@ pub const IMAGE_PRESETS: &[ImagePreset] = &[
             ("sharpening", "default"),
             ("texture_detail", "full"),
             ("vsync", "off"),
+            ("rt_reduced", "off"),
+            ("crowd_density", "100%"),
+            ("traffic_density", "100%"),
         ],
     },
     ImagePreset {
@@ -309,6 +331,9 @@ pub const IMAGE_PRESETS: &[ImagePreset] = &[
             ("sharpening", "default"),
             ("texture_detail", "full"),
             ("vsync", "off"),
+            ("rt_reduced", "off"),
+            ("crowd_density", "100%"),
+            ("traffic_density", "100%"),
         ],
     },
     ImagePreset {
@@ -321,6 +346,9 @@ pub const IMAGE_PRESETS: &[ImagePreset] = &[
             ("sharpening", "default"),
             ("texture_detail", "full"),
             ("vsync", "off"),
+            ("rt_reduced", "off"),
+            ("crowd_density", "100%"),
+            ("traffic_density", "100%"),
         ],
     },
     ImagePreset {
@@ -335,6 +363,9 @@ pub const IMAGE_PRESETS: &[ImagePreset] = &[
             ("anisotropy_16x", "on"),
             ("amd_texture_distance", "on"),
             ("vsync", "off"),
+            ("rt_reduced", "off"),
+            ("crowd_density", "100%"),
+            ("traffic_density", "100%"),
         ],
     },
 ];
@@ -889,6 +920,31 @@ mod tests {
         assert!(ps5.settings.contains(&("upscaler", "fsr balanced")));
         assert!(!image_preset_active(&Settings::default(), ps5));
         assert!(!image_preset_active(&Settings::default(), find_image_preset("performance").unwrap()));
+        // V4.31 light combo: Performance is the only card that
+        // lightens RT/density, every other card writes the
+        // inverse of those keys, and no card sets an engine
+        // cell or the no-hits diagnostic.
+        let perf = find_image_preset("performance").unwrap();
+        for pair in [
+            ("rt_reduced", "on"), ("quality_shadows", "off"), ("quality_rt", "off"),
+            ("quality_reflection", "off"), ("quality_ultra", "off"),
+            ("crowd_density", "50%"), ("traffic_density", "50%"),
+        ] {
+            assert!(perf.settings.contains(&pair), "performance misses {pair:?}");
+        }
+        for preset in IMAGE_PRESETS {
+            for (key, _) in preset.settings {
+                assert!(
+                    !["rt_no_hits", "ryzen_ds", "ryzen_thin", "cores_reserve1"].contains(key),
+                    "{} sets cell {key}", preset.id
+                );
+            }
+            if preset.id != "performance" {
+                for pair in [("rt_reduced", "off"), ("crowd_density", "100%"), ("traffic_density", "100%")] {
+                    assert!(preset.settings.contains(&pair), "{} misses inverse {pair:?}", preset.id);
+                }
+            }
+        }
     }
 
     #[test]
