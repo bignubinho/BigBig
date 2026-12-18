@@ -12,6 +12,30 @@ rollback. Measurement hardware: RX 9070 16 GB + Ryzen 5 5600 + 32 GB
 DDR4-3200, 2560×1440. Goal: everything on full, 35 native fps, no ugly
 picture.
 
+## V4.39 - complete TLAS judge and kept time-at-ceiling (P0-2)
+
+- **Counters only, off for playing**: two existing cells, OFF,
+  in separate sessions, never both together.
+  `tlas_reuse_stats` gains the `tlas build v1` line:
+  build/update/refit by class (top/bottom/rehydrate; a TLAS
+  refit no longer disappears inside the tops),
+  instances/geometries, destination/scratch bytes, and the host
+  CPU that recorded the batch, apart from the loop that records
+  the builds. The window is the minute, said in the line
+  (`window=minute`): it is not ms/frame.
+- `queue_ram_stats` gains kept-mips time-at-ceiling on the
+  `queue ram v1` line: percent of sampled time at >=95% and
+  >=100% of the limit, raw buckets, longest episode, and `gap`
+  (no fresh sample) and no-limit kept apart, never counted as
+  headroom. With no sample it says `na`, never a measured zero.
+- **No new behaviour, no gain claimed**: off, no clock is read
+  and the integrator is not even called; on, it only counts.
+  This is the new core's P0-2 judge: TLAS reuse/refit and kept
+  policy only join the queue with mass above the pre-registered
+  threshold, in a separate session, same warmed route, frame
+  generation off to measure, one factor at a time. Impact: NOT
+  QUANTIFIABLE WITHOUT A BENCHMARK.
+
 ## V4.38 - submission-lock judge and a completed submit census
 
 - **Counters only, off for playing**: the existing Count

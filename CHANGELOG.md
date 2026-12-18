@@ -11,6 +11,29 @@ Base: Clancy oficial v1.8.3, fork lado a lado, oficial intacto como rollback.
 Hardware de medição: RX 9070 16 GB + Ryzen 5 5600 + 32 GB DDR4-3200,
 2560×1440. Meta: tudo no full, 35 fps nativos, sem gráfico feio.
 
+## V4.39 - juizes TLAS completo e kept tempo-no-teto (P0-2)
+
+- **So contadores, desligado para jogar**: duas celulas existentes,
+  OFF, em sessoes separadas, nunca as duas juntas.
+  `tlas_reuse_stats` ganha a linha `tlas build v1`:
+  build/update/refit por classe (top/bottom/rehydrate; o refit de
+  TLAS nao some mais dentro dos tops), instancias/geometrias,
+  bytes de destino/scratch e a CPU do host para gravar o lote,
+  separada do loop que grava os builds. Janela de minuto
+  declarada (`window=minute`): nao e ms/quadro.
+- `queue_ram_stats` ganha o tempo-no-teto do kept-mips na linha
+  `queue ram v1`: % do tempo amostrado a >=95% e >=100% do teto,
+  baldes crus, maior episodio, e `gap` (sem amostra fresca) e
+  sem-teto separados, nunca contados como folga. Sem amostra,
+  diz `na`, nunca zero medido.
+- **Nenhum comportamento novo, nenhum ganho declarado**:
+  desligado, nenhum relogio e lido e o integrador nem e chamado;
+  ligado, so conta. E o juiz P0-2 do nucleo novo: reuse/refit de
+  TLAS e politica de kept so entram na fila com massa acima do
+  limiar pre-registrado, em sessao separada, mesma rota
+  aquecida, FG desligado para medir, um fator por vez. Impacto:
+  NAO QUANTIFICAVEL SEM BENCHMARK.
+
 ## V4.38 - juiz do lock de submissao e censo de submits completo
 
 - **So contadores, desligado para jogar**: a celula existente

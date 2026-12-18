@@ -3396,6 +3396,8 @@ fn record_jobs(
     rehydrate: bool,
 ) -> bool {
     let _zone = clancy_tracy::zone!("ray tracing: host structure builds recorded");
+    // P0-2 judge: before the cast, so a refused call counts too.
+    let _tlas_guard = crate::v425::tlas_record_guard(jobs.len());
     let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else { return false };
     place_transforms(l, &mut jobs);
     if jobs.is_empty() {
@@ -3899,6 +3901,19 @@ fn record_jobs(
                 _ => C_BUILDS,
             };
             C[counter].fetch_add(1, Ordering::Relaxed);
+            // P0-2 judge: the final truth at the desc (refit
+            // apart from rebuild), units instances on top and
+            // geometries below, destination/scratch bytes.
+            crate::v425::tlas_recorded(
+                crate::v425::TlasClass::classify(rehydrate, job.top, updating),
+                if job.top {
+                    job.count
+                } else {
+                    u32::try_from(job.geometries.len()).unwrap_or(u32::MAX)
+                },
+                size,
+                need,
+            );
             #[cfg(feature = "diagnostics")]
             if job.top {
                 let described = Arc::new(std::mem::take(&mut job.described));
@@ -3976,6 +3991,7 @@ fn record_jobs(
         passes = true;
     }
     crate::cardzones::own(l, "layer: ray-tracing structure builds");
+    let tlas_loop_t0 = crate::perf_flags::tlas_reuse_stats().then(std::time::Instant::now);
     // SAFETY: an open list; the structures, scratch and inputs live while the list holds
     // them; the geometry descriptions live through the calls.
     unsafe {
@@ -4006,6 +4022,11 @@ fn record_jobs(
             l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
         }
         l4.ResourceBarrier(&[uav_barrier()]);
+    }
+    if let Some(t0) = tlas_loop_t0 {
+        crate::v425::tlas_build_loop_us(
+            u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX),
+        );
     }
     for (dest, resource, gpu, span, holds) in &tops {
         shown_built(l, *dest, resource, *gpu, span, holds);

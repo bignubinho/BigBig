@@ -344,11 +344,196 @@ pub fn ram_governor(
     RAM_GOV_SHED.fetch_add(shed, Relaxed);
     RAM_KEPT_BYTES.store(kept_bytes, Relaxed);
     RAM_KEPT_LIMIT.store(kept_limit, Relaxed);
+    kept_clock_sample(kept_bytes, kept_limit);
     if pinned > 0 || releasable > 0 {
         RAM_KEPT_PINNED.store(pinned, Relaxed);
         RAM_KEPT_RELEASABLE.store(releasable, Relaxed);
     }
     RAM_KEPT_TRIM_CAPPED.fetch_add(trim_capped, Relaxed);
+}
+
+// Kept-mips time-at-ceiling (P0-2): integrates the
+// kept/limit gauge `ram_governor` already receives at every
+// look into time buckets by ratio, so "kept at the ceiling"
+// becomes a share of the dense stretch instead of a
+// once-a-minute photo. Counting only, behind the same
+// queue-ram flag (the caller is already gated, so off the
+// integrator is never called). The interval since the last
+// sample is attributed to the previous ratio; a stretch
+// with no fresh sample (pause, loading, governor off, empty
+// store) is `gap`, never time at or below the ceiling, and
+// no limit at all is its own bucket, never headroom.
+
+/// A sample gap longer than this is not attributed to any
+/// ratio bucket.
+const KEPT_GAP_MS: u64 = 1_000;
+
+struct KeptClock {
+    last_ms: Option<u64>,
+    last_kept: u64,
+    last_limit: u64,
+    buckets_ms: [u64; 5],
+    gap_ms: u64,
+    no_limit_ms: u64,
+    episode_ms: u64,
+    episode_max_ms: u64,
+    episodes: u64,
+    samples: u64,
+}
+
+impl KeptClock {
+    const fn new() -> Self {
+        Self {
+            last_ms: None,
+            last_kept: 0,
+            last_limit: 0,
+            buckets_ms: [0; 5],
+            gap_ms: 0,
+            no_limit_ms: 0,
+            episode_ms: 0,
+            episode_max_ms: 0,
+            episodes: 0,
+            samples: 0,
+        }
+    }
+
+    /// One gauge look at `now_ms` (injected, so the
+    /// integrator is testable without a clock).
+    fn sample(&mut self, now_ms: u64, kept: u64, limit: u64) {
+        self.samples += 1;
+        if let Some(last) = self.last_ms {
+            let dt = now_ms.saturating_sub(last);
+            if dt > KEPT_GAP_MS {
+                self.gap_ms += dt;
+                self.episode_ms = 0;
+            } else if dt > 0 {
+                self.attribute(dt);
+            }
+        }
+        self.last_ms = Some(now_ms);
+        self.last_kept = kept;
+        self.last_limit = limit;
+    }
+
+    /// Attribute `dt` to the previous sample's ratio:
+    /// buckets <50 / 50-80 / 80-95 / 95-100 / >=100 percent
+    /// of the limit. An episode is a continuous stretch at
+    /// >=95 percent.
+    fn attribute(&mut self, dt: u64) {
+        if self.last_limit == 0 {
+            self.no_limit_ms += dt;
+            self.episode_ms = 0;
+            return;
+        }
+        let kept100 = u128::from(self.last_kept) * 100;
+        let limit = u128::from(self.last_limit);
+        let bucket = if kept100 < limit * 50 {
+            0
+        } else if kept100 < limit * 80 {
+            1
+        } else if kept100 < limit * 95 {
+            2
+        } else if kept100 < limit * 100 {
+            3
+        } else {
+            4
+        };
+        self.buckets_ms[bucket] += dt;
+        if bucket >= 3 {
+            if self.episode_ms == 0 {
+                self.episodes += 1;
+            }
+            self.episode_ms += dt;
+            self.episode_max_ms = self.episode_max_ms.max(self.episode_ms);
+        } else {
+            self.episode_ms = 0;
+        }
+    }
+
+    /// Take the window's figures and restart them. An open
+    /// episode and the last sample carry across the window,
+    /// so an episode spanning the turn keeps counting (its
+    /// carried length seeds the next window's maximum).
+    fn take_window(&mut self) -> KeptWindow {
+        let window = KeptWindow {
+            buckets_ms: self.buckets_ms,
+            gap_ms: self.gap_ms,
+            no_limit_ms: self.no_limit_ms,
+            episode_max_ms: self.episode_max_ms,
+            episodes: self.episodes,
+            samples: self.samples,
+        };
+        self.buckets_ms = [0; 5];
+        self.gap_ms = 0;
+        self.no_limit_ms = 0;
+        self.episode_max_ms = self.episode_ms;
+        self.episodes = 0;
+        self.samples = 0;
+        window
+    }
+}
+
+struct KeptWindow {
+    buckets_ms: [u64; 5],
+    gap_ms: u64,
+    no_limit_ms: u64,
+    episode_max_ms: u64,
+    episodes: u64,
+    samples: u64,
+}
+
+/// The kept-ceiling fields for the `queue ram v1` line.
+/// Percentages are over sampled time (the buckets), with
+/// `gap` published beside them: a large gap makes the
+/// percentage worth little, and that stays visible. No
+/// attributed time at all says `na`, never a measured zero.
+fn kept_ceiling_text(window: &KeptWindow) -> String {
+    let sampled: u64 = window.buckets_ms.iter().sum();
+    if window.samples == 0 || (sampled == 0 && window.gap_ms == 0 && window.no_limit_ms == 0) {
+        return "kept_ceiling_pct=na kept_95_pct=na kept_sampled_s=na \
+                kept_gap_s=na kept_no_limit_s=na kept_episodes=na \
+                kept_episode_max_s=na kept_bucket_ms=na"
+            .to_owned();
+    }
+    let pct = |part: u64| {
+        if sampled == 0 {
+            "na".to_owned()
+        } else {
+            format!("{:.1}", part as f64 * 100.0 / sampled as f64)
+        }
+    };
+    format!(
+        "kept_ceiling_pct={} kept_95_pct={} kept_sampled_s={:.1} \
+         kept_gap_s={:.1} kept_no_limit_s={:.1} kept_episodes={} \
+         kept_episode_max_s={:.1} kept_bucket_ms={}/{}/{}/{}/{}",
+        pct(window.buckets_ms[4]),
+        pct(window.buckets_ms[3] + window.buckets_ms[4]),
+        sampled as f64 / 1_000.0,
+        window.gap_ms as f64 / 1_000.0,
+        window.no_limit_ms as f64 / 1_000.0,
+        window.episodes,
+        window.episode_max_ms as f64 / 1_000.0,
+        window.buckets_ms[0],
+        window.buckets_ms[1],
+        window.buckets_ms[2],
+        window.buckets_ms[3],
+        window.buckets_ms[4],
+    )
+}
+
+static KEPT_CLOCK: std::sync::Mutex<KeptClock> = std::sync::Mutex::new(KeptClock::new());
+static KEPT_CLOCK_BASE: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+fn kept_clock_sample(kept: u64, limit: u64) {
+    let base = *KEPT_CLOCK_BASE.get_or_init(std::time::Instant::now);
+    let now_ms = u64::try_from(base.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let mut clock = KEPT_CLOCK.lock().unwrap_or_else(|e| e.into_inner());
+    clock.sample(now_ms, kept, limit);
+}
+
+fn kept_clock_take_text() -> String {
+    let mut clock = KEPT_CLOCK.lock().unwrap_or_else(|e| e.into_inner());
+    kept_ceiling_text(&clock.take_window())
 }
 
 /// DS landing queue bytes now (peak kept for the window).
@@ -473,7 +658,7 @@ pub(crate) fn ram_stats_line() {
          landing_inline_full={}/{}/{} ds_yields={} \
          staged_let_go={} staged_let_go_mb={:.1} staged_no_size={} \
          shadow_windows={} shadow_held_mb={:.1} upload_idle_mb={} \
-         dxgi_used_mb={} dxgi_budget_mb={} dxgi_shared_mb={} {}",
+         dxgi_used_mb={} dxgi_budget_mb={} dxgi_shared_mb={} {} {}",
         ram_mb(RAM_PAGER_REQUESTED.swap(0, Relaxed)),
         ram_mb(RAM_PAGER_ADMITTED.swap(0, Relaxed)),
         RAM_PAGER_ADMITTED_N.swap(0, Relaxed),
@@ -509,6 +694,7 @@ pub(crate) fn ram_stats_line() {
         used,
         budget,
         shared,
+        kept_clock_take_text(),
         plan_text(),
     );
 }
@@ -848,7 +1034,7 @@ pub(crate) fn line(frames: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_async_compute, parse_one_queue};
+    use super::{KeptClock, kept_ceiling_text, parse_async_compute, parse_one_queue};
 
     #[test]
     fn one_queue_flag_trims_environment_whitespace() {
@@ -868,5 +1054,86 @@ mod tests {
         assert!(!parse_async_compute(Some("0")));
         assert!(!parse_async_compute(Some("off")));
         assert!(!parse_async_compute(Some("true")));
+    }
+
+    #[test]
+    fn kept_at_the_ceiling_for_a_minute_is_all_ceiling() {
+        let mut clock = KeptClock::new();
+        for step in 0..=120 {
+            clock.sample(step * 500, 100, 100);
+        }
+        let window = clock.take_window();
+        assert_eq!(window.buckets_ms, [0, 0, 0, 0, 60_000]);
+        assert_eq!(window.episodes, 1);
+        assert_eq!(window.episode_max_ms, 60_000);
+        let text = kept_ceiling_text(&window);
+        assert!(text.contains("kept_ceiling_pct=100.0"), "{text}");
+        assert!(text.contains("kept_95_pct=100.0"), "{text}");
+    }
+
+    #[test]
+    fn kept_half_at_ceiling_half_at_half() {
+        let mut clock = KeptClock::new();
+        clock.sample(0, 100, 100);
+        clock.sample(1_000, 50, 100);
+        clock.sample(2_000, 50, 100);
+        let window = clock.take_window();
+        // Exactly 50 percent is the 50-80 bucket, not <50.
+        assert_eq!(window.buckets_ms, [0, 1_000, 0, 0, 1_000]);
+        let text = kept_ceiling_text(&window);
+        assert!(text.contains("kept_ceiling_pct=50.0"), "{text}");
+        assert!(text.contains("kept_sampled_s=2.0"), "{text}");
+    }
+
+    #[test]
+    fn kept_gap_is_not_time_anywhere_and_closes_the_episode() {
+        let mut clock = KeptClock::new();
+        clock.sample(0, 100, 100);
+        clock.sample(500, 100, 100);
+        clock.sample(5_000, 100, 100);
+        clock.sample(5_500, 100, 100);
+        let window = clock.take_window();
+        assert_eq!(window.gap_ms, 4_500);
+        assert_eq!(window.buckets_ms[4], 1_000);
+        assert_eq!(window.episodes, 2);
+    }
+
+    #[test]
+    fn kept_without_a_limit_is_not_headroom() {
+        let mut clock = KeptClock::new();
+        clock.sample(0, 10, 0);
+        clock.sample(1_000, 10, 0);
+        let window = clock.take_window();
+        assert_eq!(window.no_limit_ms, 1_000);
+        assert_eq!(window.buckets_ms, [0; 5]);
+        let text = kept_ceiling_text(&window);
+        assert!(text.contains("kept_ceiling_pct=na"), "{text}");
+        assert!(text.contains("kept_no_limit_s=1.0"), "{text}");
+    }
+
+    #[test]
+    fn kept_episode_crossing_the_window_keeps_counting() {
+        let mut clock = KeptClock::new();
+        clock.sample(0, 100, 100);
+        clock.sample(1_000, 100, 100);
+        let first = clock.take_window();
+        assert_eq!(first.episode_max_ms, 1_000);
+        assert_eq!(first.episodes, 1);
+        clock.sample(2_000, 100, 100);
+        let second = clock.take_window();
+        assert_eq!(second.episode_max_ms, 2_000);
+        assert_eq!(second.episodes, 0);
+    }
+
+    #[test]
+    fn kept_repeated_samples_at_one_instant_add_no_time() {
+        let mut clock = KeptClock::new();
+        clock.sample(100, 100, 100);
+        clock.sample(100, 100, 100);
+        clock.sample(100, 100, 100);
+        let window = clock.take_window();
+        assert_eq!(window.buckets_ms, [0; 5]);
+        let text = kept_ceiling_text(&window);
+        assert!(text.contains("kept_ceiling_pct=na"), "{text}");
     }
 }
