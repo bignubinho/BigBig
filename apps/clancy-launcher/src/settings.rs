@@ -294,6 +294,10 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     // measurement it feeds), on as "So contar" for the measurement
     // session. No enforce value exists in this stage.
     ("heap_delta", "off"),
+    // V4.33 DRED diagnostic switch: off for playing (declared
+    // diagnostic exception), on only for a crash-diagnosis
+    // session. Off writes no flag, keeping after-crash auto.
+    ("dred_diag", "off"),
     // V4.26 AMD tab: Anti-Lag 2 as a launcher switch (written to the
     // title file at each Play, like vsync) and the external AMDNR suite
     // (AMDNR by 3zwr1, downloaded only from the AMD tab, never shipped):
@@ -418,7 +422,7 @@ pub const PROFILE_KEYS: &[&str] = &[
     "rt_reduced", "rt_no_hits",
     "thin_empty_skip", "dispatch_clamp", "made_ready", "mips_visible_prio", "mips_expected_boost", "mips_take_unlocked", "reaper_batch",
     "pace_precise", "card_compare_merge_runs", "antiflash_count", "compiler_guard", "mip_bias", "zlib_store", "no_shader_replace",
-    "texture_distance_high_mat", "ds_yield", "inflate_libdeflate", "ds_tex_prio", "landing_prio", "ds_priority", "queue_why_stats", "cull_suspect_stats",
+    "texture_distance_high_mat", "ds_yield", "inflate_libdeflate", "ds_tex_prio", "landing_prio", "ds_priority", "dred_diag", "queue_why_stats", "cull_suspect_stats",
     "tex_time_to_visible", "heap_hold_vec_shadow", "queue_ram_stats", "fast_bcpack",
     "async_saves", "kept_mips", "pipeline_reuse_diag", "pipeline_cache_carry",
     "session_report", "route_index", "route_warm", "pressure_governor",
@@ -480,7 +484,7 @@ const CHOICE_KEYS: &[&str] = &[
     "rt_reduced", "rt_no_hits",
     "thin_empty_skip", "dispatch_clamp", "made_ready", "mips_visible_prio", "mips_expected_boost", "mips_take_unlocked", "reaper_batch",
     "pace_precise", "card_compare_merge_runs", "antiflash_count", "compiler_guard", "mip_bias", "zlib_store", "no_shader_replace",
-    "texture_distance_high_mat", "ds_yield", "inflate_libdeflate", "ds_tex_prio", "landing_prio", "ds_priority", "queue_why_stats", "cull_suspect_stats",
+    "texture_distance_high_mat", "ds_yield", "inflate_libdeflate", "ds_tex_prio", "landing_prio", "ds_priority", "dred_diag", "queue_why_stats", "cull_suspect_stats",
     "tex_time_to_visible", "heap_hold_vec_shadow", "queue_ram_stats", "fast_bcpack",
     "async_saves", "kept_mips", "pipeline_reuse_diag", "pipeline_cache_carry",
     "session_report", "route_index", "route_warm", "pressure_governor",

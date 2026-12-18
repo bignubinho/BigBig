@@ -12,6 +12,34 @@ rollback. Measurement hardware: RX 9070 16 GB + Ryzen 5 5600 + 32 GB
 DDR4-3200, 2560×1440. Goal: everything on full, 35 native fps, no ugly
 picture.
 
+## V4.33 - V4.32 regression fix: readers back to 4/4, combo FSR and DRED out of playing
+
+- **Readers back to 4/4 on the Performance card**: V4.32 put
+  DirectStorage 12 and helpers 6 in the combo and Diego's car
+  session regressed (dense 22.12 FPS/45.18 ms against 26.10/38.30
+  in the comparable V4.31 session; preparing and heap rising, GPU
+  waiting on CPU). The card returns to 4/4; 12/6 stay a manual
+  Advanced picker option for A/B, not the default. Not a frozen
+  A/B: single culprit unproven, rollback is the named bet.
+- **Combo FSR persisted**: the Performance card writes FSR
+  Performance and deploy leaves the effective config that way
+  (the V4.32 session ran FSR Quality, a combo divergence).
+  Picture-first players return via the Balanced card or the
+  picker; the card ACTIVE seal disarms if the value changes.
+- **DRED out of the playing baseline**: new Advanced switch, off.
+  On only for a card-failure diagnostic session; off keeps the
+  after-crash automatic diagnostic. The manual
+  `CLANCY_D3D12_DRED=1` leaves extra on deploy.
+- **Kept**: complete RT minimum (not off), `ds_priority` on and
+  switchable for A/B, heap delta count-only off for playing.
+- **x86-64-v3 + fat LTO build**: evaluated as an isolated A/B,
+  never mixed with this rollback in one gain claim. Not a public
+  default without a minimum requirement or two builds (old CPUs
+  without AVX2 cannot run it). Impact without benchmark: not
+  quantifiable.
+- No FPS gain declared: the same warm route, frame generation
+  off, Diego driving and saying "terminei" decides.
+
 ## V4.32 - effective config for real, complete RT minimum and count-only heap
 
 - **The Performance card is now the whole combo**: on top of

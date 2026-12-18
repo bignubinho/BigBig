@@ -266,8 +266,10 @@ pub fn find_preset(id: &str) -> Option<&'static EnginePreset> {
 /// tracing on, the quality groups and ultra off (they would
 /// otherwise win over the low keys), crowd/traffic at 50% (the
 /// title's steps are 25/50/75/100; Bogdy ran 60%) and vsync off.
-/// V4.32: the card also sets the two reader cells the combo
-/// was measured with (DirectStorage 12, translator helpers 6),
+/// V4.33: the card sets the two reader cells back to 4/4.
+/// V4.32 set 12/6 and Diego's car-route session regressed
+/// (preparing/picked/join up, GPU waiting on CPU); 12/6 stay
+/// manual pickers in Advanced for A/B, never the card default.
 /// so applying the card is the whole effective combo, named
 /// in the apply diff -- before, the card left them at 4/4 and
 /// the session ran a different configuration than the card
@@ -310,8 +312,8 @@ pub const IMAGE_PRESETS: &[ImagePreset] = &[
             ("quality_ultra", "off"),
             ("crowd_density", "50%"),
             ("traffic_density", "50%"),
-            ("ryzen_ds", "12"),
-            ("ryzen_thin", "6"),
+            ("ryzen_ds", "4"),
+            ("ryzen_thin", "4"),
         ],
     },
     ImagePreset {
@@ -928,9 +930,10 @@ mod tests {
         assert!(ps5.settings.contains(&("upscaler", "fsr balanced")));
         assert!(!image_preset_active(&Settings::default(), ps5));
         assert!(!image_preset_active(&Settings::default(), find_image_preset("performance").unwrap()));
-        // V4.31 light combo (+V4.32 readers): Performance is
+        // V4.31 light combo (+V4.33 readers back to 4/4 after
+        // the V4.32 12/6 session regressed): Performance is
         // the only card that lightens RT/density and sets the
-        // reader cells 12/6, every other card writes the
+        // reader cells 4/4, every other card writes the
         // inverse of the picture keys and leaves the readers,
         // and no card sets the no-hits diagnostic.
         let perf = find_image_preset("performance").unwrap();
@@ -938,14 +941,14 @@ mod tests {
             ("rt_reduced", "on"), ("quality_shadows", "off"), ("quality_rt", "off"),
             ("quality_reflection", "off"), ("quality_ultra", "off"),
             ("crowd_density", "50%"), ("traffic_density", "50%"),
-            ("ryzen_ds", "12"), ("ryzen_thin", "6"),
+            ("ryzen_ds", "4"), ("ryzen_thin", "4"),
         ] {
             assert!(perf.settings.contains(&pair), "performance misses {pair:?}");
         }
         for preset in IMAGE_PRESETS {
             for (key, _) in preset.settings {
                 assert!(
-                    !["rt_no_hits", "cores_reserve1", "heap_delta", "ds_priority"].contains(key),
+                    !["rt_no_hits", "cores_reserve1", "heap_delta", "ds_priority", "dred_diag"].contains(key),
                     "{} sets cell {key}", preset.id
                 );
                 if preset.id != "performance" {

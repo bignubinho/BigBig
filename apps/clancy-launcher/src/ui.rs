@@ -303,7 +303,7 @@ const SEARCH_INDEX: &[(&str, usize, &str)] = &[
     ("cell_mips_take_unlocked", 5, ""), ("cell_reaper_batch", 5, ""), ("cell_pace_precise", 5, ""), ("cell_card_compare_merge_runs", 5, ""),
     ("cell_antiflash_count", 5, ""), ("cell_compiler_guard", 5, ""), ("cell_mip_bias", 5, ""), ("cell_zlib_store", 5, ""),
     ("cell_no_shader_replace", 5, ""), ("cell_texture_distance_high_mat", 5, ""), ("cell_ds_yield", 5, ""), ("cell_inflate_libdeflate", 5, ""),
-    ("cell_ds_tex_prio", 5, ""), ("cell_landing_prio", 5, ""), ("cell_ds_priority", 5, ""), ("cell_queue_why_stats", 5, ""), ("cell_cull_suspect_stats", 5, ""),
+    ("cell_ds_tex_prio", 5, ""), ("cell_landing_prio", 5, ""), ("cell_ds_priority", 5, ""), ("cell_dred_diag", 5, ""), ("cell_queue_why_stats", 5, ""), ("cell_cull_suspect_stats", 5, ""),
     ("cell_tex_time_to_visible", 5, ""), ("cell_heap_hold_vec_shadow", 5, ""), ("cell_queue_ram_stats", 5, ""), ("cell_fast_bcpack", 5, ""),
     ("cell_async_saves", 5, ""), ("cell_kept_mips", 5, ""), ("cell_pipeline_reuse_diag", 5, ""), ("cell_pipeline_cache_carry", 5, ""),
     ("cell_session_report", 5, ""), ("cell_route_index", 5, ""), ("cell_route_warm", 5, ""), ("cell_pressure_governor", 5, ""),
@@ -1042,6 +1042,7 @@ impl App {
             "CLANCY_DS_TEX_PRIO" => Some("cell_ds_tex_prio"),
             "CLANCY_LANDING_PRIO" => Some("cell_landing_prio"),
             "CLANCY_DSTORAGE_PRIORITY" => Some("cell_ds_priority"),
+            "CLANCY_D3D12_DRED" => Some("cell_dred_diag"),
             "CLANCY_QUEUE_WHY_STATS" => Some("cell_queue_why_stats"),
             "CLANCY_CULL_SUSPECT_STATS" => Some("cell_cull_suspect_stats"),
             "CLANCY_KEPT_MIPS_MB" => Some("cell_kept_mips"),
@@ -4729,6 +4730,7 @@ impl App {
                 "ds_tex_prio" => "cell_ds_tex_prio",
                 "landing_prio" => "cell_landing_prio",
                 "ds_priority" => "cell_ds_priority",
+                "dred_diag" => "cell_dred_diag",
                 "queue_why_stats" => "cell_queue_why_stats",
                 "cull_suspect_stats" => "cell_cull_suspect_stats",
                 "kept_mips" => "cell_kept_mips",
@@ -6541,6 +6543,9 @@ impl App {
         // only, diagnostic cost, off for playing (declared
         // exception), count-only for the measurement session.
         self.picker_card(ui, "heap_delta", "cell_heap_delta", "cell_heap_delta_note", true);
+        // V4.33 DRED diagnostic: off for playing, on only to
+        // diagnose a device-removed crash (declared exception).
+        self.toggle_card(ui, "dred_diag", "cell_dred_diag", "cell_dred_diag_note", true);
         // V4.28 graphics-card guard: turning it off cancels a
         // running guard at once; while armed the banner counts
         // the guarded starts left, so the hold-down below is

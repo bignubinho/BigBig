@@ -11,6 +11,36 @@ Base: Clancy oficial v1.8.3, fork lado a lado, oficial intacto como rollback.
 Hardware de medição: RX 9070 16 GB + Ryzen 5 5600 + 32 GB DDR4-3200,
 2560×1440. Meta: tudo no full, 35 fps nativos, sem gráfico feio.
 
+## V4.33 - correcao da regressao V4.32: leitores de volta a 4/4, FSR do combo e DRED fora do jogar
+
+- **Leitores de volta a 4/4 no card Performance**: a V4.32 pos
+  DirectStorage 12 e ajudantes 6 no combo e a sessao de carro do
+  Diego regrediu (denso 22,12 FPS/45,18 ms contra 26,10/38,30 na
+  V4.31 comparavel; preparing e heap subindo, placa esperando a
+  CPU). O card volta a 4/4; 12/6 continuam opcao manual nos
+  seletores do Avancado para A/B, nao padrao. Nao e A/B congelado:
+  culpado unico nao provado, rollback e a aposta nomeada.
+- **FSR do combo persistido**: o card Performance grava FSR
+  Performance e o deploy deixa a configuracao efetiva assim (a
+  sessao da V4.32 rodou FSR Quality, divergencia do combo). Quem
+  preferir imagem volta no card Equilibrado ou no seletor; o selo
+  ATIVO do card desarma se o valor mudar, sem fingir.
+- **DRED fora do baseline de jogar**: interruptor novo no
+  Avancado, desligado. Ligar so numa sessao de diagnostico de
+  falha da placa; desligado mantem o diagnostico automatico apos
+  falha. O `CLANCY_D3D12_DRED=1` manual sai do extra no deploy.
+- **Mantidos**: RT no minimo completo (nao e desligado),
+  `ds_priority` ligado e desligavel para A/B, heap delta so
+  contando desligado para jogar.
+- **Build x86-64-v3 + LTO fat**: avaliado em A/B isolado, sem
+  misturar com este rollback na mesma declaracao de ganho. Nao
+  vira padrao publico sem requisito minimo ou dois builds (CPU
+  antiga sem AVX2 nao roda). Impacto sem benchmark: nao
+  quantificavel.
+- Nenhum ganho de FPS declarado: quem decide e a mesma rota
+  aquecida, sem frame generation, Diego dirigindo e avisando
+  "terminei".
+
 ## V4.32 - config efetiva de verdade, RT no mínimo completo e heap só contando
 
 - **O card Performance agora é o combo inteiro**: além do combo

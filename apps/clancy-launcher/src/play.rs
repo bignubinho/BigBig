@@ -1899,6 +1899,15 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
         "CLANCY_DSTORAGE_PRIORITY",
         if s.on("ds_priority") { "normal" } else { "below" }.into(),
     );
+    // V4.33 DRED diagnostic: off for playing (breadcrumbs/page
+    // faults can perturb the baseline; Diego's V4.32 session ran
+    // CLANCY_D3D12_DRED=1 from extra). On writes =1 for a
+    // diagnostic session; off writes nothing, so the engine's
+    // after-crash auto-enable still names a repeated failure.
+    // A manual extra value keeps the last word, named.
+    if s.on("dred_diag") {
+        set(&mut e, "CLANCY_D3D12_DRED", "1".into());
+    }
     if s.on("queue_why_stats") {
         set(&mut e, "CLANCY_QUEUE_WHY_STATS", "1".into());
     }
@@ -4927,8 +4936,8 @@ mod tests {
         assert!(preset_cell_wins("4", None, "6"));
         assert!(!preset_cell_wins("4", Some("5"), "6"));
         assert!(!preset_cell_wins("off", Some("6"), "6"));
-        // Image cards never set a cell switch, except V4.32:
-        // Performance sets exactly the reader cells 12/6 (the
+        // Image cards never set a cell switch, except V4.33:
+        // Performance sets exactly the reader cells 4/4 (the
         // whole effective combo); engine presets ship only
         // the two preset values the cells may step down.
         let keys = [
@@ -4939,7 +4948,7 @@ mod tests {
         for preset in crate::profiles::IMAGE_PRESETS {
             for (key, value) in preset.settings {
                 if preset.id == "performance" && ["ryzen_ds", "ryzen_thin"].contains(key) {
-                    assert_eq!(*value, if *key == "ryzen_ds" { "12" } else { "6" });
+                    assert_eq!(*value, "4");
                     continue;
                 }
                 assert!(!keys.contains(key), "{} sets cell {key}", preset.id);
