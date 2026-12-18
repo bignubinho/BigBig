@@ -303,7 +303,7 @@ const SEARCH_INDEX: &[(&str, usize, &str)] = &[
     ("cell_mips_take_unlocked", 5, ""), ("cell_reaper_batch", 5, ""), ("cell_pace_precise", 5, ""), ("cell_card_compare_merge_runs", 5, ""),
     ("cell_antiflash_count", 5, ""), ("cell_compiler_guard", 5, ""), ("cell_mip_bias", 5, ""), ("cell_zlib_store", 5, ""),
     ("cell_no_shader_replace", 5, ""), ("cell_texture_distance_high_mat", 5, ""), ("cell_ds_yield", 5, ""), ("cell_inflate_libdeflate", 5, ""),
-    ("cell_ds_tex_prio", 5, ""), ("cell_landing_prio", 5, ""), ("cell_queue_why_stats", 5, ""), ("cell_cull_suspect_stats", 5, ""),
+    ("cell_ds_tex_prio", 5, ""), ("cell_landing_prio", 5, ""), ("cell_ds_priority", 5, ""), ("cell_queue_why_stats", 5, ""), ("cell_cull_suspect_stats", 5, ""),
     ("cell_tex_time_to_visible", 5, ""), ("cell_heap_hold_vec_shadow", 5, ""), ("cell_queue_ram_stats", 5, ""), ("cell_fast_bcpack", 5, ""),
     ("cell_async_saves", 5, ""), ("cell_kept_mips", 5, ""), ("cell_pipeline_reuse_diag", 5, ""), ("cell_pipeline_cache_carry", 5, ""),
     ("cell_session_report", 5, ""), ("cell_route_index", 5, ""), ("cell_route_warm", 5, ""), ("cell_pressure_governor", 5, ""),
@@ -1041,6 +1041,7 @@ impl App {
             "CLANCY_INFLATE" => Some("cell_inflate_libdeflate"),
             "CLANCY_DS_TEX_PRIO" => Some("cell_ds_tex_prio"),
             "CLANCY_LANDING_PRIO" => Some("cell_landing_prio"),
+            "CLANCY_DSTORAGE_PRIORITY" => Some("cell_ds_priority"),
             "CLANCY_QUEUE_WHY_STATS" => Some("cell_queue_why_stats"),
             "CLANCY_CULL_SUSPECT_STATS" => Some("cell_cull_suspect_stats"),
             "CLANCY_KEPT_MIPS_MB" => Some("cell_kept_mips"),
@@ -4727,6 +4728,7 @@ impl App {
                 "inflate_libdeflate" => "cell_inflate_libdeflate",
                 "ds_tex_prio" => "cell_ds_tex_prio",
                 "landing_prio" => "cell_landing_prio",
+                "ds_priority" => "cell_ds_priority",
                 "queue_why_stats" => "cell_queue_why_stats",
                 "cull_suspect_stats" => "cell_cull_suspect_stats",
                 "kept_mips" => "cell_kept_mips",
@@ -6478,6 +6480,7 @@ impl App {
         self.toggle_card(ui, "inflate_libdeflate", "cell_inflate_libdeflate", "cell_inflate_libdeflate_note", true);
         self.toggle_card(ui, "ds_tex_prio", "cell_ds_tex_prio", "cell_ds_tex_prio_note", true);
         self.toggle_card(ui, "landing_prio", "cell_landing_prio", "cell_landing_prio_note", true);
+        self.toggle_card(ui, "ds_priority", "cell_ds_priority", "cell_ds_priority_note", true);
         self.toggle_card(ui, "queue_why_stats", "cell_queue_why_stats", "cell_queue_why_stats_note", true);
         self.toggle_card(ui, "cull_suspect_stats", "cell_cull_suspect_stats", "cell_cull_suspect_stats_note", true);
         // V4.21 three-mission cells. heap_hold_vec_shadow

@@ -12,6 +12,40 @@ rollback. Measurement hardware: RX 9070 16 GB + Ryzen 5 5600 + 32 GB
 DDR4-3200, 2560×1440. Goal: everything on full, 35 native fps, no ugly
 picture.
 
+## V4.32 - effective config for real, complete RT minimum and count-only heap
+
+- **The Performance card is now the whole combo**: on top of
+  the V4.31 light combo, applying the card sets the readers to
+  12/6 (DirectStorage 12, translator helpers 6) and the
+  complete RT minimum. Before, the card left the readers at
+  4/4 and the session ran a different configuration than
+  promised. The apply dialog shows every key; going back is
+  another card or Undo (readers stay, adjust in the Advanced
+  pickers).
+- **Complete RT minimum, without pretending it is off**: the
+  switch now also lowers ray-traced shadows, the structure
+  (BVH) and the mirror to the floor, with ambient light,
+  reflection and light shadows. There is no fully-off ray
+  tracing in this title -- its scale has no "off" -- and the
+  name says so. Turning it back up stays one click.
+- **Disk reads do not wait behind the game**: new Advanced
+  switch, on. The readers already ran at normal priority since
+  V3.6 (the Clancy 1.9.9 piece, audited: already equivalent
+  here); now the real value shows in the launcher and off
+  restores the old queue for A/B.
+- **Fast heap (test, count only)**: own technology in shadow --
+  it only counts in the log what changes each frame and how
+  many copies could be skipped or reused, without changing the
+  picture. Off for playing (diagnostics cost a little); set
+  Count only for the measurement session.
+- **Neural duplication fixed at the root**: six neural keys
+  were written twice into launcher.ini on every save; the list
+  carried the block twice. Fixed, with a test that locks any
+  repeated key out.
+- No FPS gain declared: the driving test on the same route
+  decides, frame generation off to measure native. A generated
+  frame (XeSS 2x/3x) is not native FPS.
+
 ## V4.31 - clean cover, light Performance combo and readers up to 12
 
 - **Clean cover**: hero with one status line, compact image

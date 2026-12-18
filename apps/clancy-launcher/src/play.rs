@@ -601,10 +601,12 @@ pub fn menu_choices(s: &Settings, layer: Option<&Layer>) -> (Values, Values) {
             }
         }
         // V4.17 reduced ray tracing (settings-only, off by
-        // default in code, activated on Diego's install):
-        // ambient light, reflection and light shadows at
-        // `low`, the floor of their scale, where the file
-        // still sits at the title's `default`. Ultra above
+        // default in code, activated on Diego's install;
+        // V4.32 completed the floor: RT shadows, BVH and
+        // mirror join ambient light, reflection and light
+        // shadows at `low`, the floor of their scale -- RT
+        // at minimum, never off, the scale has no off).
+        // Ultra above
         // wins (not written while ultra is on, like the
         // quality groups) and a quality group covering a
         // key wins over the low for that key, so the file
@@ -844,14 +846,19 @@ pub const QUALITY_GROUPS: &[(&str, &[&str])] = &[
     ("quality_reflection", &["reflection_quality", "mirror_quality", "global_illumination_quality"]),
 ];
 
-/// V4.17 reduced ray tracing: the settings.ini keys the
-/// `rt_reduced` switch puts at `low` while on (ambient
-/// light, reflection, light shadows -- the three still at
-/// the title's `default` on Diego's install; ray-traced
-/// shadows, the structure and the mirror already sit at
-/// `low` there and are not this switch's to move).
+/// V4.17 reduced ray tracing, completed in V4.32: the
+/// settings.ini keys the `rt_reduced` switch puts at `low`
+/// while on -- ambient light, reflection and light shadows
+/// plus the ray-traced shadows, the BVH structure and the
+/// mirror, so the minimum no longer depends on what the
+/// file happened to carry. This is ray tracing at its
+/// floor, never off: the title's scale has no `off`, and
+/// the switch's text says so. Turning it off puts these
+/// `low` keys back to `default` (a hand-set `low` in F10
+/// goes back too, declared in the text).
 pub const RT_REDUCED_KEYS: &[&str] = &[
     "global_illumination_quality", "reflection_quality", "local_shadow_quality",
+    "rt_directional_shadows", "rt_local_shadows", "bvh_quality", "mirror_quality",
 ];
 
 /// `keys` that sit at `from` in the title's `settings.ini`
@@ -1880,6 +1887,18 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
     if s.on("landing_prio") {
         set(&mut e, "CLANCY_LANDING_PRIO", "1".into());
     }
+    // V4.32 DirectStorage read priority: the engine default
+    // is already normal (V3.6; the Clancy 1.9.9 piece audited
+    // selective and found equivalent here), so on writes the
+    // same normal the presets ship and off writes below --
+    // the old queue behind the title's threads -- for A/B.
+    // A manual extra value keeps the last word, named by the
+    // override banner like every other cell.
+    set(
+        &mut e,
+        "CLANCY_DSTORAGE_PRIORITY",
+        if s.on("ds_priority") { "normal" } else { "below" }.into(),
+    );
     if s.on("queue_why_stats") {
         set(&mut e, "CLANCY_QUEUE_WHY_STATS", "1".into());
     }
@@ -2019,6 +2038,14 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
             set(&mut e, flag, cell.into());
         }
     }
+    // V4.32: ds_priority off (below) beats only the
+    // preset's shipped normal in extra; a different manual
+    // extra value keeps the last word.
+    if !s.on("ds_priority")
+        && extra_value(s, "CLANCY_DSTORAGE_PRIORITY").as_deref() == Some("normal")
+    {
+        set(&mut e, "CLANCY_DSTORAGE_PRIORITY", "below".into());
+    }
     // Shader-identity toggles (V4.13, OFF until the
     // F16/card-times bracket closes): SCAN and the LICM
     // probe are bits of the shader-optimization mask, and
@@ -2154,6 +2181,12 @@ pub fn cell_overrides(s: &Settings) -> Vec<(String, String, String)> {
         if cell != "off" && cell != preset && extra_value(s, flag).as_deref() == Some(preset) {
             out.push((flag.to_owned(), preset.to_owned(), cell.to_owned()));
         }
+    }
+    // V4.32: ds_priority off beating the preset's normal is
+    // named the same way (the cell reads off, the variable
+    // it wins as is below).
+    if !s.on("ds_priority") && extra_value(s, "CLANCY_DSTORAGE_PRIORITY").as_deref() == Some("normal") {
+        out.push(("CLANCY_DSTORAGE_PRIORITY".to_owned(), "normal".to_owned(), "below".to_owned()));
     }
     // The SCAN/LICM composition over the mask in extra (or
     // the preset base): said in the same place, in the
@@ -4060,7 +4093,7 @@ mod tests {
         let get = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
         assert_eq!(get("CLANCY_RT_NO_HITS"), Some("0"), "extra wins");
         s.set("extra", "");
-        // Reduced on: low on exactly its three keys, once each.
+        // Reduced on: low on exactly its floor keys, once each.
         s.set("rt_reduced", "on");
         let (file, _) = menu_choices(&s, Some(&layer));
         for k in RT_REDUCED_KEYS {
@@ -4099,7 +4132,7 @@ mod tests {
         std::fs::create_dir_all(&data).unwrap();
         std::fs::write(
             data.join("settings.ini"),
-            "global_illumination_quality = low\r\nreflection_quality = high\r\nlocal_shadow_quality = low\r\nmirror_quality = low\r\n",
+            "global_illumination_quality = low\r\nreflection_quality = high\r\nlocal_shadow_quality = low\r\nmirror_quality = low\r\nbvh_quality = low\r\n",
         )
         .unwrap();
         rt_reduced_off(&layer, game.to_str().unwrap()).unwrap();
@@ -4107,7 +4140,8 @@ mod tests {
         assert!(now.contains("global_illumination_quality = default"), "{now}");
         assert!(now.contains("reflection_quality = high"), "hand-set level stays: {now}");
         assert!(now.contains("local_shadow_quality = default"), "{now}");
-        assert!(now.contains("mirror_quality = low"), "outside the switch: {now}");
+        assert!(now.contains("mirror_quality = default"), "mirror is in the floor now: {now}");
+        assert!(now.contains("bvh_quality = default"), "BVH is in the floor now: {now}");
         // V4.31: Performance sets rt_reduced on (the light
         // combo, said on the card), every other card sets it
         // off; rt_no_hits stays in no preset, ever.
@@ -4169,6 +4203,34 @@ mod tests {
                 "{} ships heap delta",
                 preset.id
             );
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn ds_priority_defaults_on_below_beats_preset_extra_wins() {
+        // V4.32: on by default (the engine/preset normal),
+        // off writes below and beats only the preset's
+        // shipped normal; a manual extra keeps last word;
+        // no preset sets the switch.
+        let d = scratch("dspriority");
+        let layer = layer_in(&d, false, false);
+        let mut s = Settings::default();
+        assert!(s.on("ds_priority"));
+        let get = |e: &Vec<(String, String)>| {
+            e.iter().find(|(n, _)| n == "CLANCY_DSTORAGE_PRIORITY").map(|(_, v)| v.clone())
+        };
+        assert_eq!(get(&environment(&s, &layer, true, "0")).as_deref(), Some("normal"));
+        s.set("ds_priority", "off");
+        s.set("extra", "CLANCY_DSTORAGE_PRIORITY=normal");
+        assert_eq!(get(&environment(&s, &layer, true, "0")).as_deref(), Some("below"), "off beats preset normal");
+        assert!(cell_overrides(&s).iter().any(|(n, a, b)| n == "CLANCY_DSTORAGE_PRIORITY" && a == "normal" && b == "below"));
+        s.set("extra", "CLANCY_DSTORAGE_PRIORITY=above");
+        assert_eq!(get(&environment(&s, &layer, true, "0")).as_deref(), Some("above"), "manual extra wins");
+        for preset in crate::profiles::IMAGE_PRESETS {
+            for (key, _) in preset.settings {
+                assert_ne!(*key, "ds_priority", "{} sets ds_priority", preset.id);
+            }
         }
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -4865,15 +4927,21 @@ mod tests {
         assert!(preset_cell_wins("4", None, "6"));
         assert!(!preset_cell_wins("4", Some("5"), "6"));
         assert!(!preset_cell_wins("off", Some("6"), "6"));
-        // Presets never set a cell switch; engine presets ship
-        // only the two preset values the cells may step down.
+        // Image cards never set a cell switch, except V4.32:
+        // Performance sets exactly the reader cells 12/6 (the
+        // whole effective combo); engine presets ship only
+        // the two preset values the cells may step down.
         let keys = [
             "ryzen_thin", "thin_priority_demand", "ryzen_ds", "ryzen_early",
             "cores_reserve1", "pipeline_inworld_1", "recording_6",
             "paging_heartbeat_stats", "kept_trim_outside", "hosted_retry",
         ];
         for preset in crate::profiles::IMAGE_PRESETS {
-            for (key, _) in preset.settings {
+            for (key, value) in preset.settings {
+                if preset.id == "performance" && ["ryzen_ds", "ryzen_thin"].contains(key) {
+                    assert_eq!(*value, if *key == "ryzen_ds" { "12" } else { "6" });
+                    continue;
+                }
                 assert!(!keys.contains(key), "{} sets cell {key}", preset.id);
             }
         }

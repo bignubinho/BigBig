@@ -68,6 +68,12 @@ code came from:
   translator picker ranges (up to 12 workers, 6 translators)
   follow the configuration observed in a Bogdy session log,
   reimplemented in our own code; no Bogdy code was copied.
+  The V4.32 DirectStorage read-priority switch follows the
+  behaviour announced for Clancy 1.9.9 (readers not waiting
+  behind the title's threads on up to 12-thread CPUs),
+  audited selective: this tree's readers already ran at
+  normal priority since V3.6, so only the launcher switch
+  is new, in our own code; no Clancy 1.9.9 code was copied.
 - The weather fix (crates/clancy-hle/src/weather.rs, the `weather_fix`
   option), carried from larp: after lowbit's ps5-gta6-weather (GPL-3.0,
   ported by boludoz), FIocker's single-hook form, and sov87's larp-weather-fix

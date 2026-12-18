@@ -217,6 +217,13 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("inflate_libdeflate", "off"),
     ("ds_tex_prio", "off"),
     ("landing_prio", "off"),
+    // V4.32 DirectStorage read priority (the Clancy 1.9.9
+    // piece, audited selective: the engine already runs its
+    // readers at normal priority since V3.6, so this switch
+    // only makes that effective value visible and reversible
+    // in the launcher -- on writes normal, off writes below,
+    // the old starved queue, for A/B; extra keeps last word).
+    ("ds_priority", "on"),
     ("queue_why_stats", "off"),
     ("cull_suspect_stats", "off"),
     // V4.21 three-mission cells: off by default in code;
@@ -298,18 +305,6 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("amd_neural", "off"),
     ("amd_neural_fg", "off"),
     ("amd_neural_preset", "quality"),
-    // V4.27 Jaxe parity: the neural runtime apart from the suite switch
-    // (off = generated frames only, auto = the suite chooses, mochi =
-    // the runtime this install already used), custom passes/scale over
-    // the preset, the FSR frame pacing picker, and the Detail cards
-    // (object detail distance and the post effects, real title keys).
-    // All off/default in code; no preset sets them.
-    ("amd_neural_runtime", "mochi"),
-    ("amd_neural_passes", "preset"),
-    ("amd_neural_scale", "preset"),
-    ("fsr_fg_pacing", "auto"),
-    ("detail_lod", "default"),
-    ("detail_post", "default"),
     // V4.27 Jaxe parity: the neural runtime apart from the suite switch
     // (off = generated frames only, auto = the suite chooses, mochi =
     // the runtime this install already used), custom passes/scale over
@@ -423,7 +418,7 @@ pub const PROFILE_KEYS: &[&str] = &[
     "rt_reduced", "rt_no_hits",
     "thin_empty_skip", "dispatch_clamp", "made_ready", "mips_visible_prio", "mips_expected_boost", "mips_take_unlocked", "reaper_batch",
     "pace_precise", "card_compare_merge_runs", "antiflash_count", "compiler_guard", "mip_bias", "zlib_store", "no_shader_replace",
-    "texture_distance_high_mat", "ds_yield", "inflate_libdeflate", "ds_tex_prio", "landing_prio", "queue_why_stats", "cull_suspect_stats",
+    "texture_distance_high_mat", "ds_yield", "inflate_libdeflate", "ds_tex_prio", "landing_prio", "ds_priority", "queue_why_stats", "cull_suspect_stats",
     "tex_time_to_visible", "heap_hold_vec_shadow", "queue_ram_stats", "fast_bcpack",
     "async_saves", "kept_mips", "pipeline_reuse_diag", "pipeline_cache_carry",
     "session_report", "route_index", "route_warm", "pressure_governor",
@@ -434,7 +429,6 @@ pub const PROFILE_KEYS: &[&str] = &[
     "ds_store_reserve", "empty_list_stats", "fsr_barrier_stats", "tlas_reuse_stats",
     "heap_delta",
     "antilag2", "amd_neural", "amd_neural_fg", "amd_neural_preset", "amd_neural_runtime",
-    "amd_neural_passes", "amd_neural_scale", "fsr_fg_pacing", "detail_lod", "detail_post", "amd_neural_runtime",
     "amd_neural_passes", "amd_neural_scale", "fsr_fg_pacing", "detail_lod", "detail_post",
     "gpu_crash_guard", "night_window_barrier", "kept_lru2", "vram_other_warn",
     "frame_warp", "frame_warp_with_fg", "frame_warp_edge",
@@ -486,7 +480,7 @@ const CHOICE_KEYS: &[&str] = &[
     "rt_reduced", "rt_no_hits",
     "thin_empty_skip", "dispatch_clamp", "made_ready", "mips_visible_prio", "mips_expected_boost", "mips_take_unlocked", "reaper_batch",
     "pace_precise", "card_compare_merge_runs", "antiflash_count", "compiler_guard", "mip_bias", "zlib_store", "no_shader_replace",
-    "texture_distance_high_mat", "ds_yield", "inflate_libdeflate", "ds_tex_prio", "landing_prio", "queue_why_stats", "cull_suspect_stats",
+    "texture_distance_high_mat", "ds_yield", "inflate_libdeflate", "ds_tex_prio", "landing_prio", "ds_priority", "queue_why_stats", "cull_suspect_stats",
     "tex_time_to_visible", "heap_hold_vec_shadow", "queue_ram_stats", "fast_bcpack",
     "async_saves", "kept_mips", "pipeline_reuse_diag", "pipeline_cache_carry",
     "session_report", "route_index", "route_warm", "pressure_governor",
@@ -497,7 +491,6 @@ const CHOICE_KEYS: &[&str] = &[
     "ds_store_reserve", "empty_list_stats", "fsr_barrier_stats", "tlas_reuse_stats",
     "heap_delta",
     "antilag2", "amd_neural", "amd_neural_fg", "amd_neural_preset", "amd_neural_runtime",
-    "amd_neural_passes", "amd_neural_scale", "fsr_fg_pacing", "detail_lod", "detail_post", "amd_neural_runtime",
     "amd_neural_passes", "amd_neural_scale", "fsr_fg_pacing", "detail_lod", "detail_post",
     "gpu_crash_guard", "night_window_barrier", "kept_lru2", "vram_other_warn",
     "frame_warp", "frame_warp_with_fg", "frame_warp_edge",
@@ -750,6 +743,31 @@ mod tests {
             vec![("upscaler", "fsr native".to_owned(), "xess quality".to_owned())]
         );
         assert!(before.diff(&before).is_empty());
+    }
+
+    #[test]
+    fn no_key_is_listed_twice_anywhere() {
+        // V4.32: a duplicated neural block in DEFAULTS wrote
+        // six keys twice into launcher.ini on every save.
+        for (name, keys) in [
+            ("PROFILE_KEYS", PROFILE_KEYS),
+            ("PROFILE_NEVER", PROFILE_NEVER),
+            ("CHOICE_KEYS", CHOICE_KEYS),
+            ("RESET_KEEPS", RESET_KEEPS),
+        ] {
+            let mut seen = std::collections::HashSet::new();
+            for key in keys {
+                assert!(seen.insert(key), "{name} lists {key} twice");
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        for (key, _) in DEFAULTS {
+            assert!(seen.insert(key), "DEFAULTS lists {key} twice");
+        }
+        let text = Settings::default().text();
+        for key in ["amd_neural_runtime", "amd_neural_passes", "amd_neural_scale", "fsr_fg_pacing", "detail_lod", "detail_post"] {
+            assert_eq!(text.matches(&format!("{key} = ")).count(), 1, "{key} written once");
+        }
     }
 
     #[test]

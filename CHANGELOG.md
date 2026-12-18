@@ -11,6 +11,40 @@ Base: Clancy oficial v1.8.3, fork lado a lado, oficial intacto como rollback.
 Hardware de medição: RX 9070 16 GB + Ryzen 5 5600 + 32 GB DDR4-3200,
 2560×1440. Meta: tudo no full, 35 fps nativos, sem gráfico feio.
 
+## V4.32 - config efetiva de verdade, RT no mínimo completo e heap só contando
+
+- **O card Performance agora é o combo inteiro**: além do combo
+  leve da V4.31, aplicar o card põe os leitores em 12/6
+  (DirectStorage 12, ajudantes de tradução 6) e RT no mínimo
+  completo. Antes o card deixava os leitores em 4/4 e a sessão
+  rodava outra configuração que a prometida. A janela de aplicar
+  mostra cada chave; voltar é outro card ou Desfazer (os
+  leitores ficam, ajuste nos seletores do Avançado).
+- **RT no mínimo completo, sem fingir desligado**: o interruptor
+  agora baixa também sombras do ray tracing, estrutura (BVH) e
+  espelho para o piso, junto de luz do ambiente, reflexo e
+  sombra das luzes. Não existe RT totalmente desligado neste
+  jogo — a escala dele não tem "off" — e o nome diz isso.
+  Religar continua num clique.
+- **Leitura do disco sem esperar atrás do jogo**: interruptor
+  novo no Avançado, ligado. Os leitores já rodavam em prioridade
+  normal desde a V3.6 (a peça do Clancy 1.9.9, conferida: aqui
+  já era equivalente); agora o valor real aparece no launcher e
+  desligar volta à fila antiga para comparar.
+- **Heap rápido (teste, só conta)**: tecnologia própria em
+  sombra — só conta no registro o que muda a cada quadro e
+  quantas cópias daria para pular/reaproveitar, sem mudar o
+  gráfico. Desligado para jogar (diagnóstico custa um pouco);
+  ligue em "Só contar" só na sessão de medição.
+- **Duplicação neural corrigida na raiz**: seis chaves do bloco
+  neural eram escritas duas vezes no launcher.ini a cada salvar;
+  a lista tinha o bloco duplicado. Corrigido com teste que trava
+  qualquer chave repetida.
+- Nenhum ganho de FPS declarado: vale o teste dirigindo na mesma
+  rota, geração de quadros desligada para medir o nativo, e o
+  "terminei" para ler o registro. Quadro gerado (XeSS 2x/3x) não
+  é FPS nativo.
+
 ## V4.31 - capa limpa, combo leve Performance e leitores até 12
 
 - **Capa limpa**: hero com uma linha de status, cards de imagem
