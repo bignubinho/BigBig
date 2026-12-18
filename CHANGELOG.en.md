@@ -12,6 +12,43 @@ rollback. Measurement hardware: RX 9070 16 GB + Ryzen 5 5600 + 32 GB
 DDR4-3200, 2560×1440. Goal: everything on full, 35 native fps, no ugly
 picture.
 
+## V4.29 - new Jaxe-style launcher, Frame Warp and Dynamic MFG
+
+- **Launcher rebuilt (Jaxe replica, BIGBIG colours)**: side menu
+  with search and 13 areas (Play, Graphics, Detail, Frame
+  generation, Neural (AMD), Frame Warp, Controls, Mods, System,
+  Tools, News, Fixes and Advanced), a right panel that is always
+  visible with a summary of what will run, and a bottom bar with
+  a single PLAY button. Idea and layout from Jaxe (GPL-3.0), our
+  own code; credit in NOTICE, no Jaxe code or binary copied.
+- **Frame generation in one picker**: off, FSR 2x, MVFG
+  2x/3x/4x, DLSS by card, XeSS 2x, XeSS 3x/4x (OptiScaler),
+  XeSS 5x/6x (AMD-NR) and FSR 2x through the suite, each suite
+  entry with a "suite downloaded" or "suite not downloaded"
+  chip. The summary shows the effective generation: XeSS 6x
+  reads as 6x, not 2x.
+- **Neural (AMD) cleaned up**: clear chips for what is already
+  downloaded and what is missing (suite, Mochi, XeSS, author
+  program, weights, helper) and one main button that says the
+  next step.
+- **Native Frame Warp**: shows the camera turn a little early,
+  so turning feels like it answers faster. It is not FPS: it is
+  turn latency. Controls in the launcher Frame Warp area and
+  live in F10 (F9 stays the same). With frame generation it can
+  pause, per the "use with frame generation" option; with
+  Streamline generation it pauses and F9 says why.
+- **Dynamic MFG**: the suite adjusts the multiplier by itself to
+  try to hold an FPS target (automatic or 60 to 240), generated
+  frames included. It only works with the suite XeSS; without
+  the suite downloaded it does nothing.
+- **Out, named**: Jaxe ANR did not come in (another external
+  route, no tested base here); Neural does not go into F10 (it
+  is set in the launcher and applies at the next start); Frame
+  Warp with Streamline generation pauses instead of pretending
+  to turn.
+- No FPS gain declared: the new layout and Frame Warp need the
+  driving test on the same area.
+
 ## V4.28 - protection after the graphics card stops
 
 - **Post-failure guard (Bogdy 2.6.0 idea, our own code)**: after

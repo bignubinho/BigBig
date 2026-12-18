@@ -248,3 +248,13 @@ checking the pinned SHA-256 again, so the player can generate the
 weights. Ideas from the Jaxe launcher (its AMD tab layout, package
 status and weights guidance) were reimplemented in BIGBIG's own code
 for V4.27; no Jaxe code or binary is copied here.
+
+Frame Warp and Dynamic MFG: the ideas (turning the presented scene by
+the pending mouse/pad look movement on any card, with edge fill and
+overscan, pausing around frame generation or turning before it; and
+letting the external suite's XeFG multiplier vary toward a frame-rate
+target) were read in the Jaxe launcher/engine (GPL-3.0) and
+reimplemented in BIGBIG's own code; no Jaxe code or binary is copied
+here. Dynamic MFG itself runs in the external AMDNR/OptiScaler suite
+above, which stays external and is not distributed with BIGBIG; the
+launcher only writes its DynamicMFG/FramerateTargetDMFG ini keys.

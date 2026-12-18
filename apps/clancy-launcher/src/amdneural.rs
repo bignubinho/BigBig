@@ -498,6 +498,12 @@ pub struct NrConfig {
     pub passes: String,
     /// Escala custom como fracao (`preset` = a do preset).
     pub scale: String,
+    /// Dynamic MFG da suite (so no modo XeFG): o multiplicador varia
+    /// para mirar um alvo de quadros em vez de ficar fixo.
+    pub dynamic_mfg: bool,
+    /// Alvo do Dynamic MFG: `auto` (a suite escolhe, nada escrito) ou
+    /// 60/90/120/144/165/180/240.
+    pub mfg_target: String,
     /// O upscaler do motor e FSR (senao XeSS) para `[Upscalers]`.
     pub upscaler_fsr: bool,
 }
@@ -524,7 +530,8 @@ impl NrConfig {
 /// O `bin\OptiScaler.ini` gerado: o template da suite com as chaves
 /// reais ajustadas (conferidas no ini da 0.3.5.8.32). Minimo seguro:
 /// spoofing off, menu em Home (Insert colide com o mod menu), log off,
-/// inputs por modo, Dynamic MFG off (alpha, fora), FSR4Fast off
+/// inputs por modo, Dynamic MFG conforme a escolha (so no modo
+/// XeFG da suite; fora dele sempre off e sem alvo), FSR4Fast off
 /// (forcado off no RDNA4 pela propria suite) e `[Libraries]` para as
 /// arvores staged em `bin\OptiScaler\`.
 pub fn ini_text(template: &str, bin: &Path, cfg: &NrConfig) -> String {
@@ -612,8 +619,16 @@ pub fn ini_text(template: &str, bin: &Path, cfg: &NrConfig) -> String {
                 ("XeFG", "IgnoreInitChecks", "true".into()),
                 ("XeFG", "AllowOnThisGame", "true".into()),
                 ("XeFG", "UIComposition", "auto".into()),
-                ("XeFG", "DynamicMFG", "false".into()),
+                ("XeFG", "DynamicMFG", bool_s(cfg.dynamic_mfg)),
             ]);
+            // O alvo so e escrito com um valor escolhido; `auto`
+            // deixa a suite decidir (a chave nem aparece).
+            let target = cfg.mfg_target.trim();
+            if cfg.dynamic_mfg
+                && matches!(target, "60" | "90" | "120" | "144" | "165" | "180" | "240")
+            {
+                keys.push(("XeFG", "FramerateTargetDMFG", target.into()));
+            }
         }
         FgMode::Fsr2 => {
             keys.extend([
@@ -877,6 +892,8 @@ mod tests {
             preset: preset.into(),
             passes: "preset".into(),
             scale: "preset".into(),
+            dynamic_mfg: false,
+            mfg_target: "auto".into(),
             upscaler_fsr: true,
         }
     }
@@ -902,6 +919,45 @@ mod tests {
         let bin = home.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         bin
+    }
+
+    #[test]
+    fn dynamic_mfg_ini_only_in_xefg_mode_with_chosen_target() {
+        let home = scratch("dynamic-mfg");
+        let bin = fake_suite(&home);
+        let template = std::fs::read_to_string(suite_dir(&home).join("OptiScaler.ini")).unwrap();
+        // On + alvo escolhido, modo XeFG: as duas chaves.
+        let mut c = cfg("off", FgMode::Xe(4), "quality");
+        c.dynamic_mfg = true;
+        c.mfg_target = "165".into();
+        let out = ini_text(&template, &bin, &c);
+        assert!(out.contains("DynamicMFG=true"), "{out}");
+        assert!(out.contains("FramerateTargetDMFG=165"), "{out}");
+        // On + auto: liga sem escrever alvo.
+        c.mfg_target = "auto".into();
+        let out = ini_text(&template, &bin, &c);
+        assert!(out.contains("DynamicMFG=true"), "{out}");
+        assert!(!out.contains("FramerateTargetDMFG"), "{out}");
+        // Alvo invalido nao e escrito.
+        c.mfg_target = "999".into();
+        let out = ini_text(&template, &bin, &c);
+        assert!(!out.contains("FramerateTargetDMFG"), "{out}");
+        // Off: false e sem alvo, mesmo com alvo escolhido.
+        c.dynamic_mfg = false;
+        c.mfg_target = "120".into();
+        let out = ini_text(&template, &bin, &c);
+        assert!(out.contains("DynamicMFG=false"), "{out}");
+        assert!(!out.contains("FramerateTargetDMFG"), "{out}");
+        // Fora do modo XeFG (FSR2 e Off): sempre false, sem alvo.
+        for fg in [FgMode::Fsr2, FgMode::Off] {
+            let mut c = cfg("off", fg, "quality");
+            c.dynamic_mfg = true;
+            c.mfg_target = "144".into();
+            let out = ini_text(&template, &bin, &c);
+            assert!(out.contains("DynamicMFG=false"), "{fg:?}: {out}");
+            assert!(!out.contains("FramerateTargetDMFG"), "{fg:?}: {out}");
+        }
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]

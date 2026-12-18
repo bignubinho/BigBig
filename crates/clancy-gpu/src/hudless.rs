@@ -38,7 +38,9 @@ use crate::pipeline::host::HostPipeline;
 pub(crate) const INTERFACE_COMPOSITE: [&str; 2] = ["0602c2384acbb3b2", "a78d088fa55aa495"];
 
 /// Whether draws are looked at for the colour without the interface:
-/// frame generation is on (`crate::dlssfg`), and the capture has not been
+/// frame generation is on (`crate::dlssfg`) or the native Frame Warp
+/// wants it to keep the interface still (`crate::framewarp`), and the
+/// capture has not been
 /// switched off with `CLANCY_FG_HUDLESS=0` (the escape hatch if the composite
 /// detection ever misbehaves on a machine: frame generation then works
 /// exactly as it did before this capture existed).
@@ -55,7 +57,8 @@ pub(crate) fn wanted() -> bool {
             tracing::info!("hudless: CLANCY_FG_HUDLESS=0, interface capture off");
         }
     }
-    !OFF.load(Ordering::Relaxed) && (crate::dlssfg::generated_each() != 0 || crate::latewarp::active())
+    !OFF.load(Ordering::Relaxed)
+        && (crate::dlssfg::generated_each() != 0 || crate::latewarp::active() || crate::framewarp::on())
 }
 
 /// The host textures of the last presents (their addresses): the textures

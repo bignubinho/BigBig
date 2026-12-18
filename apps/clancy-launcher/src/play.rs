@@ -70,6 +70,8 @@ pub fn neural_config(s: &Settings) -> crate::amdneural::NrConfig {
         preset: s.get("amd_neural_preset").to_owned(),
         passes: s.get("amd_neural_passes").to_owned(),
         scale: s.get("amd_neural_scale").to_owned(),
+        dynamic_mfg: s.on("amd_neural_dynamic_mfg"),
+        mfg_target: s.get("amd_neural_mfg_target").to_owned(),
         upscaler_fsr: s.get("upscaler").starts_with("fsr "),
     }
 }
@@ -539,6 +541,26 @@ pub fn menu_choices(s: &Settings, layer: Option<&Layer>) -> (Values, Values) {
     // while frame generation runs; no variable carries it, so `extra`
     // has no word here.
     file.push(("antilag2", if s.on("antilag2") { "on" } else { "off" }.into()));
+    // Native Frame Warp (any card): all nine launcher values written
+    // at each Play, the same store F10 edits live, so the rows show
+    // the launcher's truth at the start and a change in F10 then
+    // stands for the run. Switches are normalised on/off.
+    file.push(("frame_warp", if s.on("frame_warp") { "on" } else { "off" }.into()));
+    file.push((
+        "frame_warp_with_fg",
+        if s.on("frame_warp_with_fg") { "on" } else { "off" }.into(),
+    ));
+    for key in [
+        "frame_warp_edge",
+        "frame_warp_smoothing",
+        "frame_warp_pad_dps",
+        "frame_warp_overscan",
+        "frame_warp_strength",
+        "frame_warp_max_deg",
+        "frame_warp_fov",
+    ] {
+        file.push((key, s.get(key).into()));
+    }
     // V4.27 Detail cards (real title keys, the same store F10 edits):
     // at `default` nothing is written, so the title/F10 value stands
     // and no quality is lowered in hiding; a chosen value is written
@@ -1904,6 +1926,28 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
             if has_xess(Some(layer)) {
                 set(&mut e, "CLANCY_XESS_PATH", bin.join("xess").display().to_string());
             }
+        }
+    }
+    // Native Frame Warp seed, only while the launcher switch is on:
+    // the engine starts from these values (they are also written to
+    // the title file above), `extra` below keeps the last word, and
+    // F10 can still change every row live for the run. Off writes
+    // nothing, so the file/F10 truth stands.
+    if s.on("frame_warp") {
+        set(&mut e, "CLANCY_FRAME_WARP", "1".into());
+        if s.on("frame_warp_with_fg") {
+            set(&mut e, "CLANCY_FRAME_WARP_WITH_FG", "1".into());
+        }
+        for (name, key) in [
+            ("CLANCY_FRAME_WARP_EDGE", "frame_warp_edge"),
+            ("CLANCY_FRAME_WARP_SMOOTH", "frame_warp_smoothing"),
+            ("CLANCY_FRAME_WARP_PAD_DPS", "frame_warp_pad_dps"),
+            ("CLANCY_FRAME_WARP_OVERSCAN", "frame_warp_overscan"),
+            ("CLANCY_FRAME_WARP_STRENGTH", "frame_warp_strength"),
+            ("CLANCY_FRAME_WARP_MAX_DEG", "frame_warp_max_deg"),
+            ("CLANCY_FRAME_WARP_FOV", "frame_warp_fov"),
+        ] {
+            set(&mut e, name, s.get(key).into());
         }
     }
     if s.on("heap_kernel_emit") {
@@ -4888,7 +4932,7 @@ mod tests {
         assert!(managed.contains(&"object_detail_distance"));
         assert!(managed.contains(&"motion_blur"));
         for preset in crate::profiles::ENGINE_PRESETS {
-            for flag in ["CLANCY_AMD_NEURAL", "CLANCY_XESS_FG", "CLANCY_ANTILAG2"] {
+            for flag in ["CLANCY_AMD_NEURAL", "CLANCY_XESS_FG", "CLANCY_ANTILAG2", "CLANCY_FRAME_WARP"] {
                 assert!(!preset.extra.contains(flag), "{} sets {flag}", preset.id);
             }
         }
@@ -4898,12 +4942,90 @@ mod tests {
                 assert!(
                     !["antilag2", "amd_neural", "amd_neural_fg", "amd_neural_preset",
                       "amd_neural_runtime", "amd_neural_passes", "amd_neural_scale",
-                      "fsr_fg_pacing", "detail_lod", "detail_post"].contains(key),
+                      "fsr_fg_pacing", "detail_lod", "detail_post",
+                      "frame_warp", "frame_warp_with_fg", "frame_warp_edge",
+                      "frame_warp_smoothing", "frame_warp_pad_dps", "frame_warp_overscan",
+                      "frame_warp_strength", "frame_warp_max_deg", "frame_warp_fov",
+                      "amd_neural_dynamic_mfg", "amd_neural_mfg_target"].contains(key),
                     "{} sets {key}",
                     preset.id
                 );
             }
         }
+    }
+
+    #[test]
+    fn frame_warp_file_env_managed_and_dynamic_mfg_config() {
+        let mut s = Settings::default();
+        let (file, _) = menu_choices(&s, None);
+        for (key, want) in [
+            ("frame_warp", "off"),
+            ("frame_warp_with_fg", "off"),
+            ("frame_warp_edge", "inpaint"),
+            ("frame_warp_smoothing", "35"),
+            ("frame_warp_pad_dps", "200"),
+            ("frame_warp_overscan", "4"),
+            ("frame_warp_strength", "100"),
+            ("frame_warp_max_deg", "6"),
+            ("frame_warp_fov", "70"),
+        ] {
+            assert_eq!(
+                file.iter().filter(|(n, _)| *n == key).map(|(_, v)| v.as_str()).collect::<Vec<_>>(),
+                [want],
+                "{key} written once at Play"
+            );
+            assert!(crate::options::managed(&s).contains(&key), "{key} hidden from GAME OPTIONS");
+        }
+        let d = scratch("frame-warp");
+        let layer = layer_in(&d, false, false);
+        let get = |e: &[(String, String)], name: &str| {
+            e.iter().find(|(n, _)| n == name).map(|(_, v)| v.clone())
+        };
+        // Off: no seed variables at all.
+        let e = environment(&s, &layer, true, "0");
+        for name in [
+            "CLANCY_FRAME_WARP", "CLANCY_FRAME_WARP_WITH_FG", "CLANCY_FRAME_WARP_EDGE",
+            "CLANCY_FRAME_WARP_SMOOTH", "CLANCY_FRAME_WARP_PAD_DPS",
+            "CLANCY_FRAME_WARP_OVERSCAN", "CLANCY_FRAME_WARP_STRENGTH",
+            "CLANCY_FRAME_WARP_MAX_DEG", "CLANCY_FRAME_WARP_FOV",
+        ] {
+            assert_eq!(get(&e, name), None, "{name} while off");
+        }
+        // On: the contract seed; with_fg only when its switch is on.
+        s.set("frame_warp", "on");
+        s.set("frame_warp_edge", "mirror");
+        s.set("frame_warp_smoothing", "50");
+        s.set("frame_warp_pad_dps", "off");
+        s.set("frame_warp_overscan", "6");
+        s.set("frame_warp_strength", "90");
+        s.set("frame_warp_max_deg", "10");
+        s.set("frame_warp_fov", "75");
+        let e = environment(&s, &layer, true, "0");
+        assert_eq!(get(&e, "CLANCY_FRAME_WARP").as_deref(), Some("1"));
+        assert_eq!(get(&e, "CLANCY_FRAME_WARP_WITH_FG"), None);
+        assert_eq!(get(&e, "CLANCY_FRAME_WARP_EDGE").as_deref(), Some("mirror"));
+        assert_eq!(get(&e, "CLANCY_FRAME_WARP_SMOOTH").as_deref(), Some("50"));
+        assert_eq!(get(&e, "CLANCY_FRAME_WARP_PAD_DPS").as_deref(), Some("off"));
+        assert_eq!(get(&e, "CLANCY_FRAME_WARP_OVERSCAN").as_deref(), Some("6"));
+        assert_eq!(get(&e, "CLANCY_FRAME_WARP_STRENGTH").as_deref(), Some("90"));
+        assert_eq!(get(&e, "CLANCY_FRAME_WARP_MAX_DEG").as_deref(), Some("10"));
+        assert_eq!(get(&e, "CLANCY_FRAME_WARP_FOV").as_deref(), Some("75"));
+        s.set("frame_warp_with_fg", "on");
+        let e = environment(&s, &layer, true, "0");
+        assert_eq!(get(&e, "CLANCY_FRAME_WARP_WITH_FG").as_deref(), Some("1"));
+        // Extra keeps the last word over the seed.
+        s.set("extra", "CLANCY_FRAME_WARP=0;CLANCY_FRAME_WARP_FOV=60");
+        let e = environment(&s, &layer, true, "0");
+        assert_eq!(get(&e, "CLANCY_FRAME_WARP").as_deref(), Some("0"), "extra wins");
+        assert_eq!(get(&e, "CLANCY_FRAME_WARP_FOV").as_deref(), Some("60"), "extra wins");
+        // Dynamic MFG reaches the neural config the Play reconciles.
+        assert!(!neural_config(&s).dynamic_mfg);
+        assert_eq!(neural_config(&s).mfg_target, "auto");
+        s.set("amd_neural_dynamic_mfg", "on");
+        s.set("amd_neural_mfg_target", "165");
+        assert!(neural_config(&s).dynamic_mfg);
+        assert_eq!(neural_config(&s).mfg_target, "165");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
 }

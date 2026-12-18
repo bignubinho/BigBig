@@ -328,6 +328,22 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("gpu_crash_guard", "off"),
     ("gpu_guard_left", "0"),
     ("gpu_guard_crash", "0"),
+    // Native Frame Warp on any card (idea reimplemented from Jaxe;
+    // see NOTICE) and Dynamic MFG for the external suite's XeFG mode.
+    // All off/default in code; no preset sets them. The warp values are
+    // written to the title file and seeded by variable at Play, then
+    // stay live in F10; Dynamic MFG only reaches the suite ini.
+    ("frame_warp", "off"),
+    ("frame_warp_with_fg", "off"),
+    ("frame_warp_edge", "inpaint"),
+    ("frame_warp_smoothing", "35"),
+    ("frame_warp_pad_dps", "200"),
+    ("frame_warp_overscan", "4"),
+    ("frame_warp_strength", "100"),
+    ("frame_warp_max_deg", "6"),
+    ("frame_warp_fov", "70"),
+    ("amd_neural_dynamic_mfg", "off"),
+    ("amd_neural_mfg_target", "auto"),
 ];
 
 /// The keys a Reset puts back to their defaults: every choice of the pages (the game folder is
@@ -403,6 +419,10 @@ pub const PROFILE_KEYS: &[&str] = &[
     "amd_neural_passes", "amd_neural_scale", "fsr_fg_pacing", "detail_lod", "detail_post", "amd_neural_runtime",
     "amd_neural_passes", "amd_neural_scale", "fsr_fg_pacing", "detail_lod", "detail_post",
     "gpu_crash_guard",
+    "frame_warp", "frame_warp_with_fg", "frame_warp_edge",
+    "frame_warp_smoothing", "frame_warp_pad_dps", "frame_warp_overscan",
+    "frame_warp_strength", "frame_warp_max_deg", "frame_warp_fov",
+    "amd_neural_dynamic_mfg", "amd_neural_mfg_target",
 ];
 
 /// The keys a profile never carries: folders, the launcher's language,
@@ -461,6 +481,10 @@ const CHOICE_KEYS: &[&str] = &[
     "amd_neural_passes", "amd_neural_scale", "fsr_fg_pacing", "detail_lod", "detail_post", "amd_neural_runtime",
     "amd_neural_passes", "amd_neural_scale", "fsr_fg_pacing", "detail_lod", "detail_post",
     "gpu_crash_guard",
+    "frame_warp", "frame_warp_with_fg", "frame_warp_edge",
+    "frame_warp_smoothing", "frame_warp_pad_dps", "frame_warp_overscan",
+    "frame_warp_strength", "frame_warp_max_deg", "frame_warp_fov",
+    "amd_neural_dynamic_mfg", "amd_neural_mfg_target",
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -757,6 +781,29 @@ mod tests {
         r.set("profile", "V320");
         r.reset("C:\\g");
         assert_eq!(r.get("profile"), "");
+    }
+
+    #[test]
+    fn frame_warp_and_dynamic_mfg_defaults_are_the_contract() {
+        let s = Settings::default();
+        for (key, want) in [
+            ("frame_warp", "off"),
+            ("frame_warp_with_fg", "off"),
+            ("frame_warp_edge", "inpaint"),
+            ("frame_warp_smoothing", "35"),
+            ("frame_warp_pad_dps", "200"),
+            ("frame_warp_overscan", "4"),
+            ("frame_warp_strength", "100"),
+            ("frame_warp_max_deg", "6"),
+            ("frame_warp_fov", "70"),
+            ("amd_neural_dynamic_mfg", "off"),
+            ("amd_neural_mfg_target", "auto"),
+        ] {
+            assert_eq!(s.get(key), want, "{key}");
+            assert!(PROFILE_KEYS.contains(&key), "{key} rides profiles");
+            assert!(CHOICE_KEYS.contains(&key), "{key} is a page choice");
+            assert!(!PROFILE_NEVER.contains(&key), "{key}");
+        }
     }
 
     #[test]

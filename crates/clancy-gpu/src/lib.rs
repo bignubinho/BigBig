@@ -81,6 +81,8 @@ pub mod dlssd;
 pub mod dlssfg;
 pub mod gbuffer;
 pub mod latewarp;
+/// Native Frame Warp on any card: the present-pass turn (`framewarp`).
+pub mod framewarp;
 /// The programs of the title's depth of field, listed; nothing acts on them yet.
 pub mod dof;
 pub mod mfg;

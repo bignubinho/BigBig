@@ -85,7 +85,8 @@ use std::time::{Duration, Instant};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_FENCE_FLAG_NONE, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES,
     D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-    D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_NONE,
+    D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_NONE,
     D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
     D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET,
     D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATES, ID3D12CommandAllocator, ID3D12Fence,
@@ -1294,6 +1295,12 @@ fn ran_in_order(sent: impl Iterator<Item = u64>, finished: u64) -> Vec<usize> {
 /// title lays over its picture, each with the format it is read in.
 struct Pictures {
     kept: ID3D12Resource,
+    /// The colour without the interface, drawn turned by the native
+    /// Frame Warp with the same turn as `kept` (made on first use,
+    /// at rest in `INPUT_REST`): what generation is given as its
+    /// hudless picture while `frame_warp_with_fg` turns the kept one,
+    /// so the two never disagree about the turn.
+    warped_hudless: OnceLock<Option<ID3D12Resource>>,
     generated: Vec<ID3D12Resource>,
     over: Vec<(ID3D12Resource, DXGI_FORMAT)>,
     made_for: (u32, u32, i32),
@@ -1702,7 +1709,11 @@ impl Presenting {
             Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
             ..Default::default()
         };
-        let kept = texture(&desc, PICTURE_REST)?;
+        // The kept picture is also a render target: with
+        // `frame_warp_with_fg` it is drawn turned, not copied.
+        let mut kept_desc = desc;
+        kept_desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        let kept = texture(&kept_desc, PICTURE_REST)?;
         let generated = (0..count).map(|_| texture(&desc, PICTURE_REST)).collect::<Option<Vec<_>>>()?;
         // As the title's, less what only its own use needs: a copy is
         // written by copies and read by the draw.
@@ -1715,7 +1726,7 @@ impl Presenting {
                 Some((texture(&desc, OVER_REST)?, plane.1))
             })
             .collect::<Option<Vec<_>>>()?;
-        let made = Arc::new(Pictures { kept, generated, over, made_for: key, over_for });
+        let made = Arc::new(Pictures { kept, warped_hudless: OnceLock::new(), generated, over, made_for: key, over_for });
         if let Some(old) = self.pictures.replace(made.clone()) {
             self.retire(Box::new(old));
         }
@@ -2368,6 +2379,14 @@ pub(crate) fn present(
     // The colour without the interface is only wanted where the interface is no
     // plane of the present ([`crate::hudless`]).
     let hudless = if over.is_empty() { hudless } else { None };
+    // Native Frame Warp with frame generation (`frame_warp_with_fg`):
+    // the kept picture generation reads is drawn turned by the pending
+    // look movement, and the hudless picture gets the same turn, so
+    // the generated frames start from the turn. Off (or paused), this
+    // is false and the copy below is exactly as before.
+    let warp_wanted = crate::framewarp::wanted();
+    let mut warp_turn: Option<crate::framewarp::Sample> = None;
+    let mut warped_hudless: Option<ID3D12Resource> = None;
     let ran = p.run(host, CARD_KEPT, |list, zones| {
         if feature.is_none() {
             made = Some(make_feature(list, wanted).map(Arc::new));
@@ -2378,15 +2397,95 @@ pub(crate) fn present(
         // one does (`crate::barriers::bracket`); our pictures and copies in
         // their states of rest, which they are left in.
         unsafe {
-            let (mut read, mut unread) = crate::barriers::bracket(shown, crate::barriers::ACCESS_COPY_SOURCE);
+            let shown_access = if warp_wanted {
+                crate::barriers::ACCESS_SHADER_RESOURCE
+            } else {
+                crate::barriers::ACCESS_COPY_SOURCE
+            };
+            let (mut read, mut unread) = crate::barriers::bracket(shown, shown_access);
             for plane in over {
                 let (there, from) = crate::barriers::bracket(plane.0, crate::barriers::ACCESS_COPY_SOURCE);
                 read.extend(there);
                 unread.extend(from);
             }
             crate::barriers::record_textures(list, &read);
-            list.ResourceBarrier(&[transition(&pictures.kept, PICTURE_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
-            list.CopyResource(&pictures.kept, &shown.texture);
+            // The state the kept picture is written in, for the
+            // transition to its reading state below.
+            let mut kept_written = D3D12_RESOURCE_STATE_COPY_DEST;
+            let sample = if warp_wanted { crate::framewarp::sample(size) } else { None };
+            if let Some(sample) = sample {
+                list.ResourceBarrier(&[transition(
+                    &pictures.kept,
+                    PICTURE_REST,
+                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                )]);
+                let mask = hudless.as_ref().map(|h| (h, format));
+                let drawn = crate::planes::record_warp(
+                    host, list, &pictures.kept, size, format, &shown.texture, format, mask, &sample, false,
+                );
+                if drawn {
+                    kept_written = D3D12_RESOURCE_STATE_RENDER_TARGET;
+                    warp_turn = Some(sample);
+                    // The hudless picture with the same turn, for the
+                    // evaluation below (and DittoSR's bare picture).
+                    if let Some(bare) = &hudless {
+                        let target = pictures.warped_hudless.get_or_init(|| {
+                            let desc = D3D12_RESOURCE_DESC {
+                                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                                Width: u64::from(size[0]),
+                                Height: size[1],
+                                DepthOrArraySize: 1,
+                                MipLevels: 1,
+                                Format: format,
+                                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                                Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                                ..Default::default()
+                            };
+                            texture(&desc, INPUT_REST)
+                        });
+                        if let Some(target) = target {
+                            list.ResourceBarrier(&[transition(
+                                target,
+                                INPUT_REST,
+                                D3D12_RESOURCE_STATE_RENDER_TARGET,
+                            )]);
+                            // The bare picture rests in COPY_DEST; the
+                            // draw reads it in the pixel shader.
+                            list.ResourceBarrier(&[transition(
+                                bare,
+                                D3D12_RESOURCE_STATE_COPY_DEST,
+                                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                            )]);
+                            if crate::planes::record_warp(
+                                host, list, target, size, format, bare, format, None, &sample, false,
+                            ) {
+                                warped_hudless = Some(target.clone());
+                            }
+                            list.ResourceBarrier(&[transition(
+                                bare,
+                                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                                D3D12_RESOURCE_STATE_COPY_DEST,
+                            )]);
+                            list.ResourceBarrier(&[transition(
+                                target,
+                                D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                INPUT_REST,
+                            )]);
+                        }
+                    }
+                } else {
+                    // No pass to draw with: the plain copy, as before.
+                    list.ResourceBarrier(&[transition(
+                        &pictures.kept,
+                        D3D12_RESOURCE_STATE_RENDER_TARGET,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                    )]);
+                    list.CopyResource(&pictures.kept, &shown.texture);
+                }
+            } else {
+                list.ResourceBarrier(&[transition(&pictures.kept, PICTURE_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                list.CopyResource(&pictures.kept, &shown.texture);
+            }
             for ((ours, _), plane) in pictures.over.iter().zip(over) {
                 list.ResourceBarrier(&[transition(ours, OVER_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
                 list.CopyResource(ours, &plane.0.texture);
@@ -2395,7 +2494,7 @@ pub(crate) fn present(
             crate::barriers::record_textures(list, &unread);
             list.ResourceBarrier(&[transition(
                 &pictures.kept,
-                D3D12_RESOURCE_STATE_COPY_DEST,
+                kept_written,
                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
             )]);
             if let Some(feature) = &feature {
@@ -2406,13 +2505,17 @@ pub(crate) fn present(
                     .collect();
                 list.ResourceBarrier(&to_write);
                 // The colour without the interface, read by the evaluation
-                // (ours, a copy's destination at rest).
-                if let Some(hudless) = &hudless {
-                    list.ResourceBarrier(&[transition(
-                        hudless,
-                        D3D12_RESOURCE_STATE_COPY_DEST,
-                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                    )]);
+                // (ours, a copy's destination at rest; the warped one is
+                // already in its reading state and is left there).
+                let bare_picture = warped_hudless.as_ref().or(hudless.as_ref());
+                if warped_hudless.is_none() {
+                    if let Some(hudless) = &hudless {
+                        list.ResourceBarrier(&[transition(
+                            hudless,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                        )]);
+                    }
                 }
                 zones.mark(list, feature.made_for.generator.card_name());
                 match &feature.of {
@@ -2426,7 +2529,7 @@ pub(crate) fn present(
                             earlier_to_clip: single(&earlier.clip_to_clip_of(&view)),
                             reset,
                             count: each,
-                            hudless: hudless.as_ref(),
+                            hudless: bare_picture,
                         };
                         for index in 1..=each {
                             let result = evaluate(list, &evaluation, index);
@@ -2441,7 +2544,7 @@ pub(crate) fn present(
                         // interface its configuration names, and moves all it is
                         // given: it is given that picture, and the interface is
                         // put back over its frame, unmoved ([`crate::mvfg::interface`]).
-                        let bare = hudless.as_ref().filter(|h| {
+                        let bare = bare_picture.filter(|h| {
                             context.library() == crate::ffx::Library::Ditto && crate::mvfg::interface_ready() && {
                                 let (a, b) = (h.GetDesc(), pictures.kept.GetDesc());
                                 (a.Width, a.Height, a.Format) == (b.Width, b.Height, b.Format)
@@ -2467,7 +2570,7 @@ pub(crate) fn present(
                             up,
                             right,
                             forward,
-                            hudless: hudless.as_ref(),
+                            hudless: bare_picture,
                         };
                         failure = context.generate(list, &frame).err();
                         if let (None, Some(bare)) = (&failure, bare) {
@@ -2503,12 +2606,14 @@ pub(crate) fn present(
                     .map(|g| transition(g, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, PICTURE_REST))
                     .collect();
                 list.ResourceBarrier(&to_show);
-                if let Some(hudless) = &hudless {
-                    list.ResourceBarrier(&[transition(
-                        hudless,
-                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                        D3D12_RESOURCE_STATE_COPY_DEST,
-                    )]);
+                if warped_hudless.is_none() {
+                    if let Some(hudless) = &hudless {
+                        list.ResourceBarrier(&[transition(
+                            hudless,
+                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                        )]);
+                    }
                 }
             }
             list.ResourceBarrier(&[transition(&pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, PICTURE_REST)]);
@@ -2562,6 +2667,7 @@ pub(crate) fn present(
         // The title's picture is in ours: shown from there, once.
         p.anew = true;
         p.earlier = None;
+        crate::framewarp::presented(warp_turn);
         p.show(host, Shown::Kept);
         return true;
     }
@@ -2574,11 +2680,13 @@ pub(crate) fn present(
     // generated and shown by it, paced by its own thread: the title's own
     // picture is presented now and nothing waits for the pacer.
     if generator == Generator::Fsr && crate::fsrfg::proxy() {
+        crate::framewarp::presented(warp_turn);
         p.show(host, Shown::Kept);
         return true;
     }
     // The first generated frame now; the others and the title's own at
     // even steps of its frame time.
+    crate::framewarp::presented(warp_turn);
     p.show(host, Shown::Generated(0));
     // The steps start when the card has made that picture (`pacer`).
     p.anchor = pace_from_made().then_some((p.sent, now));

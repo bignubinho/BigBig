@@ -164,6 +164,19 @@ pub fn managed(s: &Settings) -> Vec<&'static str> {
         "vsync",
         // V4.26: Anti-Lag 2 is the AMD tab's switch, written at each Play.
         "antilag2",
+        // Native Frame Warp: the launcher writes all nine values at
+        // each Play (and seeds them by variable when on), so GAME
+        // OPTIONS does not offer a second, overwritten truth; F10
+        // edits them live in the game.
+        "frame_warp",
+        "frame_warp_with_fg",
+        "frame_warp_edge",
+        "frame_warp_smoothing",
+        "frame_warp_pad_dps",
+        "frame_warp_overscan",
+        "frame_warp_strength",
+        "frame_warp_max_deg",
+        "frame_warp_fov",
         // menu_style.ini, at each Play.
         "display_mode",
         "output",

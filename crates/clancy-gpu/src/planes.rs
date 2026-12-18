@@ -24,6 +24,14 @@
 //!
 //! Not read in the title: the blend its own one-plane path uses for the
 //! same picture.
+//!
+//! The base plane can also be drawn turned by the native Frame Warp
+//! (`crate::framewarp`, idea reimplemented from Jaxe's Frame Warp): the
+//! lookup rotates by the pending look movement, the interface stays
+//! still (a separate plane over it, or the hudless mask in one plane),
+//! and the strip a turn uncovers is filled by the chosen edge mode. A
+//! draw without the warp is bit-identical to before: its constants say
+//! the warp is off and the shader takes the plain lookup.
 
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -34,12 +42,67 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 
 const SOURCE: &str = r#"
 Texture2D<float4> plane : register(t0);
+Texture2D<float4> hud_free : register(t1);
 SamplerState stretch : register(s0);
 cbuffer Params : register(b0) {
     float exposure_mul;
     float paper_white_nits;
     uint flags;
+    uint warp_pad;
+    // Frame warp (framewarp.rs): the turn's rotation rows in float4s
+    // (w: tan of half the horizontal / vertical field of view, then
+    // 1.0 = on), then zoom, edge mode, hudless bound, sharp lookup.
+    float4 warp_r0;
+    float4 warp_r1;
+    float4 warp_r2;
+    float4 warp_ex;
 };
+// A 5-tap Catmull-Rom lookup (the bicubic with its corner taps left
+// out, a public technique): a turned picture is resampled off the
+// texel grid, and one bilinear tap would soften it. At a texel centre
+// it returns that texel.
+float4 sample_sharp(Texture2D<float4> t, float2 uv) {
+    float2 size;
+    t.GetDimensions(size.x, size.y);
+    float2 pos = uv * size - 0.5;
+    float2 cell = floor(pos);
+    float2 f = pos - cell;
+    float2 w0 = -0.5 * f + f * f - 0.5 * f * f * f;
+    float2 w1 = 1.0 - 2.5 * f * f + 1.5 * f * f * f;
+    float2 w2 = 0.5 * f + 2.0 * f * f - 1.5 * f * f * f;
+    float2 w3 = -0.5 * f * f + 0.5 * f * f * f;
+    float2 mid_w = w1 + w2;
+    float2 mid = (cell + 0.5 + w2 / mid_w) / size;
+    float2 lo = (cell - 0.5) / size;
+    float2 hi = (cell + 2.5) / size;
+    float4 sum = t.SampleLevel(stretch, float2(mid.x, lo.y), 0.0) * (mid_w.x * w0.y)
+        + t.SampleLevel(stretch, float2(lo.x, mid.y), 0.0) * (w0.x * mid_w.y)
+        + t.SampleLevel(stretch, mid, 0.0) * (mid_w.x * mid_w.y)
+        + t.SampleLevel(stretch, float2(hi.x, mid.y), 0.0) * (w3.x * mid_w.y)
+        + t.SampleLevel(stretch, float2(mid.x, hi.y), 0.0) * (mid_w.x * w3.y);
+    float total = mid_w.x * w0.y + w0.x * mid_w.y + mid_w.x * mid_w.y
+        + w3.x * mid_w.y + mid_w.x * w3.y;
+    // The negative lobes can undershoot at hard edges, never below 0.
+    return max(sum / total, 0.0);
+}
+// The inpaint edge fill: the uncovered strip from a small blur of the
+// nearest edge, so it reads as picture, not as a smear of one row.
+float4 sample_inpaint(Texture2D<float4> t, float2 uv, float radius) {
+    float4 sum = 0.0;
+    [unroll] for (int i = 0; i < 8; i++) {
+        float a = float(i) * 0.7853982;
+        sum += t.SampleLevel(stretch, saturate(uv + float2(cos(a), sin(a)) * radius), 0.0);
+    }
+    return sum * 0.125;
+}
+// Where the screen point uv of the turned camera sat in the drawn
+// picture: rotation only, so one lookup serves every depth.
+float2 warped_uv(float2 uv) {
+    float3 d = float3((uv.x * 2.0 - 1.0) * warp_r0.w, (1.0 - uv.y * 2.0) * warp_r1.w, -1.0);
+    float3 o = float3(dot(warp_r0.xyz, d), dot(warp_r1.xyz, d), dot(warp_r2.xyz, d));
+    float2 n = float2(o.x / max(-o.z, 1e-3) / warp_r0.w, o.y / max(-o.z, 1e-3) / warp_r1.w);
+    return float2((n.x + 1.0) * 0.5, (1.0 - n.y) * 0.5);
+}
 struct Corner {
     float4 at : SV_Position;
     float2 uv : TEXCOORD0;
@@ -62,7 +125,49 @@ float3 linear_to_pq(float3 nits) {
     return pow((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), 78.84375);
 }
 float4 texel(Corner c) : SV_Target {
-    float4 col = plane.Sample(stretch, c.uv);
+    float4 col;
+    if (warp_r2.w > 0.5) {
+        // The overscan zoom first (kept at rest too), then the turn.
+        float2 suv = warped_uv(0.5 + (c.uv - 0.5) * warp_ex.x);
+        float2 out_by = max(max(-suv, suv - 1.0), 0.0);
+        float od = max(out_by.x, out_by.y);
+        float fade = 1.0;
+        float blur = 0.0;
+        if (od > 0.0) {
+            uint mode = uint(warp_ex.y + 0.5);
+            if (mode == 1u) {
+                suv = 1.0 - abs(1.0 - abs(suv));
+            } else if (mode == 2u) {
+                fade = 0.0;
+            } else if (mode == 3u) {
+                fade = exp(-od * 25.0);
+            } else if (mode == 4u) {
+                suv = saturate(suv);
+                blur = min(od * 0.25, 0.02) + 0.002;
+            }
+            // Mode 0 (stretch) leaves suv: the clamp sampler repeats
+            // the edge row into the strip.
+        }
+        if (warp_ex.z > 0.5) {
+            // One plane, interface drawn into it: turn the picture
+            // without the interface and keep the interface (where the
+            // shown picture differs from the bare one) where it is.
+            float4 shown = plane.Sample(stretch, c.uv);
+            float4 bare = hud_free.Sample(stretch, c.uv);
+            float3 diff = abs(shown.rgb - bare.rgb);
+            float hud = saturate(max(diff.r, max(diff.g, diff.b)) * 48.0 - 0.25);
+            float4 scene = blur > 0.0 ? sample_inpaint(hud_free, suv, blur)
+                : (warp_ex.w > 0.5 ? sample_sharp(hud_free, suv) : hud_free.Sample(stretch, suv));
+            scene.rgb *= fade;
+            col = lerp(scene, shown, hud);
+        } else {
+            col = blur > 0.0 ? sample_inpaint(plane, suv, blur)
+                : (warp_ex.w > 0.5 ? sample_sharp(plane, suv) : plane.Sample(stretch, suv));
+            col.rgb *= fade;
+        }
+    } else {
+        col = plane.Sample(stretch, c.uv);
+    }
     // flags & 2: SDR UI plane over HDR10 PQ back buffer
     if ((flags & 2u) != 0u) {
         float3 lin709 = pow(saturate(col.rgb), 2.2);
@@ -119,7 +224,7 @@ pub fn exposure_status() -> String {
 
 /// Views of planes, in a heap of ours used as a ring: a view lasts until
 /// its list has run, and a present records one for each plane it draws.
-const VIEWS: u32 = 64;
+const VIEWS: u32 = 128;
 
 /// What the planes are drawn with: the heap of their views, the root
 /// signature, and a pipeline for each back buffer format, blending or not
@@ -156,7 +261,9 @@ impl Pass {
         let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
         let range = D3D12_DESCRIPTOR_RANGE {
             RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
-            NumDescriptors: 1,
+            // The plane and, for a Frame Warp draw, the hudless picture
+            // beside it (a plain draw binds the plane twice).
+            NumDescriptors: 2,
             BaseShaderRegister: 0,
             RegisterSpace: 0,
             OffsetInDescriptorsFromTableStart: D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND,
@@ -175,7 +282,7 @@ impl Pass {
                     Constants: D3D12_ROOT_CONSTANTS {
                         ShaderRegister: 0,
                         RegisterSpace: 0,
-                        Num32BitValues: 3,
+                        Num32BitValues: 20,
                     },
                 },
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
@@ -427,6 +534,7 @@ pub(crate) fn record(
 /// As [`record`], into a render target view the caller made of the back
 /// buffer: for a list of another thread's (AMD's swap chain's present
 /// callback, `crate::fsrfg`), which must not share the host's views.
+/// Never turned: the interface planes and the FSR callback stay still.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn record_to(
     host: &crate::host::Host,
@@ -438,9 +546,67 @@ pub(crate) fn record_to(
     viewed: DXGI_FORMAT,
     blend: bool,
 ) -> bool {
+    record_inner(host, list, target, size, format, plane, viewed, blend, None)
+}
+
+/// The base plane drawn turned by one Frame Warp sample
+/// (`crate::framewarp`): `hudless` is the frame's colour without the
+/// interface (in `COPY_DEST` at rest, left so), masked still where it
+/// differs from the shown picture; none where a separate interface
+/// plane is drawn over, or no capture was made (the whole picture then
+/// turns, interface included). `apply_exposure` is false where the
+/// picture is shown through this pass again later (frame generation's
+/// kept picture), so the exposure is not applied twice.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_warp(
+    host: &crate::host::Host,
+    list: &ID3D12GraphicsCommandList,
+    back: &ID3D12Resource,
+    size: [u32; 2],
+    format: DXGI_FORMAT,
+    plane: &ID3D12Resource,
+    viewed: DXGI_FORMAT,
+    hudless: Option<(&ID3D12Resource, DXGI_FORMAT)>,
+    sample: &crate::framewarp::Sample,
+    apply_exposure: bool,
+) -> bool {
+    let target = host.rtv(0, Some(back), None);
+    record_inner(
+        host,
+        list,
+        target,
+        size,
+        format,
+        plane,
+        viewed,
+        false,
+        Some(WarpDraw { sample, hudless, apply_exposure }),
+    )
+}
+
+struct WarpDraw<'a> {
+    sample: &'a crate::framewarp::Sample,
+    hudless: Option<(&'a ID3D12Resource, DXGI_FORMAT)>,
+    apply_exposure: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_inner(
+    host: &crate::host::Host,
+    list: &ID3D12GraphicsCommandList,
+    target: D3D12_CPU_DESCRIPTOR_HANDLE,
+    size: [u32; 2],
+    format: DXGI_FORMAT,
+    plane: &ID3D12Resource,
+    viewed: DXGI_FORMAT,
+    blend: bool,
+    warp: Option<WarpDraw<'_>>,
+) -> bool {
     let Some(pass) = pass(&host.device) else { return false };
     let Some(pipeline) = pass.pipeline(&host.device, format, blend) else { return false };
-    let slot = pass.next.fetch_add(1, Ordering::Relaxed) % VIEWS;
+    // Two views a draw (the plane and the hudless picture, or the
+    // plane twice): the ring steps by the pair, always even.
+    let slot = pass.next.fetch_add(2, Ordering::Relaxed) % VIEWS;
     let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: viewed,
         ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
@@ -450,18 +616,44 @@ pub(crate) fn record_to(
         },
     };
     let cpu = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + (slot * pass.step) as usize };
+    let cpu2 = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + ((slot + 1) * pass.step) as usize };
     let gpu = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot * pass.step) };
     // SAFETY: an open list; a slot of our heap; live resources and objects
     // (the pass's own live as long as the process).
     unsafe {
         host.device.CreateShaderResourceView(plane, Some(&view), cpu);
         crate::shows::wrote(cpu, Some(plane), "as a pass's view of a plane");
+        match warp.as_ref().and_then(|w| w.hudless) {
+            Some((hudless, hudless_format)) => {
+                let hudless_view = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: hudless_format,
+                    ..view
+                };
+                host.device.CreateShaderResourceView(hudless, Some(&hudless_view), cpu2);
+                crate::shows::wrote(cpu2, Some(hudless), "as a pass's view of the hudless picture");
+                // At rest in COPY_DEST (`crate::hudless`); read by the
+                // pixel shader for this draw, then put back.
+                list.ResourceBarrier(&[crate::host::transition(
+                    hudless,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                )]);
+            }
+            None => {
+                host.device.CreateShaderResourceView(plane, Some(&view), cpu2);
+                crate::shows::wrote(cpu2, Some(plane), "as a pass's second view of a plane");
+            }
+        }
         list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
         list.SetGraphicsRootSignature(&pass.root);
         list.SetPipelineState(&pipeline);
         list.SetGraphicsRootDescriptorTable(0, gpu);
         let hdr = crate::hdr::hdr_active();
-        let exposure_mul = if blend { 1.0f32 } else { exposure_ev().exp2() };
+        let exposure_mul = if blend || warp.as_ref().is_some_and(|w| !w.apply_exposure) {
+            1.0f32
+        } else {
+            exposure_ev().exp2()
+        };
         let paper_white = crate::hdr::paper_white();
         let flags: u32 = if hdr && blend {
             2
@@ -470,7 +662,18 @@ pub(crate) fn record_to(
         } else {
             0
         };
-        let constants = [exposure_mul.to_bits(), paper_white.to_bits(), flags];
+        // The three standing constants, the cbuffer's pad, then the
+        // warp's sixteen (all zero = off, the plain lookup).
+        let mut constants = [0u32; 20];
+        constants[0] = exposure_mul.to_bits();
+        constants[1] = paper_white.to_bits();
+        constants[2] = flags;
+        if let Some(w) = &warp {
+            constants[4..].copy_from_slice(&w.sample.constants);
+            if w.hudless.is_some() {
+                constants[4 + 14] = 1.0f32.to_bits();
+            }
+        }
         list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
         let window_viewport = aspect_viewport(size);
         let mut vp = window_viewport.unwrap_or(D3D12_VIEWPORT {
@@ -508,6 +711,13 @@ pub(crate) fn record_to(
         list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: size[0] as i32, bottom: size[1] as i32 }]);
         list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4));
         list.DrawInstanced(3, 1, 0, 0);
+        if let Some((hudless, _)) = warp.as_ref().and_then(|w| w.hudless) {
+            list.ResourceBarrier(&[crate::host::transition(
+                hudless,
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            )]);
+        }
     }
     true
 }
@@ -522,6 +732,17 @@ mod tests {
 
     fn near(a: [f32; 4], b: [f32; 4]) -> bool {
         a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-5)
+    }
+
+    #[test]
+    fn the_warp_shader_source_names_the_turn_and_the_edge_modes() {
+        // Compiling needs a device the test may not have; the source
+        // contract the constants rely on is checked as text, and the
+        // integration build compiles it for real.
+        for name in ["warp_r0", "warp_r1", "warp_r2", "warp_ex", "hud_free", "warped_uv", "sample_sharp", "sample_inpaint"] {
+            assert!(SOURCE.contains(name), "{name} missing from the planes shader");
+        }
+        assert!(SOURCE.contains("register(t1)"), "the hudless picture is the second view");
     }
 
     #[test]

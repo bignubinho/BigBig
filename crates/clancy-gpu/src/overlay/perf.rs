@@ -746,6 +746,22 @@ mod sampler {
                 };
                 rows.push(line("REFLEX WARP", val, tone));
             }
+            // Native Frame Warp (any card): the turn shown at present,
+            // or why it is paused; nothing while it is off.
+            if let Some(fw) = crate::framewarp::panel_status() {
+                let (val, tone) = match fw {
+                    crate::framewarp::Panel::Paused(why) => (why.to_owned(), Tone::Dim),
+                    crate::framewarp::Panel::NoInput => ("no input".to_owned(), Tone::Dim),
+                    crate::framewarp::Panel::Idle => {
+                        (clancy_core::i18n::text("menu.choice.on").to_owned(), Tone::Value)
+                    }
+                    crate::framewarp::Panel::Turn { degrees, ms } => (
+                        format!("{}  {degrees:.2} deg ({ms:.1} ms)", clancy_core::i18n::text("menu.choice.on")),
+                        Tone::Value,
+                    ),
+                };
+                rows.push(line("FRAME WARP", val, tone));
+            }
             // External AMD neural (AMDNR suite proxy): the label the
             // launcher asked for, only while the proxy DLL is actually
             // loaded in this process (V4.27); staged but not loaded

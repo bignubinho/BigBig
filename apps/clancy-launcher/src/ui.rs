@@ -1,7 +1,11 @@
-//! The BIGBIG window: one top bar with nav pills over five areas of its own (Inicio,
-//! Grafico, Controles, Jogo e Mod, Suporte/Apoio); Inicio is a full-width launch
-//! screen (layered hero, one gradient PLAY, five equal Quality cards, readiness
-//! strip) and the summary dock with PLAY lives on the other areas,
+//! The BIGBIG window, Jaxe-style shell in BIGBIG colours: a left sidebar
+//! (Jogar, Graficos, Detalhe, Geracao de quadros, Neural, Frame Warp,
+//! Controles, Mods, Sistema, Ferramentas, Novidades, Correcoes, Avancado),
+//! a right inspector that is always visible (state, effective summary, what
+//! this section does) and one bottom bar with the single PLAY. The views
+//! sit on the ten functional pages underneath (a view is a page plus a
+//! section kept inside `last_tab`), so page ids, Ctrl+1..9 and `--page`
+//! never renumber.
 //! and the work behind them (the downloads, the installs) on threads of their own so
 //! that the window is never held. The eight functional pages underneath keep their ids,
 //! shortcuts and settings; only their grouping and presentation are reorganised. The
@@ -29,7 +33,7 @@ use crate::settings::Settings;
 use crate::system::{self, Hardware, RES_SIZES};
 use crate::texts::{Lang, fmt, text};
 use crate::services::Progress;
-use crate::{ab_compare, amdneural, cachesize, deps, donors, mods, optiscaler, options, play, preflight, profiles, services, update};
+use crate::{ab_compare, amdneural, cachesize, deps, donors, fgpick, mods, optiscaler, options, play, preflight, profiles, services, update};
 
 mod ui_colors {
     use eframe::egui::Color32;
@@ -200,90 +204,125 @@ const PAGES: [(&str, &str, char); 10] = [
     ("fixes", "tab_fixes", '\u{E90F}'),
 ];
 
-/// BIGBIG's own areas on the tab bar: id, label key, description key and the first
-/// functional page each one opens. Grafico joins Display+Quality, Controles joins
-/// Controls+Options, Jogo e Mod is Mods and Suporte/Apoio joins Tools with Advanced
-/// behind an explicit gate.
-const AREAS: [(&str, &str, &str, usize); 7] = [
-    ("inicio", "area_start", "area_start_desc", 0),
-    ("grafico", "area_image", "area_image_desc", 1),
-    ("amd", "area_amd", "area_amd_desc", 8),
-    ("controles", "area_drive", "area_drive_desc", 3),
-    ("jogo_mod", "area_workshop", "area_workshop_desc", 6),
-    ("avancado", "tab_advanced", "area_advanced_desc", 5),
-    ("suporte", "area_lab", "area_lab_desc", 7),
+/// The sidebar views (Jaxe order, BIGBIG words): id, label key, description
+/// key, glyph, functional page, section inside that page. A view never
+/// renumbers a page: `last_tab` keeps the page id and gains `:section`
+/// only where a page carries two views (quality = Detalhe/Geracao,
+/// game = Jogar/Sistema, fixes = Correcoes/Novidades/Frame Warp).
+const SIDEBAR: [(&str, &str, &str, char, usize, &str); 13] = [
+    ("play", "nav_play", "nav_play_desc", '\u{E7FC}', 0, ""),
+    ("graphics", "nav_graphics", "nav_graphics_desc", '\u{E7F4}', 1, ""),
+    ("detail", "grp_detail", "nav_detail_desc", '\u{E91B}', 2, ""),
+    ("fg", "grp_fg_tools", "nav_fg_desc", '\u{E916}', 2, "fg"),
+    ("neural", "nav_neural", "nav_neural_desc", '\u{E950}', 8, ""),
+    ("warp", "nav_warp", "nav_warp_desc", '\u{E7C1}', 9, "warp"),
+    ("controls", "area_drive", "area_drive_desc", '\u{E962}', 3, ""),
+    ("mods", "tab_mods", "area_workshop_desc", '\u{EA86}', 6, ""),
+    ("system", "nav_system", "nav_system_desc", '\u{E713}', 0, "system"),
+    ("tools", "tab_tools", "nav_tools_desc", '\u{E90F}', 7, ""),
+    ("news", "grp_changelog", "nav_news_desc", '\u{E8F1}', 9, "news"),
+    ("fixes", "tab_fixes", "nav_fixes_desc", '\u{E90F}', 9, ""),
+    ("advanced", "tab_advanced", "area_advanced_desc", '\u{E9E9}', 5, ""),
 ];
 
-/// Which area a functional page belongs to.
-fn area_of(page: usize) -> usize {
-    match page {
-        0 => 0,
-        1 | 2 => 1,
-        8 => 2,
-        9 => 6,
-        3 | 4 => 3,
-        6 => 4,
-        5 => 5,
-        _ => 6,
+/// The section Ctrl+1..9 and `--page` land on for a page: its first
+/// sidebar view, so the old shortcuts keep their meaning.
+fn default_section(page: usize) -> &'static str {
+    // Page 9's first sidebar row is Frame Warp, but an old
+    // `last_tab = fixes` (and `--page 9`) means Correcoes.
+    if page == 9 {
+        return "";
+    }
+    SIDEBAR.iter().find(|v| v.4 == page).map_or("", |v| v.5)
+}
+
+/// Whether `section` is a real view of `page`.
+fn valid_section(page: usize, section: &str) -> bool {
+    SIDEBAR.iter().any(|v| v.4 == page && v.5 == section)
+}
+
+/// The sidebar row a (page, section) pair shows as active.
+fn view_of(page: usize, section: &str) -> usize {
+    if page == 4 {
+        // F10 options ride in the Controles view (Ctrl+5 lands there).
+        return SIDEBAR.iter().position(|v| v.0 == "controls").unwrap_or(0);
+    }
+    SIDEBAR
+        .iter()
+        .position(|v| v.4 == page && v.5 == section)
+        .unwrap_or_else(|| SIDEBAR.iter().position(|v| v.4 == page).unwrap_or(0))
+}
+
+/// `last_tab` as stored: the page id, plus `:section` when the view is
+/// not the page's first. Old values (`display`, `amd`) parse unchanged.
+fn last_tab_value(page: usize, section: &str) -> String {
+    if section.is_empty() {
+        PAGES[page].0.to_owned()
+    } else {
+        format!("{}:{section}", PAGES[page].0)
     }
 }
 
-/// The options the search can find: title text key and the functional page each
-/// one lives on. The F10 catalogue's own options join these at run time once the
-/// catalogue is loaded (page 4); a result only ever navigates, it changes nothing.
-const SEARCH_INDEX: &[(&str, usize)] = &[
-    ("reco", 0), ("t_prepare", 0), ("game_folder", 0), ("console", 0),
-    ("game_language", 0), ("prompts", 0), ("skip_intro", 0),
-    ("window", 1), ("monitor", 1), ("resolution", 1), ("screen", 1),
-    ("rate", 1), ("vsync", 1), ("pacing", 1), ("hdr", 1),
-    ("upscaler", 2), ("fsr_version", 2), ("sharpening", 2), ("framegen", 2),
-    ("fg_backend", 2), ("texture", 2), ("budget", 2), ("upgrades", 2),
-    ("dens_crowd", 2), ("dens_traffic", 2), ("ultra", 2),
-    ("input", 3), ("first_person", 3), ("sens", 3), ("invert", 3),
-    ("triggers", 3), ("sdl", 3), ("tab_options", 4),
-    ("perf", 5), ("metrics", 5), ("audio_lock", 5), ("weather", 5),
-    ("rt_omm", 5), ("wait", 5), ("prio", 5), ("mmcss", 5), ("extra_title", 5),
-    ("cell_drain_extra", 5), ("cell_diag", 5), ("cell_detile_joblist", 5),
-    ("cell_detile_group", 5), ("cell_heap_kernel", 5), ("cell_heap_kernel_emit", 5),
-    ("cell_detile_small", 5), ("cell_heap_k2", 5), ("cell_prebind_compute", 5),
-    ("cell_gpu_times", 5), ("cell_f16_native", 5), ("cell_detile_lds", 5),
-    ("cell_heap_hold_move", 5),
-    ("cell_heap_resolve_no_clone", 5), ("cell_heap_checksum_once", 5),
-    ("cell_wide_left_atomic", 5), ("cell_card_compare_tree", 5),
-    ("cell_card_fetch_one_barrier", 5), ("cell_card_state_hoist", 5),
-    ("cell_shader_opt_scan", 5), ("cell_shader_licm_probe", 5),
-    ("cell_recording_order", 5), ("cell_recording_boost", 5),
-    ("cell_stream_pool_12g", 5),
-    ("cell_xma_simd", 5), ("cell_hybrid_um_shadow", 5),
-    ("cell_barrier_batch", 5), ("cell_slab_reuse", 5), ("cell_async_log", 5), ("cell_heap_compare_sample", 5), ("cell_card_before_lazy", 5), ("cell_send_early_out", 5), ("cell_pipeline4", 5), ("cell_drain_carry", 5),
-    ("cell_recording_time_sample", 5), ("cell_vram_governor_enforce", 5), ("cell_denoiser_raw", 5), ("cell_quality_shadows", 2), ("cell_quality_rt", 2), ("cell_quality_reflection", 2),
-    ("cell_rt_no_hits", 5),
-    ("cell_thin_empty_skip", 5), ("cell_dispatch_clamp", 5), ("cell_made_ready", 5), ("cell_mips_visible_prio", 5), ("cell_mips_expected_boost", 5), ("cell_mips_take_unlocked", 5), ("cell_reaper_batch", 5),
-    ("cell_pace_precise", 5), ("cell_card_compare_merge_runs", 5), ("cell_antiflash_count", 5), ("cell_compiler_guard", 5), ("cell_mip_bias", 5), ("cell_zlib_store", 5), ("cell_no_shader_replace", 5),
-    ("cell_texture_distance_high_mat", 5), ("cell_ds_yield", 5), ("cell_inflate_libdeflate", 5), ("cell_ds_tex_prio", 5), ("cell_landing_prio", 5), ("cell_queue_why_stats", 5), ("cell_cull_suspect_stats", 5),
-    ("cell_tex_time_to_visible", 5), ("cell_heap_hold_vec_shadow", 5),
-    ("cell_queue_ram_stats", 5), ("cell_fast_bcpack", 5),
-    ("cell_async_saves", 5), ("cell_kept_mips", 5),
-    ("cell_pipeline_reuse_diag", 5), ("cell_pipeline_cache_carry", 5),
-    ("cell_session_report", 5), ("cell_route_index", 5), ("cell_route_warm", 5),
-    ("cell_pressure_governor", 5), ("cell_pass_submit_census", 5),
-    ("cell_detile_bytes", 5), ("cell_submit_coalesce", 5), ("cell_submit_ahead", 5),
-    ("cell_shader_census", 5), ("cell_audio_decode", 5), ("cell_ds_cache_gb", 5),
-    ("cell_heap_batch_resolve", 5), ("cell_dropped_reason_stats", 5), ("cell_join_wait_stats", 5),
-    ("cell_barrier_dedup_conditional", 5), ("cell_route_lru_sampled", 5),
-    ("cell_tex_footprint_cache", 5), ("cell_ds_store_reserve", 5),
-    ("cell_empty_list_stats", 5), ("cell_fsr_barrier_stats", 5), ("cell_tlas_reuse_stats", 5), ("cell_gpu_crash_guard", 5),
-    ("amd_neural", 8), ("amd_neural_fg", 8), ("amd_neural_preset", 8),
-    ("amd_neural_runtime", 8), ("amd_neural_passes", 8), ("amd_neural_scale", 8),
-    ("amd_weights", 8), ("fsr_fg_pacing", 8), ("detail_lod", 2), ("detail_post", 2),
-    ("tab_fixes", 9), ("grp_changelog", 9), ("grp_switches", 9), ("grp_export", 9),
-    ("amd_suite", 8), ("amd_antilag", 8), ("aniso16", 8), ("amd_texdist", 8),
-    ("cell_lens_prepass_skip", 8), ("cell_fsr_fg_proxy", 8), ("cell_rt_reduced", 8),
-    ("mods_load", 6), ("store_ultimate", 6), ("store_vice_city", 6),
-    ("spotify_title", 6), ("os_title", 6),
-    ("t_ab", 7), ("t_zip", 7), ("t_logs", 7), ("t_cache", 7),
-    ("save_backup", 7), ("mem_check", 7), ("preset_title", 7),
-    ("t_update", 7), ("donate", 7), ("t_reset", 7), ("t_preflight", 7),
+fn parse_last_tab(value: &str) -> (usize, &'static str) {
+    let (id, section) = value.split_once(':').unwrap_or((value, ""));
+    let page = PAGES.iter().position(|p| p.0 == id).unwrap_or(0);
+    let section = SIDEBAR
+        .iter()
+        .find(|v| v.4 == page && v.5 == section)
+        .map_or_else(|| default_section(page), |v| v.5);
+    (page, section)
+}
+
+/// The options the search can find: title text key, functional page and
+/// section (the sidebar view) each one lives on. The F10 catalogue's own
+/// options join these at run time once the catalogue is loaded (the
+/// Controles view); a result only ever navigates, it changes nothing.
+const SEARCH_INDEX: &[(&str, usize, &str)] = &[
+    ("reco", 0, ""), ("t_prepare", 0, ""), ("game_folder", 0, ""), ("console", 0, ""),
+    ("game_language", 0, "system"), ("prompts", 0, "system"), ("skip_intro", 0, "system"), ("window", 1, ""),
+    ("monitor", 1, ""), ("resolution", 1, ""), ("screen", 1, ""), ("rate", 1, ""),
+    ("vsync", 1, ""), ("pacing", 2, "fg"), ("hdr", 1, ""), ("upscaler", 1, ""),
+    ("fsr_version", 1, ""), ("sharpening", 1, ""), ("framegen", 2, "fg"), ("fg_backend", 2, "fg"), ("amd_dynamic_mfg", 2, "fg"), ("amd_mfg_target", 2, "fg"),
+    ("texture", 2, ""), ("budget", 2, ""), ("upgrades", 2, ""), ("dens_crowd", 2, ""),
+    ("dens_traffic", 2, ""), ("ultra", 2, ""), ("input", 3, ""), ("first_person", 3, ""),
+    ("sens", 3, ""), ("invert", 3, ""), ("triggers", 3, ""), ("sdl", 3, ""),
+    ("tab_options", 3, ""), ("perf", 5, ""), ("metrics", 5, ""), ("audio_lock", 5, ""),
+    ("weather", 5, ""), ("rt_omm", 5, ""), ("wait", 5, ""), ("prio", 5, ""),
+    ("mmcss", 5, ""), ("extra_title", 5, ""), ("cell_drain_extra", 5, ""), ("cell_diag", 5, ""),
+    ("cell_detile_joblist", 5, ""), ("cell_detile_group", 5, ""), ("cell_heap_kernel", 5, ""), ("cell_heap_kernel_emit", 5, ""),
+    ("cell_detile_small", 5, ""), ("cell_heap_k2", 5, ""), ("cell_prebind_compute", 5, ""), ("cell_gpu_times", 5, ""),
+    ("cell_f16_native", 5, ""), ("cell_detile_lds", 5, ""), ("cell_heap_hold_move", 5, ""), ("cell_heap_resolve_no_clone", 5, ""),
+    ("cell_heap_checksum_once", 5, ""), ("cell_wide_left_atomic", 5, ""), ("cell_card_compare_tree", 5, ""), ("cell_card_fetch_one_barrier", 5, ""),
+    ("cell_card_state_hoist", 5, ""), ("cell_shader_opt_scan", 5, ""), ("cell_shader_licm_probe", 5, ""), ("cell_recording_order", 5, ""),
+    ("cell_recording_boost", 5, ""), ("cell_stream_pool_12g", 5, ""), ("cell_xma_simd", 5, ""), ("cell_hybrid_um_shadow", 5, ""),
+    ("cell_barrier_batch", 5, ""), ("cell_slab_reuse", 5, ""), ("cell_async_log", 5, ""), ("cell_heap_compare_sample", 5, ""),
+    ("cell_card_before_lazy", 5, ""), ("cell_send_early_out", 5, ""), ("cell_pipeline4", 5, ""), ("cell_drain_carry", 5, ""),
+    ("cell_recording_time_sample", 5, ""), ("cell_vram_governor_enforce", 5, ""), ("cell_denoiser_raw", 5, ""), ("cell_quality_shadows", 2, ""),
+    ("cell_quality_rt", 2, ""), ("cell_quality_reflection", 2, ""), ("cell_rt_no_hits", 5, ""), ("cell_thin_empty_skip", 5, ""),
+    ("cell_dispatch_clamp", 5, ""), ("cell_made_ready", 5, ""), ("cell_mips_visible_prio", 5, ""), ("cell_mips_expected_boost", 5, ""),
+    ("cell_mips_take_unlocked", 5, ""), ("cell_reaper_batch", 5, ""), ("cell_pace_precise", 5, ""), ("cell_card_compare_merge_runs", 5, ""),
+    ("cell_antiflash_count", 5, ""), ("cell_compiler_guard", 5, ""), ("cell_mip_bias", 5, ""), ("cell_zlib_store", 5, ""),
+    ("cell_no_shader_replace", 5, ""), ("cell_texture_distance_high_mat", 5, ""), ("cell_ds_yield", 5, ""), ("cell_inflate_libdeflate", 5, ""),
+    ("cell_ds_tex_prio", 5, ""), ("cell_landing_prio", 5, ""), ("cell_queue_why_stats", 5, ""), ("cell_cull_suspect_stats", 5, ""),
+    ("cell_tex_time_to_visible", 5, ""), ("cell_heap_hold_vec_shadow", 5, ""), ("cell_queue_ram_stats", 5, ""), ("cell_fast_bcpack", 5, ""),
+    ("cell_async_saves", 5, ""), ("cell_kept_mips", 5, ""), ("cell_pipeline_reuse_diag", 5, ""), ("cell_pipeline_cache_carry", 5, ""),
+    ("cell_session_report", 5, ""), ("cell_route_index", 5, ""), ("cell_route_warm", 5, ""), ("cell_pressure_governor", 5, ""),
+    ("cell_pass_submit_census", 5, ""), ("cell_detile_bytes", 5, ""), ("cell_submit_coalesce", 5, ""), ("cell_submit_ahead", 5, ""),
+    ("cell_shader_census", 5, ""), ("cell_audio_decode", 5, ""), ("cell_ds_cache_gb", 5, ""), ("cell_heap_batch_resolve", 5, ""),
+    ("cell_dropped_reason_stats", 5, ""), ("cell_join_wait_stats", 5, ""), ("cell_barrier_dedup_conditional", 5, ""), ("cell_route_lru_sampled", 5, ""),
+    ("cell_tex_footprint_cache", 5, ""), ("cell_ds_store_reserve", 5, ""), ("cell_empty_list_stats", 5, ""), ("cell_fsr_barrier_stats", 5, ""),
+    ("cell_tlas_reuse_stats", 5, ""), ("cell_gpu_crash_guard", 5, ""), ("amd_neural", 8, ""), ("amd_neural_fg", 2, "fg"),
+    ("amd_neural_preset", 8, ""), ("amd_neural_runtime", 8, ""), ("amd_neural_passes", 8, ""), ("amd_neural_scale", 8, ""),
+    ("amd_weights", 8, ""), ("fsr_fg_pacing", 2, "fg"), ("detail_lod", 2, ""), ("detail_post", 2, ""),
+    ("tab_fixes", 9, ""), ("grp_changelog", 9, "news"), ("grp_switches", 9, "news"), ("grp_export", 9, "news"),
+    ("amd_suite", 8, ""), ("amd_antilag", 2, "fg"), ("aniso16", 2, ""), ("amd_texdist", 2, ""),
+    ("cell_lens_prepass_skip", 2, ""), ("cell_fsr_fg_proxy", 2, "fg"), ("cell_rt_reduced", 2, ""), ("mods_load", 6, ""),
+    ("store_ultimate", 6, ""), ("store_vice_city", 6, ""), ("spotify_title", 6, ""), ("os_title", 2, "fg"),
+    ("t_ab", 7, ""), ("t_zip", 7, ""), ("t_logs", 7, ""), ("t_cache", 7, ""),
+    ("save_backup", 7, ""), ("mem_check", 9, ""), ("preset_title", 0, ""), ("t_update", 7, ""),
+    ("donate", 7, ""), ("t_reset", 0, "system"), ("t_preflight", 7, ""), ("nav_warp", 9, "warp"),
+    ("warp_on", 9, "warp"), ("warp_edge", 9, "warp"), ("nav_system", 0, "system"), ("nav_neural", 8, ""),
+    ("amd_get_missing", 8, ""), ("fg_suite_missing", 2, "fg"), ("grp_profiles", 0, ""), ("check_updates", 0, "system"),
 ];
 
 /// A label or query folded for searching: lower case, accents dropped, so
@@ -314,7 +353,7 @@ fn search_fold(s: &str) -> String {
 
 /// The entries (label, page) a query matches, in index order; an empty query
 /// matches nothing (the search shows no list until something is typed).
-fn search_filter(entries: &[(String, usize)], query: &str) -> Vec<usize> {
+fn search_filter(entries: &[(String, usize, &'static str)], query: &str) -> Vec<usize> {
     let q = search_fold(query.trim());
     if q.is_empty() {
         return Vec::new();
@@ -322,7 +361,7 @@ fn search_filter(entries: &[(String, usize)], query: &str) -> Vec<usize> {
     entries
         .iter()
         .enumerate()
-        .filter(|(_, (label, _))| search_fold(label).contains(&q))
+        .filter(|(_, (label, _, _))| search_fold(label).contains(&q))
         .map(|(i, _)| i)
         .collect()
 }
@@ -601,20 +640,24 @@ pub struct App {
     hw: Option<Hardware>,
     hw_rx: Option<Receiver<Hardware>>,
     page: usize,
+    /// The section inside `page` the sidebar view shows (see SIDEBAR);
+    /// persisted inside `last_tab`, never a key of its own.
+    section: &'static str,
+    /// AMD suite status as last read (sidebar badges + inspector do
+    /// not touch the disk every frame); refreshed every few seconds.
+    amd_cache: Option<(std::time::Instant, amdneural::Status)>,
     /// When the window opened: the V4.05 entrance stagger clock (once
     /// per session, never re-run on returning to Inicio).
     opened_at: std::time::Instant,
     /// Smoothed hero parallax (-1..1 per axis), lerped toward the
     /// pointer so layers drift instead of jumping.
     hero_par: (f32, f32),
-    /// When the area last changed: the short tab crossfade clock.
+    /// When the view last changed: the short crossfade clock.
     area_changed_at: std::time::Instant,
-    /// Layout bucket (area, narrow, short): crossing it resets the
+    /// Layout bucket (view, narrow, short): crossing it resets the
     /// scroll to the top, so shrinking the window never leaves the
     /// hero title cut off under the top bar.
     scroll_bucket: (usize, bool, bool),
-    /// The advanced gate in Suporte/Apoio: hidden until opened, every run.
-    lab_open: bool,
     frames: u32,
     task: Option<Task>,
     cache_mb: Option<u64>,
@@ -727,7 +770,12 @@ impl App {
         let first_open = !root.ini().is_file();
         let s = Settings::load(&root.ini());
         let lang = Self::lang_of(lang_arg.as_deref().unwrap_or(s.get("ui_language")));
-        let page = page_arg.filter(|&p| p < PAGES.len()).unwrap_or_else(|| PAGES.iter().position(|p| p.0 == s.get("last_tab")).unwrap_or(0));
+        // `--page 0..9` opens that page's first view; otherwise the
+        // stored page + section (old `last_tab` values still parse).
+        let (page, section) = match page_arg.filter(|&p| p < PAGES.len()) {
+            Some(page) => (page, default_section(page)),
+            None => parse_last_tab(s.get("last_tab")),
+        };
         let layer = root.layer.clone();
         let (tx, rx) = channel();
         std::thread::spawn(move || {
@@ -767,11 +815,12 @@ impl App {
             hw: None,
             hw_rx: Some(rx),
             page,
+            section,
+            amd_cache: None,
             opened_at: std::time::Instant::now(),
             hero_par: (0.0, 0.0),
             area_changed_at: std::time::Instant::now(),
             scroll_bucket: (usize::MAX, false, false),
-            lab_open: false,
             frames: 0,
             task: None,
             cache_mb: None,
@@ -862,6 +911,61 @@ impl App {
 
     fn t(&self, key: &str) -> &'static str {
         text(self.lang, key)
+    }
+
+    /// Go to a sidebar view (page + section), crossfade clock armed.
+    fn go_view(&mut self, page: usize, section: &'static str) {
+        if self.page != page || self.section != section {
+            self.area_changed_at = std::time::Instant::now();
+        }
+        self.page = page;
+        self.section = if valid_section(page, section) { section } else { default_section(page) };
+    }
+
+    /// Whether this is a known non-AMD card (the AMD controls stay
+    /// visible but disabled there, as before).
+    fn known_non_amd(&self) -> bool {
+        self.hw
+            .as_ref()
+            .map(|h| h.gpu.to_ascii_uppercase())
+            .is_some_and(|n| !n.contains("AMD") && !n.contains("RADEON"))
+    }
+
+    /// The AMD suite status, cached a few seconds: badges, inspector
+    /// and the FG chip read it without touching the disk per frame.
+    fn amd_status(&mut self) -> Option<amdneural::Status> {
+        let layer = self.root.layer.clone()?;
+        if self.amd_cache.as_ref().is_none_or(|(at, _)| at.elapsed() > std::time::Duration::from_secs(3)) {
+            self.amd_cache = Some((std::time::Instant::now(), amdneural::status_bin(&layer.home, &layer.bin)));
+        }
+        self.amd_cache.as_ref().map(|(_, st)| st.clone())
+    }
+
+    /// The effective frame generation as words: the suite multiplier
+    /// when the suite is on, else the native choice. The summary
+    /// never shows the native base while 6x is what will run.
+    fn fg_effective_label(&self) -> String {
+        match fgpick::current(self.s.get("frame_generation"), self.s.on("amd_neural"), self.s.get("amd_neural_fg")) {
+            fgpick::FgPick::Off => self.t("v_off_f").to_owned(),
+            fgpick::FgPick::Native(v) => self.label_of("frame_generation", &v),
+            fgpick::FgPick::SuiteXe(n) if n >= 5 => format!("XeSS {n}\u{d7} (AMD-NR)"),
+            fgpick::FgPick::SuiteXe(n) => format!("XeSS {n}\u{d7} (OptiScaler)"),
+            fgpick::FgPick::SuiteFsr2 => format!("FSR 2\u{d7} ({})", self.t("fg_suite_word")),
+        }
+    }
+
+    /// Neural in one line for the inspector: off, on and ready, or
+    /// on with what is missing named.
+    fn neural_summary(&mut self) -> String {
+        if !self.s.on("amd_neural") {
+            return self.t("off").to_owned();
+        }
+        match self.amd_status() {
+            Some(st) if st.present && st.weights => self.t("amd_ready").to_owned(),
+            Some(st) if !st.present => format!("{} \u{b7} {}", self.t("on"), self.t("fg_suite_missing")),
+            Some(_) => format!("{} \u{b7} {}", self.t("on"), self.t("amd_weights_no")),
+            None => self.t("on").to_owned(),
+        }
     }
 
     /// An internal variable's simple display name for the
@@ -1891,6 +1995,18 @@ impl App {
                 ("auto".into(), t("v_auto")),
                 ("mochi".into(), "Mochi".into()),
             ],
+            // Dynamic MFG: the suite adjusts the multiplier to
+            // hold this total frame rate (generated frames count).
+            "amd_neural_mfg_target" => vec![
+                ("auto".into(), t("v_auto")),
+                ("60".into(), "60 FPS".into()),
+                ("90".into(), "90 FPS".into()),
+                ("120".into(), "120 FPS".into()),
+                ("144".into(), "144 FPS".into()),
+                ("165".into(), "165 FPS".into()),
+                ("180".into(), "180 FPS".into()),
+                ("240".into(), "240 FPS".into()),
+            ],
             "amd_neural_fg" => vec![
                 ("off".into(), t("v_off_f")),
                 ("2x".into(), "2\u{d7}".into()),
@@ -1937,6 +2053,40 @@ impl App {
                 ("off".into(), t("v_off_f")),
                 ("on".into(), t("v_on")),
             ],
+            // Frame Warp (contract with the engine front; defaults
+            // live in settings.rs, written by that front). The
+            // recommended value is marked in the label.
+            "frame_warp_edge" => vec![
+                ("inpaint".into(), format!("{} ({})", t("warp_edge_inpaint"), t("v_recommended"))),
+                ("stretch".into(), t("warp_edge_stretch")),
+                ("mirror".into(), t("warp_edge_mirror")),
+                ("fade".into(), t("warp_edge_fade")),
+                ("black".into(), t("warp_edge_black")),
+            ],
+            "frame_warp_smoothing" => ["0", "20", "35", "50", "70"]
+                .iter()
+                .map(|v| ((*v).to_owned(), if *v == "35" { format!("{v}% ({})", t("v_recommended")) } else { format!("{v}%") }))
+                .collect(),
+            "frame_warp_pad_dps" => ["100", "150", "200", "250", "300"]
+                .iter()
+                .map(|v| ((*v).to_owned(), if *v == "200" { format!("{v} ({})", t("v_recommended")) } else { (*v).to_owned() }))
+                .collect(),
+            "frame_warp_overscan" => ["0", "2", "4", "6", "8"]
+                .iter()
+                .map(|v| ((*v).to_owned(), if *v == "4" { format!("{v}% ({})", t("v_recommended")) } else { format!("{v}%") }))
+                .collect(),
+            "frame_warp_strength" => ["50", "75", "100", "125"]
+                .iter()
+                .map(|v| ((*v).to_owned(), if *v == "100" { format!("{v}% ({})", t("v_recommended")) } else { format!("{v}%") }))
+                .collect(),
+            "frame_warp_max_deg" => ["2", "4", "6", "10", "15"]
+                .iter()
+                .map(|v| ((*v).to_owned(), if *v == "6" { format!("{v}\u{b0} ({})", t("v_recommended")) } else { format!("{v}\u{b0}") }))
+                .collect(),
+            "frame_warp_fov" => ["60", "70", "80", "90"]
+                .iter()
+                .map(|v| ((*v).to_owned(), if *v == "70" { format!("{v}\u{b0} ({})", t("v_recommended")) } else { format!("{v}\u{b0}") }))
+                .collect(),
             _ => Vec::new(),
         };
         pairs.into_iter().unzip()
@@ -1962,7 +2112,7 @@ impl App {
             match self.game_state() {
                 GameExe::Ok => {}
                 other => {
-                    self.page = 0;
+                    self.go_view(0, "");
                     let msg = match other {
                         GameExe::Empty(n) => fmt(self.t("m_game_empty"), &[&paths::format_bytes(n)]),
                         GameExe::Cloud => self.t("m_game_cloud").to_owned(),
@@ -1987,7 +2137,7 @@ impl App {
             return;
         }
         if from <= 2 && !play::has_agility(Some(&layer)) {
-            self.page = 0;
+            self.go_view(0, "");
             self.ask(self.t("m_agility"), Kind::Warning, Then::Play(3));
             return;
         }
@@ -2457,14 +2607,23 @@ impl App {
                 let keys = [egui::Key::Num1, egui::Key::Num2, egui::Key::Num3, egui::Key::Num4, egui::Key::Num5, egui::Key::Num6, egui::Key::Num7, egui::Key::Num8, egui::Key::Num9];
                 for (n, k) in keys.iter().enumerate() {
                     if i.key_pressed(*k) {
+                        // Ctrl+1..9: the page, on its first view.
                         self.page = n;
+                        self.section = default_section(n);
+                        self.area_changed_at = std::time::Instant::now();
                     }
                 }
                 if i.key_pressed(egui::Key::PageDown) {
-                    self.page = AREAS[(area_of(self.page) + 1) % AREAS.len()].3;
+                    let v = SIDEBAR[(view_of(self.page, self.section) + 1) % SIDEBAR.len()];
+                    self.page = v.4;
+                    self.section = v.5;
+                    self.area_changed_at = std::time::Instant::now();
                 }
                 if i.key_pressed(egui::Key::PageUp) {
-                    self.page = AREAS[(area_of(self.page) + AREAS.len() - 1) % AREAS.len()].3;
+                    let v = SIDEBAR[(view_of(self.page, self.section) + SIDEBAR.len() - 1) % SIDEBAR.len()];
+                    self.page = v.4;
+                    self.section = v.5;
+                    self.area_changed_at = std::time::Instant::now();
                 }
             } else if i.key_pressed(egui::Key::Enter) && !i.modifiers.any() {
                 play = true;
@@ -2516,42 +2675,44 @@ fn prepare_status_line(phase: &str, report: play::PrepareProgress) -> String {
     }
 }
 
-/// The single top bar (brand, nav pills, updates, language): one row
-/// at the usual window, two rows toward the minimum so the pills
-/// never run under the language picker.
-fn chrome_height(window_width: f32) -> f32 {
-    if window_width >= 1024.0 { 68.0 } else { 112.0 }
+/// The header over centre + inspector: view title left, language
+/// right. One fixed row; navigation lives in the sidebar.
+fn chrome_height(_window_width: f32) -> f32 {
+    60.0
 }
 
-/// Content width: Inicio has no dock in V4.05 (the hero, the Quality
-/// cards and the readiness strip own the full width; the summary
-/// dock lives on the other areas), so its column is the window less
-/// 24px margins. Other areas keep the dock column.
-fn content_width_for(window_width: f32, inicio: bool) -> f32 {
-    if inicio {
-        (window_width - 48.0).max(320.0)
-    } else {
-        (window_width - dock_width(window_width) - 64.0).max(320.0)
-    }
+/// The left sidebar: full labels at the usual window, narrower
+/// toward the minimum, icons only (with tooltips) below 900.
+fn sidebar_width(window_width: f32) -> f32 {
+    if window_width >= 1100.0 { 228.0 } else if window_width >= 900.0 { 184.0 } else { 64.0 }
 }
 
-fn dock_width(window_width: f32) -> f32 {
-    // The launch dock is 320 wide at the usual window: state seal, summary
-    // and PLAY read without truncation. It only narrows toward the minimum.
-    if window_width >= 980.0 { 320.0 } else if window_width >= 860.0 { 272.0 } else { 232.0 }
+/// The right inspector, always visible: summary rows read without
+/// truncation at the usual window, compact toward the minimum.
+fn inspector_width(window_width: f32) -> f32 {
+    if window_width >= 1100.0 { 320.0 } else if window_width >= 980.0 { 272.0 } else { 232.0 }
 }
 
-/// V4.05 Inicio metrics, one place so the first screen is provably
-/// whole at 1280x800: hero 340, Quality header 54, cards 196 in one
-/// row of five, readiness strip 58 -- no scroll, no dock.
+/// The bottom bar with INICIAR COM + the one PLAY.
+fn playbar_height() -> f32 {
+    76.0
+}
+
+/// Centre column width: window less sidebar, inspector and margins.
+fn content_width_for(window_width: f32) -> f32 {
+    (window_width - sidebar_width(window_width) - inspector_width(window_width) - 48.0).max(320.0)
+}
+
+/// Jogar hero metrics in the narrower centre column (no PLAY in the
+/// hero any more; the bottom bar owns it).
 fn inicio_hero_h(content_w: f32) -> f32 {
-    if content_w >= 1100.0 { 340.0 } else if content_w >= 900.0 { 312.0 } else { 264.0 }
+    if content_w >= 1100.0 { 300.0 } else if content_w >= 760.0 { 248.0 } else { 216.0 }
 }
 const INICIO_CARD_H: f32 = 196.0;
 fn inicio_card_cols(content_w: f32, count: usize) -> usize {
     if content_w >= 980.0 {
         count.max(1)
-    } else if content_w >= 640.0 {
+    } else if content_w >= 560.0 {
         3.min(count.max(1))
     } else {
         2.min(count.max(1))
@@ -2559,13 +2720,18 @@ fn inicio_card_cols(content_w: f32, count: usize) -> usize {
 }
 fn inicio_first_screen_h(window_w: f32, window_h: f32) -> f32 {
     let _ = window_h;
+    let content_w = content_width_for(window_w);
+    let cols = inicio_card_cols(content_w, 5).max(1);
+    let rows = 5usize.div_ceil(cols) as f32;
     chrome_height(window_w)
+        + playbar_height()
         + 16.0
-        + inicio_hero_h(content_width_for(window_w, true))
+        + inicio_hero_h(content_w)
         + 16.0
         + 54.0
         + 8.0
-        + INICIO_CARD_H
+        + rows * INICIO_CARD_H
+        + (rows - 1.0) * 14.0
         + 14.0
         + 58.0
         + 16.0
@@ -2774,7 +2940,9 @@ fn top3_height(count: usize) -> f32 {
     28.0 + 24.0 * count.min(3) as f32
 }
 fn top3_fits(rows_end: f32, height: f32, count: usize) -> bool {
-    count > 0 && rows_end + top3_height(count) + 10.0 <= height - 184.0
+    // The inspector pins LivePix + phrase at its foot (about 118px);
+    // the top-3 block only shows with clear room above them.
+    count > 0 && rows_end + top3_height(count) + 10.0 <= height - 128.0
 }
 
 fn head(ui: &mut egui::Ui, s: &str, first: bool) {
@@ -3184,28 +3352,108 @@ impl App {
     }
 
     fn header(&mut self, ui: &mut egui::Ui) {
-        // V4.05 top bar: brand left, the five areas as nav pills in
-        // the middle (active pill on the orange-to-pink gradient),
-        // updates and language right. One row at the usual window,
-        // two rows toward the minimum. A 2px gradient hairline under
-        // the bar ties it to the hero without decorating the page.
+        // Header over centre + inspector: the view title, how much
+        // changed this session, and the language. Navigation and the
+        // update button live in the sidebar; PLAY in the bottom bar.
         let rect = ui.max_rect();
-        let two_rows = rect.height() > 80.0;
-        let row1_h = if two_rows { 56.0 } else { rect.height() };
-        let cy = rect.top() + row1_h / 2.0;
-        let mark = Rect::from_min_size(pos2(rect.left() + 24.0, cy - 18.0), vec2(36.0, 36.0));
-        gradient_fill(ui.painter(), mark, 10.0);
-        ui.painter().rect_stroke(mark, CornerRadius::same(10), Stroke::new(1.0, alpha(c::NEON_PINK, 90)), StrokeKind::Inside);
-        paint_text(ui, mark.center(), Align2::CENTER_CENTER, "B", semi(20.0), c::WHITE);
-        let lx = mark.right() + 12.0;
-        paint_text(ui, pos2(lx, cy - 11.0), Align2::LEFT_CENTER, "BIGBIG", semi(21.0), c::TEXT);
-        let sub = self.root.display_version.clone();
-        let sub = fit_label(ui, &sub, small(), if two_rows { rect.width() - lx - 320.0 } else { 190.0 });
-        paint_text(ui, pos2(lx, cy + 13.0), Align2::LEFT_CENTER, &sub, small(), c::SUB);
-        // Updates + language, pinned right (same behaviour as before).
+        let cy = rect.center().y;
+        let view = SIDEBAR[view_of(self.page, self.section)];
+        paint_text(ui, pos2(rect.left() + 24.0, cy), Align2::LEFT_CENTER, self.t(view.1), semi(24.0), c::TEXT);
+        let changed = self.s.diff(&self.session_start).len();
+        if changed > 0 {
+            let chip = fmt(self.t("session_chip"), &[&changed.to_string()]);
+            let w = ui.fonts_mut(|f| f.layout_no_wrap(chip.clone(), strong(), c::TEXT).size().x) + 24.0;
+            let title_w = ui.fonts_mut(|f| f.layout_no_wrap(self.t(view.1).to_owned(), semi(24.0), c::TEXT).size().x);
+            let pill = Rect::from_min_size(pos2(rect.left() + 24.0 + title_w + 16.0, cy - 14.0), vec2(w, 28.0));
+            if pill.right() < rect.right() - 180.0 {
+                ui.painter().rect_filled(pill, CornerRadius::same(14), c::ELEVATED);
+                ui.painter().rect_stroke(pill, CornerRadius::same(14), Stroke::new(1.0, c::BORDER), StrokeKind::Inside);
+                paint_text(ui, pill.center(), Align2::CENTER_CENTER, &chip, strong(), c::SUB);
+            }
+        }
+        // Language, pinned right (same behaviour as before).
         let lang_w = 142.0;
-        let upd_w = 142.0;
-        let upd_rect = Rect::from_min_size(pos2(rect.right() - 24.0 - lang_w - 10.0 - upd_w, cy - 19.0), vec2(upd_w, 38.0));
+        let mut lang_value = self.lang.code().to_owned();
+        let langs: Vec<String> = Lang::ALL.iter().map(|l| l.code().to_owned()).collect();
+        let names: Vec<String> = Lang::ALL.iter().map(|l| l.name().to_owned()).collect();
+        let lang_rect = Rect::from_min_size(pos2(rect.right() - 24.0 - lang_w, cy - 19.0), vec2(lang_w, 38.0));
+        let mut changed_lang = false;
+        ui.scope_builder(egui::UiBuilder::new().max_rect(lang_rect), |ui| {
+            changed_lang = picker(ui, "ui_language", &langs, &names, &mut lang_value, 132.0);
+        })
+        .response
+        .on_hover_text(self.t("lang_tip"));
+        if changed_lang {
+            self.s.set("ui_language", lang_value.as_str());
+            self.lang = App::lang_of(&lang_value);
+            if matches!(self.lang, Lang::ZhCn | Lang::ZhTw) {
+                fonts(ui.ctx(), true);
+            }
+            self.lang_arg = None;
+        }
+        gradient_fill_colors(
+            ui.painter(),
+            Rect::from_min_max(pos2(rect.left(), rect.bottom() - 2.0), pos2(rect.right(), rect.bottom())),
+            0.0,
+            alpha(c::PLAY_GRAD_A, 160),
+            alpha(c::PLAY_GRAD_B, 160),
+            1.0,
+        );
+    }
+
+    /// Badge for a sidebar row: `!` where something the choice needs
+    /// is missing, a count where fixes are applied. Nothing when all
+    /// is well -- a badge that always shows says nothing.
+    fn sidebar_badge(&mut self, view_id: &str) -> Option<(String, bool)> {
+        match view_id {
+            "neural" if self.s.on("amd_neural") => {
+                let st = self.amd_status();
+                match st {
+                    Some(st) if st.present && st.weights => None,
+                    _ => Some(("!".to_owned(), true)),
+                }
+            }
+            "fg" => {
+                let pick = fgpick::current(self.s.get("frame_generation"), self.s.on("amd_neural"), self.s.get("amd_neural_fg"));
+                if pick.needs_suite() && !self.amd_status().is_some_and(|st| st.present) {
+                    Some(("!".to_owned(), true))
+                } else {
+                    None
+                }
+            }
+            "fixes" => {
+                let n = ["weather_fix", "rt_omm", "compiler_guard", "crash_minidump", "memory_check"]
+                    .iter()
+                    .filter(|k| self.s.on(k))
+                    .count();
+                (n > 0).then(|| (n.to_string(), false))
+            }
+            _ => None,
+        }
+    }
+
+    fn sidebar(&mut self, ui: &mut egui::Ui) {
+        // Jaxe-style left sidebar in BIGBIG colours: brand, search,
+        // the thirteen views, version + update pinned at the foot.
+        let rect = ui.max_rect();
+        ui.painter().rect_filled(rect, CornerRadius::ZERO, c::SIDE);
+        neon_vline(ui.painter(), rect.right() - 0.5, rect.top(), rect.bottom(), 1.0);
+        let compact = rect.width() < 100.0;
+        let mark = Rect::from_min_size(
+            pos2(if compact { rect.center().x - 18.0 } else { rect.left() + 16.0 }, rect.top() + 14.0),
+            vec2(36.0, 36.0),
+        );
+        gradient_fill(ui.painter(), mark, 10.0);
+        paint_text(ui, mark.center(), Align2::CENTER_CENTER, "B", semi(20.0), c::WHITE);
+        if !compact {
+            paint_text(ui, pos2(mark.right() + 12.0, mark.center().y - 10.0), Align2::LEFT_CENTER, "BIGBIG", semi(20.0), c::TEXT);
+            let sub = fit_label(ui, &self.root.display_version.clone(), small(), rect.width() - 92.0);
+            paint_text(ui, pos2(mark.right() + 12.0, mark.center().y + 12.0), Align2::LEFT_CENTER, &sub, small(), c::SUB);
+        }
+        // Footer: version + update, always in reach.
+        let foot_h = if compact { 64.0 } else { 96.0 };
+        let foot = Rect::from_min_max(pos2(rect.left(), rect.bottom() - foot_h), rect.max);
+        neon_hline(ui.painter(), foot.left() + 12.0, foot.right() - 12.0, foot.top(), 1.0);
         let upd_label = if self.upd_installing {
             format!("{}…", fmt(self.t("upd_install"), &[self.upd.as_ref().map_or("", |r| r.tag.as_str())]))
         } else if self.upd_busy {
@@ -3215,7 +3463,17 @@ impl App {
         } else {
             self.t("upd_check").to_owned()
         };
-        let upd_resp = ui.interact(upd_rect, ui.scope_id().with("bigbig_update"), Sense::click()).on_hover_text(self.t("upd_check_tip"));
+        if !compact {
+            let version = fit_label(ui, &format!("{} {}", self.t("nav_version"), self.root.display_version), small(), rect.width() - 32.0);
+            paint_text(ui, pos2(rect.left() + 16.0, foot.top() + 16.0), Align2::LEFT_CENTER, &version, small(), c::SUB);
+        }
+        let upd_rect = Rect::from_min_size(
+            pos2(rect.left() + 12.0, foot.bottom() - 50.0),
+            vec2(rect.width() - 24.0, 38.0),
+        );
+        let upd_resp = ui
+            .interact(upd_rect, ui.scope_id().with("bigbig_update"), Sense::click())
+            .on_hover_text(if compact { upd_label.clone() } else { self.t("upd_check_tip").to_owned() });
         {
             let p = ui.painter();
             let fill = if self.upd.is_some() {
@@ -3227,115 +3485,97 @@ impl App {
             } else {
                 c::FIELD
             };
-            p.rect_filled(upd_rect, CornerRadius::same(19), fill);
-            p.rect_stroke(upd_rect, CornerRadius::same(19), Stroke::new(1.0, if self.upd.is_some() { c::ACCENT } else { c::BORDER }), StrokeKind::Inside);
-            let upd_label = fit_label(ui, &upd_label, semi(13.5), upd_rect.width() - 16.0);
-            paint_text(ui, upd_rect.center(), Align2::CENTER_CENTER, &upd_label, semi(13.5), if self.upd.is_some() { c::WHITE } else { c::TEXT });
+            p.rect_filled(upd_rect, CornerRadius::same(10), fill);
+            p.rect_stroke(upd_rect, CornerRadius::same(10), Stroke::new(1.0, if self.upd.is_some() { c::ACCENT } else { c::BORDER }), StrokeKind::Inside);
+            if compact {
+                paint_text(ui, upd_rect.center(), Align2::CENTER_CENTER, "\u{E895}", icon(11.0), if self.upd.is_some() { c::WHITE } else { c::TEXT });
+            } else {
+                let label = fit_label(ui, &upd_label, semi(13.5), upd_rect.width() - 16.0);
+                paint_text(ui, upd_rect.center(), Align2::CENTER_CENTER, &label, semi(13.5), if self.upd.is_some() { c::WHITE } else { c::TEXT });
+            }
             if upd_resp.has_focus() {
-                p.rect_stroke(upd_rect.shrink(1.0), CornerRadius::same(18), Stroke::new(1.5, c::FOCUS), StrokeKind::Inside);
+                p.rect_stroke(upd_rect.shrink(1.0), CornerRadius::same(9), Stroke::new(1.5, c::FOCUS), StrokeKind::Inside);
             }
         }
         if upd_resp.clicked() {
             self.update_click();
         }
-        let mut lang_value = self.lang.code().to_owned();
-        let langs: Vec<String> = Lang::ALL.iter().map(|l| l.code().to_owned()).collect();
-        let names: Vec<String> = Lang::ALL.iter().map(|l| l.name().to_owned()).collect();
-        let lang_rect = Rect::from_min_size(pos2(rect.right() - 24.0 - lang_w, cy - 19.0), vec2(lang_w, 38.0));
-        let mut changed = false;
-        ui.scope_builder(egui::UiBuilder::new().max_rect(lang_rect), |ui| {
-            changed = picker(ui, "ui_language", &langs, &names, &mut lang_value, 132.0);
-        })
-        .response
-        .on_hover_text(self.t("lang_tip"));
-        if changed {
-            self.s.set("ui_language", lang_value.as_str());
-            self.lang = App::lang_of(&lang_value);
-            if matches!(self.lang, Lang::ZhCn | Lang::ZhTw) {
-                fonts(ui.ctx(), true);
-            }
-            self.lang_arg = None;
+        // Search + views, scrolling between brand and footer.
+        let badges: Vec<Option<(String, bool)>> = SIDEBAR.iter().map(|v| self.sidebar_badge(v.0)).collect();
+        let active = view_of(self.page, self.section);
+        let mid = Rect::from_min_max(pos2(rect.left() + 12.0, rect.top() + 64.0), pos2(rect.right() - 12.0, foot.top() - 8.0));
+        let mut go: Option<(usize, &'static str)> = None;
+        ui.scope_builder(egui::UiBuilder::new().max_rect(mid), |ui| {
+            egui::ScrollArea::vertical().id_salt("sidebar_nav").auto_shrink([false, false]).show(ui, |ui| {
+                ui.set_width(mid.width());
+                if !compact {
+                    self.option_search(ui, mid.width());
+                    ui.add_space(10.0);
+                }
+                for (n, view) in SIDEBAR.iter().enumerate() {
+                    let (row, resp) = ui.allocate_exact_size(vec2(mid.width(), 40.0), Sense::click());
+                    let tip = if view.5 == default_section(view.4) && view.4 < 9 {
+                        format!("{}\n{}", self.t(view.1), fmt(self.t("nav_tip"), &[&format!("Ctrl+{}", view.4 + 1)]))
+                    } else {
+                        format!("{}\n{}", self.t(view.1), self.t(view.2))
+                    };
+                    let resp = resp.on_hover_text(tip);
+                    if resp.clicked() {
+                        go = Some((view.4, view.5));
+                    }
+                    let sel = active == n;
+                    let t = motion::ease_out(ui.ctx().animate_bool_with_time(resp.id.with("sel"), sel, motion::state_secs()));
+                    let p = ui.painter();
+                    let surface = if resp.is_pointer_button_down_on() { row.shrink(1.0) } else { row };
+                    if t < 1.0 {
+                        let base = if resp.hovered() { c::FIELD_HOVER } else { alpha(c::FIELD, 120) };
+                        p.rect_filled(surface, CornerRadius::same(10), base);
+                    }
+                    if t > 0.0 {
+                        gradient_fill_colors(p, surface, 10.0, c::NAV_GRAD_A, c::NAV_GRAD_B, t);
+                    }
+                    if resp.has_focus() {
+                        p.rect_stroke(row.shrink(1.0), CornerRadius::same(9), Stroke::new(1.5, c::CYAN), StrokeKind::Inside);
+                    }
+                    let color = if sel || resp.hovered() { c::WHITE } else { c::SUB };
+                    let glyph = view.3.to_string();
+                    if compact {
+                        paint_text(ui, row.center(), Align2::CENTER_CENTER, &glyph, icon(12.0), color);
+                    } else {
+                        paint_text(ui, pos2(row.left() + 20.0, row.center().y), Align2::CENTER_CENTER, &glyph, icon(11.0), color);
+                        let label = fit_label(ui, self.t(view.1), semi(14.0), row.width() - 84.0);
+                        paint_text(ui, pos2(row.left() + 42.0, row.center().y), Align2::LEFT_CENTER, &label, semi(14.0), color);
+                    }
+                    if let Some((badge, warn)) = &badges[n] {
+                        let bc = if *warn { c::NEON_ORANGE } else { c::NEON_BLUE };
+                        let center = pos2(row.right() - if compact { 10.0 } else { 18.0 }, row.center().y);
+                        p.circle_filled(center, 10.0, if *warn { c::ORANGE_TINT } else { c::BLUE_TINT });
+                        p.circle_stroke(center, 10.0, Stroke::new(1.0, bc));
+                        paint_text(ui, center, Align2::CENTER_CENTER, badge, semi(11.0), bc);
+                    }
+                    ui.add_space(2.0);
+                }
+            });
+        });
+        if let Some((page, section)) = go {
+            self.go_view(page, section);
         }
-        // Nav pills: measured labels, centred in the free span (or in
-        // their own row toward the minimum). The active pill settles
-        // in on the gradient; hover answers at once; press dips.
-        let area = area_of(self.page);
-        let labels: Vec<String> = AREAS.iter().map(|(_, label, _, _)| self.t(label).to_uppercase()).collect();
-        let nav_cy = if two_rows { rect.top() + row1_h + (rect.height() - row1_h) / 2.0 } else { cy };
-        let span = if two_rows {
-            (rect.left() + 16.0, rect.right() - 16.0)
-        } else {
-            (lx + 205.0, upd_rect.left() - 16.0)
-        };
-        let mut nav_size = 13.0;
-        let pill_w = |ui: &mut egui::Ui, size: f32| -> Vec<f32> {
-            labels.iter().map(|t| ui.fonts_mut(|f| f.layout_no_wrap(t.clone(), semi(size), c::TEXT).size().x) + 34.0).collect()
-        };
-        let mut widths = pill_w(ui, nav_size);
-        while nav_size > 11.0 && widths.iter().sum::<f32>() + 8.0 * (AREAS.len() - 1) as f32 > span.1 - span.0 {
-            nav_size -= 0.5;
-            widths = pill_w(ui, nav_size);
-        }
-        let total: f32 = widths.iter().sum::<f32>() + 8.0 * (AREAS.len() - 1) as f32;
-        let mut x = span.0 + ((span.1 - span.0 - total) / 2.0).max(0.0);
-        for (n, (_, _, _, first)) in AREAS.iter().enumerate() {
-            let w = widths[n];
-            let item = Rect::from_min_size(pos2(x, nav_cy - 19.0), vec2(w, 38.0));
-            let resp = ui.interact(item, ui.scope_id().with(("area", n)), Sense::click())
-                .on_hover_text(fmt(self.t("nav_tip"), &[&format!("Ctrl+{}", first + 1)]));
-            if resp.clicked() && area_of(*first) != area {
-                self.page = *first;
-                self.area_changed_at = std::time::Instant::now();
-            } else if resp.clicked() {
-                self.page = *first;
-            }
-            let sel = area == n;
-            let t = motion::ease_out(
-                ui.ctx().animate_bool_with_time(resp.id.with("sel"), sel, motion::state_secs()),
-            );
-            let p = ui.painter();
-            let surface = if resp.is_pointer_button_down_on() { item.shrink(1.0) } else { item };
-            if t < 1.0 {
-                let base = if resp.hovered() { c::FIELD_HOVER } else { alpha(c::FIELD, 170) };
-                p.rect_filled(surface, CornerRadius::same(19), base);
-                p.rect_stroke(surface, CornerRadius::same(19), Stroke::new(1.0, c::BORDER), StrokeKind::Inside);
-            }
-            if t > 0.0 {
-                gradient_fill_colors(p, surface, 19.0, c::NAV_GRAD_A, c::NAV_GRAD_B, t);
-            }
-            if resp.has_focus() {
-                p.rect_stroke(item.shrink(1.0), CornerRadius::same(18), Stroke::new(1.5, c::CYAN), StrokeKind::Inside);
-            }
-            paint_text(ui, item.center(), Align2::CENTER_CENTER, &labels[n], semi(nav_size), if sel || resp.hovered() { c::WHITE } else { c::SUB });
-            x += w + 8.0;
-        }
-        // Gradient hairline under the bar.
-        gradient_fill_colors(
-            ui.painter(),
-            Rect::from_min_max(pos2(rect.left(), rect.bottom() - 2.0), pos2(rect.right(), rect.bottom())),
-            0.0,
-            alpha(c::PLAY_GRAD_A, 160),
-            alpha(c::PLAY_GRAD_B, 160),
-            1.0,
-        );
     }
 
-    fn command_dock(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        // The launch dock: state seal first (ready / what is missing /
-        // updating), a legible summary, close-on-play, Diego's phrase,
-        // LivePix and one dominant solid-pink PLAY, visible from every area.
+    fn inspector(&mut self, ui: &mut egui::Ui) {
+        // The right inspector, always visible: ready or what is
+        // missing, the effective summary (generation included), what
+        // this section does, close-on-play, top supporters, LivePix.
+        // PLAY itself lives only in the bottom bar.
         let rect = ui.max_rect();
-        // Dock surface one step above the page, hairline on its left edge.
         ui.painter().rect_filled(rect, CornerRadius::ZERO, c::SIDE);
         neon_vline(ui.painter(), rect.left() + 0.5, rect.top(), rect.bottom(), 1.0);
-        let x = rect.left() + 24.0;
-        let w = rect.width() - 48.0;
+        let x = rect.left() + 20.0;
+        let w = rect.width() - 40.0;
         let compact = rect.height() < 560.0;
-        let mut y = rect.top() + if compact { 10.0 } else { 22.0 };
+        let mut y = rect.top() + if compact { 10.0 } else { 18.0 };
         paint_text(ui, pos2(x, y), Align2::LEFT_CENTER, self.t("dock"), semi(12.0), c::SUB);
         y += if compact { 12.0 } else { 18.0 };
-        // The state seal: the 3-second answer. Blue = ready/updating,
-        // orange = something is missing (and the seal itself is the way in).
         let ok = self.ok();
         let updating = self.upd_installing || self.upd_busy;
         let (label, hint, state_color, tint) = if updating {
@@ -3345,9 +3585,9 @@ impl App {
         } else {
             (self.t("dock_missing"), self.t("dock_missing_hint"), c::NEON_ORANGE, c::ORANGE_TINT)
         };
-        let seal_h = if compact { 50.0 } else { 68.0 };
+        let seal_h = if compact { 50.0 } else { 64.0 };
         let pill = Rect::from_min_size(pos2(x, y), vec2(w, seal_h));
-        let resp = ui.interact(pill, ui.scope_id().with("dock_ready"), if ok || updating { Sense::hover() } else { Sense::click() });
+        let resp = ui.interact(pill, ui.scope_id().with("inspector_ready"), if ok || updating { Sense::hover() } else { Sense::click() });
         let p = ui.painter();
         p.rect_filled(pill, CornerRadius::same(12), tint);
         p.rect_stroke(pill, CornerRadius::same(12), Stroke::new(1.5, state_color), StrokeKind::Inside);
@@ -3355,7 +3595,7 @@ impl App {
         p.circle_filled(pos2(x + 20.0, pill.center().y), 5.5, state_color);
         let text_w = w - 52.0 - if ok || updating { 0.0 } else { 22.0 };
         let label = fit_label(ui, label, semi(16.0), text_w);
-        paint_text(ui, pos2(x + 38.0, pill.top() + if compact { 8.0 } else { 13.0 }), Align2::LEFT_TOP, &label, semi(16.0), c::TEXT);
+        paint_text(ui, pos2(x + 38.0, pill.top() + if compact { 8.0 } else { 12.0 }), Align2::LEFT_TOP, &label, semi(16.0), c::TEXT);
         let hint = fit_label(ui, hint, small(), text_w);
         paint_text(ui, pos2(x + 38.0, pill.bottom() - if compact { 8.0 } else { 12.0 }), Align2::LEFT_BOTTOM, &hint, small(), c::SUB);
         if !ok && !updating {
@@ -3365,40 +3605,44 @@ impl App {
             p.rect_stroke(pill.shrink(2.0), CornerRadius::same(10), Stroke::new(1.5, c::FOCUS), StrokeKind::Inside);
         }
         if !ok && !updating && resp.on_hover_text(self.t("missing_tip")).clicked() {
-            self.page = 0;
+            self.go_view(0, "");
         }
-        y = pill.bottom() + if compact { 8.0 } else { 20.0 };
+        y = pill.bottom() + if compact { 10.0 } else { 16.0 };
+        let neural = self.neural_summary();
         let summary = [
-            (self.t("console"), self.label_of("console", self.s.get("console"))),
-            (self.t("upscaler"), self.label_of("upscaler", self.s.get("upscaler"))),
-            (self.t("framegen"), self.label_of("frame_generation", self.s.get("frame_generation"))),
-            (self.t("texture"), self.label_of("texture_detail", self.s.get("texture_detail"))),
+            (self.t("console").to_owned(), self.label_of("console", self.s.get("console"))),
+            (self.t("upscaler").to_owned(), self.label_of("upscaler", self.s.get("upscaler"))),
+            (self.t("framegen").to_owned(), self.fg_effective_label()),
+            (self.t("nav_neural").to_owned(), neural),
+            (self.t("texture").to_owned(), self.label_of("texture_detail", self.s.get("texture_detail"))),
         ];
         for (name, value) in summary {
-            let short = value.split(" (").next().unwrap_or(&value);
-            if compact {
-                // One line each at the minimum window: name left, value right.
-                let name_fit = fit_label(ui, name, small(), w * 0.42);
-                paint_text(ui, pos2(x, y + 9.0), Align2::LEFT_CENTER, &name_fit, small(), c::SUB);
-                let short = fit_label(ui, short, strong(), w * 0.55);
-                paint_text(ui, pos2(x + w, y + 9.0), Align2::RIGHT_CENTER, &short, strong(), c::TEXT);
-                y += 18.0;
-                ui.painter().line_segment([pos2(x, y), pos2(x + w, y)], Stroke::new(1.0, c::BORDER));
-                y += 4.0;
-            } else {
-                let short = fit_label(ui, short, strong(), w);
-                paint_text(ui, pos2(x, y), Align2::LEFT_CENTER, name, small(), c::SUB);
-                paint_text(ui, pos2(x, y + 19.0), Align2::LEFT_CENTER, &short, strong(), c::TEXT);
-                y += 32.0;
-                ui.painter().line_segment([pos2(x, y), pos2(x + w, y)], Stroke::new(1.0, c::BORDER));
-                y += 9.0;
-            }
+            // No stripping the suffix: "XeSS 6x (OptiScaler)" is the
+            // truth the summary used to hide.
+            let short = &value;
+            let name_fit = fit_label(ui, &name, small(), w * 0.44);
+            paint_text(ui, pos2(x, y + 9.0), Align2::LEFT_CENTER, &name_fit, small(), c::SUB);
+            let short = fit_label(ui, short, strong(), w * 0.54);
+            paint_text(ui, pos2(x + w, y + 9.0), Align2::RIGHT_CENTER, &short, strong(), c::TEXT);
+            y += if compact { 20.0 } else { 24.0 };
+            ui.painter().line_segment([pos2(x, y), pos2(x + w, y)], Stroke::new(1.0, c::BORDER));
+            y += 4.0;
         }
-        // Close-on-play, stacked so its long label never collides with PLAY.
-        y += 4.0;
+        // What this section does, in simple words.
+        y += 6.0;
+        paint_text(ui, pos2(x, y), Align2::LEFT_CENTER, self.t("inspector_about"), semi(12.0), c::SUB);
+        y += 10.0;
+        let view = SIDEBAR[view_of(self.page, self.section)];
+        let about_h = if compact { 52.0 } else { 72.0 };
+        let about_rect = Rect::from_min_size(pos2(x, y), vec2(w, about_h));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(about_rect), |ui| {
+            ui.add(egui::Label::new(RichText::new(self.t(view.2)).font(desc()).color(c::SUB)).wrap());
+        });
+        y += about_h + 4.0;
+        // Close-on-play.
         let mut close = self.s.on("close_on_play");
         let cap = self.t("close_on_play");
-        let close_h = if compact { 52.0 } else { 76.0 };
+        let close_h = if compact { 44.0 } else { 64.0 };
         let tr = Rect::from_min_size(pos2(x, y), vec2(w, close_h));
         let resp = ui.interact(tr, ui.scope_id().with("close_on_play"), Sense::click());
         if resp.clicked() {
@@ -3407,26 +3651,18 @@ impl App {
         let sw = Rect::from_min_size(pos2(x, y + 2.0), vec2(44.0, 24.0));
         switch_pill(ui, resp.id, sw, close, resp.hovered(), resp.is_pointer_button_down_on(), true);
         paint_text(ui, pos2(sw.right() + 12.0, y + 14.0), Align2::LEFT_CENTER, if close { self.t("on") } else { self.t("off") }, body(), c::TEXT);
-        let cap_rect = Rect::from_min_size(pos2(x, y + 34.0), vec2(w, close_h - 34.0));
+        let cap_rect = Rect::from_min_size(pos2(x, y + 32.0), vec2(w, close_h - 32.0));
         ui.scope_builder(egui::UiBuilder::new().max_rect(cap_rect), |ui| {
-            if compact {
-                ui.add(egui::Label::new(RichText::new(cap).font(small()).color(c::SUB)).truncate());
-            } else {
-                ui.add(egui::Label::new(RichText::new(cap).font(small()).color(c::SUB)).wrap());
-            }
+            ui.add(egui::Label::new(RichText::new(cap).font(small()).color(c::SUB)).wrap());
         });
         if resp.has_focus() {
             ui.painter().rect_stroke(tr.shrink(1.0), CornerRadius::same(10), Stroke::new(1.5, c::FOCUS), StrokeKind::Inside);
         }
         self.s.set("close_on_play", if close { "on" } else { "off" });
-        // Top 3 supporters in the corner, above "Ajude o projeto": trophy
-        // and medal colour per place, name measured, value at the right.
-        // Painted only when the dock has the height for it (never over the
-        // summary or the phrase); Suporte/Apoio always has the full list.
         let rows_end = y + close_h;
         if top3_fits(rows_end - rect.top(), rect.height(), self.donors.len()) {
             let count = self.donors.len().min(3);
-            let top = rect.bottom() - 184.0 - top3_height(count);
+            let top = rect.bottom() - 128.0 - top3_height(count);
             paint_text(ui, pos2(x, top + 9.0), Align2::LEFT_CENTER, self.t("donors_top"), semi(12.0), c::SUB);
             for (rank, d) in self.donors.iter().take(3).enumerate() {
                 let cy = top + 32.0 + 24.0 * rank as f32;
@@ -3438,40 +3674,26 @@ impl App {
                 paint_text(ui, pos2(x + w, cy), Align2::RIGHT_CENTER, &value, strong(), medal_color(rank));
             }
         }
-        // Phrase and Enter hint above the support button, legible and
-        // always in the dock.
-        paint_text(ui, pos2(x, rect.bottom() - 168.0), Align2::LEFT_CENTER, FOOTER_PHRASE, small(), c::SUB);
-        let phrase_w = ui.fonts_mut(|f| f.layout_no_wrap(FOOTER_PHRASE.to_owned(), small(), c::SUB).size().x);
-        if phrase_w + 48.0 <= w {
-            paint_text(ui, pos2(x + w, rect.bottom() - 168.0), Align2::RIGHT_CENTER, "Enter", small(), c::SUB);
-        }
-        // LivePix support, pinned right above PLAY: orange tint and border,
-        // the Pix diamond, one click from every area.
+        // Phrase + LivePix pinned at the inspector foot.
+        paint_text(ui, pos2(x, rect.bottom() - 72.0), Align2::LEFT_CENTER, FOOTER_PHRASE, small(), c::SUB);
         if !paths::DONATE_URL.is_empty() {
-            let donate_rect = Rect::from_min_size(pos2(x, rect.bottom() - 150.0), vec2(w, 52.0));
+            let donate_rect = Rect::from_min_size(pos2(x, rect.bottom() - 58.0), vec2(w, 44.0));
             let resp = ui.interact(donate_rect, ui.scope_id().with("donate_livepix"), Sense::click());
             let p = ui.painter();
             let fill = if resp.is_pointer_button_down_on() { c::FIELD_DOWN } else if resp.hovered() { c::ELEVATED } else { c::ORANGE_TINT };
             p.rect_filled(donate_rect, CornerRadius::same(12), fill);
             p.rect_stroke(donate_rect, CornerRadius::same(12), Stroke::new(1.5, c::NEON_ORANGE), StrokeKind::Inside);
-            let cx = donate_rect.left() + 26.0;
+            let cx = donate_rect.left() + 24.0;
             let cy = donate_rect.center().y;
             p.add(egui::Shape::convex_polygon(
-                vec![pos2(cx, cy - 12.0), pos2(cx + 12.0, cy), pos2(cx, cy + 12.0), pos2(cx - 12.0, cy)],
+                vec![pos2(cx, cy - 10.0), pos2(cx + 10.0, cy), pos2(cx, cy + 10.0), pos2(cx - 10.0, cy)],
                 c::NEON_ORANGE,
                 Stroke::NONE,
             ));
-            p.circle_filled(pos2(cx, cy), 4.0, fill);
-            let label = self.t("donate");
-            let mut size = 15.5;
-            while size > 12.0
-                && ui.fonts_mut(|f| f.layout_no_wrap(label.to_owned(), semi(size), c::TEXT).size().x) > w - 60.0
-            {
-                size -= 0.5;
-            }
-            let label = fit_label(ui, label, semi(size), w - 60.0);
-            paint_text(ui, pos2(cx + 22.0, cy - 10.0), Align2::LEFT_CENTER, &label, semi(size), c::TEXT);
-            paint_text(ui, pos2(cx + 22.0, cy + 12.0), Align2::LEFT_CENTER, "LivePix", semi(11.5), c::NEON_ORANGE);
+            p.circle_filled(pos2(cx, cy), 3.5, fill);
+            let label = format!("{} \u{b7} LivePix", self.t("donate"));
+            let label = fit_label(ui, &label, semi(14.0), w - 56.0);
+            paint_text(ui, pos2(cx + 20.0, cy), Align2::LEFT_CENTER, &label, semi(14.0), c::TEXT);
             if resp.has_focus() {
                 p.rect_stroke(donate_rect.expand(2.0), CornerRadius::same(14), Stroke::new(1.5, c::FOCUS), StrokeKind::Inside);
             }
@@ -3479,14 +3701,37 @@ impl App {
                 paths::open(paths::DONATE_URL);
             }
         }
-        // While this folder's game runs, PLAY ends it instead (after a question).
+    }
+
+    fn playbar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        // The bottom bar: INICIAR COM + one-line effective summary +
+        // the single PLAY of the whole window.
+        let rect = ui.max_rect();
+        ui.painter().rect_filled(rect, CornerRadius::ZERO, c::SIDE);
+        neon_hline(ui.painter(), rect.left(), rect.right(), rect.top() + 0.5, 1.0);
+        let ok = self.ok();
         let ending = !self.running.1.is_empty();
+        let play_w = if rect.width() >= 900.0 { 260.0 } else { 190.0 };
+        let play_rect = Rect::from_min_size(pos2(rect.right() - 20.0 - play_w, rect.center().y - 28.0), vec2(play_w, 56.0));
+        let x = rect.left() + 24.0;
+        let state_color = if ok && !ending { c::CYAN } else { c::NEON_ORANGE };
+        ui.painter().circle_filled(pos2(x + 7.0, rect.center().y - 14.0), 9.0, alpha(state_color, 48));
+        ui.painter().circle_filled(pos2(x + 7.0, rect.center().y - 14.0), 5.0, state_color);
+        paint_text(ui, pos2(x + 26.0, rect.center().y - 14.0), Align2::LEFT_CENTER, self.t("launch_with"), semi(12.0), c::SUB);
+        let neural = self.neural_summary();
+        let summary = format!(
+            "{} \u{b7} {} \u{b7} {} \u{b7} {} \u{b7} {} {}",
+            self.label_of("console", self.s.get("console")),
+            self.label_of("upscaler", self.s.get("upscaler")),
+            self.fg_effective_label(),
+            self.label_of("texture_detail", self.s.get("texture_detail")),
+            self.t("nav_neural"),
+            neural,
+        );
+        let summary = fit_label(ui, &summary, strong(), (play_rect.left() - x - 24.0).max(80.0));
+        paint_text(ui, pos2(x + 26.0, rect.center().y + 12.0), Align2::LEFT_CENTER, &summary, strong(), c::TEXT);
         let play_label = if ending { self.t("end_game") } else { self.t("play") };
         let tw = ui.fonts_mut(|f| f.layout_no_wrap(play_label.to_owned(), semi(22.0), c::TEXT).size().x);
-        let play_rect = Rect::from_min_size(pos2(x, rect.bottom() - 88.0), vec2(w, 64.0));
-        // PLAY only when the seal says ready (or to end a running game):
-        // never during an update install, beside a task, or while something
-        // is missing -- the seal above says what and leads to the fix.
         let enabled = (ending || ok) && self.root.layer.is_some() && self.task.is_none() && !self.upd_installing && self.cache_clean_rx.is_none();
         let mut clicked = false;
         ui.scope_builder(egui::UiBuilder::new().max_rect(play_rect), |ui| {
@@ -3495,8 +3740,6 @@ impl App {
                 let on = ui.is_enabled();
                 let down = resp.is_pointer_button_down_on();
                 if on && !ending {
-                    // V4.05: the same orange-to-pink gradient as the
-                    // hero PLAY; press dips at 0ms, hover brightens.
                     let surface = if down { r.shrink(1.5) } else { r };
                     gradient_fill_colors(ui.painter(), surface, 14.0, c::PLAY_GRAD_A, c::PLAY_GRAD_B, 1.0);
                     if resp.hovered() && !down {
@@ -3529,56 +3772,9 @@ impl App {
         }
     }
 
-    fn area_hero(&mut self, ui: &mut egui::Ui) {
-        let area = area_of(self.page);
-        let (_, label, desc_key, _) = AREAS[area];
-        ui.label(RichText::new(self.t(label)).font(semi(28.0)).color(c::TEXT));
-        ui.add_space(4.0);
-        ui.add(egui::Label::new(RichText::new(self.t(desc_key)).font(body()).color(c::SUB)).wrap());
-        ui.add_space(12.0);
-        let mut chips: Vec<String> = match area {
-            0 => vec![self.label_of("console", self.s.get("console")), self.label_of("resolution", self.s.get("resolution"))],
-            1 => vec![self.label_of("upscaler", self.s.get("upscaler")), self.label_of("frame_generation", self.s.get("frame_generation")), self.label_of("texture_detail", self.s.get("texture_detail"))],
-            2 => vec![self.t("amd_neural").to_owned(), self.label_of("amd_neural_fg", self.s.get("amd_neural_fg"))],
-            3 => vec![self.label_of("input", self.s.get("input")), self.label_of("prompts", self.s.get("prompts"))],
-            4 => vec![if self.s.on("mods") { self.t("mods_load").to_owned() } else { self.t("off").to_owned() }],
-            _ => vec![self.t("t_logs").to_owned(), self.t("t_cache").to_owned(), self.t("extra_title").to_owned()],
-        };
-        let changed = self.s.diff(&self.session_start).len();
-        if changed > 0 {
-            chips.push(fmt(self.t("session_chip"), &[&changed.to_string()]));
-        }
-        let row_w = ui.available_width();
-        let mut rows: Vec<Vec<String>> = vec![Vec::new()];
-        let mut used = 0.0;
-        for chip in chips {
-            let w = ui.fonts_mut(|f| f.layout_no_wrap(chip.clone(), strong(), c::TEXT).size().x) + 26.0;
-            if used > 0.0 && used + 8.0 + w > row_w {
-                rows.push(Vec::new());
-                used = 0.0;
-            }
-            used += if used > 0.0 { 8.0 } else { 0.0 } + w;
-            rows.last_mut().unwrap().push(chip);
-        }
-        for row in rows {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-                for chip in row {
-                    egui::Frame::new().fill(c::ELEVATED).stroke(Stroke::new(1.0, c::BORDER)).corner_radius(CornerRadius::same(14)).inner_margin(egui::Margin::symmetric(12, 6)).show(ui, |ui| {
-                        ui.label(RichText::new(chip).font(strong()).color(c::TEXT));
-                    });
-                }
-            });
-            ui.add_space(8.0);
-        }
-        let search_w = ui.available_width();
-        self.option_search(ui, search_w);
-        ui.add_space(14.0);
-    }
-
-
-    /// The option search: type, pick a result, land on its page. It only
-    /// navigates; the F10 catalogue's options join once it is loaded.
+    /// The option search (top of the sidebar): type, pick a result,
+    /// land on its view. It only navigates; the F10 catalogue's
+    /// options join once it is loaded.
     fn option_search(&mut self, ui: &mut egui::Ui, width: f32) {
         let hint = self.t(if width < 340.0 { "search_hint_short" } else { "search_hint" }).to_owned();
         let mut query = self.search.clone();
@@ -3594,27 +3790,31 @@ impl App {
         if self.search.trim().is_empty() {
             return;
         }
-        let mut entries: Vec<(String, usize)> =
-            SEARCH_INDEX.iter().map(|(key, page)| (self.t(key).to_owned(), *page)).collect();
+        let mut entries: Vec<(String, usize, &'static str)> =
+            SEARCH_INDEX.iter().map(|(key, page, section)| (self.t(key).to_owned(), *page, *section)).collect();
         if let Some((_, Some(cat))) = &self.opts.cat {
             for tab in &cat.tabs {
                 for section in &tab.sections {
                     for opt in &section.opts {
-                        entries.push((opt.name.clone(), 4));
+                        entries.push((opt.name.clone(), 3, ""));
                     }
                 }
             }
         }
         let hits = search_filter(&entries, &self.search);
-        let mut go: Option<usize> = None;
+        let mut go: Option<(usize, &'static str)> = None;
         ui.add_space(6.0);
         if hits.is_empty() {
             ui.label(RichText::new(self.t("search_none")).font(desc()).color(c::SUB));
         }
         for i in hits.into_iter().take(8) {
-            let (label, page) = &entries[i];
-            let area_label = self.t(AREAS[area_of(*page)].1);
-            let text = format!("{label}   \u{b7}   {area_label}");
+            let (label, page, section) = &entries[i];
+            let view_label = self.t(SIDEBAR[view_of(*page, section)].1);
+            let text = if width < 280.0 {
+                label.clone()
+            } else {
+                format!("{label}   \u{b7}   {view_label}")
+            };
             let r = ui.add_sized(
                 vec2(width, 36.0),
                 egui::Button::new(RichText::new(text).font(body()).color(c::TEXT))
@@ -3623,20 +3823,17 @@ impl App {
                     .corner_radius(CornerRadius::same(8)),
             );
             if r.clicked() {
-                go = Some(*page);
+                go = Some((*page, section));
             }
             ui.add_space(4.0);
         }
-        if let Some(page) = go {
-            self.page = page;
-            if page == 5 {
-                self.lab_open = true;
-            }
+        if let Some((page, section)) = go {
+            self.go_view(page, section);
             self.search.clear();
         }
     }
 
-    /// V4.05 Inicio hero: our own layered sunset -- violet/pink sky,
+    /// Jogar hero: our own layered sunset -- violet/pink sky,
     /// a big sun, a hazy far skyline, a near skyline with lit
     /// windows and varied roofs, water with the sun's reflection --
     /// painted with the Painter, no image asset and no borrowed art
@@ -3935,7 +4132,7 @@ impl App {
                     self.t("ready"),
                     self.label_of("console", self.s.get("console")),
                     self.label_of("upscaler", self.s.get("upscaler")),
-                    self.label_of("frame_generation", self.s.get("frame_generation"))
+                    self.fg_effective_label()
                 )
             }
         } else {
@@ -3955,98 +4152,10 @@ impl App {
         p.rect_stroke(pill, CornerRadius::same(16), Stroke::new(1.0, alpha(if saving { c::NEON_ORANGE } else { c::CYAN }, 170)), StrokeKind::Inside);
         p.circle_filled(pos2(pill.left() + 16.0, pill.center().y), 4.5, if saving { c::NEON_ORANGE } else { c::CYAN });
         paint_text(ui, pos2(pill.left() + 28.0, pill.center().y), Align2::LEFT_CENTER, &save_label, strong(), c::TEXT);
-        // The one PLAY on Inicio: gradient, dominant, same guards and
-        // same action as the dock's on the other areas.
-        let play_label = if ending { self.t("end_game") } else { self.t("play") }.to_owned();
-        let play_w = if width >= 900.0 { 264.0 } else { 224.0 };
-        let play_rect = Rect::from_min_size(pos2(x, rect.bottom() - 84.0), vec2(play_w, 58.0));
-        let enabled = (ending || ok) && self.root.layer.is_some() && self.task.is_none() && !self.upd_installing && self.cache_clean_rx.is_none();
-        let resp = ui.interact(play_rect, ui.scope_id().with("hero_play"), Sense::click());
-        let down = enabled && resp.is_pointer_button_down_on();
-        let surface = if down { play_rect.shrink(1.5) } else { play_rect };
-        if enabled && !ending {
-            p.rect_filled(surface.translate(vec2(0.0, 6.0)), CornerRadius::same(16), alpha(Color32::BLACK, 110));
-            gradient_fill_colors(&p, surface, 16.0, c::PLAY_GRAD_A, c::PLAY_GRAD_B, 1.0);
-            if resp.hovered() && !down {
-                p.rect_filled(surface, CornerRadius::same(16), Color32::from_white_alpha(18));
-            }
-            if down {
-                p.rect_filled(surface, CornerRadius::same(16), Color32::from_black_alpha(28));
-            }
-        } else {
-            p.rect_filled(surface, CornerRadius::same(16), if enabled { alpha(c::BASE, 200) } else { alpha(c::OFF, 220) });
-            p.rect_stroke(surface, CornerRadius::same(16), Stroke::new(1.5, if ending && enabled { c::NEON_ORANGE } else { c::BORDER }), StrokeKind::Inside);
-        }
-        if resp.has_focus() {
-            p.rect_stroke(play_rect.expand(2.0), CornerRadius::same(18), Stroke::new(2.0, c::CYAN), StrokeKind::Inside);
-        }
-        let color = if !enabled { c::DIM } else if ending { c::NEON_ORANGE } else { c::WHITE };
-        let tw = ui.fonts_mut(|f| f.layout_no_wrap(play_label.clone(), semi(23.0), c::TEXT).size().x);
-        let left = play_rect.center().x - (18.0 + 14.0 + tw) / 2.0;
-        if ending {
-            p.rect_filled(Rect::from_center_size(pos2(left + 9.0, play_rect.center().y), vec2(15.0, 15.0)), CornerRadius::same(2), color);
-        } else {
-            p.add(egui::Shape::convex_polygon(
-                vec![pos2(left, play_rect.center().y - 9.0), pos2(left + 18.0, play_rect.center().y), pos2(left, play_rect.center().y + 9.0)],
-                color,
-                Stroke::NONE,
-            ));
-        }
-        paint_text(ui, pos2(left + 32.0, play_rect.center().y), Align2::LEFT_CENTER, &play_label, semi(23.0), color);
-        // Close-on-play beside PLAY (the dock's toggle, discreet here
-        // so Inicio keeps the function without the dock square).
-        let mut close = self.s.on("close_on_play");
-        let close_rect = Rect::from_min_size(pos2(play_rect.right() + 20.0, play_rect.center().y - 22.0), vec2(196.0, 44.0));
-        if close_rect.right() < rect.right() - 16.0 {
-            let cresp = ui.interact(close_rect, ui.scope_id().with("hero_close_on_play"), Sense::click())
-                .on_hover_text(self.t("close_on_play"));
-            if cresp.clicked() {
-                close = !close;
-            }
-            let sw = Rect::from_min_size(pos2(close_rect.left(), close_rect.center().y - 12.0), vec2(44.0, 24.0));
-            switch_pill(ui, cresp.id, sw, close, cresp.hovered(), cresp.is_pointer_button_down_on(), true);
-            let cap = fit_label(ui, self.t("close_short"), small(), 140.0);
-            paint_text(ui, pos2(sw.right() + 10.0, close_rect.center().y), Align2::LEFT_CENTER, &cap, small(), c::TEXT);
-            if cresp.has_focus() {
-                p.rect_stroke(close_rect.shrink(1.0), CornerRadius::same(10), Stroke::new(1.5, c::CYAN), StrokeKind::Inside);
-            }
-            self.s.set("close_on_play", if close { "on" } else { "off" });
-        }
-        // LivePix, discreet pill bottom right over the water.
-        if !paths::DONATE_URL.is_empty() {
-            let donate_label = format!("{} \u{b7} LivePix", self.t("donate"));
-            let dw = ui.fonts_mut(|f| f.layout_no_wrap(donate_label.clone(), strong(), c::TEXT).size().x) + 52.0;
-            let drect = Rect::from_min_size(pos2(rect.right() - dw - 18.0, rect.bottom() - 52.0), vec2(dw, 36.0));
-            let dresp = ui.interact(drect, ui.scope_id().with("hero_donate"), Sense::click())
-                .on_hover_text(self.t("donate_tip"));
-            p.rect_filled(drect, CornerRadius::same(18), alpha(c::BASE, if dresp.hovered() { 225 } else { 190 }));
-            p.rect_stroke(drect, CornerRadius::same(18), Stroke::new(1.0, alpha(c::NEON_ORANGE, 190)), StrokeKind::Inside);
-            let (dcx, dcy) = (drect.left() + 20.0, drect.center().y);
-            p.add(egui::Shape::convex_polygon(
-                vec![pos2(dcx, dcy - 8.0), pos2(dcx + 8.0, dcy), pos2(dcx, dcy + 8.0), pos2(dcx - 8.0, dcy)],
-                c::NEON_ORANGE,
-                Stroke::NONE,
-            ));
-            paint_text(ui, pos2(dcx + 16.0, dcy), Align2::LEFT_CENTER, &donate_label, strong(), c::TEXT);
-            if dresp.has_focus() {
-                p.rect_stroke(drect.expand(2.0), CornerRadius::same(20), Stroke::new(1.5, c::CYAN), StrokeKind::Inside);
-            }
-            if dresp.clicked() {
-                paths::open(paths::DONATE_URL);
-            }
-        }
         // Entrance fade (paint only; PLAY was clickable from frame 0).
         if enter < 1.0 {
             p.rect_filled(rect, CornerRadius::same(18), alpha(c::PAGE, (255.0 * (1.0 - enter)) as u8));
             ui.ctx().request_repaint();
-        }
-        if enabled && resp.on_hover_text(self.t(if ending { "end_game_tip" } else { "play_tip" })).clicked() {
-            if ending {
-                self.ask(self.t("m_end_game"), Kind::Question, Then::EndOnly(self.running.1.clone()));
-            } else {
-                let ctx = ui.ctx().clone();
-                self.play(&ctx, 0);
-            }
         }
     }
 
@@ -4094,18 +4203,13 @@ impl App {
     /// above, with backup/undo; nothing applies by opening the page.
     fn image_preset_cards(&mut self, ui: &mut egui::Ui) {
         let row_w = ui.available_width();
-        // Section header: title + note left, compact search right.
+        // Section header: title + note (search lives in the sidebar).
         let (head_rect, _) = ui.allocate_exact_size(vec2(row_w, 54.0), Sense::hover());
         paint_text(ui, pos2(head_rect.left(), head_rect.top() + 15.0), Align2::LEFT_CENTER, self.t("quality_title"), semi(20.0), c::TEXT);
         let note_full = self.t("quality_note");
         let note_src = if row_w < 980.0 { note_full.split(" \u{b7} ").next().unwrap_or(note_full) } else { note_full };
-        let note = fit_label(ui, note_src, small(), (row_w - 340.0).max(200.0));
+        let note = fit_label(ui, note_src, small(), row_w.max(200.0));
         paint_text(ui, pos2(head_rect.left(), head_rect.top() + 40.0), Align2::LEFT_CENTER, &note, small(), c::SUB);
-        let search_w = 300.0f32.min(row_w * 0.42);
-        let search_rect = Rect::from_min_size(pos2(head_rect.right() - search_w, head_rect.top() + 7.0), vec2(search_w, 40.0));
-        ui.scope_builder(egui::UiBuilder::new().max_rect(search_rect), |ui| {
-            self.option_search(ui, search_w);
-        });
         ui.add_space(8.0);
         let fsr = play::has_fsr(self.root.layer.as_ref());
         let (active_label, apply_label, cost_label, axis_ref) = (
@@ -4272,32 +4376,33 @@ impl App {
         }
     }
 
-    fn area_content(&mut self, ui: &mut egui::Ui) {
-        if area_of(self.page) == 0 {
-            self.inicio_hero(ui);
-        } else {
-            self.area_hero(ui);
-        }
-        match area_of(self.page) {
-            0 => self.page_game(ui),
-            1 => {
+    fn view_content(&mut self, ui: &mut egui::Ui) {
+        match (self.page, self.section) {
+            (0, "system") => self.page_system(ui),
+            (0, _) => {
+                self.inicio_hero(ui);
+                self.page_game(ui);
+            }
+            (1, _) => {
                 self.page_display(ui);
                 ui.add_space(18.0);
-                self.page_quality(ui);
+                self.quality_upscale(ui);
             }
-            2 => self.page_amd(ui),
-            3 => {
+            (2, "fg") => self.page_fg(ui),
+            (2, _) => self.quality_detail(ui),
+            (8, _) => self.page_amd(ui),
+            (9, "warp") => self.page_warp(ui),
+            (9, "news") => self.news_block(ui),
+            (9, _) => self.fixes_block(ui),
+            (3, _) | (4, _) => {
                 self.page_controls(ui);
                 ui.add_space(18.0);
+                head(ui, self.t("tab_options"), false);
                 self.page_options(ui);
             }
-            4 => self.page_mods(ui),
-            5 => self.page_advanced(ui),
-            _ => {
-                self.page_tools(ui);
-                ui.add_space(18.0);
-                self.page_fixes(ui);
-            }
+            (6, _) => self.page_mods(ui),
+            (5, _) => self.page_advanced(ui),
+            _ => self.page_tools(ui),
         }
     }
 
@@ -4405,7 +4510,7 @@ impl App {
         match act {
             "zip" => self.start_log_zip(),
             "bench" => {
-                self.page = 7;
+                self.go_view(7, "");
                 self.goto_ab = true;
             }
             "memory" => {
@@ -4450,6 +4555,8 @@ impl App {
                 "antilag2" => "amd_antilag",
                 "amd_neural" => "amd_neural",
                 "amd_neural_fg" => "amd_neural_fg",
+                "amd_neural_dynamic_mfg" => "amd_dynamic_mfg",
+                "amd_neural_mfg_target" => "amd_mfg_target",
                 "amd_neural_preset" => "amd_neural_preset",
                 "amd_neural_runtime" => "amd_neural_runtime",
                 "amd_neural_passes" => "amd_neural_passes",
@@ -5058,12 +5165,35 @@ impl App {
             }
         }
 
-        self.picker_card(ui, "language", "game_language", "game_language_note", true);
-        self.picker_card(ui, "prompts", "prompts", "prompts_note", true);
-        self.toggle_card(ui, "skip_intro", "skip_intro", "skip_intro_note", true);
+        // Saved profiles/slots live on Jogar now (same card, same files).
+        let bw = ["b_profile_save", "b_profile_delete", "b_preset_undo"]
+            .iter()
+            .map(|k| ui.fonts_mut(|f| f.layout_no_wrap(self.t(k).to_owned(), body(), c::TEXT).size().x) + 36.0)
+            .fold(120.0, f32::max);
+        self.profiles_card(ui, bw);
         head(ui, self.t("grp_status"), false);
         self.status(ui);
         self.session_card(ui);
+    }
+
+    /// Sistema: game language/prompts/intro (from Jogar), update
+    /// check on open and reset to defaults (from Ferramentas). The
+    /// launcher language itself stays in the header picker.
+    fn page_system(&mut self, ui: &mut egui::Ui) {
+        head(ui, self.t("grp_game"), true);
+        self.picker_card(ui, "language", "game_language", "game_language_note", true);
+        self.picker_card(ui, "prompts", "prompts", "prompts_note", true);
+        self.toggle_card(ui, "skip_intro", "skip_intro", "skip_intro_note", true);
+        head(ui, self.t("grp_launcher"), false);
+        self.toggle_card(ui, "check_updates", "check_updates", "check_updates_note", true);
+        let bw = ui.fonts_mut(|f| f.layout_no_wrap(self.t("b_reset").to_owned(), body(), c::TEXT).size().x) + 36.0;
+        let mut reset = false;
+        card(ui, self.t("t_reset"), self.t("t_reset_note"), true, |ui| {
+            reset = button(ui, self.t("b_reset"), false, bw.max(120.0), 32.0).clicked();
+        });
+        if reset {
+            self.ask(self.t("m_reset"), Kind::Question, Then::Reset);
+        }
     }
 
     fn status(&mut self, ui: &mut egui::Ui) {
@@ -5247,12 +5377,6 @@ impl App {
         let rate = rate.clamp(*play::RATE_RANGE.start(), *play::RATE_RANGE.end());
         self.s.set("frame_rate", rate.to_string());
         self.toggle_card(ui, "vsync", "vsync", "vsync_note", true);
-        self.toggle_card(ui, "even_pacing", "pacing", "pacing_note", true);
-        if self.s.on("even_pacing")
-            && play::effective_frame_generation(&self.s).starts_with("xess ")
-        {
-            banner(ui, self.t("pacing_xess_warn"), true);
-        }
         self.toggle_card(ui, "hdr", "hdr", "hdr_note", true);
         let mut tenths = (self.s.get("exposure").parse::<f64>().unwrap_or(0.0) * 10.0).round() as i32;
         let lang = self.lang;
@@ -5275,9 +5399,11 @@ impl App {
         banner(ui, self.t("live_note"), false);
     }
 
-    fn page_quality(&mut self, ui: &mut egui::Ui) {
-        // V4.03: the same preset truth as Inicio, at the top of
-        // Grafico -- active preset, named profile, or custom.
+    /// Graficos, second half: upscaler choices (the frame-generation
+    /// picker itself lives on its own page now).
+    fn quality_upscale(&mut self, ui: &mut egui::Ui) {
+        // The same preset truth as Jogar, at the top of Graficos --
+        // active preset, named profile, or custom.
         let summary = match preset_summary(self.s.get("profile")) {
             PresetSummary::Active(id) => {
                 let label = profiles::find_preset(&id).map(|p| self.t(p.label_key)).unwrap_or(&id);
@@ -5323,23 +5449,6 @@ impl App {
         let upscaled = if chosen.starts_with("dlss ") { dlss || fsr } else { chosen.starts_with("fsr ") && fsr };
         self.picker_card(ui, "fsr_version", "fsr_version", "fsr_version_note", uses_fsr);
         self.slider_card(ui, "sharpening", "sharpening", "sharpening_note", upscaled);
-        self.picker_card(ui, "frame_generation", "framegen", "framegen_note", upscaled);
-        // DLSS frame generation's backend: Streamline only on an NVIDIA card with it fetched and
-        // DLSS's frames asked for; otherwise the picker is off and Clancy's own is used.
-        if self.has_nvidia {
-            let usable = play::streamline_usable(&self.s, self.root.layer.as_ref());
-            self.picker_card(ui, "fg_backend", "fg_backend", "fg_backend_note", usable);
-        }
-        // Asked where it cannot run (AMD, files missing, no DLSS frame
-        // generation): said here, where the picker is hidden, instead
-        // of the ini silently meaning ngx in the game.
-        if play::fg_backend_streamline_off(
-            &self.s,
-            self.has_nvidia,
-            play::streamline_usable(&self.s, self.root.layer.as_ref()),
-        ) {
-            banner(ui, self.t("fg_streamline_off"), true);
-        }
         let up = self.s.get("upscaler");
         if !fsr && !dlss {
             banner(ui, self.t("no_upscaler"), true);
@@ -5389,7 +5498,13 @@ impl App {
         if play::pressure_holds_governor(&self.s) {
             banner(ui, self.t("banner_pressure_governor"), true);
         }
-        head(ui, self.t("grp_memory"), false);
+    }
+
+    /// Detalhe: texture/memory, population, detail and ultra, plus
+    /// the AMD image/RT cards that used to sit on the AMD page --
+    /// same keys, each rendered once.
+    fn quality_detail(&mut self, ui: &mut egui::Ui) {
+        head(ui, self.t("grp_memory"), true);
         self.picker_card(ui, "texture_detail", "texture", "texture_note", true);
         // V4.02 image options (Clancy 1.9.4 switches): off by default,
         // the measured cost in the note, and where `extra` (a preset)
@@ -5466,99 +5581,281 @@ impl App {
         {
             eprintln!("ultra quality not put back: {e}");
         }
+        let amd = !self.known_non_amd();
+        head(ui, self.t("grp_amd_image"), false);
+        self.toggle_card(ui, "anisotropy_16x", "aniso16", "aniso16_note", amd);
+        let gpu = self.hw.as_ref().map(|h| (h.gpu.as_str(), h.vram_gb));
+        if play::amd_texture_distance_visible(gpu) {
+            self.toggle_card(ui, "amd_texture_distance", "amd_texdist", "amd_texdist_note", amd);
+        }
+        self.toggle_card(ui, "lens_prepass_skip", "cell_lens_prepass_skip", "cell_lens_prepass_skip_note", amd);
+        head(ui, self.t("grp_amd_rt"), false);
+        let was_rt_reduced = self.s.on("rt_reduced");
+        self.toggle_card(ui, "rt_reduced", "cell_rt_reduced", "cell_rt_reduced_note", amd);
+        if was_rt_reduced && !self.s.on("rt_reduced") && let Some(layer) = &self.root.layer
+            && let Err(e) = play::rt_reduced_off(layer, self.s.get("game_dir"))
+        {
+            eprintln!("reduced ray tracing not put back: {e}");
+        }
     }
 
 
-    /// V4.26 AMD tab: the AMD controls in one place -- the external
-    /// AMDNR suite (AMDNR by 3zwr1, downloaded only by the button here,
-    /// never shipped, never at Play), Anti-Lag 2, and the cards moved
-    /// from Grafico/Avançado with the same keys (AF 16x, distant
-    /// texture, lens pre-pass skip, FSR FG proxy, reduced RT). On a
-    /// known non-AMD card the area stays visible (search and last_tab
-    /// keep working) with a banner and the cards disabled.
+    /// Geracao de quadros: ONE picker, always visible, writing the
+    /// three keys coherently through `fgpick` (the same truth PLAY
+    /// runs). Suite entries never hide: a chip says whether the
+    /// suite is downloaded. Below: latency/pacing and the
+    /// OptiScaler installation status (status, not a selection).
+    fn page_fg(&mut self, ui: &mut egui::Ui) {
+        let amd = !self.known_non_amd();
+        let suite_ready = self.amd_status().is_some_and(|st| st.present);
+        let current = fgpick::current(self.s.get("frame_generation"), self.s.on("amd_neural"), self.s.get("amd_neural_fg"));
+        // Entries for this card: MVFG any card, DLSS by NVIDIA
+        // generation, XeSS 2x native, then the suite entries.
+        let mut entries: Vec<(fgpick::FgPick, String)> = vec![
+            (fgpick::FgPick::Off, self.t("v_off_f").to_owned()),
+            (fgpick::FgPick::Native("fsr 2x".into()), "FSR 2\u{d7}".to_owned()),
+            (fgpick::FgPick::Native("mvfg 2x".into()), "MVFG 2\u{d7}".to_owned()),
+            (fgpick::FgPick::Native("mvfg 3x".into()), "MVFG 3\u{d7}".to_owned()),
+            (fgpick::FgPick::Native("mvfg 4x".into()), "MVFG 4\u{d7}".to_owned()),
+        ];
+        if self.has_nvidia {
+            let rtx = self.hw.as_ref().and_then(|h| system::rtx_series(&h.gpu)).unwrap_or(0);
+            let most: &[u8] = if rtx >= 5 { &[2, 3, 4] } else { &[2] };
+            for n in most {
+                entries.push((fgpick::FgPick::Native(format!("dlss {n}x")), format!("DLSS {n}\u{d7}")));
+            }
+        }
+        entries.push((fgpick::FgPick::Native("xess 2x".into()), "XeSS 2\u{d7}".to_owned()));
+        entries.push((fgpick::FgPick::SuiteXe(3), "XeSS 3\u{d7} (OptiScaler)".to_owned()));
+        entries.push((fgpick::FgPick::SuiteXe(4), "XeSS 4\u{d7} (OptiScaler)".to_owned()));
+        entries.push((fgpick::FgPick::SuiteXe(5), "XeSS 5\u{d7} (AMD-NR)".to_owned()));
+        entries.push((fgpick::FgPick::SuiteXe(6), "XeSS 6\u{d7} (AMD-NR)".to_owned()));
+        entries.push((
+            fgpick::FgPick::SuiteFsr2,
+            format!("FSR 2\u{d7} ({})", self.t("fg_suite_word")),
+        ));
+        // A current value this list does not offer (suite 2x, an
+        // Intel-native 3x) is shown as its own entry, never hidden
+        // or silently reset.
+        if !entries.iter().any(|(pick, _)| *pick == current) {
+            let label = match &current {
+                fgpick::FgPick::Native(v) => self.label_of("frame_generation", v),
+                fgpick::FgPick::SuiteXe(n) => format!("XeSS {n}\u{d7} (OptiScaler)"),
+                _ => self.fg_effective_label(),
+            };
+            entries.push((current.clone(), label));
+        }
+        let fsr = play::has_fsr(self.root.layer.as_ref());
+        let dlss = play::has_dlss(self.root.layer.as_ref());
+        let chosen = self.s.get("upscaler").to_owned();
+        let upscaled = if chosen.starts_with("dlss ") { dlss || fsr } else { chosen.starts_with("fsr ") && fsr };
+        head(ui, self.t("grp_fg_tools"), true);
+        let (suite_chip, suite_ok) = if suite_ready {
+            (format!("\u{2713} {}", self.t("fg_suite_ready")), true)
+        } else {
+            (format!("\u{2717} {}", self.t("fg_suite_missing")), false)
+        };
+        let mut picked: Option<fgpick::FgPick> = None;
+        card(ui, self.t("framegen"), self.t("fg_pick_note"), true, |ui| {
+            ui.vertical(|ui| {
+                for (pick, label) in &entries {
+                    ui.horizontal_wrapped(|ui| {
+                        let enabled = upscaled && (!pick.needs_suite() || amd);
+                        let r = ui.add_enabled_ui(enabled, |ui| chip_button(ui, label, *pick == current, 300.0, 36.0));
+                        if r.inner.clicked() {
+                            picked = Some(pick.clone());
+                        }
+                        if pick.needs_suite() {
+                            let color = if suite_ok { c::NEON_BLUE } else { c::NEON_ORANGE };
+                            egui::Frame::new()
+                                .fill(if suite_ok { c::BLUE_TINT } else { c::ORANGE_TINT })
+                                .stroke(Stroke::new(1.0, color))
+                                .corner_radius(CornerRadius::same(12))
+                                .inner_margin(egui::Margin::symmetric(10, 5))
+                                .show(ui, |ui| {
+                                    ui.label(RichText::new(&suite_chip).font(strong()).color(color));
+                                });
+                        }
+                    });
+                    ui.add_space(4.0);
+                }
+            });
+        });
+        if let Some(pick) = picked {
+            let (fg, neural, suite_fg) = fgpick::apply(&pick, self.s.on("amd_neural"));
+            self.s.set("frame_generation", fg);
+            self.s.set("amd_neural", if neural { "on" } else { "off" });
+            self.s.set("amd_neural_fg", suite_fg);
+            self.amd_cache = None;
+        }
+        if !upscaled {
+            banner(ui, self.t(if !fsr && !dlss { "no_upscaler" } else { "no_fsr" }), true);
+        }
+        if self.has_nvidia {
+            let usable = play::streamline_usable(&self.s, self.root.layer.as_ref());
+            self.picker_card(ui, "fg_backend", "fg_backend", "fg_backend_note", usable);
+        }
+        if play::fg_backend_streamline_off(
+            &self.s,
+            self.has_nvidia,
+            play::streamline_usable(&self.s, self.root.layer.as_ref()),
+        ) {
+            banner(ui, self.t("fg_streamline_off"), true);
+        }
+        // Dynamic MFG (suite): the suite adjusts the multiplier
+        // to hold the chosen total. Only the suite XeSS route
+        // reads it; without the suite it does nothing, and the
+        // note says so plainly.
+        self.toggle_card(ui, "amd_neural_dynamic_mfg", "amd_dynamic_mfg", "amd_dynamic_mfg_note", amd);
+        let dyn_on = self.s.on("amd_neural_dynamic_mfg");
+        self.picker_card(ui, "amd_neural_mfg_target", "amd_mfg_target", "amd_mfg_target_note", amd && dyn_on);
+        head(ui, self.t("grp_amd_latency"), false);
+        banner(ui, self.t("fg_pacing_note"), false);
+        self.toggle_card(ui, "antilag2", "amd_antilag", "amd_antilag_note", amd);
+        self.picker_card(ui, "fsr_fg_pacing", "fsr_fg_pacing", "fsr_fg_pacing_note", amd);
+        self.toggle_card(ui, "fsr_fg_proxy", "cell_fsr_fg_proxy", "cell_fsr_fg_proxy_note", amd);
+        self.toggle_card(ui, "even_pacing", "pacing", "pacing_note", true);
+        if self.s.on("even_pacing") && play::effective_frame_generation(&self.s).starts_with("xess ") {
+            banner(ui, self.t("pacing_xess_warn"), true);
+        }
+        // OptiScaler of Mods: installation status here, never a
+        // pretend selection -- the AMD 3x-6x route is the picker
+        // above; this is the NVIDIA route.
+        banner(ui, self.t("fg_opti_note"), false);
+        if let Some(layer) = self.root.layer.clone() {
+            let view = self.mods_view_cached(&layer);
+            self.optiscaler_cards(ui, &layer, &view.opti);
+        } else {
+            banner(ui, self.t("m_no_layer"), true);
+        }
+    }
+
+    /// Neural (AMD), clean: status chips first (downloaded or
+    /// missing, impossible to miss), ONE contextual main button,
+    /// small secondary buttons, the three main controls and the
+    /// fine tuning folded away. No wall of text.
     fn page_amd(&mut self, ui: &mut egui::Ui) {
-        let gpu_name = self.hw.as_ref().map(|h| h.gpu.to_ascii_uppercase());
-        let known_non_amd = gpu_name
-            .as_deref()
-            .is_some_and(|n| !n.contains("AMD") && !n.contains("RADEON"));
-        let amd = !known_non_amd;
-        if known_non_amd {
+        let amd = !self.known_non_amd();
+        if !amd {
             banner(ui, self.t("amd_not_amd"), true);
         }
         head(ui, self.t("grp_amd_neural"), true);
-        // V4.27 status por pacote: suite, Mochi, XeSS, launcher do
-        // autor, pesos e proxy staged, cada um com seu estado e seu
-        // botao (download/reinstall por pacote, abrir pasta, abrir o
-        // programa do autor so no clique e com hash reconferido).
-        let st = self
-            .root
-            .layer
-            .as_ref()
-            .map(|layer| amdneural::status_bin(&layer.home, &layer.bin));
+        let st = self.amd_status();
         let dir = self
             .root
             .layer
             .as_ref()
             .map(|layer| amdneural::suite_dir(&layer.home).display().to_string())
             .unwrap_or_default();
-        let state = match &st {
-            Some(st) => {
-                let suite = match (&st.version, st.present) {
-                    (Some(v), true) => fmt(self.t("amd_suite_state_on"), &[v, &dir]),
-                    (None, true) => fmt(self.t("amd_suite_state_present"), &[&dir]),
-                    _ => fmt(self.t("amd_suite_state_none"), &[&dir]),
-                };
-                let yes = self.t("amd_pkg_yes");
-                let no = self.t("amd_pkg_no");
-                format!(
-                    "{suite}\n{}: {} | Mochi: {} | XeSS: {} | {}: {}\n{}: {} | {}: {}",
-                    self.t("amd_pkg_suite"),
-                    if st.present { yes } else { no },
-                    if st.mochi { yes } else { no },
-                    if st.xess { yes } else { no },
-                    self.t("amd_pkg_author"),
-                    if st.author_launcher { yes } else { no },
-                    self.t("amd_weights"),
-                    if st.weights { self.t("amd_weights_yes") } else { self.t("amd_weights_no") },
-                    self.t("amd_pkg_proxy"),
-                    if st.staged { yes } else { no },
-                )
-            }
-            None => self.t("m_no_layer").to_owned(),
+        // Status chips: Suite / Mochi / XeSS / author program /
+        // weights / helper in the game.
+        let chip = |ui: &mut egui::Ui, name: String, ok: bool, yes: &str, no: &str| {
+            let color = if ok { c::NEON_BLUE } else { c::NEON_ORANGE };
+            egui::Frame::new()
+                .fill(if ok { c::BLUE_TINT } else { c::ORANGE_TINT })
+                .stroke(Stroke::new(1.0, color))
+                .corner_radius(CornerRadius::same(12))
+                .inner_margin(egui::Margin::symmetric(12, 7))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(format!("{} {name}: {}", if ok { "\u{2713}" } else { "\u{2717}" }, if ok { yes } else { no }))
+                            .font(strong())
+                            .color(color),
+                    );
+                });
         };
-        let note = format!("{}\n{state}", self.t("amd_suite_note"));
+        let (yes, no) = (self.t("pkg_downloaded"), self.t("pkg_missing"));
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+            let suite_name = match st.as_ref().and_then(|s| s.version.clone()) {
+                Some(v) => format!("{} {v}", self.t("amd_pkg_suite")),
+                None => self.t("amd_pkg_suite").to_owned(),
+            };
+            chip(ui, suite_name, st.as_ref().is_some_and(|s| s.present), yes, no);
+            chip(ui, "Mochi".to_owned(), st.as_ref().is_some_and(|s| s.mochi), yes, no);
+            chip(ui, "XeSS".to_owned(), st.as_ref().is_some_and(|s| s.xess), yes, no);
+            chip(ui, self.t("amd_pkg_author").to_owned(), st.as_ref().is_some_and(|s| s.author_launcher), yes, no);
+            chip(
+                ui,
+                self.t("amd_weights").to_owned(),
+                st.as_ref().is_some_and(|s| s.weights),
+                self.t("amd_weights_yes"),
+                self.t("amd_weights_no"),
+            );
+            chip(
+                ui,
+                self.t("amd_pkg_proxy").to_owned(),
+                st.as_ref().is_some_and(|s| s.staged),
+                self.t("amd_helper_ready"),
+                self.t("amd_helper_next"),
+            );
+        });
+        ui.add_space(12.0);
         let busy = self.task.is_some();
+        let missing: Vec<String> = match &st {
+            Some(st) => {
+                let mut m = Vec::new();
+                if !st.present {
+                    m.push("suite".to_owned());
+                }
+                if !st.mochi {
+                    m.push("mochi".to_owned());
+                }
+                if !st.author_launcher {
+                    m.push("launcher".to_owned());
+                }
+                m
+            }
+            None => vec!["suite".into(), "mochi".into(), "launcher".into()],
+        };
+        let weights_missing = !st.as_ref().is_some_and(|s| s.weights);
+        let author_present = st.as_ref().is_some_and(|s| s.author_launcher);
         let mut get: Option<Vec<String>> = None;
         let mut open_author = false;
         let mut open_folder = false;
-        let (get_all, get_suite, get_mochi, get_author, open_author_label, open_folder_label) = (
-            self.t("amd_suite_get").to_owned(),
+        let (get_missing, get_suite, get_mochi, get_author, open_author_label, open_folder_label, ready_label) = (
+            self.t("amd_get_missing").to_owned(),
             self.t("amd_pkg_get_suite").to_owned(),
             self.t("amd_pkg_get_mochi").to_owned(),
             self.t("amd_pkg_get_author").to_owned(),
             self.t("amd_author_open").to_owned(),
             self.t("amd_folder_open").to_owned(),
+            self.t("amd_ready").to_owned(),
         );
-        let author_present = st.as_ref().is_some_and(|s| s.author_launcher);
-        card(ui, self.t("amd_suite"), &note, amd && !busy && self.root.layer.is_some(), |ui| {
-            if button(ui, &get_all, true, 220.0, 38.0).clicked() {
-                get = Some(vec!["suite".into(), "mochi".into(), "launcher".into()]);
-            }
-            if button(ui, &get_suite, false, 190.0, 38.0).clicked() {
-                get = Some(vec!["suite".into()]);
-            }
-            if button(ui, &get_mochi, false, 190.0, 38.0).clicked() {
-                get = Some(vec!["mochi".into()]);
-            }
-            if button(ui, &get_author, false, 220.0, 38.0).clicked() {
-                get = Some(vec!["launcher".into()]);
-            }
-            if author_present && button(ui, &open_author_label, false, 240.0, 38.0).clicked() {
-                open_author = true;
-            }
-            if button(ui, &open_folder_label, false, 190.0, 38.0).clicked() {
-                open_folder = true;
-            }
+        card(ui, self.t("amd_suite"), self.t("amd_neural_short"), amd && !busy && self.root.layer.is_some(), |ui| {
+            ui.vertical(|ui| {
+                // The one main button: the next step, named.
+                if !missing.is_empty() {
+                    if button(ui, &get_missing, true, 280.0, 42.0).clicked() {
+                        get = Some(missing.clone());
+                    }
+                } else if weights_missing {
+                    if button(ui, &open_author_label, true, 320.0, 42.0).clicked() {
+                        open_author = true;
+                    }
+                } else {
+                    ui.label(RichText::new(format!("\u{2713} {ready_label}")).font(semi(16.0)).color(c::NEON_BLUE));
+                }
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                    if button(ui, &get_suite, false, 0.0, 32.0).clicked() {
+                        get = Some(vec!["suite".into()]);
+                    }
+                    if button(ui, &get_mochi, false, 0.0, 32.0).clicked() {
+                        get = Some(vec!["mochi".into()]);
+                    }
+                    if button(ui, &get_author, false, 0.0, 32.0).clicked() {
+                        get = Some(vec!["launcher".into()]);
+                    }
+                    if author_present && !missing.is_empty() && !weights_missing && button(ui, &open_author_label, false, 0.0, 32.0).clicked() {
+                        open_author = true;
+                    }
+                    if button(ui, &open_folder_label, false, 0.0, 32.0).clicked() {
+                        open_folder = true;
+                    }
+                });
+            });
         });
         if let Some(task) = &self.task
             && let Work::AmdNeural(_) = task.work
@@ -5572,13 +5869,9 @@ impl App {
             paths::open(&folder.display().to_string());
         }
         if open_author {
-            // Execucao de terceiro so aqui: clique dele, dialogo
-            // dizendo o que e, hash pinado reconferido no Then.
-            self.ask(
-                self.t("m_amd_author_open").to_owned(),
-                Kind::Question,
-                Then::OpenAuthorLauncher,
-            );
+            // Third-party execution only here: his click, a dialog
+            // saying what it is, pinned hash rechecked in the Then.
+            self.ask(self.t("m_amd_author_open").to_owned(), Kind::Question, Then::OpenAuthorLauncher);
         }
         if let Some(packages) = get {
             if let Some(info) = paths::game_running_info() {
@@ -5591,53 +5884,61 @@ impl App {
                     .map(|a| a.bytes)
                     .sum();
                 let mb = (bytes >> 20).to_string();
-                let ask = fmt(
-                    self.t("m_amdneural_get"),
-                    &[amdneural::SUITE_VERSION, &mb, &dir, amdneural::PAGE],
-                );
+                let ask = fmt(self.t("m_amdneural_get"), &[amdneural::SUITE_VERSION, &mb, &dir, amdneural::PAGE]);
                 self.ask(ask, Kind::Question, Then::AmdNeural(packages));
             }
         }
-        // Passo a passo dos pesos, sempre visivel nesta aba.
-        banner(ui, self.t("amd_weights_steps"), false);
-        if self.s.on("amd_neural")
-            && self.s.get("amd_neural_runtime") != "off"
-            && st.as_ref().is_some_and(|s| s.present && !s.weights)
-        {
+        // Weights step by step only while they are missing.
+        if weights_missing {
+            banner(ui, self.t("amd_weights_steps"), false);
+        }
+        if self.s.on("amd_neural") && self.s.get("amd_neural_runtime") != "off" && st.as_ref().is_some_and(|s| s.present && !s.weights) {
             banner(ui, self.t("amd_weights_warn"), true);
         }
         self.toggle_card(ui, "amd_neural", "amd_neural", "amd_neural_note", amd);
         let neural_on = self.s.on("amd_neural");
-        // Suite, runtime e FG separados: FG sem neural e neural sem
-        // FG sao escolhas reais, nao um interruptor so.
         self.picker_card(ui, "amd_neural_runtime", "amd_neural_runtime", "amd_neural_runtime_note", amd && neural_on);
-        self.picker_card(ui, "amd_neural_fg", "amd_neural_fg", "amd_neural_fg_note", amd && neural_on);
-        if neural_on && self.s.get("amd_neural_fg") != "off" {
-            banner(ui, self.t("amd_fg_sync"), false);
-        }
         self.picker_card(ui, "amd_neural_preset", "amd_neural_preset", "amd_neural_preset_note", amd && neural_on);
-        self.picker_card(ui, "amd_neural_passes", "amd_neural_passes", "amd_neural_passes_note", amd && neural_on);
-        self.picker_card(ui, "amd_neural_scale", "amd_neural_scale", "amd_neural_scale_note", amd && neural_on);
-        head(ui, self.t("grp_amd_latency"), false);
-        self.toggle_card(ui, "antilag2", "amd_antilag", "amd_antilag_note", amd);
-        head(ui, self.t("grp_amd_image"), false);
-        self.toggle_card(ui, "anisotropy_16x", "aniso16", "aniso16_note", amd);
-        let gpu = self.hw.as_ref().map(|h| (h.gpu.as_str(), h.vram_gb));
-        if play::amd_texture_distance_visible(gpu) {
-            self.toggle_card(ui, "amd_texture_distance", "amd_texdist", "amd_texdist_note", amd);
-        }
-        self.toggle_card(ui, "lens_prepass_skip", "cell_lens_prepass_skip", "cell_lens_prepass_skip_note", amd);
-        head(ui, self.t("grp_amd_frames"), false);
-        self.picker_card(ui, "fsr_fg_pacing", "fsr_fg_pacing", "fsr_fg_pacing_note", amd);
-        self.toggle_card(ui, "fsr_fg_proxy", "cell_fsr_fg_proxy", "cell_fsr_fg_proxy_note", amd);
-        head(ui, self.t("grp_amd_rt"), false);
-        let was_rt_reduced = self.s.on("rt_reduced");
-        self.toggle_card(ui, "rt_reduced", "cell_rt_reduced", "cell_rt_reduced_note", amd);
-        if was_rt_reduced && !self.s.on("rt_reduced") && let Some(layer) = &self.root.layer
-            && let Err(e) = play::rt_reduced_off(layer, self.s.get("game_dir"))
-        {
-            eprintln!("reduced ray tracing not put back: {e}");
-        }
+        egui::CollapsingHeader::new(RichText::new(self.t("amd_fine_tuning")).font(strong()).color(c::TEXT))
+            .default_open(false)
+            .show(ui, |ui| {
+                self.picker_card(ui, "amd_neural_passes", "amd_neural_passes", "amd_neural_passes_note", amd && neural_on);
+                self.picker_card(ui, "amd_neural_scale", "amd_neural_scale", "amd_neural_scale_note", amd && neural_on);
+            });
+        ui.add_space(12.0);
+        // The long explanation, folded: licence, antivirus, weights.
+        let state = match &st {
+            Some(st) => match (&st.version, st.present) {
+                (Some(v), true) => fmt(self.t("amd_suite_state_on"), &[v, &dir]),
+                (None, true) => fmt(self.t("amd_suite_state_present"), &[&dir]),
+                _ => fmt(self.t("amd_suite_state_none"), &[&dir]),
+            },
+            None => self.t("m_no_layer").to_owned(),
+        };
+        let details = format!("{state}\n\n{}\n\n{}", self.t("amd_suite_note"), self.t("amd_neural_note"));
+        egui::CollapsingHeader::new(RichText::new(self.t("amd_details")).font(strong()).color(c::TEXT))
+            .default_open(false)
+            .show(ui, |ui| {
+                ui.add(egui::Label::new(RichText::new(details).font(desc()).color(c::SUB)).wrap());
+            });
+    }
+
+    /// Frame Warp: shows the camera turn a frame earlier. It is
+    /// not FPS, and it pauses with frame generation unless the
+    /// second switch says otherwise. Keys per the engine contract.
+    fn page_warp(&mut self, ui: &mut egui::Ui) {
+        head(ui, self.t("nav_warp"), true);
+        banner(ui, self.t("warp_note"), false);
+        self.toggle_card(ui, "frame_warp", "warp_on", "warp_on_note", true);
+        self.toggle_card(ui, "frame_warp_with_fg", "warp_with_fg", "warp_with_fg_note", true);
+        head(ui, self.t("warp_grp_edges"), false);
+        self.picker_card(ui, "frame_warp_edge", "warp_edge", "warp_edge_note", true);
+        self.picker_card(ui, "frame_warp_smoothing", "warp_smoothing", "warp_smoothing_note", true);
+        self.picker_card(ui, "frame_warp_pad_dps", "warp_pad", "warp_pad_note", true);
+        self.picker_card(ui, "frame_warp_overscan", "warp_overscan", "warp_overscan_note", true);
+        self.picker_card(ui, "frame_warp_strength", "warp_strength", "warp_strength_note", true);
+        self.picker_card(ui, "frame_warp_max_deg", "warp_max_deg", "warp_max_deg_note", true);
+        self.picker_card(ui, "frame_warp_fov", "warp_fov", "warp_fov_note", true);
     }
 
     /// V4.27 Fixes (paridade Jaxe): os fixes que ja existiam espalhados,
@@ -5647,17 +5948,19 @@ impl App {
     /// so tem o warp Reflex NVIDIA (precisa da DLL do usuario); um
     /// passe de present proprio com fonte de mouse e trabalho de motor
     /// grande, nao um botao.
-    fn page_fixes(&mut self, ui: &mut egui::Ui) {
-        head(ui, self.t("tab_fixes"), false);
+    fn fixes_block(&mut self, ui: &mut egui::Ui) {
+        head(ui, self.t("tab_fixes"), true);
         banner(ui, self.t("fixes_note"), false);
         self.toggle_card(ui, "weather_fix", "weather", "weather_note", true);
         self.toggle_card(ui, "rt_omm", "rt_omm", "rt_omm_note", true);
         self.toggle_card(ui, "compiler_guard", "cell_compiler_guard", "cell_compiler_guard_note", true);
         self.toggle_card(ui, "crash_minidump", "crash_minidump", "crash_minidump_note", true);
         self.toggle_card(ui, "memory_check", "mem_check", "mem_check_note", true);
-        banner(ui, self.t("fixes_warp_note"), false);
+    }
 
-        head(ui, self.t("grp_changelog"), false);
+    /// Novidades: changelog, switch guide and export/import.
+    fn news_block(&mut self, ui: &mut egui::Ui) {
+        head(ui, self.t("grp_changelog"), true);
         let changelog = if self.lang.code() == "pt" {
             include_str!("../../../CHANGELOG.md")
         } else {
@@ -5737,7 +6040,7 @@ impl App {
             }
         });
         if go_advanced {
-            self.page = 5;
+            self.go_view(5, "");
         }
 
         head(ui, self.t("grp_export"), false);
@@ -6255,25 +6558,30 @@ impl App {
         self.s.set("store_owned", if focused { owned.as_str() } else { owned.trim() });
     }
 
+    /// The mods folders as last read (Mods and the FG page's
+    /// OptiScaler status share the cache; leaving both re-reads).
+    fn mods_view_cached(&mut self, layer: &paths::Layer) -> ModsView {
+        match &self.mods_view {
+            Some(v) => v.clone(),
+            None => {
+                let dirs = mods::dirs(layer);
+                let list = mods::list(&dirs);
+                let log = std::fs::read(layer.home.join("logs").join("play.log")).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+                let radio = mods::radio_state_of(layer, &dirs);
+                let v = ModsView { failures: mods::failures(&log), dirs, list, opti: optiscaler::state(&layer.bin), radio };
+                self.mods_view = Some(v.clone());
+                v
+            }
+        }
+    }
+
     fn page_mods(&mut self, ui: &mut egui::Ui) {
         self.store_cards(ui);
         let Some(layer) = self.root.layer.clone() else {
             banner(ui, self.t("m_no_layer"), true);
             return;
         };
-        let view = match &self.mods_view {
-            Some(v) => v.clone(),
-            None => {
-                let dirs = mods::dirs(&layer);
-                let list = mods::list(&dirs);
-                let log = std::fs::read(layer.home.join("logs").join("play.log")).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
-                let radio = mods::radio_state_of(&layer, &dirs);
-                let v = ModsView { failures: mods::failures(&log), dirs, list, opti: optiscaler::state(&layer.bin), radio };
-                self.mods_view = Some(v.clone());
-                v
-            }
-        };
-        self.optiscaler_cards(ui, &layer, &view.opti);
+        let view = self.mods_view_cached(&layer);
         self.spotify_card(ui, &layer, &view.radio);
         head(ui, self.t("grp_mods"), false);
         self.toggle_card(ui, "mods", "mods_load", "mods_load_note", true);
@@ -6416,7 +6724,7 @@ impl App {
     /// installed: it can always be turned off.
     fn optiscaler_cards(&mut self, ui: &mut egui::Ui, layer: &paths::Layer, st: &optiscaler::State) {
         use optiscaler::Part;
-        head(ui, self.t("grp_fg_tools"), false);
+        head(ui, self.t("grp_opti_status"), false);
         let busy = self.task.is_some();
         let (on_word, off_word) = (self.t("on"), self.t("off"));
         let installed = st.manifest.optiscaler.is_some();
@@ -6903,7 +7211,6 @@ impl App {
         self.support_section(ui);
         head(ui, self.t("grp_files"), false);
         self.toggle_card(ui, "save_backup", "save_backup", "save_backup_note", true);
-        self.toggle_card(ui, "memory_check", "mem_check", "mem_check_note", true);
         head(ui, self.t("grp_measure"), false);
         let mut act = "";
         {
@@ -7009,12 +7316,6 @@ impl App {
         self.cache_folder_card(ui, bw);
         self.tdr_card(ui, bw);
         head(ui, self.t("grp_launcher"), false);
-        self.profiles_card(ui, bw);
-        card(ui, self.t("t_reset"), self.t("t_reset_note"), true, |ui| {
-            if button(ui, self.t("b_reset"), false, bw, 32.0).clicked() {
-                act = "reset";
-            }
-        });
         card(ui, self.t("t_upstream"), self.t("t_upstream_note"), true, |ui| {
             if button(ui, self.t("b_open"), false, bw, 32.0).clicked() {
                 act = "page";
@@ -7072,7 +7373,6 @@ impl App {
                 }
             }
         });
-        self.toggle_card(ui, "check_updates", "check_updates", "check_updates_note", true);
         if let Some(rel) = catalog_pick {
             let text = fmt(self.t("upd_install_ask"), &[&rel.tag, &self.root.display_version]);
             self.ask(text, Kind::Info, Then::Update(rel));
@@ -7195,7 +7495,6 @@ impl App {
                     self.folder_rx = Some((rx, "import"));
                 }
             }
-            "reset" => self.ask(self.t("m_reset"), Kind::Question, Then::Reset),
             "page" => paths::open(paths::REPO_URL),
             _ => {}
         }
@@ -7243,53 +7542,47 @@ impl eframe::App for App {
         self.poll(&ctx);
         let enter = self.keys(&ctx);
         let win = ctx.content_rect();
-        let inicio = area_of(self.page) == 0;
+        // Jaxe shell: sidebar full height, bottom PLAY bar, right
+        // inspector always, header over the centre, centre scrolls
+        // per view.
+        egui::Panel::left("sidebar").exact_size(sidebar_width(win.width())).resizable(false).frame(egui::Frame::new().fill(c::SIDE)).show(ui, |ui| self.sidebar(ui));
+        egui::Panel::bottom("playbar").exact_size(playbar_height()).resizable(false).frame(egui::Frame::new().fill(c::SIDE)).show(ui, |ui| self.playbar(ui, &ctx));
+        egui::Panel::right("inspector").exact_size(inspector_width(win.width())).resizable(false).frame(egui::Frame::new().fill(c::SIDE)).show(ui, |ui| self.inspector(ui));
         egui::Panel::top("header").exact_size(chrome_height(win.width())).frame(egui::Frame::new().fill(c::BASE)).show(ui, |ui| self.header(ui));
-        if !inicio {
-            // The summary dock (with its PLAY) lives on the other
-            // areas; Inicio's hero carries the only PLAY there.
-            egui::Panel::right("dock").exact_size(dock_width(win.width())).resizable(false).frame(egui::Frame::new().fill(c::SIDE)).show(ui, |ui| self.command_dock(ui, &ctx));
-        }
         egui::CentralPanel::default().frame(egui::Frame::new().fill(c::PAGE)).show(ui, |ui| {
-            // One scroll state per area: switching areas starts at its hero,
-            // never halfway down with the heading cut off under the tab bar.
-            let bucket = (area_of(self.page), win.width() < 1024.0, win.height() < 640.0);
+            let view = view_of(self.page, self.section);
+            let bucket = (view, win.width() < 1024.0, win.height() < 640.0);
             let reset_scroll = bucket != self.scroll_bucket;
             self.scroll_bucket = bucket;
-            let mut scroll = egui::ScrollArea::vertical().id_salt(("area", area_of(self.page))).auto_shrink([false, false]);
+            let mut scroll = egui::ScrollArea::vertical().id_salt(("view", view)).auto_shrink([false, false]);
             if reset_scroll {
                 scroll = scroll.vertical_scroll_offset(0.0);
             }
             scroll.show(ui, |ui| {
-                let margin = if inicio {
-                    egui::Margin { left: 24, right: 24, top: 16, bottom: 16 }
-                } else {
-                    egui::Margin { left: 32, right: 32, top: 24, bottom: 28 }
-                };
-                egui::Frame::new().inner_margin(margin).show(ui, |ui| {
-                    let content_w = content_width_for(win.width(), inicio);
+                egui::Frame::new().inner_margin(egui::Margin { left: 24, right: 24, top: 16, bottom: 20 }).show(ui, |ui| {
+                    let content_w = content_width_for(win.width());
                     ui.set_width(content_w);
                     ui.set_max_width(content_w);
-                    self.area_content(ui);
+                    self.view_content(ui);
                 });
             });
         });
-        // Tab crossfade: a short fade over the content (paint only,
-        // input already landed); reduced motion switches instantly.
+        // View crossfade: paint only, input already landed; reduced
+        // motion switches instantly.
         if !motion::reduced() {
             let t = self.area_changed_at.elapsed().as_secs_f32() / 0.14;
             if t < 1.0 && self.opened_at.elapsed().as_secs_f32() > 0.8 {
                 let fade_rect = Rect::from_min_max(
-                    pos2(win.left(), win.top() + chrome_height(win.width())),
-                    win.max,
+                    pos2(win.left() + sidebar_width(win.width()), win.top() + chrome_height(win.width())),
+                    pos2(win.right() - inspector_width(win.width()), win.bottom() - playbar_height()),
                 );
                 ui.painter().rect_filled(fade_rect, CornerRadius::ZERO, alpha(c::PAGE, (120.0 * (1.0 - motion::ease_out(t))) as u8));
                 ctx.request_repaint();
             }
         }
-        self.s.set("last_tab", PAGES[self.page].0);
-        // The mods folders read again when Jogo e Mod is next shown.
-        if area_of(self.page) != 4 {
+        self.s.set("last_tab", last_tab_value(self.page, self.section));
+        // The mods folders read again when Mods/FG is next shown.
+        if !matches!((self.page, self.section), (6, _) | (2, "fg")) {
             self.mods_view = None;
         }
         if enter && self.root.layer.is_some() {
@@ -7374,19 +7667,20 @@ mod ui_tests {
 
     #[test]
     fn search_folds_accents_and_only_navigates_to_real_pages() {
-        let entries: Vec<(String, usize)> = vec![
-            ("Gr\u{e1}fico".into(), 1),
-            ("Detalhe de textura".into(), 2),
-            ("Comparador A/B".into(), 7),
+        let entries: Vec<(String, usize, &'static str)> = vec![
+            ("Gr\u{e1}fico".into(), 1, ""),
+            ("Detalhe de textura".into(), 2, ""),
+            ("Comparador A/B".into(), 7, ""),
         ];
         assert_eq!(search_filter(&entries, "grafico"), vec![0]);
         assert_eq!(search_filter(&entries, "TEXTURA"), vec![1]);
         assert_eq!(search_filter(&entries, "  "), Vec::<usize>::new());
         assert_eq!(search_filter(&entries, "xyz"), Vec::<usize>::new());
-        // Every indexed option names a real text and a real page, once.
+        // Every indexed option names a real text and a real view, once.
         let mut seen = std::collections::HashSet::new();
-        for (key, page) in SEARCH_INDEX {
+        for (key, page, section) in SEARCH_INDEX {
             assert!(*page < PAGES.len(), "{key}: page {page}");
+            assert!(valid_section(*page, section), "{key}: view {page}:{section}");
             assert_ne!(text(Lang::En, key), *key, "{key}: no English text");
             assert!(seen.insert(*key), "{key}: indexed twice");
         }
@@ -7443,56 +7737,55 @@ mod ui_tests {
 
     #[test]
     fn chrome_and_dock_fit_default_and_minimum() {
-        assert_eq!(chrome_height(1280.0), 68.0);
-        assert_eq!(chrome_height(1024.0), 68.0);
-        assert_eq!(chrome_height(760.0), 112.0);
-        assert_eq!(dock_width(1280.0), 320.0);
-        assert_eq!(dock_width(940.0), 272.0);
-        assert_eq!(dock_width(760.0), 232.0);
-        // Inicio has no dock: the full width less 24px margins.
-        assert_eq!(content_width_for(1280.0, true), 1232.0);
-        assert_eq!(content_width_for(1280.0, false), 896.0);
-        // Content keeps room for the widest control row (picker 250, FPS
-        // slider block ~290) plus margins, even at the minimum window.
-        assert!(content_width_for(760.0, false) >= 460.0);
+        // Jaxe shell metrics: header 60, playbar 76, sidebar and
+        // inspector always visible, centre keeps room for the widest
+        // control row (picker 300 + card margins) at both sizes.
+        assert_eq!(chrome_height(1280.0), 60.0);
+        assert_eq!(chrome_height(760.0), 60.0);
+        assert_eq!(playbar_height(), 76.0);
+        assert_eq!(sidebar_width(1280.0), 228.0);
+        assert_eq!(sidebar_width(940.0), 184.0);
+        assert_eq!(sidebar_width(760.0), 64.0);
+        assert_eq!(inspector_width(1280.0), 320.0);
+        assert_eq!(inspector_width(1024.0), 272.0);
+        assert_eq!(inspector_width(760.0), 232.0);
+        assert_eq!(content_width_for(1280.0), 684.0);
+        assert!(content_width_for(760.0) >= 400.0, "{}", content_width_for(760.0));
     }
 
     #[test]
     fn inicio_first_screen_is_whole_at_1280x800() {
-        // Hero + Quality header + five equal cards in one row +
-        // readiness strip fit the default window with no scroll.
-        assert!(inicio_first_screen_h(1280.0, 800.0) <= 800.0, "{}", inicio_first_screen_h(1280.0, 800.0));
-        assert_eq!(inicio_hero_h(1232.0), 340.0);
+        // Hero + Quality header + preset cards + readiness in the
+        // centre column between sidebar and inspector; the cards
+        // wrap to two rows there and the page scrolls -- what must
+        // hold is readable card width and a hero that fits its text.
+        assert_eq!(inicio_hero_h(content_width_for(1280.0)), 216.0);
+        assert_eq!(inicio_card_cols(content_width_for(1280.0), 5), 3);
         assert_eq!(inicio_card_cols(1232.0, 5), 5);
-        assert_eq!(inicio_card_cols(1232.0, 4), 4);
-        assert_eq!(inicio_card_cols(852.0, 5), 3);
-        assert_eq!(inicio_card_cols(560.0, 5), 2);
-        let card_w: f32 = (1232.0 - 14.0 * 4.0) / 5.0;
-        assert!((card_w - 235.2).abs() < 0.01);
-        // Card proportion stays landscape, never a square.
+        assert_eq!(inicio_card_cols(560.0, 5), 3);
+        assert_eq!(inicio_card_cols(480.0, 5), 2);
+        let content_w = content_width_for(1280.0);
+        let card_w: f32 = (content_w - 14.0 * 2.0) / 3.0;
+        assert!(card_w >= 200.0, "card {card_w}");
         let ratio = card_w / INICIO_CARD_H;
-        assert!((1.1..1.45).contains(&ratio), "ratio {ratio}");
+        assert!((1.0..1.45).contains(&ratio), "ratio {ratio}");
+        // First screen accounting stays honest about the shell.
+        assert!(inicio_first_screen_h(1280.0, 800.0) > 800.0 - chrome_height(1280.0) - playbar_height());
     }
 
     #[test]
     fn dock_compact_rows_end_above_the_pinned_phrase() {
-        // Minimum window: content height 540-112 = 428, compact dock.
-        // Title/seal/summary/close-on-play end at 262; the phrase is pinned
-        // at height-168 = 270, LivePix at -150 and PLAY at -88.
-        let height = 540.0 - 112.0;
-        let rows_end = 10.0 + 12.0 + 50.0 + 8.0 + 4.0 * (18.0 + 4.0) + 4.0 + 52.0;
-        assert!(rows_end < height - 168.0, "rows {rows_end} vs phrase {}", height - 168.0);
-        assert!(height - 150.0 + 52.0 <= height - 88.0, "LivePix above PLAY, no overlap");
-        assert!(height - 88.0 + 64.0 <= height - 16.0, "PLAY inside the dock");
-        // Usual window: 800-68 = 732, stacked summary rows, top 3 fits.
-        let height = 800.0 - 68.0;
-        let rows_end = 22.0 + 18.0 + 68.0 + 20.0 + 4.0 * (32.0 + 9.0) + 4.0 + 76.0;
-        assert!(rows_end < height - 168.0, "rows {rows_end} vs phrase {}", height - 168.0);
-        assert!(top3_fits(rows_end, height, 3), "top 3 fits the usual dock");
-        // Minimum window: no room, the block is omitted, never overlapped.
-        let height = 540.0 - 112.0;
-        let rows_end = 10.0 + 12.0 + 50.0 + 8.0 + 4.0 * (18.0 + 4.0) + 4.0 + 52.0;
+        // Inspector at the minimum window: 540 - header - playbar.
+        let height = 540.0 - chrome_height(760.0) - playbar_height();
+        // Title/seal/5 summary rows/about/close end above the phrase
+        // pinned at height-72; LivePix below it, no overlap.
+        let rows_end = 10.0 + 12.0 + 50.0 + 10.0 + 5.0 * (20.0 + 4.0) + 6.0 + 10.0 + 52.0 + 4.0 + 44.0;
+        assert!(rows_end <= height - 72.0 + 44.0, "rows {rows_end} vs height {height}");
         assert!(!top3_fits(rows_end, height, 3), "top 3 omitted at the minimum");
+        // Usual window: room for the top 3 above LivePix/phrase.
+        let height = 800.0 - chrome_height(1280.0) - playbar_height();
+        let rows_end = 18.0 + 18.0 + 64.0 + 16.0 + 5.0 * (24.0 + 4.0) + 6.0 + 10.0 + 72.0 + 4.0 + 64.0;
+        assert!(top3_fits(rows_end, height, 3), "top 3 fits the usual inspector");
         assert!(!top3_fits(rows_end, height, 0), "no donors, no block");
         assert_eq!(top3_height(1), 52.0);
         assert_eq!(top3_height(9), top3_height(3));
@@ -7532,13 +7825,37 @@ mod ui_tests {
     }
 
     #[test]
-    fn areas_group_every_functional_page_once() {
-        let grouped: Vec<usize> = (0..PAGES.len()).map(area_of).collect();
-        assert_eq!(grouped, vec![0, 1, 1, 3, 3, 5, 4, 6, 2, 6]);
-        assert_eq!(AREAS.len(), 7);
-        for (_, _, _, first) in AREAS {
-            assert!(first < PAGES.len());
+    fn sidebar_reaches_every_page_and_view_is_valid() {
+        assert_eq!(SIDEBAR.len(), 13);
+        // Every functional page is reachable; page 4 (F10 options)
+        // rides in the Controles view, the rest have their own row.
+        for page in 0..PAGES.len() {
+            if page == 4 {
+                continue;
+            }
+            assert!(SIDEBAR.iter().any(|v| v.4 == page), "page {page} unreachable");
         }
+        // No duplicated view, labels/descriptions are real texts.
+        let mut seen = std::collections::HashSet::new();
+        for view in SIDEBAR {
+            assert!(seen.insert((view.4, view.5)), "view {} duplicated", view.0);
+            assert_ne!(text(Lang::En, view.1), view.1, "{}: label", view.0);
+            assert_ne!(text(Lang::En, view.2), view.2, "{}: desc", view.0);
+            assert_eq!(view_of(view.4, view.5), SIDEBAR.iter().position(|v| v.0 == view.0).unwrap());
+        }
+        // Ctrl+1..9 / --page land on each page's first view.
+        assert_eq!(default_section(0), "");
+        assert_eq!(default_section(2), "");
+        assert_eq!(default_section(9), "");
+        // last_tab round-trips, and old values still parse.
+        for view in SIDEBAR {
+            assert_eq!(parse_last_tab(&last_tab_value(view.4, view.5)), (view.4, view.5), "{}", view.0);
+        }
+        assert_eq!(parse_last_tab("display"), (1, ""));
+        assert_eq!(parse_last_tab("amd"), (8, ""));
+        assert_eq!(parse_last_tab("quality:fg"), (2, "fg"));
+        assert_eq!(parse_last_tab("quality:bogus"), (2, ""));
+        assert_eq!(parse_last_tab(""), (0, ""));
     }
 
     #[test]

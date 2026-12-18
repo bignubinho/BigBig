@@ -37,6 +37,12 @@ pub enum Target {
     ReflexWarp,
     /// AMD Radeon Anti-Lag 2 (`clancy_gpu::antilag`): 0 off, 1 on.
     AntiLag2,
+    /// Native Frame Warp on any card (`clancy_gpu::framewarp`): one of
+    /// its nine live settings. No environment variable fixes these rows:
+    /// the launcher seeds the engine from `CLANCY_FRAME_WARP*` at Play
+    /// and writes the same values to this file, so the rows stay
+    /// editable live in F10 (a change overrides the seed for the run).
+    FrameWarp(FwParam),
     /// What answers the title's upscaler (`clancy_gpu::dlss`): 0 the
     /// title's own, 1 DLSS, 2 FSR.
     Upscaler,
@@ -134,6 +140,7 @@ impl Target {
             Target::Reflex => Some("on"),
             Target::ReflexWarp => Some("off"),
             Target::AntiLag2 => Some("off"),
+            Target::FrameWarp(param) => Some(param.default_text()),
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
             Target::TextureDetail => Some("full"),
@@ -157,6 +164,7 @@ impl Target {
             | Target::Reflex
             | Target::ReflexWarp
             | Target::AntiLag2
+            | Target::FrameWarp(_)
             | Target::Upscaler
             | Target::DlssRr
             | Target::TitleDenoisers
@@ -193,6 +201,37 @@ pub enum FovView {
     ThirdVehicle,
     FirstOnFoot,
     FirstVehicle,
+}
+
+/// The native Frame Warp's nine live settings (`clancy_gpu::framewarp`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FwParam {
+    On,
+    WithFg,
+    Edge,
+    Smoothing,
+    PadDps,
+    Overscan,
+    Strength,
+    MaxDeg,
+    Fov,
+}
+
+impl FwParam {
+    /// The default's text, as the file and the menu spell it (the
+    /// launcher contract: off, off, inpaint, 35, 200, 4, 100, 6, 70).
+    pub const fn default_text(self) -> &'static str {
+        match self {
+            FwParam::On | FwParam::WithFg => "off",
+            FwParam::Edge => "inpaint",
+            FwParam::Smoothing => "35",
+            FwParam::PadDps => "200",
+            FwParam::Overscan => "4",
+            FwParam::Strength => "100",
+            FwParam::MaxDeg => "6",
+            FwParam::Fov => "70",
+        }
+    }
 }
 
 /// A size as one number, a [`Choice`]'s value for [`Target::OutputSize`]:
@@ -646,6 +685,99 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("CLANCY_ANTILAG2"),
     },
     Setting {
+        key: "frame_warp",
+        page: Page::Picture,
+        label: "Frame Warp",
+        about: "Turns the scene at present by the mouse or pad movement the game has not read yet, so a turn shows about a frame sooner. Any card, no download; the interface stays still. Pauses while frame generation runs unless the next row is on. Turn latency, not more frames.",
+        target: Target::FrameWarp(FwParam::On),
+        choices: SWITCH,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "frame_warp_with_fg",
+        page: Page::Picture,
+        label: "Frame Warp with frame generation",
+        about: "Also turn the picture frame generation reads, before it generates (XeSS tag and the FSR/DLSS kept picture). Generated frames then start from the turn; a seam between real and generated frames is possible. Streamline generation still pauses the warp.",
+        target: Target::FrameWarp(FwParam::WithFg),
+        choices: SWITCH,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "frame_warp_edge",
+        page: Page::Picture,
+        label: "Frame Warp edge fill",
+        about: "What fills the strip a turn uncovers at the screen edge when the overscan margin is not enough: inpaint rebuilds it from a blur of the edge, stretch repeats the edge row, mirror reflects, fade darkens, black is black.",
+        target: Target::FrameWarp(FwParam::Edge),
+        choices: &[c("inpaint", 4.0), c("stretch", 0.0), c("mirror", 1.0), c("fade", 3.0), c("black", 2.0)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "frame_warp_smoothing",
+        page: Page::Picture,
+        label: "Frame Warp smoothing (%)",
+        about: "How much of the last frame's turn is kept while the turn grows, calming uneven mouse reports. When the turn shrinks the warp follows at once, so it never turns twice by what is already in the picture.",
+        target: Target::FrameWarp(FwParam::Smoothing),
+        choices: &[c("0", 0.0), c("20", 20.0), c("35", 35.0), c("50", 50.0), c("70", 70.0)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "frame_warp_pad_dps",
+        page: Page::Picture,
+        label: "Frame Warp pad speed",
+        about: "The pad turn the warp shows, against the reference speed: 200 is the measured turn as it is, lower shows less of it, higher more; off is no pad warp (the mouse still warps).",
+        target: Target::FrameWarp(FwParam::PadDps),
+        choices: &[
+            c("off", 0.0), c("100", 100.0), c("120", 120.0), c("150", 150.0), c("160", 160.0),
+            c("200", 200.0), c("250", 250.0), c("260", 260.0), c("300", 300.0), c("320", 320.0),
+        ],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "frame_warp_overscan",
+        page: Page::Picture,
+        label: "Frame Warp overscan (%)",
+        about: "A permanent zoom kept even at rest, so a turn has margin and no uncovered strip shows; the turn is clamped to that margin. It crops the picture by this much always; 0 keeps the whole picture and lets the edge fill cover the strip.",
+        target: Target::FrameWarp(FwParam::Overscan),
+        choices: &[c("0", 0.0), c("2", 2.0), c("4", 4.0), c("6", 6.0), c("8", 8.0), c("10", 10.0)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "frame_warp_strength",
+        page: Page::Picture,
+        label: "Frame Warp strength (%)",
+        about: "How much of the pending turn is shown: 100 is all of it, lower keeps the edges calmer, over 100 draws ahead of the turn and can pass the point when stopping.",
+        target: Target::FrameWarp(FwParam::Strength),
+        choices: &[c("50", 50.0), c("75", 75.0), c("90", 90.0), c("100", 100.0), c("110", 110.0), c("125", 125.0)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "frame_warp_max_deg",
+        page: Page::Picture,
+        label: "Frame Warp largest turn (degrees)",
+        about: "The largest turn shown in one frame, per axis. A bigger pending movement is a jump (a cut, a menu), not a turn to show early.",
+        target: Target::FrameWarp(FwParam::MaxDeg),
+        choices: &[c("2", 2.0), c("4", 4.0), c("6", 6.0), c("10", 10.0), c("15", 15.0)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "frame_warp_fov",
+        page: Page::Picture,
+        label: "Frame Warp field of view (degrees)",
+        about: "The vertical field of view the warp assumes; it is not read from the game. A wide assumption turns less than the real turn while aiming, never more and never the wrong way.",
+        target: Target::FrameWarp(FwParam::Fov),
+        choices: &[c("55", 55.0), c("60", 60.0), c("65", 65.0), c("70", 70.0), c("75", 75.0), c("80", 80.0), c("90", 90.0)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
         key: "texture_detail",
         page: Page::Picture,
         label: "Texture detail",
@@ -1015,6 +1147,35 @@ mod picture_effect_tests {
         assert!(peak.choices.iter().all(|c| (200.0..=10_000.0).contains(&c.value)));
         for s in [hdr, white, peak] {
             assert!(!s.target.in_block());
+        }
+    }
+}
+
+#[cfg(test)]
+mod frame_warp_tests {
+    use super::{FwParam, SETTINGS, Target, When};
+
+    #[test]
+    fn the_nine_frame_warp_rows_are_live_with_the_contract_defaults() {
+        let want = [
+            ("frame_warp", FwParam::On, "off"),
+            ("frame_warp_with_fg", FwParam::WithFg, "off"),
+            ("frame_warp_edge", FwParam::Edge, "inpaint"),
+            ("frame_warp_smoothing", FwParam::Smoothing, "35"),
+            ("frame_warp_pad_dps", FwParam::PadDps, "200"),
+            ("frame_warp_overscan", FwParam::Overscan, "4"),
+            ("frame_warp_strength", FwParam::Strength, "100"),
+            ("frame_warp_max_deg", FwParam::MaxDeg, "6"),
+            ("frame_warp_fov", FwParam::Fov, "70"),
+        ];
+        for (key, param, default) in want {
+            let s = SETTINGS.iter().find(|s| s.key == key).unwrap_or_else(|| panic!("{key} missing"));
+            assert_eq!(s.target, Target::FrameWarp(param), "{key}");
+            assert_eq!(s.when, When::Now, "{key} applies live");
+            assert_eq!(s.env, None, "{key} stays editable in F10");
+            assert!(!s.target.in_block(), "{key}");
+            assert_eq!(param.default_text(), default, "{key}");
+            assert!(s.choices.iter().any(|c| c.text == default), "{key} default is a choice");
         }
     }
 }

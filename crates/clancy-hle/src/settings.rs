@@ -30,7 +30,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
 use clancy_game::hooks::SettingsManager;
-use clancy_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, size, size_of};
+use clancy_game::settings::{BLOCK_SIZE, FwParam, Kind, SETTINGS, Setting, Target, When, size, size_of};
 
 pub use catalogue::text as catalogue;
 pub use menu::{
@@ -392,6 +392,14 @@ fn env_with(
         }
         // Also the switch's old numbers, which the documented variable
         // takes: 0 off, 1 on.
+        // The Frame Warp rows name no variable (the launcher seeds the
+        // engine itself, so F10 stays live); by text or number if one
+        // ever does.
+        Target::FrameWarp(_) => match text.trim() {
+            "0" => Some(0.0),
+            "1" => Some(1.0),
+            t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
+        },
         Target::AntiLag2 | Target::ReflexWarp => match text.trim() {
             "0" => Some(0.0),
             "1" => Some(1.0),
@@ -474,6 +482,22 @@ fn nits_value(text: &str, least: f64, most: f64) -> Option<f64> {
     text.trim().parse::<f64>().ok().filter(|v| v.is_finite()).map(|v| v.clamp(least, most))
 }
 
+/// The engine's name for one Frame Warp setting of the table.
+fn framewarp_param(param: FwParam) -> clancy_gpu::framewarp::Param {
+    use clancy_gpu::framewarp::Param;
+    match param {
+        FwParam::On => Param::On,
+        FwParam::WithFg => Param::WithFg,
+        FwParam::Edge => Param::Edge,
+        FwParam::Smoothing => Param::Smoothing,
+        FwParam::PadDps => Param::PadDps,
+        FwParam::Overscan => Param::Overscan,
+        FwParam::Strength => Param::Strength,
+        FwParam::MaxDeg => Param::MaxDeg,
+        FwParam::Fov => Param::Fov,
+    }
+}
+
 /// Gives the layer the value of one of its own options that takes effect
 /// while the title runs (`None`: its default); nothing for the others.
 fn ours(target: Target, value: Option<f64>) {
@@ -486,6 +510,7 @@ fn ours(target: Target, value: Option<f64>) {
         }),
         Target::ReflexWarp => clancy_gpu::latewarp::set(value == Some(1.0)),
         Target::AntiLag2 => clancy_gpu::antilag::set(value == Some(1.0)),
+        Target::FrameWarp(param) => clancy_gpu::framewarp::set(framewarp_param(param), value),
         Target::FrameGeneration => {
             clancy_gpu::dlssfg::ask(value.unwrap_or(0.0) as u32);
         }
@@ -567,6 +592,8 @@ fn ours_status(target: Target) -> String {
         Target::Reflex => clancy_gpu::reflex::status(),
         Target::ReflexWarp => clancy_gpu::latewarp::status(),
         Target::AntiLag2 => clancy_gpu::antilag::status(),
+        Target::FrameWarp(FwParam::On) => clancy_gpu::framewarp::status(),
+        Target::FrameWarp(_) => String::new(),
         Target::FrameGeneration => clancy_gpu::dlssfg::status(),
         Target::Upscaler | Target::UpscalerScale => clancy_gpu::dlss::status(),
         Target::DlssRr => clancy_gpu::dlssd::status(),
@@ -866,7 +893,15 @@ pub fn load(path: PathBuf) {
     }
     for o in &mut opts {
         o.running = o.wanted;
-        if o.def.target != Target::Language || o.written().is_some() {
+        // Frame Warp: a value the environment gave at Play (the
+        // launcher's choices, `extra` last) seeded the engine and
+        // stands over the file at the start; the F10 row stays
+        // editable and a change there overrides it live.
+        let env_seeded = match o.def.target {
+            Target::FrameWarp(param) => clancy_gpu::framewarp::env_overrides(framewarp_param(param)),
+            _ => false,
+        };
+        if !env_seeded && (o.def.target != Target::Language || o.written().is_some()) {
             ours(o.def.target, o.written());
         }
     }
@@ -1161,6 +1196,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::Reflex
             | Target::ReflexWarp
             | Target::AntiLag2
+            | Target::FrameWarp(_)
             | Target::Upscaler
             | Target::DlssRr
             | Target::TitleDenoisers
@@ -1226,6 +1262,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::Reflex
             | Target::ReflexWarp
             | Target::AntiLag2
+            | Target::FrameWarp(_)
             | Target::Upscaler
             | Target::DlssRr
             | Target::TitleDenoisers

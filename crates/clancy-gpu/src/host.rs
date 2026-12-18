@@ -19155,12 +19155,23 @@ impl Host {
             // Reflex 2 Frame Warp (`CLANCY_REFLEX_WARP=1` or F10 toggle): runs via direct NGX
             // whenever frame generation is off (even if Streamline is loaded in standby).
             let prepared_warp = if crate::latewarp::active() && !crate::latewarp::fg_active() && !read_now {
-                crate::latewarp::prepare_frame(hudless, [own.0, own.1], format)
+                crate::latewarp::prepare_frame(hudless.clone(), [own.0, own.1], format)
             } else {
                 None
             };
             let warp_tried = prepared_warp.is_some();
-            let reads = if whole && !warp_tried {
+            // Native Frame Warp (any card, `crate::framewarp`): sampled
+            // once for this real frame. It pauses by itself with frame
+            // generation (unless with_fg, where the drawn back buffer
+            // below is what XeSS tags, already turned), with Streamline
+            // and while the Reflex warp above is active, so the two
+            // warps never turn one frame. A capture frame is not turned.
+            let frame_warp = if read_now {
+                None
+            } else {
+                crate::framewarp::sample([width, height])
+            };
+            let reads = if whole && !warp_tried && frame_warp.is_none() {
                 crate::barriers::ACCESS_COPY_SOURCE
             } else {
                 crate::barriers::ACCESS_SHADER_RESOURCE
@@ -19183,7 +19194,7 @@ impl Host {
             if xess_present {
                 crate::cardzones::layer_own(list, "layer: XeSS frame generation inputs");
             }
-            let exact: Vec<[crate::barriers::Texture; 2]> = if whole && xess_present {
+            let exact: Vec<[crate::barriers::Texture; 2]> = if whole && xess_present && frame_warp.is_none() {
                 shown
                     .layouts()
                     .into_iter()
@@ -19204,13 +19215,15 @@ impl Host {
             // drawn on it scaled, below, as Intel's swap chain takes no HUD-less picture of another size than its
             // back buffer. The depth and motion vectors tagged are held on the list until it has run.
             if whole
+                && frame_warp.is_none()
                 && let Some(inputs) = crate::xefg::tag(list, texture, D3D12_RESOURCE_STATE_COPY_SOURCE, [width, height])
             {
                 copy.hold(Box::new(inputs));
             }
             // The picture: the first plane, then the others over it. With
             // planes drawn, a saved frame is read from the picture.
-            let copy_whole = whole && (!warp_tried || warped.is_some());
+            // A turned scene is drawn, never copied whole.
+            let copy_whole = whole && frame_warp.is_none() && (!warp_tried || warped.is_some());
             let drawn = !copy_whole || !over.is_empty();
             let mut state = D3D12_RESOURCE_STATE_PRESENT;
             let to = |state: &mut D3D12_RESOURCE_STATES, next: D3D12_RESOURCE_STATES| {
@@ -19232,6 +19245,22 @@ impl Host {
                     if let Some((ref warped_tex, warped_state)) = warped {
                         crate::planes::record(self, list, &back, [width, height], format, warped_tex, format, false);
                         crate::latewarp::finish_output(list, warped_tex, warped_state);
+                    } else if let Some(sample) = &frame_warp {
+                        // The scene turned; with no interface plane over
+                        // it, the hudless capture masks the interface
+                        // still. The XeSS tag below then names this
+                        // drawn, turned picture as the hudless one, so
+                        // with_fg generation starts from the turn.
+                        let mask = if over.is_empty() {
+                            hudless.as_ref().map(|h| (h, format))
+                        } else {
+                            None
+                        };
+                        if !crate::planes::record_warp(
+                            self, list, &back, [width, height], format, texture, format, mask, sample, true,
+                        ) {
+                            crate::planes::record(self, list, &back, [width, height], format, texture, format, false);
+                        }
                     } else {
                         crate::planes::record(self, list, &back, [width, height], format, texture, format, false);
                     }
@@ -19302,7 +19331,10 @@ impl Host {
                     crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
                 }
                 crate::xefg::before_present();
-                presented(p.swap_chain.Present(present_interval(), present_flags()));
+                let shown_ok = presented(p.swap_chain.Present(present_interval(), present_flags()));
+                if shown_ok {
+                    crate::framewarp::presented(frame_warp);
+                }
                 if crate::hitch::on() {
                     crate::hitch::since(crate::hitch::What::Present, called);
                 }

@@ -176,6 +176,14 @@ pub fn active() -> bool {
     BASE.load(Ordering::Acquire) != 0
 }
 
+/// Whether a warp wants the sub-frame look state kept fresh: the NVIDIA
+/// Reflex warp or the native Frame Warp (any card). The bridge, the
+/// zoom and the pad rate below are only observed while one of them is
+/// on, so the gate names both.
+fn warp_input_wanted() -> bool {
+    clancy_gpu::latewarp::active() || clancy_gpu::framewarp::on()
+}
+
 /// Refreshes the cached radial-wheel state from the 8 ms input poll thread.
 pub fn refresh_radial_wheel_cache() -> bool {
     let open = is_radial_wheel_active();
@@ -203,7 +211,7 @@ pub fn add_motion(dx: i32, dy: i32) {
 
 /// Drops motion not yet given to the camera (the mouse was let go).
 pub fn clear_motion() {
-    if clancy_gpu::latewarp::active() {
+    if warp_input_wanted() {
         let mut bridge = SUBFRAME_BRIDGE.lock().unwrap_or_else(|e| e.into_inner());
         CAM_DX.store(0, Ordering::Relaxed);
         CAM_DY.store(0, Ordering::Relaxed);
@@ -243,7 +251,7 @@ fn take_motion(block: usize) -> (i32, i32) {
     if block != last_block && last_block != 0 && now.saturating_sub(last_us) < BLEND_US {
         return (last_dx, last_dy);
     }
-    let (dx, dy) = if clancy_gpu::latewarp::active() {
+    let (dx, dy) = if warp_input_wanted() {
         let mut bridge = SUBFRAME_BRIDGE.lock().unwrap_or_else(|e| e.into_inner());
         let dx = CAM_DX.swap(0, Ordering::AcqRel);
         let dy = CAM_DY.swap(0, Ordering::AcqRel);
@@ -310,7 +318,8 @@ fn compute_stick_subframe(
 
 /// Peeks unconsumed sub-frame look input `(dHeading_rad, dPitch_rad, kind)`
 /// accumulated since the title's last `look_pull` simulation tick, for Reflex 2
-/// Frame Warp (`clancy_gpu::latewarp`).
+/// Frame Warp (`clancy_gpu::latewarp`) and the native Frame Warp
+/// (`clancy_gpu::framewarp`, which adapts the heading sign itself).
 ///
 /// - For mouse (Direct 1:1 camera): reads `CAM_DX`/`CAM_DY` without clearing
 ///   them so RAGE still consumes the exact counts on its next tick.
@@ -424,7 +433,7 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     // SAFETY: `after_code`'s return-address slot on the stack.
     unsafe { *slot = ret };
 
-    if clancy_gpu::latewarp::active() && !cached_radial_wheel_active() {
+    if warp_input_wanted() && !cached_radial_wheel_active() {
         observe_look_block(block);
     }
 
@@ -583,11 +592,16 @@ pub unsafe fn install(base: usize) {
     BASE.store(base, Ordering::Release);
     // SAFETY: the caller's promise; `hook_entry` checks the 8-byte prologue again.
     match unsafe { callhook::hook_entry(base + LOOK_PULL, &LOOK_PULL_PROLOGUE, look_entered) } {
-        Ok(()) => tracing::info!(
+        Ok(()) => {
+            // The native Frame Warp reads the same pending movement;
+            // registered here, where the hook's presence is known.
+            clancy_gpu::framewarp::set_input_source(subframe_look_delta, active);
+            tracing::info!(
             at = format_args!("{:#x}", PREFERRED + LOOK_PULL),
             radians_per_count = *CAMERA_SENS,
             "mouse camera: direct 1:1 camera hook installed (CLANCY_MOUSE_CAMERA=direct)"
-        ),
+            )
+        }
         Err(e) => {
             BASE.store(0, Ordering::Release);
             tracing::warn!(error = %e, "mouse camera: hook not placed; the mouse stays on the right stick");

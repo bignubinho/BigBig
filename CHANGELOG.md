@@ -11,6 +11,42 @@ Base: Clancy oficial v1.8.3, fork lado a lado, oficial intacto como rollback.
 Hardware de medição: RX 9070 16 GB + Ryzen 5 5600 + 32 GB DDR4-3200,
 2560×1440. Meta: tudo no full, 35 fps nativos, sem gráfico feio.
 
+## V4.29 - launcher novo estilo Jaxe, Frame Warp e Dynamic MFG
+
+- **Launcher refeito (réplica do Jaxe, cores do BIGBIG)**: menu
+  lateral com busca e 13 áreas (Jogar, Gráficos, Detalhe, Geração
+  de quadros, Neural (AMD), Frame Warp, Controles, Mods, Sistema,
+  Ferramentas, Novidades, Correções e Avançado), painel da direita
+  sempre visível com o resumo do que vai rodar e barra de baixo
+  com um único botão JOGAR. Ideia e desenho do Jaxe (GPL-3.0),
+  código nosso; crédito no NOTICE, nenhum código ou binário do
+  Jaxe copiado.
+- **Geração de quadros num seletor só**: desligado, FSR 2×,
+  MVFG 2×/3×/4×, DLSS conforme a placa, XeSS 2×, XeSS 3×/4×
+  (OptiScaler), XeSS 5×/6× (AMD-NR) e FSR 2× pela suite, cada
+  entrada da suite com o selo "suite baixada" ou "suite não
+  baixada". O resumo mostra a geração efetiva: XeSS 6× aparece
+  como 6×, não como 2×.
+- **Neural (AMD) limpo**: selos bem visíveis do que já está
+  baixado e do que falta (suite, Mochi, XeSS, programa do autor,
+  pesos, ajudante) e um botão principal que diz o próximo passo.
+- **Frame Warp nativo**: mostra a virada da câmera um pouco
+  antes, para o giro parecer responder mais rápido. Não é FPS:
+  é atraso de giro. Controles na área Frame Warp do launcher e
+  ao vivo no F10 (o F9 continua igual). Com geração de quadros
+  ele pode pausar, conforme a opção "usar junto com geração";
+  com geração Streamline ele pausa e o F9 diz o motivo.
+- **Dynamic MFG**: a suite ajusta sozinha o multiplicador para
+  tentar segurar um alvo de FPS (automático ou 60 a 240),
+  contando os quadros gerados. Só funciona com o XeSS da suite;
+  sem a suite baixada não faz nada.
+- **Fora, nomeado**: o ANR do Jaxe não entrou (é outro caminho
+  externo, sem base testada aqui); o Neural não entra no F10
+  (mexe no launcher e vale no próximo abrir); o Frame Warp com
+  geração Streamline pausa em vez de fingir que gira.
+- Nenhum ganho de FPS declarado: o desenho novo e o Frame Warp
+  precisam do teste dirigindo na mesma área.
+
 ## V4.28 - proteção depois que a placa de vídeo para
 
 - **Proteção pós-falha (ideia do Bogdy 2.6.0, código nosso)**:
