@@ -59,6 +59,31 @@ fn toggles() -> u32 {
     TOGGLES.load(Ordering::Acquire)
 }
 
+/// The external AMD neural label (`CLANCY_NR_SHOWN`, set by the
+/// launcher only with the proxy staged) and whether the proxy DLL
+/// (`CLANCY_NR_PROXY`) is loaded in this process.
+fn nr_status() -> Option<(String, bool)> {
+    let label = std::env::var("CLANCY_NR_SHOWN").ok().filter(|v| !v.trim().is_empty())?;
+    let proxy = std::env::var("CLANCY_NR_PROXY").unwrap_or_default();
+    Some((label, proxy_loaded(&proxy)))
+}
+
+#[cfg(windows)]
+fn proxy_loaded(path: &str) -> bool {
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    if path.trim().is_empty() {
+        return false;
+    }
+    let wide: Vec<u16> = path.encode_utf16().chain([0]).collect();
+    // SAFETY: a terminated path; only asks whether it is loaded.
+    unsafe { !GetModuleHandleW(wide.as_ptr()).is_null() }
+}
+
+#[cfg(not(windows))]
+fn proxy_loaded(_path: &str) -> bool {
+    false
+}
+
 /// The panel's size now.
 pub fn size() -> Size {
     Size::of(toggles())
@@ -720,6 +745,17 @@ mod sampler {
                     (clancy_core::i18n::text("menu.choice.off").to_owned(), Tone::Dim)
                 };
                 rows.push(line("REFLEX WARP", val, tone));
+            }
+            // External AMD neural (AMDNR suite proxy): the label the
+            // launcher asked for, only while the proxy DLL is actually
+            // loaded in this process (V4.27); staged but not loaded
+            // says so instead of claiming the neural runs.
+            if let Some((label, loaded)) = super::nr_status() {
+                if loaded {
+                    rows.push(line("AMD NEURAL", label, Tone::Value));
+                } else {
+                    rows.push(line("AMD NEURAL", format!("{label} (proxy not loaded)"), Tone::Dim));
+                }
             }
             // AMD Anti-Lag 2: on with the frames it paced, paused while frame generation runs.
             match crate::antilag::panel_status() {

@@ -292,6 +292,30 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("amd_neural", "off"),
     ("amd_neural_fg", "off"),
     ("amd_neural_preset", "quality"),
+    // V4.27 Jaxe parity: the neural runtime apart from the suite switch
+    // (off = generated frames only, auto = the suite chooses, mochi =
+    // the runtime this install already used), custom passes/scale over
+    // the preset, the FSR frame pacing picker, and the Detail cards
+    // (object detail distance and the post effects, real title keys).
+    // All off/default in code; no preset sets them.
+    ("amd_neural_runtime", "mochi"),
+    ("amd_neural_passes", "preset"),
+    ("amd_neural_scale", "preset"),
+    ("fsr_fg_pacing", "auto"),
+    ("detail_lod", "default"),
+    ("detail_post", "default"),
+    // V4.27 Jaxe parity: the neural runtime apart from the suite switch
+    // (off = generated frames only, auto = the suite chooses, mochi =
+    // the runtime this install already used), custom passes/scale over
+    // the preset, the FSR frame pacing picker, and the Detail cards
+    // (object detail distance and the post effects, real title keys).
+    // All off/default in code; no preset sets them.
+    ("amd_neural_runtime", "mochi"),
+    ("amd_neural_passes", "preset"),
+    ("amd_neural_scale", "preset"),
+    ("fsr_fg_pacing", "auto"),
+    ("detail_lod", "default"),
+    ("detail_post", "default"),
 ];
 
 /// The keys a Reset puts back to their defaults: every choice of the pages (the game folder is
@@ -361,7 +385,9 @@ pub const PROFILE_KEYS: &[&str] = &[
     "heap_batch_resolve", "dropped_reason_stats", "join_wait_stats",
     "barrier_dedup_conditional", "route_lru_sampled", "tex_footprint_cache",
     "ds_store_reserve", "empty_list_stats", "fsr_barrier_stats", "tlas_reuse_stats",
-    "antilag2", "amd_neural", "amd_neural_fg", "amd_neural_preset",
+    "antilag2", "amd_neural", "amd_neural_fg", "amd_neural_preset", "amd_neural_runtime",
+    "amd_neural_passes", "amd_neural_scale", "fsr_fg_pacing", "detail_lod", "detail_post", "amd_neural_runtime",
+    "amd_neural_passes", "amd_neural_scale", "fsr_fg_pacing", "detail_lod", "detail_post",
 ];
 
 /// The keys a profile never carries: folders, the launcher's language,
@@ -415,7 +441,9 @@ const CHOICE_KEYS: &[&str] = &[
     "heap_batch_resolve", "dropped_reason_stats", "join_wait_stats",
     "barrier_dedup_conditional", "route_lru_sampled", "tex_footprint_cache",
     "ds_store_reserve", "empty_list_stats", "fsr_barrier_stats", "tlas_reuse_stats",
-    "antilag2", "amd_neural", "amd_neural_fg", "amd_neural_preset",
+    "antilag2", "amd_neural", "amd_neural_fg", "amd_neural_preset", "amd_neural_runtime",
+    "amd_neural_passes", "amd_neural_scale", "fsr_fg_pacing", "detail_lod", "detail_post", "amd_neural_runtime",
+    "amd_neural_passes", "amd_neural_scale", "fsr_fg_pacing", "detail_lod", "detail_post",
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]

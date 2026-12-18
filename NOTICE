@@ -237,3 +237,10 @@ accompanies the suite). No AMDNR/OptiScaler code or binary is copied
 into this repository, and the neural network weights are not included
 anywhere: they are generated locally by the author's program from the
 player's own nvngx_dlssnr.dll.
+The author's own program in that download is a proprietary third-party
+executable under its author's terms; BIGBIG never runs it by itself --
+the AMD tab opens it only at the player's explicit click, after
+checking the pinned SHA-256 again, so the player can generate the
+weights. Ideas from the Jaxe launcher (its AMD tab layout, package
+status and weights guidance) were reimplemented in BIGBIG's own code
+for V4.27; no Jaxe code or binary is copied here.

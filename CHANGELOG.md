@@ -11,6 +11,50 @@ Base: Clancy oficial v1.8.3, fork lado a lado, oficial intacto como rollback.
 Hardware de medição: RX 9070 16 GB + Ryzen 5 5600 + 32 GB DDR4-3200,
 2560×1440. Meta: tudo no full, 35 fps nativos, sem gráfico feio.
 
+## V4.27 - paridade Jaxe: neural corrigido e aba AMD separada
+
+- **Neural externo corrigido**: a escala da rede agora vai como
+  fração (1.0/0.85/0.67); antes ia 100/85/67 e a rede trabalhava
+  numa escala absurda. O ajudante da suite agora copia também as
+  pastas que faltavam (`dlssnr-amd`, `FSR4Fast`, companheiros),
+  de forma incremental (só o que mudou; a primeira vez pode copiar
+  cerca de 1 GB), com manifesto e volta atrás em falha, preservando
+  os pesos gerados. Desligar remove só o que é nosso e não mudou.
+- **Multiplicador honesto**: 3x-6x só é pedido sem teto quando o
+  ajudante está realmente instalado ao lado do jogo; sem ele, volta
+  para 2x e o registro diz o multiplicador que rodou. O F9 mostra
+  a linha AMD NEURAL (ex. `MOCHI X4`) só como ativa se o ajudante
+  carregou de verdade no processo.
+- **Aba AMD separada**: estado por pacote (suite, Mochi, XeSS,
+  programa do autor, pesos, ajudante), baixar/conferir por pacote,
+  abrir a pasta, passo a passo dos pesos e botão para abrir o
+  programa do autor — só no seu clique, com o hash conferido de
+  novo; o BIGBIG nunca abre ele sozinho. Runtime (Desligado/Auto/
+  Mochi), multiplicador 2x-6x e FSR 2x sincronizado com o seletor
+  principal, preset e passes/escala manuais são controles
+  separados: dá para ter quadros gerados sem imagem neural e o
+  contrário. Pesos faltando agora avisam na aba e ao abrir.
+- **Anti-Lag 2 pareado com FSR**: continua ligado com a geração
+  FSR 2x e pausa só nas outras gerações. Seletor de ritmo FSR
+  (Auto/Driver AMD/Próprio) na aba AMD. Ritmo uniforme avisa que
+  pausa sob geração XeSS.
+- **Detalhe no Gráfico**: distância do detalhe (LOD) e efeitos de
+  pós pelas chaves reais do jogo (o valor do jogo não escreve
+  nada), e sombras/RT/reflexo+GI altos movidos do Avançado para
+  cá, mesmas chaves, sem duplicar e sem baixar qualidade escondido.
+- **Correções, novidades e guia**: página de Correções no Suporte
+  agrupando as correções que já existiam com interruptores reais,
+  o changelog dentro do launcher, guia pesquisável de switches e
+  exportar/importar configurações (com backup ao importar).
+  Recomendação agora diz os motivos por escrito.
+- Frame Warp nativo AMD, Dynamic MFG, ANR, ajuste automático,
+  cache compartilhado e temas ficam fora nomeados, sem botão
+  morto: warp AMD é trabalho de motor (só existe o Reflex NVIDIA,
+  que precisa do seu arquivo), e os outros são alfa/licença de
+  terceiro sem backend seguro nesta versão. Nenhum ganho de FPS é
+  declarado: quadro gerado não é FPS nativo e a medição é na mesma
+  rota, sem geração, dirigindo.
+
 ## V4.26 - aba AMD e neural externo (suite AMDNR, baixada do autor)
 
 - Aba nova **AMD** entre Gráfico e Controles (Ctrl+9): os controles

@@ -544,6 +544,69 @@ pub fn apply(ini: &Path, settings: &mut Settings, name: &str, stamp: &str) -> st
     Ok(backup)
 }
 
+/// V4.27 export: the profile keys (the page choices and `extra`,
+/// no folders, no language) written to `path` as a shareable
+/// settings file, atomically beside and renamed over.
+pub fn export_to(path: &Path, settings: &Settings) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut text = String::from("; BIGBIG exported settings (the page choices and extra; no folders)\r\n");
+    for key in PROFILE_KEYS {
+        text.push_str(key);
+        text.push_str(" = ");
+        text.push_str(settings.get(key));
+        text.push_str("\r\n");
+    }
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(format!(".tmp-{}", std::process::id()));
+    let tmp = PathBuf::from(tmp);
+    std::fs::write(&tmp, text)?;
+    std::fs::rename(&tmp, path)
+}
+
+/// V4.27 import: an exported settings file applied over `settings`
+/// like a profile (backup of `launcher.ini` first, only profile
+/// keys change, an empty/unknown file refused by name before any
+/// write). Returns the backup path.
+pub fn import_from(
+    ini: &Path,
+    settings: &mut Settings,
+    path: &Path,
+    stamp: &str,
+) -> std::io::Result<PathBuf> {
+    if !path.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("no exported settings file at {}", path.display()),
+        ));
+    }
+    let bytes = std::fs::read(path)?;
+    let text = crate::options::decode(&bytes);
+    let known = text.lines().any(|line| {
+        let line = line.trim_start_matches('\u{feff}');
+        line.split_once('=').is_some_and(|(key, _)| {
+            PROFILE_KEYS.contains(&key.trim().to_ascii_lowercase().as_str())
+        })
+    });
+    if !known {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "the exported settings file is empty or holds no known key; nothing was changed",
+        ));
+    }
+    let imported = Settings::parse(&text);
+    let backup = backup_ini(ini, stamp)?;
+    let mut next = settings.clone();
+    for key in PROFILE_KEYS {
+        next.set(key, imported.get(key));
+    }
+    next.set("profile", "");
+    next.save(ini)?;
+    *settings = next;
+    Ok(backup)
+}
+
 /// Deletes profile `name`; the active marker is cleared when it named it
 /// (the caller persists `settings`, as every choice change is persisted).
 /// True when the marker was cleared.
@@ -854,6 +917,31 @@ mod tests {
         s.set("upscaler", "fsr quality");
         assert!(!image_preset_active(&s, ps5));
         assert!(image_preset_active(&s, find_image_preset("balanced").unwrap()));
+        let _ = std::fs::remove_dir_all(ini.parent().unwrap());
+    }
+
+    #[test]
+    fn export_import_round_trip_keeps_folders_out() {
+        let ini = scratch("export-import");
+        let mut s = Settings::default();
+        s.set("game_dir", "D:\\Games\\Title");
+        s.set("amd_neural", "on");
+        s.set("amd_neural_fg", "6x");
+        let path = ini.parent().unwrap().join("bigbig-settings.ini");
+        export_to(&path, &s).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("amd_neural_fg = 6x"), "{text}");
+        assert!(!text.contains("game_dir"), "folders never export: {text}");
+        let mut other = Settings::default();
+        other.set("game_dir", "E:\\Other");
+        let backup = import_from(&ini, &mut other, &path, "20261217-220000").unwrap();
+        assert_eq!(other.get("amd_neural_fg"), "6x");
+        assert_eq!(other.get("game_dir"), "E:\\Other", "import never moves the install");
+        assert!(backup.parent() == ini.parent());
+        // Arquivo vazio/desconhecido: recusado sem mudar nada.
+        std::fs::write(&path, "nada = 1\r\n").unwrap();
+        assert!(import_from(&ini, &mut other, &path, "20261217-220001").is_err());
+        assert_eq!(other.get("amd_neural_fg"), "6x");
         let _ = std::fs::remove_dir_all(ini.parent().unwrap());
     }
 }

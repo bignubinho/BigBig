@@ -108,3 +108,28 @@ Installed from the launcher: turn the switch off on the Mods page. Installed by 
 ## 4. AMD and Intel
 
 FSR frame generation (2x) and MVFG (up to 6x) are built in and need nothing added. FSR's multi-frame mode is not in the FidelityFX runtime clancy loads. The OptiScaler route above starts from DLSS frame generation's inputs, which clancy offers on NVIDIA cards only; it is untested on AMD and Intel.
+
+### AMDNR external suite (BIGBIG V4.26/V4.27, AMD tab)
+
+On AMD cards the launcher's AMD tab can download the external AMDNR
+suite (AMDNR by 3zwr1, built on OptiScaler) from its author's
+official release, pinned by SHA-256; it is never in the BIGBIG
+package. While its switch is on, the suite's proxy and its trees
+(`OptiScaler`, `dlssnr-amd`, `FSR4Fast`) are staged beside the game
+incrementally under a manifest (the first staging can copy about
+1 GB; turning the switch off removes only unchanged files of ours
+and preserves generated weights). The neural picture needs weights
+generated locally by the author's program from the player's own
+`nvngx_dlssnr.dll`; without them the neural picture is inert and the
+launcher says so, while frame generation still runs.
+
+The multiplier picker (2x-6x, or FSR 2x by the suite) wins over the
+main frame-generation picker while the suite is on. Past 2x on AMD,
+the engine asks XeSS for the full multiplier only when the proxy is
+really staged (`CLANCY_XESS_FG_UNCAPPED`, set by the launcher from
+the manifest, never from the switch alone); a refused staging sets
+no multiplier and the base choice stands, which is the 2x fallback.
+The log's effective multiplier and the F9 AMD NEURAL line (active
+only while the proxy is loaded in the process) are the truth; a
+generated frame is not native FPS. Anti-Lag 2 stays paired with FSR
+2x generation and pauses for the other generators.

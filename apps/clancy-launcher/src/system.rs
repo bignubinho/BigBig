@@ -442,6 +442,40 @@ pub fn recommendation(hw: &Hardware) -> Vec<(&'static str, String)> {
     out
 }
 
+/// Why [`recommendation`] suggests what it does, as text keys the
+/// launcher shows beside the suggestion (V4.27, the Jaxe "reasons
+/// written" parity): the card memory tier, the screen height the
+/// upscaler part follows, the refresh the cap follows, and small
+/// RAM. Pure; the words live in the texts.
+pub fn recommendation_reasons(hw: &Hardware) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    if hw.vram_gb > 0.0 && hw.vram_gb < 9.0 {
+        out.push("reco_why_vram_small");
+    } else if hw.vram_gb >= 11.0 {
+        out.push("reco_why_vram_large");
+    } else if hw.vram_gb > 0.0 {
+        out.push("reco_why_vram_mid");
+    }
+    out.push(if hw.screen_h > 1440 {
+        "reco_why_screen_4k"
+    } else if hw.screen_h > 1080 {
+        "reco_why_screen_1440"
+    } else {
+        "reco_why_screen_1080"
+    });
+    out.push(if hw.hz >= 59 {
+        "reco_why_hz_fast"
+    } else if hw.hz >= 40 {
+        "reco_why_hz_mid"
+    } else {
+        "reco_why_hz_slow"
+    });
+    if hw.ram_gb > 0.0 && hw.ram_gb < 15.5 {
+        out.push("reco_ram");
+    }
+    out
+}
+
 /// A number as .NET's `N0` gives it in `lang`: rounded, thousands by `,` (English) or `.`.
 pub fn n0(value: f64, lang: Lang) -> String {
     let sep = lang.thousands();
@@ -632,6 +666,14 @@ mod tests {
         assert_eq!(days_of(1970, 1, 1), 0);
         assert_eq!(days_of(2000, 3, 1), 11_017);
         assert_eq!(days_of(2026, 12, 10) - days_of(2026, 6, 13), 180);
+    }
+
+    #[test]
+    fn recommendation_reasons_name_the_tier_screen_and_refresh() {
+        let big = recommendation_reasons(&hw("AMD Radeon RX 9070", 16.0, 2560, 1440, 165));
+        assert_eq!(big, ["reco_why_vram_large", "reco_why_screen_1440", "reco_why_hz_fast"]);
+        let small = recommendation_reasons(&hw("AMD Radeon RX 7600", 8.0, 1920, 1080, 60));
+        assert_eq!(small, ["reco_why_vram_small", "reco_why_screen_1080", "reco_why_hz_fast"]);
     }
 
     #[test]

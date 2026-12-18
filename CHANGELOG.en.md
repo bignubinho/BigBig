@@ -12,6 +12,51 @@ rollback. Measurement hardware: RX 9070 16 GB + Ryzen 5 5600 + 32 GB
 DDR4-3200, 2560×1440. Goal: everything on full, 35 native fps, no ugly
 picture.
 
+## V4.27 - Jaxe parity: neural fixed and the AMD tab separated
+
+- **External neural fixed**: the network scale now goes as a
+  fraction (1.0/0.85/0.67); before it went as 100/85/67 and the
+  network worked at an absurd scale. The suite helper now also
+  copies the folders that were missing (`dlssnr-amd`, `FSR4Fast`,
+  companions), incrementally (only what changed; the first time can
+  copy about 1 GB), with a manifest and rollback on failure,
+  preserving the generated weights. Turning it off removes only
+  what is ours and unchanged.
+- **Honest multiplier**: 3x-6x is asked uncapped only when the
+  helper is really staged beside the game; without it, it falls
+  back to 2x and the log says the multiplier that ran. F9 shows
+  the AMD NEURAL line (for example `MOCHI X4`) as active only if
+  the helper really loaded in the process.
+- **AMD tab separated**: status per package (suite, Mochi, XeSS,
+  author's program, weights, helper), download/check per package,
+  open the folder, weights step by step and a button to open the
+  author's program -- only at your click, with the hash checked
+  again; BIGBIG never opens it by itself. Runtime (Off/Auto/
+  Mochi), multiplier 2x-6x and FSR 2x synced with the main picker,
+  preset and custom passes/scale are separate controls: generated
+  frames without the neural picture and the reverse both work.
+  Missing weights now warn on the tab and at start.
+- **Anti-Lag 2 paired with FSR**: it stays on with FSR 2x
+  generation and pauses only for the other generators. FSR pacing
+  picker (Auto/AMD driver/Own) on the AMD tab. Even pacing warns
+  that it pauses under XeSS generation.
+- **Detail in Graphics**: detail distance (LOD) and post effects
+  through the game's real keys (the game's own value writes
+  nothing), and high shadows/RT/reflection+GI moved from Advanced
+  here, same keys, not duplicated, no hidden quality drop.
+- **Fixes, changelog and guide**: a Fixes page under Support
+  grouping the fixes that already existed with real switches, the
+  changelog inside the launcher, a searchable switch guide and
+  export/import settings (with a backup on import). The
+  recommendation now writes its reasons.
+- Native AMD Frame Warp, Dynamic MFG, ANR, automatic tuning,
+  shared cache and themes stay out, named, with no dead button:
+  AMD warp is engine work (only the NVIDIA Reflex warp exists,
+  needing your own file), and the rest are third-party
+  alpha/licence without a safe backend in this version. No FPS
+  gain is declared: a generated frame is not native FPS and the
+  measurement is the same route, no generation, driving.
+
 ## V4.26 - AMD tab and external neural (AMDNR suite, downloaded from its author)
 
 - New **AMD** tab between Graphics and Controls (Ctrl+9): the AMD

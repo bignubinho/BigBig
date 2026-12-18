@@ -42,6 +42,50 @@ pub fn owned_env(s: &Settings) -> Option<String> {
     (!owned.is_empty()).then(|| owned.join(","))
 }
 
+/// V4.27 Detail post effects: the real title keys the Detail card
+/// writes together (motion blur, vignette, film grain, lens flares).
+pub const DETAIL_POST_KEYS: [&str; 4] =
+    ["motion_blur", "vignette", "film_grain", "lens_flares"];
+
+/// V4.27 FG synchronization: with the external suite on and its FG
+/// picker set, that picker is the one truth (named on the AMD tab);
+/// the main frame-generation picker stands only while the suite FG
+/// is off. Returns the effective `frame_generation` choice.
+pub fn effective_frame_generation(s: &Settings) -> String {
+    if s.on("amd_neural") {
+        match crate::amdneural::fg_mode(s.get("amd_neural_fg")) {
+            crate::amdneural::FgMode::Xe(n) => return format!("xess {n}x"),
+            crate::amdneural::FgMode::Fsr2 => return "fsr 2x".to_owned(),
+            crate::amdneural::FgMode::Off => {}
+        }
+    }
+    s.get("frame_generation").to_owned()
+}
+
+/// The neural config the Play reconciles, from the AMD tab choices.
+pub fn neural_config(s: &Settings) -> crate::amdneural::NrConfig {
+    crate::amdneural::NrConfig {
+        runtime: s.get("amd_neural_runtime").to_owned(),
+        fg: crate::amdneural::fg_mode(s.get("amd_neural_fg")),
+        preset: s.get("amd_neural_preset").to_owned(),
+        passes: s.get("amd_neural_passes").to_owned(),
+        scale: s.get("amd_neural_scale").to_owned(),
+        upscaler_fsr: s.get("upscaler").starts_with("fsr "),
+    }
+}
+
+/// Whether the AMD driver swapchain paces FSR frame generation
+/// (V4.27 pacing picker): `amd` always, `own` never (the layer's own
+/// pacer), `auto` follows the older `fsr_fg_proxy` switch.
+pub fn fsr_fg_proxy_effective(s: &Settings) -> bool {
+    effective_frame_generation(s).eq_ignore_ascii_case("fsr 2x")
+        && match s.get("fsr_fg_pacing") {
+            "amd" => true,
+            "own" => false,
+            _ => s.on("fsr_fg_proxy"),
+        }
+}
+
 pub fn has_fsr(layer: Option<&Layer>) -> bool {
     layer.is_some_and(|l| l.bin.join("fsr").join("amd_fidelityfx_loader_dx12.dll").is_file())
 }
@@ -441,14 +485,14 @@ pub fn menu_choices(s: &Settings, layer: Option<&Layer>) -> (Values, Values) {
         file.push(("upscaler", "dlss".into()));
         file.push(("upscaler_mode", mode.into()));
         file.push(("upscaler_sharpening", s.get("sharpening").into()));
-        frame_generation(&mut file, s.get("frame_generation"));
+        frame_generation(&mut file, &effective_frame_generation(s));
     } else if let Some(mode) = mode_of(&up, "fsr ")
         && has_fsr(layer)
     {
         file.push(("upscaler", "fsr".into()));
         file.push(("upscaler_mode", mode.into()));
         file.push(("upscaler_sharpening", s.get("sharpening").into()));
-        frame_generation(&mut file, s.get("frame_generation"));
+        frame_generation(&mut file, &effective_frame_generation(s));
     } else {
         file.push(("upscaler", "off".into()));
         file.push(("frame_generation", "off".into()));
@@ -495,6 +539,19 @@ pub fn menu_choices(s: &Settings, layer: Option<&Layer>) -> (Values, Values) {
     // while frame generation runs; no variable carries it, so `extra`
     // has no word here.
     file.push(("antilag2", if s.on("antilag2") { "on" } else { "off" }.into()));
+    // V4.27 Detail cards (real title keys, the same store F10 edits):
+    // at `default` nothing is written, so the title/F10 value stands
+    // and no quality is lowered in hiding; a chosen value is written
+    // at each Play and hidden from GAME OPTIONS while it stands
+    // (`options::managed`).
+    if matches!(s.get("detail_lod"), "0.5" | "0.75" | "1" | "1.5" | "2") {
+        file.push(("object_detail_distance", s.get("detail_lod").into()));
+    }
+    if matches!(s.get("detail_post"), "off" | "on") {
+        for key in DETAIL_POST_KEYS {
+            file.push((key, s.get("detail_post").into()));
+        }
+    }
     // V4.16 quality groups (visible image decision, off by
     // default): on raises only that group to high; ultra
     // above it in write_title_inis still wins, so the groups
@@ -1174,7 +1231,9 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
     }
     // Intel's frame generation is a swap chain of its own, asked for by variable; the game's
     // own frame generation stays off with it (`frame_generation`'s `_` arm).
-    if let Some(factor) = xess_factor(s.get("frame_generation"))
+    if let Some(factor) = xess_factor(&effective_frame_generation(s))
+        && !(s.on("amd_neural")
+            && crate::amdneural::fg_mode(s.get("amd_neural_fg")) != crate::amdneural::FgMode::Off)
         && has_xess(Some(layer))
     {
         set(&mut e, "CLANCY_XESS_FG", factor.into());
@@ -1273,7 +1332,10 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
     if s.on("sdl_pads") && has_sdl(Some(layer)) {
         set(&mut e, "CLANCY_SDL_PATH", bin.join("sdl").display().to_string());
     }
-    if s.on("even_pacing") {
+    // Even pacing is the layer's own pacer: under XeSS frame
+    // generation (Intel's swapchain paces) it stands down, and the
+    // Display page says so where the switch is (V4.27).
+    if s.on("even_pacing") && xess_factor(&effective_frame_generation(s)).is_none() {
         set(&mut e, "CLANCY_EVEN_PACING", "1".into());
     }
     if s.on("metrics") {
@@ -1667,7 +1729,7 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
     if s.on("drain_carry") {
         set(&mut e, "CLANCY_DRAIN_CARRY", "1".into());
     }
-    if s.on("fsr_fg_proxy") && s.get("frame_generation").eq_ignore_ascii_case("fsr 2x") {
+    if fsr_fg_proxy_effective(s) {
         // Only with FSR generation chosen: under XeSS the
         // AMD proxy must not take the swap chain.
         set(&mut e, "CLANCY_FSR_FG_PROXY", "1".into());
@@ -1823,10 +1885,22 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
     // in CLANCY_AMD_NEURAL. Off, or multiplier off, writes neither
     // (the base XeSS choice above stands). Before `extra`, as every
     // cell: extra keeps the last word. No preset sets these.
-    if s.on("amd_neural") {
+    // V4.27: the multiplier is emitted only with the proxy actually
+    // staged (`amdneural::is_staged`, the manifest truth after the
+    // reconcile in `start`): a refused staging falls back to the base
+    // choice instead of asking the engine for 6x it would clamp to 2x
+    // in silence. Past 2x the engine is told uncapped, so it asks the
+    // proxy for the full count instead of the card's reported cap.
+    if s.on("amd_neural") && crate::amdneural::is_staged(bin) {
+        let cfg = neural_config(s);
         set(&mut e, "CLANCY_AMD_NEURAL", "1".into());
-        if let Some(n) = crate::amdneural::fg_factor(s.get("amd_neural_fg")) {
+        set(&mut e, "CLANCY_NR_SHOWN", cfg.shown_label());
+        set(&mut e, "CLANCY_NR_PROXY", bin.join("winmm.dll").display().to_string());
+        if let crate::amdneural::FgMode::Xe(n) = cfg.fg {
             set(&mut e, "CLANCY_XESS_FG", n.to_string());
+            if n >= 3 {
+                set(&mut e, "CLANCY_XESS_FG_UNCAPPED", "1".into());
+            }
             if has_xess(Some(layer)) {
                 set(&mut e, "CLANCY_XESS_PATH", bin.join("xess").display().to_string());
             }
@@ -2078,13 +2152,21 @@ pub fn start(s: &Settings, layer: &Layer) -> anyhow::Result<Vec<String>> {
     // launcher is put right. It never blocks the Play and never
     // downloads: a refusal/failure is named in the unwritten list the
     // launcher shows, and the game opens without the proxy.
-    for warning in crate::amdneural::reconcile(
-        &layer.home,
-        &layer.bin,
-        s.on("amd_neural"),
-        crate::amdneural::fg_factor(s.get("amd_neural_fg")),
-        s.get("amd_neural_preset"),
-    ) {
+    let neural_cfg = neural_config(s);
+    let rec = crate::amdneural::reconcile(&layer.home, &layer.bin, s.on("amd_neural"), &neural_cfg);
+    for warning in rec.warnings {
+        eprintln!("{warning}");
+        unwritten.push(warning);
+    }
+    // Weights missing with the runtime on: the neural is inert (the
+    // suite overlay says "No neural runtime found"), said here with
+    // the one step that fixes it; frame generation still runs.
+    if rec.staged
+        && neural_cfg.runtime_on()
+        && !crate::amdneural::weights_present(&layer.home, Some(&layer.bin))
+    {
+        let warning = "amdneural: neural weights not generated yet, so the neural picture does                        nothing (frame generation still runs); open the author's program on the                        AMD tab once and let it prepare the weights from your nvngx_dlssnr.dll"
+            .to_owned();
         eprintln!("{warning}");
         unwritten.push(warning);
     }
@@ -4591,12 +4673,29 @@ mod tests {
         assert_eq!(get(&e, "CLANCY_AMD_NEURAL"), None);
         s.set("amd_neural", "on");
         s.set("amd_neural_fg", "4x");
+        // V4.27: sem proxy staged, nenhum multiplicador silencioso.
+        let e = environment(&s, &layer, true, "0");
+        assert_eq!(get(&e, "CLANCY_AMD_NEURAL"), None, "staging recusado: sem env");
+        assert_eq!(get(&e, "CLANCY_XESS_FG"), None);
+        // Proxy staged (manifesto + winmm): multiplicador + uncapped.
+        std::fs::create_dir_all(&layer.bin).unwrap(); std::fs::write(layer.bin.join("winmm.dll"), b"proxy").unwrap();
+        std::fs::write(
+            layer.bin.join(crate::amdneural::MANIFEST),
+            format!("file = {} 5 winmm.dll\r\n", "A".repeat(64)),
+        )
+        .unwrap();
         let e = environment(&s, &layer, true, "0");
         assert_eq!(get(&e, "CLANCY_AMD_NEURAL").as_deref(), Some("1"));
         assert_eq!(get(&e, "CLANCY_XESS_FG").as_deref(), Some("4"));
+        assert_eq!(get(&e, "CLANCY_XESS_FG_UNCAPPED").as_deref(), Some("1"));
+        assert_eq!(get(&e, "CLANCY_NR_SHOWN").as_deref(), Some("MOCHI X4"));
         s.set("amd_neural_fg", "6x");
         let e = environment(&s, &layer, true, "0");
         assert_eq!(get(&e, "CLANCY_XESS_FG").as_deref(), Some("6"));
+        s.set("amd_neural_fg", "2x");
+        let e = environment(&s, &layer, true, "0");
+        assert_eq!(get(&e, "CLANCY_XESS_FG").as_deref(), Some("2"));
+        assert_eq!(get(&e, "CLANCY_XESS_FG_UNCAPPED"), None, "2x nao precisa uncapped");
         s.set("extra", "CLANCY_XESS_FG=2;CLANCY_AMD_NEURAL=0");
         let e = environment(&s, &layer, true, "0");
         assert_eq!(get(&e, "CLANCY_XESS_FG").as_deref(), Some("2"), "extra wins");
@@ -4606,6 +4705,49 @@ mod tests {
         let e = environment(&s, &layer, true, "0");
         assert_eq!(get(&e, "CLANCY_AMD_NEURAL").as_deref(), Some("1"));
         assert_eq!(get(&e, "CLANCY_XESS_FG"), None, "multiplier off: base choice stands");
+        // Sincronia FG: o picker da suite vence o principal.
+        s.set("frame_generation", "xess 2x");
+        s.set("amd_neural_fg", "fsr2x");
+        assert_eq!(effective_frame_generation(&s), "fsr 2x");
+        s.set("upscaler", "fsr quality");
+        std::fs::create_dir_all(layer.bin.join("fsr")).unwrap();
+        std::fs::write(layer.bin.join("fsr").join("amd_fidelityfx_loader_dx12.dll"), b"x").unwrap();
+        let (file, _) = menu_choices(&s, Some(&layer));
+        assert!(file.contains(&("frame_generator", "fsr".into())), "{file:?}");
+        s.set("amd_neural_fg", "off");
+        assert_eq!(effective_frame_generation(&s), "xess 2x");
+        // Pacing FSR: amd liga o proxy, own desliga, auto segue o switch.
+        s.set("frame_generation", "fsr 2x");
+        s.set("amd_neural", "off");
+        s.set("fsr_fg_pacing", "amd");
+        assert!(fsr_fg_proxy_effective(&s));
+        s.set("fsr_fg_pacing", "own");
+        s.set("fsr_fg_proxy", "on");
+        assert!(!fsr_fg_proxy_effective(&s));
+        s.set("fsr_fg_pacing", "auto");
+        assert!(fsr_fg_proxy_effective(&s));
+        // Even pacing pausa sob XeSS, vale sem ele.
+        s.set("even_pacing", "on");
+        s.set("frame_generation", "xess 2x");
+        let e = environment(&s, &layer, true, "0");
+        assert_eq!(get(&e, "CLANCY_EVEN_PACING"), None, "XeSS paces itself");
+        s.set("frame_generation", "fsr 2x");
+        let e = environment(&s, &layer, true, "0");
+        assert_eq!(get(&e, "CLANCY_EVEN_PACING").as_deref(), Some("1"));
+        // Detalhe: default nao escreve; escolhido escreve a chave real
+        // e some do F10 enquanto vale.
+        let (file, _) = menu_choices(&s, None);
+        assert!(!file.iter().any(|(k, _)| *k == "object_detail_distance"));
+        s.set("detail_lod", "1.5");
+        s.set("detail_post", "off");
+        let (file, _) = menu_choices(&s, None);
+        assert!(file.contains(&("object_detail_distance", "1.5".into())), "{file:?}");
+        for key in DETAIL_POST_KEYS {
+            assert!(file.contains(&(key, "off".into())), "{key} in {file:?}");
+        }
+        let managed = crate::options::managed(&s);
+        assert!(managed.contains(&"object_detail_distance"));
+        assert!(managed.contains(&"motion_blur"));
         for preset in crate::profiles::ENGINE_PRESETS {
             for flag in ["CLANCY_AMD_NEURAL", "CLANCY_XESS_FG", "CLANCY_ANTILAG2"] {
                 assert!(!preset.extra.contains(flag), "{} sets {flag}", preset.id);
@@ -4615,7 +4757,9 @@ mod tests {
         for preset in crate::profiles::IMAGE_PRESETS {
             for (key, _) in preset.settings {
                 assert!(
-                    !["antilag2", "amd_neural", "amd_neural_fg", "amd_neural_preset"].contains(key),
+                    !["antilag2", "amd_neural", "amd_neural_fg", "amd_neural_preset",
+                      "amd_neural_runtime", "amd_neural_passes", "amd_neural_scale",
+                      "fsr_fg_pacing", "detail_lod", "detail_post"].contains(key),
                     "{} sets {key}",
                     preset.id
                 );

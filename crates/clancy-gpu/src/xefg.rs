@@ -142,9 +142,11 @@ static API: OnceLock<Result<Api, String>> = OnceLock::new();
 static VERSION: OnceLock<String> = OnceLock::new();
 
 /// The multiplier asked for (`CLANCY_XESS_FG`: 2 to 6; anything else: off).
-/// 3x-4x are Intel's on its own cards; 5x-6x only exist with the external
-/// AMDNR proxy raising the library's cap (V4.26) -- the effective
-/// multiplier is still clamped to what the card/library offers and logged.
+/// 3x-4x are Intel's on its own cards; past 2x off Intel only with the
+/// external AMDNR proxy staged, which the launcher says with
+/// `CLANCY_XESS_FG_UNCAPPED=1` (V4.27): then the full count is asked
+/// for, ignoring the reported cap the proxy rewrites. Without it the
+/// multiplier is clamped to what the card/library offers and logged.
 fn asked() -> u32 {
     static ASKED: OnceLock<u32> = OnceLock::new();
     *ASKED.get_or_init(|| parse_asked(std::env::var("CLANCY_XESS_FG").ok().as_deref()))
@@ -152,6 +154,26 @@ fn asked() -> u32 {
 
 /// `CLANCY_XESS_FG` as a multiplier: 2 to 6 (a trailing `x` allowed),
 /// anything else off. Pure, for the test.
+fn uncapped() -> bool {
+    static UNCAPPED: OnceLock<bool> = OnceLock::new();
+    *UNCAPPED.get_or_init(|| {
+        matches!(
+            std::env::var("CLANCY_XESS_FG_UNCAPPED").ok().as_deref(),
+            Some("1" | "on" | "true" | "yes")
+        )
+    })
+}
+
+/// Interpolated frames to ask for: the full count uncapped (the proxy
+/// raises the cap), else within the reported cap. Pure, for the test.
+fn interpolated_for(asked: u32, most_supported: u32, uncapped: bool) -> u32 {
+    if uncapped {
+        asked.saturating_sub(1)
+    } else {
+        (asked - 1).min(most_supported.max(1))
+    }
+}
+
 fn parse_asked(value: Option<&str>) -> u32 {
     value
         .and_then(|v| v.trim().trim_end_matches(['x', 'X']).parse().ok())
@@ -406,7 +428,7 @@ pub(crate) fn swap_chain(
     let mut props = Properties::default();
     // SAFETY: a made context and room for the answer.
     unsafe { (api.properties)(fg, &mut props) };
-    let interpolated = (asked() - 1).min(props.max_supported_interpolations.max(1));
+    let interpolated = interpolated_for(asked(), props.max_supported_interpolations, uncapped());
     // SAFETY: as above.
     unsafe { (api.set_interpolated)(fg, interpolated) };
     tracing::info!(
@@ -414,9 +436,10 @@ pub(crate) fn swap_chain(
         asked = asked(),
         most = props.max_supported_interpolations + 1,
         multiplier = interpolated + 1,
+        uncapped = uncapped(),
         "XeSS frame generation: its swap chain presents"
     );
-    if asked() > props.max_supported_interpolations + 1 {
+    if !uncapped() && asked() > props.max_supported_interpolations + 1 {
         tracing::warn!(
             asked = asked(),
             most = props.max_supported_interpolations + 1,
@@ -606,7 +629,7 @@ pub(crate) fn after_present() {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_asked;
+    use super::{interpolated_for, parse_asked};
 
     #[test]
     fn asked_multiplier_clamps_2_to_6() {
@@ -618,5 +641,15 @@ mod tests {
         assert_eq!(parse_asked(Some("6X")), 6);
         assert_eq!(parse_asked(Some("7")), 0);
         assert_eq!(parse_asked(Some("junk")), 0);
+    }
+
+    #[test]
+    fn uncapped_asks_the_full_count_past_the_reported_cap() {
+        // Card reporting 1 interpolation (2x): capped stays 2x, the
+        // proxy path asks 6x in full.
+        assert_eq!(interpolated_for(6, 1, false), 1);
+        assert_eq!(interpolated_for(6, 1, true), 5);
+        assert_eq!(interpolated_for(2, 1, true), 1);
+        assert_eq!(interpolated_for(4, 3, false), 3);
     }
 }

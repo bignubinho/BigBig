@@ -22,9 +22,10 @@
 //!   game tick; turning it off gives the driver `MODE_OFF` at that tick,
 //!   once, and then nothing more (the interface stays, unused).
 //! - Automatically off while frame generation runs (Anti-Lag 2 and
-//!   generated frames both pace the queue): the driver is told off once as
-//!   soon as [`crate::dlssfg`] or Streamline's DLSS-G generates, and on
-//!   again once it stops.
+//!   generated frames both pace the queue), EXCEPT FSR frame
+//!   generation, which Anti-Lag 2 is paired with (V4.27, the Jaxe
+//!   end-of-frame pairing): FSR 2x keeps it on; DLSS/MVFG/DittoSR,
+//!   Streamline and XeSS still pause it.
 //! - A silent no-op, logged once, when the AMD driver extension is
 //!   unavailable: a card of another make (`amdxc64.dll` not loaded) or a
 //!   driver that does not export `AmdExtD3DCreateInterface`/refuses the
@@ -159,6 +160,12 @@ pub(crate) fn should_run(wanted: bool, fg_enabled: bool) -> bool {
     wanted && !fg_enabled
 }
 
+/// Whether generation blocks Anti-Lag 2: any generated frame that is
+/// not FSR's, Streamline's, or XeSS's. Pure, for the test.
+pub(crate) fn fg_blocks(generated_each: u32, fsr_running: bool, streamline: bool, xess: bool) -> bool {
+    (generated_each != 0 && !fsr_running) || streamline || xess
+}
+
 fn wanted() -> bool {
     WANTED.load(Relaxed)
 }
@@ -173,9 +180,12 @@ fn wanted() -> bool {
 ///   for (`slfg::live() && dlssfg::asked_count() != 0`), since that backend
 ///   generates at each present without a count of ours.
 fn fg_enabled() -> bool {
-    crate::dlssfg::generated_each() != 0
-        || (crate::slfg::live() && crate::dlssfg::asked_count() != 0)
-        || crate::xefg::presents()
+    fg_blocks(
+        crate::dlssfg::generated_each(),
+        crate::dlssfg::fsr_generating(),
+        crate::slfg::live() && crate::dlssfg::asked_count() != 0,
+        crate::xefg::presents(),
+    )
 }
 
 /// The driver's interface, or why there is none; looked for at the first
@@ -284,7 +294,7 @@ pub fn tick_start() {
 
 #[cfg(test)]
 mod tests {
-    use super::{set, should_run, wanted};
+    use super::{fg_blocks, set, should_run, wanted};
 
     #[test]
     fn antilag2_starts_off_is_asked_and_yields_to_framegen() {
@@ -299,5 +309,16 @@ mod tests {
         assert!(!should_run(false, true));
         assert!(should_run(true, false));
         assert!(!should_run(true, true));
+    }
+
+    #[test]
+    fn antilag2_pairs_with_fsr_fg_and_pauses_for_the_rest() {
+        // FSR 2x generating: paired, does not block.
+        assert!(!fg_blocks(1, true, false, false));
+        // DLSS/MVFG generating, Streamline, XeSS: block.
+        assert!(fg_blocks(1, false, false, false));
+        assert!(fg_blocks(0, false, true, false));
+        assert!(fg_blocks(1, true, false, true), "XeSS beside FSR still blocks");
+        assert!(!fg_blocks(0, false, false, false));
     }
 }

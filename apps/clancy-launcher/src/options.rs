@@ -188,6 +188,16 @@ pub fn managed(s: &Settings) -> Vec<&'static str> {
     if s.on("texture_distance_high_mat") {
         keys.push("texture_distance_high_mat");
     }
+    // V4.27 Detail cards: while a card is not at the title's own
+    // value the launcher writes its key(s) at each Play, so the
+    // GAME OPTIONS page hides them; back at default they are the
+    // player's again in F10.
+    if s.get("detail_lod") != "default" {
+        keys.push("object_detail_distance");
+    }
+    if s.get("detail_post") != "default" {
+        keys.extend_from_slice(&crate::play::DETAIL_POST_KEYS);
+    }
     keys
 }
 
