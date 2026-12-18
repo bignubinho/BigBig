@@ -51,7 +51,11 @@ code came from:
   version, a redacted problem report with preview, an opt-in crash
   minidump, updates never silent, informational memory settings) were
   reimplemented in our own code in the BIGBIG launcher (V4.00); no
-  Bogdy launcher code was copied.
+  Bogdy launcher code was copied. The V4.28 graphics-card guard
+  (risky switches held off for 3 starts after a card/driver stop)
+  follows the idea announced for Bogdy v2.6.0, likewise
+  reimplemented in our own code from the announcement alone; no
+  Bogdy v2.6.0 code was read or copied.
 - The weather fix (crates/clancy-hle/src/weather.rs, the `weather_fix`
   option), carried from larp: after lowbit's ps5-gta6-weather (GPL-3.0,
   ported by boludoz), FIocker's single-hook form, and sov87's larp-weather-fix

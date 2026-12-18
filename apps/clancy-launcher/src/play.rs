@@ -1963,7 +1963,70 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
         let mask = shader_opt_mask(current, s.on("shader_opt_scan"), s.on("shader_licm_probe"));
         set(&mut e, "CLANCY_SHADER_OPT", mask.to_string());
     }
+    // V4.28 graphics-card guard (Bogdy 2.6.0 idea, our own
+    // code): for the guarded starts after a card/driver stop
+    // the known risky switches stay off, even where a cell
+    // or `extra` turned them on. This is the second documented
+    // exception to "extra wins", and it is never silent: the
+    // Advanced page banner counts the starts left,
+    // cell_overrides names every switch it holds down, and
+    // the marker below lands in the session report and the
+    // flag dump. Picture quality, texture detail and frame
+    // generation are not touched -- the guard holds down
+    // switches, it does not lower the picture in secret.
+    if gpu_guard_active(s) {
+        set(&mut e, "CLANCY_GPU_CRASH_GUARD", gpu_guard_left(s).to_string());
+        for &(flag, _) in GPU_GUARD_FORCED {
+            set(&mut e, flag, "0".into());
+        }
+    }
     e
+}
+
+/// Guarded starts after a graphics-card/driver stop (V4.28).
+pub const GPU_GUARD_BOOTS: u8 = 3;
+
+/// The switches the guard holds off, as (variable, launcher
+/// key): the three loading-crash suspects (group detile,
+/// async compute, dynamic chunks) and the heavy or
+/// picture-breaking diagnostics (card times, native F16,
+/// the no-hits test). Nothing that decides how the picture
+/// looks is in this list.
+pub const GPU_GUARD_FORCED: &[(&str, &str)] = &[
+    ("CLANCY_DETILE_JOBLIST_GROUP", "detile_joblist_group"),
+    ("CLANCY_ASYNC_COMPUTE", "async_compute"),
+    ("CLANCY_DYNAMIC_CHUNK", "dynamic_chunk"),
+    ("CLANCY_CARD_TIMES", "gpu_card_times"),
+    ("CLANCY_F16_NATIVE", "shader_f16_native"),
+    ("CLANCY_RT_NO_HITS", "rt_no_hits"),
+];
+
+/// Guarded starts still to run, as kept in `launcher.ini`
+/// (a hand-edited value is clamped to the guard's own range).
+pub fn gpu_guard_left(s: &Settings) -> u8 {
+    s.get("gpu_guard_left").trim().parse::<i64>().unwrap_or(0).clamp(0, GPU_GUARD_BOOTS as i64) as u8
+}
+
+/// Whether this start runs guarded: the switch on and starts
+/// left. Turning the switch off cancels at once, whatever
+/// the counter says.
+pub fn gpu_guard_active(s: &Settings) -> bool {
+    s.on("gpu_crash_guard") && gpu_guard_left(s) > 0
+}
+
+/// The guard state after seeing the newest crash: a card/
+/// driver stop newer than both the crash already handled and
+/// the one the player was already told about arms the guard
+/// for [`GPU_GUARD_BOOTS`] starts; anything else (an old
+/// crash, a plain crash, no crash) leaves the state as it
+/// was, so an old log never re-arms. Pure: (starts left,
+/// crash handled) in, the same pair out.
+pub fn gpu_guard_arm(left: u8, handled: i64, crash_when: i64, gpu_crash: bool, seen: i64) -> (u8, i64) {
+    if gpu_crash && crash_when > handled && crash_when > seen {
+        (GPU_GUARD_BOOTS, crash_when)
+    } else {
+        (left, handled)
+    }
 }
 
 /// The shader-optimization mask with the SCAN (32768) and
@@ -2025,6 +2088,22 @@ pub fn cell_overrides(s: &Settings) -> Vec<(String, String, String)> {
         let base = extra.unwrap_or_else(|| "31999".to_owned());
         if base != composed.to_string() {
             out.push(("CLANCY_SHADER_OPT".to_owned(), base, composed.to_string()));
+        }
+    }
+    // The graphics-card guard holding a risky switch down
+    // against its cell or its manual value: named in the
+    // same place, in the direction it happens.
+    if gpu_guard_active(s) {
+        for &(flag, key) in GPU_GUARD_FORCED {
+            let extra = extra_value(s, flag);
+            let was = match &extra {
+                Some(v) if v != "0" && !v.eq_ignore_ascii_case("off") => Some(v.clone()),
+                _ if s.on(key) => Some("1".to_owned()),
+                _ => None,
+            };
+            if let Some(was) = was {
+                out.push((flag.to_owned(), was, "0".to_owned()));
+            }
         }
     }
     out
@@ -2244,6 +2323,7 @@ pub fn write_session_sibling(
         ("session.vsync".into(), s.get("vsync").to_owned()),
         ("session.texture_upgrades".into(), s.get("texture_upgrades").to_owned()),
         ("session.rt_reduced".into(), s.get("rt_reduced").to_owned()),
+        ("session.gpu_crash_guard".into(), if gpu_guard_active(s) { gpu_guard_left(s).to_string() } else { "off".into() }),
     ];
     let mut flags: Vec<_> = env.iter().collect();
     flags.sort();
@@ -4042,6 +4122,65 @@ mod tests {
             for (_, flag) in cells {
                 assert!(!preset.extra.contains(flag), "{} ships {flag}", preset.id);
             }
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn v428_gpu_crash_guard_arms_forces_and_expires() {
+        // V4.28 (Bogdy 2.6.0 idea, our own code): off by
+        // default; a new card/driver stop arms 3 guarded
+        // starts, an old or plain crash never does; while
+        // armed the risky switches stay off against cell and
+        // extra alike, named in cell_overrides; quality and
+        // frame generation are untouched; no preset sets it.
+        let d = scratch("v428");
+        let layer = layer_in(&d, false, false);
+        let mut s = Settings::default();
+        assert!(!s.on("gpu_crash_guard"), "off by default in code");
+        assert_eq!(gpu_guard_left(&s), 0);
+        assert!(!gpu_guard_active(&s));
+        // Arming: new GPU crash arms, everything else does not.
+        assert_eq!(gpu_guard_arm(0, 100, 200, true, 100), (3, 200));
+        assert_eq!(gpu_guard_arm(0, 200, 200, true, 100), (0, 200), "already handled");
+        assert_eq!(gpu_guard_arm(0, 100, 200, true, 200), (0, 100), "already told about");
+        assert_eq!(gpu_guard_arm(0, 100, 200, false, 100), (0, 100), "not a card stop");
+        assert_eq!(gpu_guard_arm(1, 200, 300, true, 200), (3, 300), "a new stop re-arms");
+        let get = |e: &Vec<(String, String)>, k: &str| {
+            e.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone())
+        };
+        // Risky switches on by cell and by extra, guard armed.
+        s.set("gpu_crash_guard", "on");
+        s.set("gpu_guard_left", "3");
+        s.set("async_compute", "on");
+        s.set("gpu_card_times", "on");
+        s.set("extra", "CLANCY_DYNAMIC_CHUNK=1024;CLANCY_F16_NATIVE=1;CLANCY_RT_NO_HITS=1;CLANCY_DETILE_JOBLIST_GROUP=1");
+        assert!(gpu_guard_active(&s));
+        let env = environment(&s, &layer, true, "0");
+        assert_eq!(get(&env, "CLANCY_GPU_CRASH_GUARD").as_deref(), Some("3"));
+        for &(flag, _) in GPU_GUARD_FORCED {
+            assert_eq!(get(&env, flag).as_deref(), Some("0"), "{flag} held off");
+        }
+        let named: Vec<_> = cell_overrides(&s).into_iter().map(|(n, _, now)| (n, now)).collect();
+        for &(flag, _) in GPU_GUARD_FORCED {
+            assert!(named.contains(&(flag.to_owned(), "0".to_owned())), "{flag} named");
+        }
+        // Switch off cancels at once; counter spent expires.
+        s.set("gpu_crash_guard", "off");
+        let env = environment(&s, &layer, true, "0");
+        assert_eq!(get(&env, "CLANCY_GPU_CRASH_GUARD"), None);
+        assert_eq!(get(&env, "CLANCY_ASYNC_COMPUTE").as_deref(), Some("1"), "cell stands again");
+        s.set("gpu_crash_guard", "on");
+        s.set("gpu_guard_left", "0");
+        assert!(!gpu_guard_active(&s));
+        let env = environment(&s, &layer, true, "0");
+        assert_eq!(get(&env, "CLANCY_GPU_CRASH_GUARD"), None);
+        // A hand-edited counter is clamped, never trusted raw.
+        s.set("gpu_guard_left", "99");
+        assert_eq!(gpu_guard_left(&s), 3);
+        for preset in crate::profiles::ENGINE_PRESETS {
+            assert!(!preset.extra.contains("CLANCY_GPU_CRASH_GUARD"), "{} ships the guard", preset.id);
+            assert!(!preset.extra.contains("gpu_crash_guard"), "{} sets the guard", preset.id);
         }
         let _ = std::fs::remove_dir_all(&d);
     }

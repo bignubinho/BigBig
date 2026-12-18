@@ -316,6 +316,18 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("fsr_fg_pacing", "auto"),
     ("detail_lod", "default"),
     ("detail_post", "default"),
+    // V4.28 Bogdy 2.6.0 idea, reimplemented in our own code:
+    // after a graphics-card/driver stop (the crash log the
+    // launcher already reads), the next 3 starts keep the
+    // known risky switches off. Off by default in code,
+    // activated on Diego's install with the switch to turn
+    // off; no preset sets it. The two hidden keys are the
+    // guarded starts left and the crash already handled, so
+    // an old crash never re-arms and a profile never carries
+    // another PC's guard state.
+    ("gpu_crash_guard", "off"),
+    ("gpu_guard_left", "0"),
+    ("gpu_guard_crash", "0"),
 ];
 
 /// The keys a Reset puts back to their defaults: every choice of the pages (the game folder is
@@ -334,6 +346,8 @@ pub const RESET_KEEPS: &[&str] = &[
     "nv_heap_crash",
     "saves_import",
     "crash_seen",
+    "gpu_guard_left",
+    "gpu_guard_crash",
     // The update check and the minidump opt-in are the player's standing
     // choices (the minidump one is armed in the registry): a Reset of the
     // pages must not silently re-arm or disarm either.
@@ -388,6 +402,7 @@ pub const PROFILE_KEYS: &[&str] = &[
     "antilag2", "amd_neural", "amd_neural_fg", "amd_neural_preset", "amd_neural_runtime",
     "amd_neural_passes", "amd_neural_scale", "fsr_fg_pacing", "detail_lod", "detail_post", "amd_neural_runtime",
     "amd_neural_passes", "amd_neural_scale", "fsr_fg_pacing", "detail_lod", "detail_post",
+    "gpu_crash_guard",
 ];
 
 /// The keys a profile never carries: folders, the launcher's language,
@@ -397,6 +412,7 @@ pub const PROFILE_NEVER: &[&str] = &[
     "ui_language", "game_dir", "prompts_version", "cache_dir", "cache_old_seen", "store_owned",
     "reco_version", "driver_dismissed", "shaders_seen", "rebar_seen", "last_tab", "profile",
     "nv_heap", "nv_heap_crash", "saves_import", "crash_seen", "check_updates", "crash_minidump",
+    "gpu_guard_left", "gpu_guard_crash",
 ];
 
 /// Keys whose value is a choice of the pages, written lower-case by the
@@ -444,6 +460,7 @@ const CHOICE_KEYS: &[&str] = &[
     "antilag2", "amd_neural", "amd_neural_fg", "amd_neural_preset", "amd_neural_runtime",
     "amd_neural_passes", "amd_neural_scale", "fsr_fg_pacing", "detail_lod", "detail_post", "amd_neural_runtime",
     "amd_neural_passes", "amd_neural_scale", "fsr_fg_pacing", "detail_lod", "detail_post",
+    "gpu_crash_guard",
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]

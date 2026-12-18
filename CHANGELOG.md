@@ -11,6 +11,24 @@ Base: Clancy oficial v1.8.3, fork lado a lado, oficial intacto como rollback.
 Hardware de medição: RX 9070 16 GB + Ryzen 5 5600 + 32 GB DDR4-3200,
 2560×1440. Meta: tudo no full, 35 fps nativos, sem gráfico feio.
 
+## V4.28 - proteção depois que a placa de vídeo para
+
+- **Proteção pós-falha (ideia do Bogdy 2.6.0, código nosso)**:
+  depois que a placa de vídeo ou o driver para (o registro de
+  falha que o launcher já lê), as próximas 3 aberturas mantêm
+  desligados os ajustes arriscados — detile em grupo, computação
+  assíncrona, blocos dinâmicos, medição pesada de GPU, F16 nativo
+  e o teste sem acertos — mesmo se o ajuste manual ligar. Qualidade
+  da imagem, textura e geração de quadros não baixam escondido.
+  Interruptor no Avançado ("Proteção depois que a placa de vídeo
+  para"), ligado nesta instalação e desligável; desligar cancela
+  na hora. O Avançado mostra quantas aberturas protegidas faltam,
+  o aviso de ajustes nomeia cada ajuste segurado e o relatório da
+  sessão registra a proteção. Falha antiga já vista não rearma.
+  Nenhum ganho de FPS declarado: é proteção contra repetir a
+  falha, não velocidade. Crédito da ideia ao Bogdy no NOTICE;
+  nenhum código do Bogdy 2.6.0 foi lido ou copiado.
+
 ## V4.27 - paridade Jaxe: neural corrigido e aba AMD separada
 
 - **Neural externo corrigido**: a escala da rede agora vai como

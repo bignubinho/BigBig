@@ -12,6 +12,24 @@ rollback. Measurement hardware: RX 9070 16 GB + Ryzen 5 5600 + 32 GB
 DDR4-3200, 2560×1440. Goal: everything on full, 35 native fps, no ugly
 picture.
 
+## V4.28 - protection after the graphics card stops
+
+- **Post-failure guard (Bogdy 2.6.0 idea, our own code)**: after
+  the graphics card or its driver stops (the crash log the
+  launcher already reads), the next 3 starts keep the risky
+  switches off — group detile, async compute, dynamic chunks,
+  heavy GPU timing, native F16 and the no-hits test — even if
+  the manual setting turns them on. Picture quality, textures
+  and frame generation are not lowered in secret. Switch on the
+  Advanced page ("Protection after the graphics card stops"),
+  on in this install and switchable off; turning it off cancels
+  at once. Advanced shows how many guarded starts are left, the
+  settings banner names every switch held down, and the session
+  report records the guard. An old, already-seen crash never
+  re-arms it. No FPS gain claimed: this is protection against
+  repeating the failure, not speed. Idea credited to Bogdy in
+  NOTICE; no Bogdy 2.6.0 code was read or copied.
+
 ## V4.27 - Jaxe parity: neural fixed and the AMD tab separated
 
 - **External neural fixed**: the network scale now goes as a

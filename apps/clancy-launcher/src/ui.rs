@@ -272,7 +272,7 @@ const SEARCH_INDEX: &[(&str, usize)] = &[
     ("cell_heap_batch_resolve", 5), ("cell_dropped_reason_stats", 5), ("cell_join_wait_stats", 5),
     ("cell_barrier_dedup_conditional", 5), ("cell_route_lru_sampled", 5),
     ("cell_tex_footprint_cache", 5), ("cell_ds_store_reserve", 5),
-    ("cell_empty_list_stats", 5), ("cell_fsr_barrier_stats", 5), ("cell_tlas_reuse_stats", 5),
+    ("cell_empty_list_stats", 5), ("cell_fsr_barrier_stats", 5), ("cell_tlas_reuse_stats", 5), ("cell_gpu_crash_guard", 5),
     ("amd_neural", 8), ("amd_neural_fg", 8), ("amd_neural_preset", 8),
     ("amd_neural_runtime", 8), ("amd_neural_passes", 8), ("amd_neural_scale", 8),
     ("amd_weights", 8), ("fsr_fg_pacing", 8), ("detail_lod", 2), ("detail_post", 2),
@@ -951,6 +951,7 @@ impl App {
             "CLANCY_TEX_TTV" => Some("cell_tex_time_to_visible"),
             "CLANCY_SHADER_CENSUS" => Some("cell_shader_census"),
             "CLANCY_AUDIO_DECODE_THREAD" => Some("cell_audio_decode"),
+            "CLANCY_GPU_CRASH_GUARD" => Some("cell_gpu_crash_guard"),
             "CLANCY_DSTORAGE_CACHE_GB" => Some("cell_ds_cache_gb"),
             "CLANCY_HEAP_BATCH_RESOLVE" => Some("cell_heap_batch_resolve"),
             "CLANCY_DROPPED_REASON_STATS" => Some("cell_dropped_reason_stats"),
@@ -1567,6 +1568,10 @@ impl App {
         if self.s.get("crash_seen").parse::<i64>().unwrap_or(0) >= crash.when {
             return;
         }
+        // V4.28: a card/driver stop arms the guard for the
+        // next 3 starts, judged before `crash_seen` moves so
+        // this crash counts as new exactly once.
+        self.gpu_guard_arm(&crash);
         // Kept at once: a launcher closed by force or by a crash would ask about it again.
         self.s.set("crash_seen", crash.when.to_string());
         self.save_choices();
@@ -1595,6 +1600,39 @@ impl App {
             yes_label: Some(self.t("crash_yes").to_owned()),
             no_label: Some(self.t("crash_no").to_owned()),
         });
+    }
+
+    /// Arm the graphics-card guard from the newest crash, if
+    /// it is a card/driver stop the guard has not handled and
+    /// the player was not already told about. The state is
+    /// kept in `launcher.ini` at once, like `crash_seen`.
+    fn gpu_guard_arm(&mut self, crash: &services::Crash) {
+        if !self.s.on("gpu_crash_guard") {
+            return;
+        }
+        let handled = self.s.get("gpu_guard_crash").parse::<i64>().unwrap_or(0);
+        let seen = self.s.get("crash_seen").parse::<i64>().unwrap_or(0);
+        let (left, handled) = play::gpu_guard_arm(
+            play::gpu_guard_left(&self.s),
+            handled,
+            crash.when,
+            services::is_gpu_crash(&crash.what),
+            seen,
+        );
+        if left != play::gpu_guard_left(&self.s) || handled.to_string() != self.s.get("gpu_guard_crash") {
+            self.s.set("gpu_guard_left", left.to_string());
+            self.s.set("gpu_guard_crash", handled.to_string());
+            self.save_choices();
+        }
+    }
+
+    /// One guarded start spent: called only after the game
+    /// actually started, so a failed start costs nothing.
+    fn gpu_guard_consume(&mut self) {
+        if play::gpu_guard_active(&self.s) {
+            self.s.set("gpu_guard_left", (play::gpu_guard_left(&self.s) - 1).to_string());
+            self.save_choices();
+        }
     }
 
     fn report(&mut self, ctx: &egui::Context, crash: &services::Crash, when: &str) {
@@ -1992,13 +2030,21 @@ impl App {
             self.say_then(fmt(self.t("m_rebar"), &[self.t("rebar_tip")]), Kind::Info, Then::Play(7));
             return;
         }
+        // A card/driver stop while the launcher sat open arms
+        // the guard for this start too (the crash dialog arms
+        // it at open; this covers the rest).
+        if let Some(crash) = services::last_crash(Some(&layer)) {
+            self.gpu_guard_arm(&crash);
+        }
         self.save_choices();
         match play::start(&self.s, &layer) {
             // Choices that did not reach the game are said, and the launcher stays to say it.
             Ok(unwritten) if !unwritten.is_empty() => {
+                self.gpu_guard_consume();
                 self.say(fmt(self.t("m_game_not_written"), &[&unwritten.join(", ")]), Kind::Warning);
             }
             Ok(_) => {
+                self.gpu_guard_consume();
                 if self.s.on("close_on_play") {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
@@ -4503,6 +4549,7 @@ impl App {
                 "session_report" => "cell_session_report",
                 "ds_cache_gb" => "cell_ds_cache_gb",
                 "audio_decode" => "cell_audio_decode",
+                "gpu_crash_guard" => "cell_gpu_crash_guard",
                 "shader_census" => "cell_shader_census",
                 "join_wait_stats" => "cell_join_wait_stats",
                 "dropped_reason_stats" => "cell_dropped_reason_stats",
@@ -6065,6 +6112,18 @@ impl App {
         self.toggle_card(ui, "empty_list_stats", "cell_empty_list_stats", "cell_empty_list_stats_note", true);
         self.toggle_card(ui, "fsr_barrier_stats", "cell_fsr_barrier_stats", "cell_fsr_barrier_stats_note", true);
         self.toggle_card(ui, "tlas_reuse_stats", "cell_tlas_reuse_stats", "cell_tlas_reuse_stats_note", true);
+        // V4.28 graphics-card guard: turning it off cancels a
+        // running guard at once; while armed the banner counts
+        // the guarded starts left, so the hold-down below is
+        // never a silent surprise.
+        let guard_was = self.s.on("gpu_crash_guard");
+        self.toggle_card(ui, "gpu_crash_guard", "cell_gpu_crash_guard", "cell_gpu_crash_guard_note", true);
+        if guard_was && !self.s.on("gpu_crash_guard") {
+            self.s.set("gpu_guard_left", "0");
+        }
+        if play::gpu_guard_active(&self.s) {
+            banner(ui, &fmt(self.t("gpu_guard_active"), &[&play::gpu_guard_left(&self.s).to_string()]), true);
+        }
         head(ui, self.t("grp_extra"), false);
         let mut extra = self.s.get("extra").to_owned();
         let mut extra_focused = false;
