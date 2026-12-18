@@ -365,6 +365,17 @@ pub fn collect(root: &Root, s: &Settings, hw: Option<&Hardware>, lang: Lang) -> 
         None => snap.push("hw.status", "pending (hardware still being read)"),
     }
     snap.push("system.power_limit", system::power_limit().unwrap_or("none"));
+    // V4.29: another program over 1 GiB of dedicated card memory,
+    // as the banner says it; the switch off is said too, so a
+    // snapshot never hides that nobody looked.
+    if s.on("vram_other_warn") {
+        match system::other_vram_hog() {
+            Some((name, gb)) => snap.push("warn.vram_other", format!("{name} holds {gb} GB of dedicated card memory (over 1 GB); closing it may help, Play is not blocked")),
+            None => snap.push("system.vram_other", "none read over 1 GB"),
+        }
+    } else {
+        snap.push("system.vram_other", "not read (vram_other_warn off)");
+    }
     snap.push("system.tdr_delay", paths::tdr_delay().map_or_else(|| "default".to_owned(), |s| s.to_string()));
 
     let (ram, limit) = system::memory();

@@ -328,6 +328,17 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("gpu_crash_guard", "off"),
     ("gpu_guard_left", "0"),
     ("gpu_guard_crash", "0"),
+    // V4.30 Bogdy 2.6.0 ideas, reimplemented in our own code.
+    // All three default ON in code (the night barrier is the
+    // engine's AMD default, off writes the =0; kept_lru2 was
+    // already on in Diego's extra, now a switch of its own, off
+    // writes the =0; the other-program VRAM warning only reads
+    // and banners, it blocks nothing). No preset sets them;
+    // extra keeps the last word on the variables, the guard
+    // excepted as documented.
+    ("night_window_barrier", "on"),
+    ("kept_lru2", "on"),
+    ("vram_other_warn", "on"),
     // Native Frame Warp on any card (idea reimplemented from Jaxe;
     // see NOTICE) and Dynamic MFG for the external suite's XeFG mode.
     // All off/default in code; no preset sets them. The warp values are
@@ -418,7 +429,7 @@ pub const PROFILE_KEYS: &[&str] = &[
     "antilag2", "amd_neural", "amd_neural_fg", "amd_neural_preset", "amd_neural_runtime",
     "amd_neural_passes", "amd_neural_scale", "fsr_fg_pacing", "detail_lod", "detail_post", "amd_neural_runtime",
     "amd_neural_passes", "amd_neural_scale", "fsr_fg_pacing", "detail_lod", "detail_post",
-    "gpu_crash_guard",
+    "gpu_crash_guard", "night_window_barrier", "kept_lru2", "vram_other_warn",
     "frame_warp", "frame_warp_with_fg", "frame_warp_edge",
     "frame_warp_smoothing", "frame_warp_pad_dps", "frame_warp_overscan",
     "frame_warp_strength", "frame_warp_max_deg", "frame_warp_fov",
@@ -480,7 +491,7 @@ const CHOICE_KEYS: &[&str] = &[
     "antilag2", "amd_neural", "amd_neural_fg", "amd_neural_preset", "amd_neural_runtime",
     "amd_neural_passes", "amd_neural_scale", "fsr_fg_pacing", "detail_lod", "detail_post", "amd_neural_runtime",
     "amd_neural_passes", "amd_neural_scale", "fsr_fg_pacing", "detail_lod", "detail_post",
-    "gpu_crash_guard",
+    "gpu_crash_guard", "night_window_barrier", "kept_lru2", "vram_other_warn",
     "frame_warp", "frame_warp_with_fg", "frame_warp_edge",
     "frame_warp_smoothing", "frame_warp_pad_dps", "frame_warp_overscan",
     "frame_warp_strength", "frame_warp_max_deg", "frame_warp_fov",

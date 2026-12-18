@@ -201,6 +201,10 @@ pub(crate) const FLAGS: &[&str] = &[
     "CLANCY_EMPTY_LIST_STATS",
     "CLANCY_FSR_BARRIER_STATS",
     "CLANCY_TLAS_REUSE_STATS",
+    // V4.29 Bogdy 2.6.0 ideas, our own code: the night window
+    // barrier (on by default on AMD, =0 off) is runtime-only, so
+    // its A/B never cools the manifest.
+    "CLANCY_NIGHT_WINDOW_BARRIER",
 ];
 
 fn format_flag_log(var: &str, label: &str) -> String {
@@ -235,6 +239,21 @@ v418_flag!(reaper_batch, "CLANCY_REAPER_BATCH", "hand retired objects to the rea
 v418_flag!(keep_shown_stats, "CLANCY_KEEP_SHOWN_STATS", "count refused views shown as null (anti-flash sizing)");
 v418_flag!(queue_why_stats, "CLANCY_QUEUE_WHY_STATS", "count host queue waits by reason");
 v418_flag!(cull_suspect_stats, "CLANCY_CULL_SUSPECT_STATS", "count culling suspects outside the chain");
+
+/// V4.29 night window barrier (`CLANCY_NIGHT_WINDOW_BARRIER`,
+/// Bogdy 2.6.0 idea, our own code): a global barrier recorded
+/// right after the lit-window emissives cull dispatch, ordering
+/// its writes before the shading that reads them, against the
+/// night window flicker on AMD. The variable alone is on by
+/// default (`=0`/`off` disables it, the field rollback); the
+/// AMD gate is at the dispatch (`crate::draw`), so on another
+/// card this reads on and records nothing -- the counter line
+/// (`night barrier v1`) is the proof either way. Runtime-only.
+#[inline]
+pub(crate) fn night_window_barrier() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_flag(&ON, "CLANCY_NIGHT_WINDOW_BARRIER", "order the lit-window cull writes before the shading that reads them (AMD)", true)
+}
 // V4.21 three-front flags, same rules: opt-in (=1 on),
 // runtime-only, counters/shadow only except carry
 // (off on Diego's install until its device gate).

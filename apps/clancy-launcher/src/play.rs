@@ -349,6 +349,18 @@ pub fn extra_overrides(s: &Settings, layer: &Layer) -> Vec<(String, String, Stri
         {
             continue;
         }
+        // The night window barrier writes nothing while on
+        // (the engine's AMD default), so an extra =0 against
+        // the on switch is named here instead of passing in
+        // silence; off already writes its =0 into the base.
+        if name.eq_ignore_ascii_case("CLANCY_NIGHT_WINDOW_BARRIER")
+            && s.on("night_window_barrier")
+            && matches!(value.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+        {
+            out.retain(|(n, _, _)| n != &name);
+            out.push((name, "on".to_owned(), value));
+            continue;
+        }
         if let Some((_, was)) = base.iter().find(|(n, _)| n.eq_ignore_ascii_case(&name))
             && was != &value
         {
@@ -1809,6 +1821,17 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
     if !s.on("compiler_guard") {
         set(&mut e, "CLANCY_COMPILER_GUARD", "0".into());
     }
+    // V4.29 Bogdy 2.6.0 ideas, our own code. The night window
+    // barrier is on by default in the engine on AMD, so only
+    // off writes (the compiler_guard precedent); extra keeps
+    // the last word and extra_overrides names it. kept_lru2
+    // writes both ways: on is the cell's =1 (it left the preset
+    // extra, so the switch is the one source), off is an
+    // explicit =0 an extra =1 then visibly overrides.
+    if !s.on("night_window_barrier") {
+        set(&mut e, "CLANCY_NIGHT_WINDOW_BARRIER", "0".into());
+    }
+    set(&mut e, "CLANCY_KEPT_LRU2", if s.on("kept_lru2") { "1" } else { "0" }.into());
     // V4.23 texture sharpness, three levels (Mandy 2.1.0):
     // off = original, auto-soft = sharper (the level Diego
     // already runs), auto = very sharp. Plain auto sums
@@ -2032,10 +2055,13 @@ pub const GPU_GUARD_BOOTS: u8 = 3;
 
 /// The switches the guard holds off, as (variable, launcher
 /// key): the three loading-crash suspects (group detile,
-/// async compute, dynamic chunks) and the heavy or
+/// async compute, dynamic chunks), the heavy or
 /// picture-breaking diagnostics (card times, native F16,
-/// the no-hits test). Nothing that decides how the picture
-/// looks is in this list.
+/// the no-hits test) and, since V4.29, slab reuse (the Bogdy
+/// 2.6.0 guard holds its copy-slab reuse off the same way;
+/// ours is the GPU-owned copy class, and holding it off is
+/// the safe place-without-reuse path). Nothing that decides
+/// how the picture looks is in this list.
 pub const GPU_GUARD_FORCED: &[(&str, &str)] = &[
     ("CLANCY_DETILE_JOBLIST_GROUP", "detile_joblist_group"),
     ("CLANCY_ASYNC_COMPUTE", "async_compute"),
@@ -2043,6 +2069,7 @@ pub const GPU_GUARD_FORCED: &[(&str, &str)] = &[
     ("CLANCY_CARD_TIMES", "gpu_card_times"),
     ("CLANCY_F16_NATIVE", "shader_f16_native"),
     ("CLANCY_RT_NO_HITS", "rt_no_hits"),
+    ("CLANCY_SLAB_REUSE", "slab_reuse"),
 ];
 
 /// Guarded starts still to run, as kept in `launcher.ini`
@@ -4198,7 +4225,8 @@ mod tests {
         s.set("gpu_guard_left", "3");
         s.set("async_compute", "on");
         s.set("gpu_card_times", "on");
-        s.set("extra", "CLANCY_DYNAMIC_CHUNK=1024;CLANCY_F16_NATIVE=1;CLANCY_RT_NO_HITS=1;CLANCY_DETILE_JOBLIST_GROUP=1");
+        s.set("slab_reuse", "on");
+        s.set("extra", "CLANCY_DYNAMIC_CHUNK=1024;CLANCY_F16_NATIVE=1;CLANCY_RT_NO_HITS=1;CLANCY_DETILE_JOBLIST_GROUP=1;CLANCY_SLAB_REUSE=1");
         assert!(gpu_guard_active(&s));
         let env = environment(&s, &layer, true, "0");
         assert_eq!(get(&env, "CLANCY_GPU_CRASH_GUARD").as_deref(), Some("3"));
@@ -4225,6 +4253,61 @@ mod tests {
         for preset in crate::profiles::ENGINE_PRESETS {
             assert!(!preset.extra.contains("CLANCY_GPU_CRASH_GUARD"), "{} ships the guard", preset.id);
             assert!(!preset.extra.contains("gpu_crash_guard"), "{} sets the guard", preset.id);
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn v429_bogdy_cells_defaults_env_extra_guard_and_presets() {
+        // V4.29 (Bogdy 2.6.0 ideas, our own code): the night
+        // window barrier, kept_lru2 and the other-program VRAM
+        // warning default on in code; the barrier writes only
+        // its =0 (engine AMD default), kept writes both ways
+        // (it left the preset extra, the switch is the source),
+        // the warning writes no variable; extra keeps the last
+        // word and is named where it beats the on switch; slab
+        // reuse joined the guard's forced list; no preset sets
+        // a cell or ships a flag.
+        let d = scratch("v429");
+        let layer = layer_in(&d, false, false);
+        let mut s = Settings::default();
+        for key in ["night_window_barrier", "kept_lru2", "vram_other_warn"] {
+            assert!(s.on(key), "{key} must be on by default");
+        }
+        let get = |e: &Vec<(String, String)>, k: &str| {
+            e.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone())
+        };
+        let env = environment(&s, &layer, true, "0");
+        assert_eq!(get(&env, "CLANCY_NIGHT_WINDOW_BARRIER"), None, "on writes nothing");
+        assert_eq!(get(&env, "CLANCY_KEPT_LRU2").as_deref(), Some("1"));
+        s.set("night_window_barrier", "off");
+        s.set("kept_lru2", "off");
+        let env = environment(&s, &layer, true, "0");
+        assert_eq!(get(&env, "CLANCY_NIGHT_WINDOW_BARRIER").as_deref(), Some("0"));
+        assert_eq!(get(&env, "CLANCY_KEPT_LRU2").as_deref(), Some("0"));
+        s.set("night_window_barrier", "on");
+        s.set("kept_lru2", "on");
+        s.set("extra", "CLANCY_NIGHT_WINDOW_BARRIER=0;CLANCY_KEPT_LRU2=0");
+        let env = environment(&s, &layer, true, "0");
+        assert_eq!(get(&env, "CLANCY_NIGHT_WINDOW_BARRIER").as_deref(), Some("0"), "extra wins");
+        assert_eq!(get(&env, "CLANCY_KEPT_LRU2").as_deref(), Some("0"), "extra wins");
+        let named: Vec<_> = extra_overrides(&s, &layer).into_iter().map(|(n, _, now)| (n, now)).collect();
+        assert!(named.contains(&("CLANCY_NIGHT_WINDOW_BARRIER".to_owned(), "0".to_owned())), "night override named");
+        assert!(named.contains(&("CLANCY_KEPT_LRU2".to_owned(), "0".to_owned())), "kept override named");
+        assert!(GPU_GUARD_FORCED.contains(&("CLANCY_SLAB_REUSE", "slab_reuse")), "slab held by the guard");
+        for preset in crate::profiles::IMAGE_PRESETS {
+            for (key, _) in preset.settings {
+                assert!(
+                    !["night_window_barrier", "kept_lru2", "vram_other_warn"].contains(key),
+                    "{} sets a V4.29 cell",
+                    preset.id
+                );
+            }
+        }
+        for preset in crate::profiles::ENGINE_PRESETS {
+            for flag in ["CLANCY_NIGHT_WINDOW_BARRIER", "CLANCY_KEPT_LRU2"] {
+                assert!(!preset.extra.contains(flag), "{} ships {flag}", preset.id);
+            }
         }
         let _ = std::fs::remove_dir_all(&d);
     }

@@ -1326,6 +1326,23 @@ unsafe fn map_holds(v: &ViewItems, image: usize, key: u32) -> bool {
 /// How often the finish job was spared an object its map does not hold.
 static UNHELD: AtomicU64 = AtomicU64::new(0);
 
+/// How often an entry with entity 0, or a skipped entity, named an
+/// object the map does not hold (V4.29).
+static ENTITY_GUARD: AtomicU64 = AtomicU64::new(0);
+
+/// The guard case of an entry whose object the map does not hold:
+/// entity 0 (which must never reach `view_item`, a null-plus-offset
+/// read) or a skipped entity; a plain entry is no case. Pure.
+fn entity_guard_case(entity: usize, skipped: bool) -> Option<&'static str> {
+    if entity == 0 {
+        Some("entity 0")
+    } else if skipped {
+        Some("a skipped entity")
+    } else {
+        None
+    }
+}
+
 /// Calls the finish job `original` for `vis`, but first asks the frame's
 /// instance map for every object of the view's list as the job will: the
 /// job's own probe has no end, so one object the map does not hold keeps it
@@ -1360,30 +1377,52 @@ unsafe fn without_unheld(vis: usize, original: extern "system" fn(usize) -> u64)
         if entries == 0 || count == 0 || count > WALK_GUARD {
             return original(vis);
         }
-        let unheld = |i: usize| -> Option<(usize, u32, usize)> {
+        // One probe a entry: the entries to leave out, and (V4.29)
+        // the entity-0 / skipped entries whose object the map does
+        // not hold, counted and said a bounded number of times --
+        // the stale-entry case made visible before any bigger
+        // guard is drawn. A skipped entry is still kept, as
+        // before; only its object is probed now, the entity
+        // itself already being read for its skip bit above.
+        let mut dropped: Vec<(usize, usize, u32, usize)> = Vec::new();
+        for i in 0..count {
             let entry = entries + v.entry * i;
             let entity: usize = load(entry + v.entry_entity_at);
-            if entity != 0 && load::<u8>(entity + v.skip_at) & v.skip_bit != 0 {
-                return None;
-            }
+            let skipped = entity != 0 && load::<u8>(entity + v.skip_at) & v.skip_bit != 0;
             let object: usize = load(entry + v.entry_object_at);
             let pool = if object == 0 { 0 } else { load::<u8>(object + v.pool_at) as usize };
-            let key = instance_key(v, image, object, pool)?;
-            (!map_holds(v, image, key)).then_some((object, key, pool))
-        };
-        let Some(first) = (0..count).find(|&i| unheld(i).is_some()) else {
+            let Some(key) = instance_key(v, image, object, pool) else {
+                continue;
+            };
+            if map_holds(v, image, key) {
+                continue;
+            }
+            if let Some(case) = entity_guard_case(entity, skipped) {
+                let n = ENTITY_GUARD.fetch_add(1, Ordering::Relaxed);
+                if n < 32 || n.is_power_of_two() {
+                    tracing::warn!(
+                        "view finish: entry {i} of view {view}'s {count} has {case} with an object the frame's instance map does not hold (object {object:#x}); counted (case {})",
+                        n + 1,
+                    );
+                }
+            }
+            if !skipped {
+                dropped.push((i, object, key, pool));
+            }
+        }
+        if dropped.is_empty() {
             return original(vis);
-        };
+        }
         // Eight-byte words, as aligned as the title's entries.
         let words = v.entry / size_of::<u64>();
         let mut kept: Vec<u64> = Vec::with_capacity(count * words);
-        let mut left = 0;
+        let left = dropped.len();
+        let mut next = 0;
         for i in 0..count {
             let entry = entries + v.entry * i;
-            if i >= first
-                && let Some((object, key, pool)) = unheld(i)
-            {
-                left += 1;
+            if next < dropped.len() && dropped[next].0 == i {
+                let (_, object, key, pool) = dropped[next];
+                next += 1;
                 let n = UNHELD.fetch_add(1, Ordering::Relaxed);
                 if n < 32 || n.is_power_of_two() {
                     let entity: usize = load(entry + v.entry_entity_at);
@@ -1396,7 +1435,7 @@ unsafe fn without_unheld(vis: usize, original: extern "system" fn(usize) -> u64)
                          {view}'s {count} (object {object:#x}, pool {pool}, key {key:#010x}, entity \
                          {entity:#x}, has an item: {}); held under pool {}: {low}; map {} groups, {} entries; \
                          left out so the finish job does not turn for ever (case {})",
-                        view_item(t, entity, view as u32) != 0,
+                        entity != 0 && view_item(t, entity, view as u32) != 0,
                         pool & 0xF,
                         global::<u32>(image + v.map),
                         global::<u32>(image + v.map + 4),
@@ -1570,4 +1609,17 @@ pub fn heap_events(blake3_hex: &str, base: usize) {
     }
     heapfeed::hooked();
     tracing::debug!("hook: heap events: all 17 hooks in; the title's statements that a range of the graphics heap is written are heard");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::entity_guard_case;
+
+    #[test]
+    fn entity_guard_case_is_named() {
+        assert_eq!(entity_guard_case(0, false), Some("entity 0"));
+        assert_eq!(entity_guard_case(0, true), Some("entity 0"));
+        assert_eq!(entity_guard_case(0x1000, true), Some("a skipped entity"));
+        assert_eq!(entity_guard_case(0x1000, false), None);
+    }
 }

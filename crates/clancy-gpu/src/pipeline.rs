@@ -60,6 +60,10 @@ pub(crate) struct Shader {
     pub(crate) stage: &'static str,
     /// Builds or consumes data in the title's culling chain ([`crate::cullfirst`]).
     pub(crate) cull: bool,
+    /// The lit-window emissives cull compute program (V4.29 night
+    /// window barrier): known by name, without the `CLANCY_CULL_FIRST`
+    /// gate `cull` carries, so each switch stands alone.
+    pub(crate) night_window_cull: bool,
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
     container: Arc<[u8]>,
@@ -118,6 +122,7 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
             Arc::new(Shader {
                 stage,
                 cull: crate::cullfirst::on() && crate::cullfirst::of_container(stage, bytes),
+                night_window_cull: crate::cullfirst::is_window_cull(stage, bytes),
                 hash: full.to_hex()[..16].to_owned(),
                 container: Arc::from(bytes),
                 translated: OnceLock::new(),
@@ -447,6 +452,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
     }));
     Some(Arc::new(Shader {
         cull: false,
+        night_window_cull: false,
         stage: "pixel",
         // (not a program's hash: nothing is found by it)
         hash: format!("{}-quad-mask", first.hash),
