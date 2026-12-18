@@ -371,6 +371,7 @@ const RUNTIME_ONLY: &[&str] = &[
     // the two knobs reserved for the preparing instrumentation/drain cap.
     "CLANCY_METRICS",
     "CLANCY_SUBMIT_TIMES",
+    "CLANCY_DRAW_TIMES",
     "CLANCY_RECORD_STATS",
     "CLANCY_PERF_OVERLAY",
     "CLANCY_GPU_TIMING",

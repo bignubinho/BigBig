@@ -312,7 +312,7 @@ const SEARCH_INDEX: &[(&str, usize, &str)] = &[
     ("cell_dropped_reason_stats", 5, ""), ("cell_join_wait_stats", 5, ""), ("cell_barrier_dedup_conditional", 5, ""), ("cell_route_lru_sampled", 5, ""),
     ("cell_tex_footprint_cache", 5, ""), ("cell_ds_store_reserve", 5, ""), ("cell_empty_list_stats", 5, ""), ("cell_fsr_barrier_stats", 5, ""),
     ("cell_tlas_reuse_stats", 5, ""), ("cell_heap_delta", 5, ""), ("cell_gpu_crash_guard", 5, ""), ("amd_neural", 8, ""), ("amd_neural_fg", 2, "fg"),
-    ("cell_stream_log", 5, ""), ("cell_draw_packets", 5, ""), ("cell_show_last_session", 5, ""),
+    ("cell_stream_log", 5, ""), ("cell_draw_packets", 5, ""), ("cell_draw_times", 5, ""), ("cell_show_last_session", 5, ""),
     ("cell_night_window_barrier", 5, ""), ("cell_kept_lru2", 5, ""), ("cell_vram_other_warn", 5, ""),
     ("amd_neural_preset", 8, ""), ("amd_neural_runtime", 8, ""), ("amd_neural_passes", 8, ""), ("amd_neural_scale", 8, ""),
     ("amd_weights", 8, ""), ("fsr_fg_pacing", 2, "fg"), ("detail_lod", 2, ""), ("detail_post", 2, ""),
@@ -1113,6 +1113,7 @@ impl App {
             "CLANCY_HEAP_DELTA" => Some("cell_heap_delta"),
             "CLANCY_STREAM_LOG" => Some("cell_stream_log"),
             "CLANCY_DRAW_PACKETS" => Some("cell_draw_packets"),
+            "CLANCY_DRAW_TIMES" => Some("cell_draw_times"),
             "CLANCY_AMD_NEURAL" => Some("amd_neural"),
             "CLANCY_XESS_FG" => Some("amd_neural_fg"),
             "CLANCY_XESS_FG_UNCAPPED" => Some("amd_neural_fg"),
@@ -4385,6 +4386,7 @@ impl App {
                 "ryzen_thin" => "cell_ryzen_thin",
                 "stream_log" => "cell_stream_log",
                 "draw_packets" => "cell_draw_packets",
+                "draw_times" => "cell_draw_times",
                 "heap_delta" => "cell_heap_delta",
                 other => other,
             } };
@@ -4908,6 +4910,7 @@ impl App {
                 "heap_delta" => "cell_heap_delta",
                 "stream_log" => "cell_stream_log",
                 "draw_packets" => "cell_draw_packets",
+                "draw_times" => "cell_draw_times",
                 "show_last_session" => "cell_show_last_session",
                 "pipeline_reuse_diag" => "cell_pipeline_reuse_diag",
                 "async_saves" => "cell_async_saves",
@@ -6786,6 +6789,10 @@ impl App {
         // and the last-session card switch.
         self.toggle_card(ui, "stream_log", "cell_stream_log", "cell_stream_log_note", true);
         self.picker_card(ui, "draw_packets", "cell_draw_packets", "cell_draw_packets_note", true);
+        // V4.40 P0-3: bind/descriptor span judge, counters only,
+        // diagnostic, off for playing, its own cell (never in
+        // the same session as the diagnostic counters).
+        self.toggle_card(ui, "draw_times", "cell_draw_times", "cell_draw_times_note", true);
         self.toggle_card(ui, "show_last_session", "cell_show_last_session", "cell_show_last_session_note", true);
         // V4.28 graphics-card guard: turning it off cancels a
         // running guard at once; while armed the banner counts

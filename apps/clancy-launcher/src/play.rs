@@ -1683,6 +1683,12 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
         "on" => set(&mut e, "CLANCY_DRAW_PACKETS", "on".into()),
         _ => {}
     }
+    // V4.40 P0-3 preparing-fine judge: bind/descriptor spans,
+    // counters only, diagnostic, off for playing; its own cell,
+    // never riding diag_counters. Extra last word, no preset.
+    if s.on("draw_times") {
+        set(&mut e, "CLANCY_DRAW_TIMES", "1".into());
+    }
     if s.on("heap_kernel_shadow") || s.on("heap_kernel_emit") {
         // C++ heap-buffer kernel K0: shadow-compare, Rust stays
         // synchronized. Cost: extra CPU per heap pass; it proves
@@ -4259,6 +4265,29 @@ mod tests {
                 preset.id
             );
         }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn v440_draw_times_cell_default_env_and_extra_wins() {
+        // V4.40: draw_times off by default in code (diagnostic
+        // exception); on writes exactly CLANCY_DRAW_TIMES=1;
+        // extra keeps the last word.
+        let d = scratch("v440");
+        let layer = layer_in(&d, false, false);
+        let mut s = Settings::default();
+        assert!(!s.on("draw_times"), "draw_times must be off by default");
+        let get = |e: &Vec<(String, String)>, k: &str| {
+            e.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone())
+        };
+        let env = environment(&s, &layer, true, "0");
+        assert_eq!(get(&env, "CLANCY_DRAW_TIMES"), None, "leaked while off");
+        s.set("draw_times", "on");
+        let env = environment(&s, &layer, true, "0");
+        assert_eq!(get(&env, "CLANCY_DRAW_TIMES").as_deref(), Some("1"));
+        s.set("extra", "CLANCY_DRAW_TIMES=0");
+        let env = environment(&s, &layer, true, "0");
+        assert_eq!(get(&env, "CLANCY_DRAW_TIMES").as_deref(), Some("0"), "extra wins");
         let _ = std::fs::remove_dir_all(&d);
     }
 

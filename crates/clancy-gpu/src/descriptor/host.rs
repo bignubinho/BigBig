@@ -2271,25 +2271,53 @@ impl HostHeap {
                 {
                     #[cfg(feature = "diagnostics")]
                     drawstat::add(drawstat::LOOKED, 1);
+                    crate::draw_times::add(crate::draw_times::LOOKED, 1);
                     return Some(view);
                 }
             }
         }
         let stripe = &self.made_locks[self.stripes.at(index)].0;
         #[cfg(not(feature = "diagnostics"))]
-        let _made_guard = stripe.lock().unwrap_or_else(|e| e.into_inner());
+        let _made_guard = {
+            // V4.40 P0-3 judge, off for playing: only with the
+            // cell on does a draw try the lock first, so a wait
+            // can be timed and the entry counted looked at; off,
+            // the plain lock is the path bit for bit (one flag
+            // load). A poisoned stripe answers as the plain lock
+            // would, never as a wait.
+            if for_draw && crate::draw_times::on() {
+                crate::draw_times::add(crate::draw_times::LOOKED, 1);
+                match stripe.try_lock() {
+                    Ok(guard) => guard,
+                    Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+                    Err(std::sync::TryLockError::WouldBlock) => {
+                        let _blocked = crate::draw_times::span(
+                            crate::draw_times::LOCK_WAITS,
+                            crate::draw_times::LOCK_T,
+                        );
+                        stripe.lock().unwrap_or_else(|e| e.into_inner())
+                    }
+                }
+            } else {
+                stripe.lock().unwrap_or_else(|e| e.into_inner())
+            }
+        };
         // For a draw, the wait is timed only when another thread holds
         // the lock.
         #[cfg(feature = "diagnostics")]
         let _made_guard = {
             let free = if for_draw {
                 drawstat::add(drawstat::LOOKED, 1);
+                crate::draw_times::add(crate::draw_times::LOOKED, 1);
                 stripe.try_lock().ok()
             } else {
                 None
             };
             free.unwrap_or_else(|| {
                 let _blocked = for_draw.then(|| drawstat::span(drawstat::LOCK_WAITS, drawstat::LOCK_T));
+                let _blocked_dt = for_draw.then(|| {
+                    crate::draw_times::span(crate::draw_times::LOCK_WAITS, crate::draw_times::LOCK_T)
+                });
                 stripe.lock().unwrap_or_else(|e| e.into_inner())
             })
         };
@@ -2500,6 +2528,12 @@ impl HostHeap {
             let _making = for_draw.then(|| {
                 drawstat::add(drawstat::MADE_BUFFERS, u64::from(view.is_buffer()));
                 drawstat::span(drawstat::MADE, drawstat::MADE_T)
+            });
+            // V4.40 P0-3: the same making span for the release
+            // judge, beside the diagnostics one, never instead.
+            let _making_dt = (for_draw && crate::draw_times::on()).then(|| {
+                crate::draw_times::add(crate::draw_times::MADE_BUFFERS, u64::from(view.is_buffer()));
+                crate::draw_times::span(crate::draw_times::MADE, crate::draw_times::MADE_T)
             });
             #[cfg(feature = "diagnostics")]
             {

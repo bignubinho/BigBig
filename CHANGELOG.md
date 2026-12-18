@@ -11,6 +11,30 @@ Base: Clancy oficial v1.8.3, fork lado a lado, oficial intacto como rollback.
 Hardware de medição: RX 9070 16 GB + Ryzen 5 5600 + 32 GB DDR4-3200,
 2560×1440. Meta: tudo no full, 35 fps nativos, sem gráfico feio.
 
+## V4.40 - juiz preparing fino bind/descriptor (P0-3)
+
+- **So contadores, desligado para jogar**: celula nova
+  Medir bind/descriptor (`draw_times`, OFF), sozinha na sessao
+  de medicao -- nunca junto dos contadores de diagnostico
+  (o rdtsc por bind contaminaria o `submit_split`), do Heap
+  rapido, dos Pacotes de desenho nem do censo de lock. Linha
+  nova `draw times v1` por quadro: tabelas, entradas olhadas/
+  feitas (buffers entre elas), esperas do lock do heap de
+  descriptors, asks readable e binds por lista (tabelas,
+  dropped), com ms de cada span. Spans aninhados declarados
+  (`nested=declared`): o externo e a massa, os internos so
+  nomeiam o dono, nunca somar como disjuntos. Sem binds na
+  janela, diz `na`, nunca zero medido.
+- **Nenhum comportamento novo, nenhum ganho declarado**:
+  desligado, nenhum relogio e lido (um load de flag por
+  sitio) e o caminho de jogar e bit a bit; ligado, so conta,
+  e o ms vale como teto (medir perturba o preparo). E o juiz
+  P0-3 do nucleo novo: bind/descriptor so entra na fila com
+  massa acima do limiar pre-registrado no denso, em sessao
+  separada, mesma rota aquecida, FG desligado para medir, um
+  fator por vez. Sem enforce, sem HLSL/C++ (o span e CPU do
+  host). Impacto: NAO QUANTIFICAVEL SEM BENCHMARK.
+
 ## V4.39 - juizes TLAS completo e kept tempo-no-teto (P0-2)
 
 - **So contadores, desligado para jogar**: duas celulas existentes,

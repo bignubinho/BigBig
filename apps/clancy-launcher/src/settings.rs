@@ -372,6 +372,12 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     // plus the hidden stamp of the session dismissed with x).
     ("stream_log", "off"),
     ("draw_packets", "off"),
+    // V4.40 P0-3 preparing-fine judge: bind/descriptor spans,
+    // counters only, diagnostic cost, declared exception: off
+    // for playing, on alone for its measurement session (never
+    // with diag_counters: rdtsc a bind would contaminate the
+    // submit_split). No enforce exists.
+    ("draw_times", "off"),
     ("show_last_session", "on"),
     ("last_session_dismissed", ""),
 ];
@@ -454,7 +460,7 @@ pub const PROFILE_KEYS: &[&str] = &[
     "frame_warp_smoothing", "frame_warp_pad_dps", "frame_warp_overscan",
     "frame_warp_strength", "frame_warp_max_deg", "frame_warp_fov",
     "amd_neural_dynamic_mfg", "amd_neural_mfg_target",
-    "stream_log", "draw_packets", "show_last_session",
+    "stream_log", "draw_packets", "draw_times", "show_last_session",
 ];
 
 /// The keys a profile never carries: folders, the launcher's language,
@@ -517,7 +523,7 @@ const CHOICE_KEYS: &[&str] = &[
     "frame_warp_smoothing", "frame_warp_pad_dps", "frame_warp_overscan",
     "frame_warp_strength", "frame_warp_max_deg", "frame_warp_fov",
     "amd_neural_dynamic_mfg", "amd_neural_mfg_target",
-    "stream_log", "draw_packets", "show_last_session",
+    "stream_log", "draw_packets", "draw_times", "show_last_session",
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]

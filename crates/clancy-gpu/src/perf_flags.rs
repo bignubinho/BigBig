@@ -276,6 +276,11 @@ v418_flag!(session_report, "CLANCY_SESSION_REPORT", "summarize the session besid
 v418_flag!(route_index, "CLANCY_ROUTE_INDEX", "remember kept texture names of the route between sessions");
 v418_flag!(route_warm, "CLANCY_ROUTE_WARM", "protect route textures in the kept store");
 v418_flag!(pass_submit_census, "CLANCY_PASS_SUBMIT_CENSUS", "count zero-work passes and submission batching in shadow");
+// V4.40 P0-3 preparing-fine judge, same rules: opt-in (=1
+// on), runtime-only, counters only; its own cell, never
+// riding diag_counters (rdtsc a bind would contaminate the
+// submit_split it must be compared against).
+v418_flag!(draw_times, "CLANCY_DRAW_TIMES", "time bind/descriptor spans inside preparing (counters only)");
 // V4.23 Mandy 2.1.0 audit: their headline is a lighter
 // shader translation with zero hand replacements left;
 // ours still replaces a hand-written set, so the count

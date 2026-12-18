@@ -12,6 +12,31 @@ rollback. Measurement hardware: RX 9070 16 GB + Ryzen 5 5600 + 32 GB
 DDR4-3200, 2560×1440. Goal: everything on full, 35 native fps, no ugly
 picture.
 
+## V4.40 - preparing-fine bind/descriptor judge (P0-3)
+
+- **Counters only, off for playing**: a new cell, Measure
+  bind/descriptor (`draw_times`, OFF), alone in its
+  measurement session -- never with the diagnostic counters
+  (rdtsc a bind would contaminate `submit_split`), Fast
+  heap, Draw packets or the lock census. A new `draw times
+  v1` line per frame: tables, entries looked at / made
+  (buffer views among them), descriptor-heap lock waits,
+  readable asks and list binds (tables, dropped), with ms a
+  span. Spans are nested and say so (`nested=declared`):
+  the outer span is the mass, the inner ones only name the
+  owner, never sum them as disjoint. No binds in the window
+  says `na`, never a measured zero.
+- **No new behaviour, no gain claimed**: off, no clock is
+  read (one flag load a site) and the playing path is bit
+  for bit; on, it only counts, and the ms read as a ceiling
+  (timing perturbs preparing). This is the new core's P0-3
+  judge: bind/descriptor only joins the queue with mass
+  above the pre-registered threshold in the dense stretch,
+  in a separate session, same warmed route, frame
+  generation off to measure, one factor at a time. No
+  enforce, no HLSL/C++ (the span is host CPU). Impact: NOT
+  QUANTIFIABLE WITHOUT A BENCHMARK.
+
 ## V4.39 - complete TLAS judge and kept time-at-ceiling (P0-2)
 
 - **Counters only, off for playing**: two existing cells, OFF,

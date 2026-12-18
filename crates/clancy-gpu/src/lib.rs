@@ -115,6 +115,9 @@ mod heap_probe;
 mod heap_delta;
 /// V4.35 Draw Packet census (counting only, opt-in, off for playing).
 mod draw_packets;
+/// V4.40 P0-3 preparing-fine judge: bind/descriptor spans
+/// (counting only, opt-in, off for playing).
+mod draw_times;
 mod heap_k2shadow;
 mod heap_kernel;
 mod record_stats;

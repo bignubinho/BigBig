@@ -6445,6 +6445,7 @@ impl State {
             use crate::descriptor::host::drawstat;
             drawstat::span(drawstat::TABLES, drawstat::TABLES_T)
         };
+        let _whole_dt = crate::draw_times::span(crate::draw_times::TABLES, crate::draw_times::TABLES_T);
         // (The plan's entries read through tables.)
         for u in used {
             let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
@@ -6476,6 +6477,10 @@ impl State {
         use crate::descriptor::host::drawstat;
         #[cfg(feature = "diagnostics")]
         let _whole = (drawstat::span(drawstat::TABLES, drawstat::TABLES_T), drawstat::span(drawstat::LIST_BINDS, drawstat::LIST_T));
+        let _whole_dt = (
+            crate::draw_times::span(crate::draw_times::TABLES, crate::draw_times::TABLES_T),
+            crate::draw_times::span(crate::draw_times::LIST_BINDS, crate::draw_times::LIST_T),
+        );
         let mut words = std::mem::take(&mut self.scratch.words);
         let mut starts = std::mem::take(&mut self.scratch.starts);
         let mut selected = std::mem::take(&mut self.scratch.selected);
@@ -6489,6 +6494,9 @@ impl State {
         #[cfg(feature = "diagnostics")]
         if handle.is_none() {
             drawstat::add(drawstat::LIST_DROPPED, 1);
+        }
+        if handle.is_none() {
+            crate::draw_times::add(crate::draw_times::LIST_DROPPED, 1);
         }
         handle
     }
@@ -6573,6 +6581,7 @@ impl State {
             };
             #[cfg(feature = "diagnostics")]
             drawstat::add(drawstat::LIST_TABLES, 1);
+            crate::draw_times::add(crate::draw_times::LIST_TABLES, 1);
             let described = self.table_slots[usize::from(compute)]
                 .get(usize::from(slot))
                 .filter(|s| s.table == table)
@@ -8763,6 +8772,7 @@ fn readable(
     use crate::descriptor::host::drawstat;
     #[cfg(feature = "diagnostics")]
     let _timed = drawstat::span(drawstat::READABLE, drawstat::READABLE_T);
+    let _timed_dt = crate::draw_times::span(crate::draw_times::READABLE, crate::draw_times::READABLE_T);
     #[cfg(feature = "diagnostics")]
     crate::texevents::picked(view);
     #[cfg(feature = "diagnostics")]
