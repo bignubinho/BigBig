@@ -1499,6 +1499,32 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
     if s.on("join_wait_stats") {
         set(&mut e, "CLANCY_JOIN_WAIT_STATS", "1".into());
     }
+    // V4.25 Jaxe-audit cells: two algorithmic cuts, a
+    // widened footprint cache, the DS store key reserved
+    // before the copy, and three diagnostic counters
+    // (off in the playing combo). Extra last word, no
+    // preset sets them.
+    if s.on("barrier_dedup_conditional") {
+        set(&mut e, "CLANCY_BARRIER_DEDUP_CONDITIONAL", "1".into());
+    }
+    if s.on("route_lru_sampled") {
+        set(&mut e, "CLANCY_ROUTE_LRU_SAMPLED", "1".into());
+    }
+    if s.on("tex_footprint_cache") {
+        set(&mut e, "CLANCY_TEX_FOOTPRINT_CACHE", "1".into());
+    }
+    if s.on("ds_store_reserve") {
+        set(&mut e, "CLANCY_DS_STORE_RESERVE", "1".into());
+    }
+    if s.on("empty_list_stats") {
+        set(&mut e, "CLANCY_EMPTY_LIST_STATS", "1".into());
+    }
+    if s.on("fsr_barrier_stats") {
+        set(&mut e, "CLANCY_FSR_BARRIER_STATS", "1".into());
+    }
+    if s.on("tlas_reuse_stats") {
+        set(&mut e, "CLANCY_TLAS_REUSE_STATS", "1".into());
+    }
     if s.on("heap_kernel_shadow") || s.on("heap_kernel_emit") {
         // C++ heap-buffer kernel K0: shadow-compare, Rust stays
         // synchronized. Cost: extra CPU per heap pass; it proves
@@ -3841,6 +3867,62 @@ mod tests {
         assert_eq!(get(&env, "CLANCY_HEAP_BATCH_RESOLVE").as_deref(), Some("0"), "extra wins");
         assert_eq!(get(&env, "CLANCY_JOIN_WAIT_STATS").as_deref(), Some("0"), "extra wins");
         assert_eq!(get(&env, "CLANCY_DROPPED_REASON_STATS").as_deref(), Some("1"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn v425_jaxe_cells_defaults_env_and_extra() {
+        // V4.25: seven toggles off by default in code; on
+        // writes exactly its flag; extra keeps the last
+        // word; no preset sets them.
+        let d = scratch("v425");
+        let layer = layer_in(&d, false, false);
+        let mut s = Settings::default();
+        let cells = [
+            ("barrier_dedup_conditional", "CLANCY_BARRIER_DEDUP_CONDITIONAL"),
+            ("route_lru_sampled", "CLANCY_ROUTE_LRU_SAMPLED"),
+            ("tex_footprint_cache", "CLANCY_TEX_FOOTPRINT_CACHE"),
+            ("ds_store_reserve", "CLANCY_DS_STORE_RESERVE"),
+            ("empty_list_stats", "CLANCY_EMPTY_LIST_STATS"),
+            ("fsr_barrier_stats", "CLANCY_FSR_BARRIER_STATS"),
+            ("tlas_reuse_stats", "CLANCY_TLAS_REUSE_STATS"),
+        ];
+        for (key, _) in cells {
+            assert!(!s.on(key), "{key} must be off by default");
+        }
+        let get = |e: &Vec<(String, String)>, k: &str| {
+            e.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone())
+        };
+        let env = environment(&s, &layer, true, "0");
+        for (_, flag) in cells {
+            assert_eq!(get(&env, flag), None, "{flag} leaked while off");
+        }
+        for (key, _) in cells {
+            s.set(key, "on");
+        }
+        let env = environment(&s, &layer, true, "0");
+        for (_, flag) in cells {
+            assert_eq!(get(&env, flag).as_deref(), Some("1"), "{flag}");
+        }
+        s.set("extra", "CLANCY_BARRIER_DEDUP_CONDITIONAL=0;CLANCY_DS_STORE_RESERVE=0");
+        let env = environment(&s, &layer, true, "0");
+        assert_eq!(get(&env, "CLANCY_BARRIER_DEDUP_CONDITIONAL").as_deref(), Some("0"), "extra wins");
+        assert_eq!(get(&env, "CLANCY_DS_STORE_RESERVE").as_deref(), Some("0"), "extra wins");
+        assert_eq!(get(&env, "CLANCY_ROUTE_LRU_SAMPLED").as_deref(), Some("1"));
+        for preset in crate::profiles::IMAGE_PRESETS {
+            for (key, _) in preset.settings {
+                assert!(
+                    !cells.iter().any(|(k, _)| k == key),
+                    "{} sets a V4.25 cell",
+                    preset.id
+                );
+            }
+        }
+        for preset in crate::profiles::ENGINE_PRESETS {
+            for (_, flag) in cells {
+                assert!(!preset.extra.contains(flag), "{} ships {flag}", preset.id);
+            }
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 

@@ -13371,6 +13371,18 @@ impl Host {
                 lists.push(Some(prelude));
             }
             crate::cardzones::layers_before(i, queue);
+            // V4.25 empty-list counter (diagnostic, off in
+            // the playing combo): classify by the same
+            // guards the skip below uses, change nothing.
+            // The guard reads run only while the cell is on.
+            if crate::perf_flags::empty_list_stats() {
+                crate::v425::empty_list(
+                    list.skippable_after_steps(),
+                    had_deferred,
+                    own || crate::pix::capturing() || !list.is_title(),
+                    list.released(),
+                );
+            }
             // A list given back with nothing recorded since (that of a
             // title list submitted again with no reset) is not run: its
             // allocator may have been reset since.

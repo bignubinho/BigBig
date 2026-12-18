@@ -264,6 +264,23 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("heap_batch_resolve", "off"),
     ("dropped_reason_stats", "off"),
     ("join_wait_stats", "off"),
+    // V4.25 Jaxe-audit cells: barrier dedup only when
+    // consumed, sampled route eviction with real
+    // recency, the footprint cache widened (it already
+    // existed) and the DS store key reserved before the
+    // copy -- activated on Diego's install with the
+    // switch to turn off. The three counters (empty
+    // lists, FSR barriers, TLAS reuse) are diagnostic:
+    // off in the playing combo, on in the measurement
+    // profile. All off by default in code; no preset
+    // sets them, extra keeps the last word.
+    ("barrier_dedup_conditional", "off"),
+    ("route_lru_sampled", "off"),
+    ("tex_footprint_cache", "off"),
+    ("ds_store_reserve", "off"),
+    ("empty_list_stats", "off"),
+    ("fsr_barrier_stats", "off"),
+    ("tlas_reuse_stats", "off"),
 ];
 
 /// The keys a Reset puts back to their defaults: every choice of the pages (the game folder is
@@ -331,6 +348,8 @@ pub const PROFILE_KEYS: &[&str] = &[
     "pass_submit_census", "detile_bytes", "submit_coalesce", "submit_ahead",
     "shader_census", "audio_decode", "ds_cache_gb",
     "heap_batch_resolve", "dropped_reason_stats", "join_wait_stats",
+    "barrier_dedup_conditional", "route_lru_sampled", "tex_footprint_cache",
+    "ds_store_reserve", "empty_list_stats", "fsr_barrier_stats", "tlas_reuse_stats",
 ];
 
 /// The keys a profile never carries: folders, the launcher's language,
@@ -382,6 +401,8 @@ const CHOICE_KEYS: &[&str] = &[
     "pass_submit_census", "detile_bytes", "submit_coalesce", "submit_ahead",
     "shader_census", "audio_decode", "ds_cache_gb",
     "heap_batch_resolve", "dropped_reason_stats", "join_wait_stats",
+    "barrier_dedup_conditional", "route_lru_sampled", "tex_footprint_cache",
+    "ds_store_reserve", "empty_list_stats", "fsr_barrier_stats", "tlas_reuse_stats",
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]

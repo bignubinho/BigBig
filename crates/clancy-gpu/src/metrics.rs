@@ -125,6 +125,7 @@ pub(crate) fn presented(frame: u64) {
     session_presented();
     census_presented();
     v424_presented();
+    v425_presented();
     use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let Some(out) = out() else {
@@ -379,6 +380,31 @@ fn v424_presented() {
         }
         if crate::perf_flags::heap_batch_resolve() {
             tracing::info!("{}", crate::heap_probe::batch_take_line());
+        }
+    }
+}
+
+/// V4.25 Jaxe-audit counters: one line a minute each
+/// while their flags are on, on the same present clock as
+/// the shader census. Counting only; the three diagnostic
+/// cells ship off in the playing combo (measurement
+/// profile), the footprint line rides its widened cache.
+fn v425_presented() {
+    if !crate::perf_flags::empty_list_stats()
+        && !crate::perf_flags::fsr_barrier_stats()
+        && !crate::perf_flags::tlas_reuse_stats()
+        && !crate::perf_flags::tex_footprint_cache()
+    {
+        return;
+    }
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    let now = std::time::Instant::now();
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let due = last.is_none_or(|at| now.duration_since(at).as_secs() >= 60);
+    if due {
+        *last = Some(now);
+        for line in crate::v425::take_lines() {
+            tracing::info!("{line}");
         }
     }
 }

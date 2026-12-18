@@ -12,6 +12,35 @@ rollback. Measurement hardware: RX 9070 16 GB + Ryzen 5 5600 + 32 GB
 DDR4-3200, 2560×1440. Goal: everything on full, 35 native fps, no ugly
 picture.
 
+## V4.25 - Jaxe audit: cheap cuts and counters before touching behaviour
+
+- Repeated notices without needless checking: the
+  repeated texture-notice check runs only when
+  someone uses the count, and the fast way instead of
+  comparing all against all. The picture is unchanged.
+- Remembered route without scanning it all: when the
+  route list fills, who leaves is picked from a slice
+  of it (it scanned 8,192 names under lock, millions
+  of comparisons a minute), and what is used again
+  stays longer. The picture is unchanged.
+- Bigger kept texture measure: the cache already
+  existed (32 per helper); now it keeps 128 and counts
+  hits in the log. No duplicating what was there.
+- Reserve before copying to the cache: the same
+  BCPack request at the same time does not copy its
+  decoded data to the disk cache again; avoided
+  duplicates counted in the log. BCPack only.
+- Three diagnostic counters (off for playing, on in
+  the measurement profile): empty lists at submit,
+  FSR notices per frame and the reflection table
+  repeated in one batch. Counting only; skipping,
+  grouping or reusing waits for the number.
+- Out, with reason: embedded OptiScaler/MFGUnlocker/
+  AMD-NR (Intel licence and redistribution) and Frame
+  Warp in this version (visual risk). No third-party
+  executable downloaded. No fps gain declared without
+  the test in the same dense area.
+
 ## V4.24 - downtown: heap batch, dropped reasons and join waits
 
 - Why downtown falls to 16-17 fps: the card waits

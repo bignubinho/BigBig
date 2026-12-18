@@ -35,6 +35,43 @@ pub(crate) fn warm_on() -> bool {
     crate::perf_flags::route_warm()
 }
 
+/// V4.25 (`CLANCY_ROUTE_LRU_SAMPLED`): sampled eviction
+/// and real recency, below. Off is the old path.
+fn sampled_on() -> bool {
+    crate::perf_flags::route_lru_sampled()
+}
+
+/// Entries sampled per eviction with the cell on: the
+/// least recently used of the sample goes, instead of a
+/// full 8,192-entry scan under the route and mips mutexes
+/// (16,262 evictions in ~64 s of the V4.24 session).
+const EVICT_SAMPLE: usize = 32;
+
+/// The key to evict from `entries`, sampled: the least
+/// recently used among `EVICT_SAMPLE` entries starting at
+/// `cursor` (wrapping), which then advances past the
+/// sample so the next eviction looks elsewhere. Pure, so
+/// the bound is testable: at most `EVICT_SAMPLE`
+/// comparisons however full the index is.
+fn sampled_victim(
+    entries: &HashMap<(u32, u32, u32), Entry>,
+    cursor: &mut usize,
+) -> Option<(u32, u32, u32)> {
+    if entries.is_empty() {
+        return None;
+    }
+    let start = *cursor % entries.len();
+    let victim = entries
+        .iter()
+        .cycle()
+        .skip(start)
+        .take(EVICT_SAMPLE.min(entries.len()))
+        .min_by_key(|(_, e)| e.last)
+        .map(|(&k, _)| k);
+    *cursor = start + EVICT_SAMPLE;
+    victim
+}
+
 /// Most names remembered; past it the least recently used go.
 const MOST_ENTRIES: usize = 8192;
 /// Most bytes the index file may hold (a line is ~48 bytes, so
@@ -51,6 +88,8 @@ struct Entry {
 
 struct Index {
     entries: HashMap<(u32, u32, u32), Entry>,
+    /// Where the next sampled eviction starts (V4.25).
+    evict_cursor: usize,
     /// Names loaded from disk: the route as the last sessions
     /// left it. Hits and protection judge against this set, so
     /// a name first seen this session is not route yet.
@@ -90,7 +129,14 @@ fn parse_line(line: &str) -> Option<((u32, u32, u32), Entry)> {
 
 fn render(entries: &HashMap<(u32, u32, u32), Entry>) -> String {
     let mut rows: Vec<_> = entries.iter().collect();
-    rows.sort_by_key(|(k, _)| **k);
+    if sampled_on() {
+        // Oldest first, so a reload can restore recency
+        // from line order (V4.25); the line format is the
+        // same, only the order changes.
+        rows.sort_by_key(|(k, e)| (e.last, **k));
+    } else {
+        rows.sort_by_key(|(k, _)| **k);
+    }
     let mut out = String::from("# bigbig route index v1: path index first sessions hits bytes\n");
     for ((path, index, first), e) in rows {
         out.push_str(&format!("{path:08x} {index} {first} {} {} {}\n", e.sessions, e.hits, e.bytes));
@@ -111,6 +157,12 @@ fn index() -> &'static Mutex<Index> {
             if text.len() > MOST_FILE_BYTES {
                 discards += 1;
             } else {
+                // V4.25: with the cell on, line order is
+                // recency (render writes oldest first), so
+                // loaded entries keep distinct `last` values
+                // instead of all tying at 0 and evicting
+                // arbitrarily. Off keeps the old tie.
+                let mut loaded_tick = 0u64;
                 for line in text.lines() {
                     let line = line.trim();
                     if line.is_empty() || line.starts_with('#') {
@@ -119,6 +171,10 @@ fn index() -> &'static Mutex<Index> {
                     match parse_line(line) {
                         Some((k, mut e)) if entries.len() < MOST_ENTRIES => {
                             e.sessions = e.sessions.saturating_add(1);
+                            if sampled_on() {
+                                loaded_tick += 1;
+                                e.last = loaded_tick;
+                            }
                             entries.insert(k, e);
                         }
                         _ => discards += 1,
@@ -127,7 +183,8 @@ fn index() -> &'static Mutex<Index> {
             }
         }
         let loaded = entries.keys().copied().collect();
-        Mutex::new(Index { entries, loaded, tick: 0, dirty: false, discards, path })
+        let tick = entries.values().map(|e| e.last).max().unwrap_or(0);
+        Mutex::new(Index { entries, evict_cursor: 0, loaded, tick, dirty: false, discards, path })
     })
 }
 
@@ -156,8 +213,21 @@ pub(crate) fn note_kept(name: (u32, u32, u32), bytes: u64) {
             }
             None => {
                 if i.entries.len() >= MOST_ENTRIES {
-                    // Least recently used goes, counted.
-                    if let Some((&old, _)) = i.entries.iter().min_by_key(|(_, e)| e.last) {
+                    // Least recently used goes, counted. With
+                    // the V4.25 cell on, the least recent of a
+                    // rotating sample goes instead of scanning
+                    // all 8,192 under both mutexes; which entry
+                    // leaves is the only change, and with
+                    // route_warm off nothing visual follows it.
+                    let old = if sampled_on() {
+                        let mut cursor = i.evict_cursor;
+                        let victim = sampled_victim(&i.entries, &mut cursor);
+                        i.evict_cursor = cursor;
+                        victim
+                    } else {
+                        i.entries.iter().min_by_key(|(_, e)| e.last).map(|(&k, _)| k)
+                    };
+                    if let Some(old) = old {
                         i.entries.remove(&old);
                         i.discards += 1;
                     }
@@ -183,11 +253,22 @@ pub(crate) fn note_hit(name: (u32, u32, u32), bytes: u64) {
     } else {
         HITS_OTHER.fetch_add(1, Relaxed);
     }
-    if let Ok(mut i) = index().lock()
-        && let Some(e) = i.entries.get_mut(&name)
-    {
-        e.hits += 1;
-        i.dirty = true;
+    if let Ok(mut i) = index().lock() {
+        // V4.25: a hit is use, so it refreshes recency
+        // (the old index never did: "LRU" in name only).
+        let tick = if sampled_on() {
+            i.tick += 1;
+            Some(i.tick)
+        } else {
+            None
+        };
+        if let Some(e) = i.entries.get_mut(&name) {
+            e.hits += 1;
+            if let Some(tick) = tick {
+                e.last = tick;
+            }
+            i.dirty = true;
+        }
     }
 }
 
@@ -272,6 +353,39 @@ mod tests {
         assert!(parse_line("zzzz 1 2 3 4 5").is_none());
         // No file name, no asset bytes: hashes and counts only.
         assert!(!text.contains(".dds") && !text.contains('\\'));
+    }
+
+    #[test]
+    fn sampled_eviction_takes_the_oldest_of_the_sample_and_rotates() {
+        let mut entries = HashMap::new();
+        for n in 0..100u32 {
+            entries.insert(
+                (n, 0, 0),
+                Entry { sessions: 1, hits: 0, bytes: 1, last: u64::from(100 - n) },
+            );
+        }
+        // Hash order is arbitrary, so judge the rule, not
+        // the key: the victim is the oldest of the first
+        // EVICT_SAMPLE in iteration order, and the cursor
+        // advances past the sample.
+        let expect = entries
+            .iter()
+            .take(EVICT_SAMPLE)
+            .min_by_key(|(_, e)| e.last)
+            .map(|(&k, _)| k);
+        let mut cursor = 0usize;
+        assert_eq!(sampled_victim(&entries, &mut cursor), expect);
+        assert_eq!(cursor, EVICT_SAMPLE);
+        // A fresh hit (large `last`) is never the sample's
+        // oldest while any older entry is sampled.
+        let victim = sampled_victim(&entries, &mut cursor).unwrap();
+        assert!(entries[&victim].last < 100);
+        // Empty and tiny indexes stay exact.
+        let mut cursor = 7usize;
+        assert_eq!(sampled_victim(&HashMap::new(), &mut cursor), None);
+        let mut one = HashMap::new();
+        one.insert((9, 9, 9), Entry { sessions: 1, hits: 0, bytes: 1, last: 5 });
+        assert_eq!(sampled_victim(&one, &mut cursor), Some((9, 9, 9)));
     }
 
     #[test]

@@ -29,7 +29,7 @@
 //! with less than [`KEEP_FREE`] free ([`Room`]).
 
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::OpenOptions;
 use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::os::windows::fs::{FileExt, MetadataExt, OpenOptionsExt};
@@ -131,6 +131,16 @@ static ZLIB_STORED: AtomicU64 = AtomicU64::new(0);
 static ZLIB_STORED_BYTES: AtomicU64 = AtomicU64::new(0);
 static ZLIB_CALLS: AtomicU64 = AtomicU64::new(0);
 static ZLIB_LAST_REPORT: AtomicU64 = AtomicU64::new(0);
+// V4.25 key reservation (CLANCY_DS_STORE_RESERVE), counted
+// apart: keys reserved before the writer copy, duplicate
+// copies avoided by a reservation or an already-stored
+// key, and reservations released (every exit: stored,
+// duplicate, over cap, queue cleared, write failed).
+static RESERVED: AtomicU64 = AtomicU64::new(0);
+static RESERVE_DUPLICATES: AtomicU64 = AtomicU64::new(0);
+static RESERVE_RELEASED: AtomicU64 = AtomicU64::new(0);
+static RESERVE_CALLS: AtomicU64 = AtomicU64::new(0);
+static RESERVE_LAST_REPORT: AtomicU64 = AtomicU64::new(0);
 static DATA_END: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Default)]
@@ -167,6 +177,13 @@ struct Store {
     index: RwLock<IndexMap>,
     queue: Mutex<VecDeque<Entry>>,
     wake: Condvar,
+    /// V4.25: BCPack keys reserved before the copy for the
+    /// writer (`CLANCY_DS_STORE_RESERVE`), so a second
+    /// request for the same key does not copy its decoded
+    /// bytes again while the first is queued or writing.
+    /// A reservation lives in the entry's [`Kept`] and is
+    /// released by its drop, on every exit.
+    reserved: Mutex<HashSet<Key, BuildHasherDefault<KeyHasher>>>,
 }
 
 impl Store {
@@ -177,6 +194,7 @@ impl Store {
             index: RwLock::new(IndexMap::default()),
             queue: Mutex::new(VecDeque::new()),
             wake: Condvar::new(),
+            reserved: Mutex::new(HashSet::default()),
         }
     }
 }
@@ -686,6 +704,69 @@ fn zlib_store() -> bool {
     })
 }
 
+/// `CLANCY_DS_STORE_RESERVE=1` (opt-in, V4.25): a BCPack
+/// key is reserved before its decoded bytes are copied
+/// for the writer, so concurrent duplicates do not copy
+/// (and queue) the same bytes twice. Zlib-only keys are
+/// not reserved (the cell is BCPack-only; `zlib_store`
+/// stays its own A/B). The reservation is released by
+/// the entry's drop on every exit -- stored, duplicate,
+/// over cap, queue cleared, write failed -- so a leaked
+/// key cannot block an entry for the run. Duplicates
+/// avoided are counted in the `ds store reserve v1`
+/// line; the decode itself is not skipped, only the copy.
+fn reserve_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = clancy_core::switch::flag("CLANCY_DS_STORE_RESERVE", false);
+        if on {
+            tracing::info!("dstorage store: BCPack keys reserved before the writer copy (CLANCY_DS_STORE_RESERVE)");
+        }
+        on
+    })
+}
+
+/// Reserve `key` in `set`: false when it was already
+/// reserved. Pure apart from the lock, so it is testable.
+fn try_reserve(
+    set: &Mutex<HashSet<Key, BuildHasherDefault<KeyHasher>>>,
+    key: Key,
+) -> bool {
+    set.lock().unwrap_or_else(|e| e.into_inner()).insert(key)
+}
+
+/// Release a reservation; releasing twice is a no-op.
+fn release_reservation(
+    set: &Mutex<HashSet<Key, BuildHasherDefault<KeyHasher>>>,
+    key: &Key,
+) -> bool {
+    set.lock().unwrap_or_else(|e| e.into_inner()).remove(key)
+}
+
+/// The reservation counters as an info line at most every
+/// 60 s (the first after 512 reserve-path calls), like
+/// the zlib line: evidence in a normal play.log without
+/// a clock read on the hot path.
+fn maybe_reserve_report() {
+    if RESERVE_CALLS.fetch_add(1, Relaxed) % 512 != 511 {
+        return;
+    }
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let last = RESERVE_LAST_REPORT.load(Relaxed);
+    if now.saturating_sub(last) < 60 && last != 0 {
+        return;
+    }
+    if RESERVE_LAST_REPORT.compare_exchange(last, now, Relaxed, Relaxed).is_err() {
+        return;
+    }
+    tracing::info!(
+        "ds store reserve v1 (CLANCY_DS_STORE_RESERVE) reserved={} duplicates_avoided={} released={}",
+        RESERVED.swap(0, Relaxed),
+        RESERVE_DUPLICATES.swap(0, Relaxed),
+        RESERVE_RELEASED.swap(0, Relaxed),
+    );
+}
+
 /// Whether a key is a zlib-only request (zlib set, no BCPack): the key's
 /// last word is the request's decoding bits (`Key::of`).
 fn key_zlib_only(key: &Key) -> bool {
@@ -829,12 +910,21 @@ enum Unread {
 }
 
 /// Decoded bytes held for the writer; their room in its queue is given
-/// back when they are dropped.
-pub(crate) struct Kept(Vec<u8>);
+/// back when they are dropped. The second field is the
+/// V4.25 key reservation held for these bytes, released
+/// here on every exit (stored, duplicate, over cap,
+/// queue cleared, write failed, enqueue refused).
+pub(crate) struct Kept(Vec<u8>, Option<Key>);
 
 impl Drop for Kept {
     fn drop(&mut self) {
         PENDING.fetch_sub(self.0.len() as u64, Relaxed);
+        if let Some(key) = self.1.take()
+            && let Some(store) = STORE.get()
+            && release_reservation(&store.reserved, &key)
+        {
+            RESERVE_RELEASED.fetch_add(1, Relaxed);
+        }
     }
 }
 
@@ -930,13 +1020,40 @@ impl Wanted<'_> {
             OVER_CAP.fetch_add(1, Relaxed);
             return None;
         }
+        // V4.25: reserve the key before the copy, BCPack
+        // only. Already stored or already reserved: the
+        // copy (and its queue room) is skipped, counted.
+        let mut reserved = None;
+        if reserve_on() && !key_zlib_only(&self.key) {
+            maybe_reserve_report();
+            if let Some(store) = STORE.get() {
+                let stored = store
+                    .index
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains_key(&self.key);
+                if stored || !try_reserve(&store.reserved, self.key) {
+                    RESERVE_DUPLICATES.fetch_add(1, Relaxed);
+                    return None;
+                }
+                RESERVED.fetch_add(1, Relaxed);
+                reserved = Some(self.key);
+            }
+        }
         let n = bytes.len() as u64;
         if PENDING.fetch_add(n, Relaxed) + n > QUEUE_BYTES {
             PENDING.fetch_sub(n, Relaxed);
             DROPPED.fetch_add(1, Relaxed);
+            // The reservation goes back with the refused
+            // copy: a later request may reserve it again.
+            if let (Some(key), Some(store)) = (reserved, STORE.get())
+                && release_reservation(&store.reserved, &key)
+            {
+                RESERVE_RELEASED.fetch_add(1, Relaxed);
+            }
             return None;
         }
-        Some(Kept(bytes.to_vec()))
+        Some(Kept(bytes.to_vec(), reserved))
     }
 
     /// Hands a request's decoded bytes (its decode and destination done) to
@@ -1004,7 +1121,8 @@ pub(crate) fn report() {
         "dstorage store ({state}): BCPack requests served {} ({:.1} MB), not found {}, bad entries {}, \
          not looked up: memory source {}, store not read yet {}, file not known {}; stored {} ({:.1} MB), \
          already stored {}, not stored: writer's queue full {}, over the cap {}; in the store {} entries, \
-         {:.2} GB; checked {}, different {}; zlib-only since the last periodic line: hits {}, misses {}",
+         {:.2} GB; checked {}, different {}; zlib-only since the last periodic line: hits {}, misses {}; \
+         key reservations: reserved {}, duplicates avoided {}, released {}",
         take(&HITS),
         mb(take(&HIT_BYTES)),
         take(&MISSES),
@@ -1023,6 +1141,9 @@ pub(crate) fn report() {
         take(&DIFFERENT),
         ZLIB_HITS.load(Relaxed),
         ZLIB_MISSES.load(Relaxed),
+        RESERVED.load(Relaxed),
+        RESERVE_DUPLICATES.load(Relaxed),
+        RESERVE_RELEASED.load(Relaxed),
     );
 }
 
@@ -1031,6 +1152,23 @@ mod tests {
     use super::*;
 
     const GB: u64 = 1 << 30;
+
+    #[test]
+    fn a_reserved_key_blocks_only_until_it_is_released() {
+        let set: Mutex<HashSet<Key, BuildHasherDefault<KeyHasher>>> =
+            Mutex::new(HashSet::default());
+        let key = Key([7; KEY]);
+        let other = Key([8; KEY]);
+        assert!(try_reserve(&set, key));
+        // The duplicate copy is refused while reserved...
+        assert!(!try_reserve(&set, key));
+        assert!(try_reserve(&set, other));
+        // ...and every exit releases it, so it can be
+        // reserved again; a double release is a no-op.
+        assert!(release_reservation(&set, &key));
+        assert!(!release_reservation(&set, &key));
+        assert!(try_reserve(&set, key));
+    }
 
     #[test]
     fn zlib_only_keys_are_told_apart_from_bcpack() {
@@ -1160,7 +1298,7 @@ mod tests {
         Entry {
             key,
             path: file.path.clone(),
-            bytes: Kept(payload),
+            bytes: Kept(payload, None),
         }
     }
 

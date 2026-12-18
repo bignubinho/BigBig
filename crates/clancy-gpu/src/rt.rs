@@ -3472,6 +3472,12 @@ fn record_jobs(
     // level's instance array. Entries stay in job-index order for the cursor below.
     type InstanceTable = (ID3D12Resource, Arc<Holds>, Arc<Vec<Arc<Range>>>);
     let mut tables: Vec<(usize, InstanceTable)> = Vec::new();
+    // V4.25 TLAS reuse counter (diagnostic, off in the
+    // playing combo): snapshots already uploaded in this
+    // batch, by identity. Counting only; the upload below
+    // runs exactly as before.
+    crate::v425::tlas_batch();
+    let mut uploaded_snapshots: Vec<usize> = Vec::new();
     for (k, job) in jobs.iter_mut().enumerate() {
         // (an empty top level has its array too: a list recorded while it was empty binds it, and
         // may run after a build with instances)
@@ -3498,6 +3504,17 @@ fn record_jobs(
         let Some((offsets_gpu, data)) = l.scratch(bytes) else { continue };
         // SAFETY: `bytes` of upload memory the list holds; the offsets fit.
         unsafe { std::ptr::copy_nonoverlapping(offsets.as_ptr().cast::<u8>(), data, offsets.len() * 4) };
+        if crate::perf_flags::tlas_reuse_stats() {
+            let snapshot = Arc::as_ptr(&live) as usize;
+            let repeat = uploaded_snapshots.contains(&snapshot);
+            if !repeat {
+                uploaded_snapshots.push(snapshot);
+            }
+            crate::v425::tlas_upload(
+                (table.len() as u64 * 8).max(16) + (offsets.len() as u64 * 4).max(16),
+                repeat,
+            );
+        }
         ready.copies.instances.bind(l);
         l.hold(Box::new(array.clone()));
         #[cfg(feature = "diagnostics")]

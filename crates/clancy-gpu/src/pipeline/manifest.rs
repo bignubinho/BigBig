@@ -187,6 +187,15 @@ const RUNTIME_ONLY: &[&str] = &[
     "CLANCY_HEAP_BATCH_RESOLVE",
     "CLANCY_DROPPED_REASON_STATS",
     "CLANCY_JOIN_WAIT_STATS",
+    // V4.25 Jaxe-audit cells: recording/index/cache cuts
+    // and counters change no pipeline description.
+    "CLANCY_BARRIER_DEDUP_CONDITIONAL",
+    "CLANCY_ROUTE_LRU_SAMPLED",
+    "CLANCY_TEX_FOOTPRINT_CACHE",
+    "CLANCY_DS_STORE_RESERVE",
+    "CLANCY_EMPTY_LIST_STATS",
+    "CLANCY_FSR_BARRIER_STATS",
+    "CLANCY_TLAS_REUSE_STATS",
     "CLANCY_POOL_ZEROS",
     // BIGBIG streaming/texture admission (the launcher's `extra`): they
     // change where bytes wait and which thread detiles them, never a

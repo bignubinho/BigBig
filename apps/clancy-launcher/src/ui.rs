@@ -263,6 +263,9 @@ const SEARCH_INDEX: &[(&str, usize)] = &[
     ("cell_detile_bytes", 5), ("cell_submit_coalesce", 5), ("cell_submit_ahead", 5),
     ("cell_shader_census", 5), ("cell_audio_decode", 5), ("cell_ds_cache_gb", 5),
     ("cell_heap_batch_resolve", 5), ("cell_dropped_reason_stats", 5), ("cell_join_wait_stats", 5),
+    ("cell_barrier_dedup_conditional", 5), ("cell_route_lru_sampled", 5),
+    ("cell_tex_footprint_cache", 5), ("cell_ds_store_reserve", 5),
+    ("cell_empty_list_stats", 5), ("cell_fsr_barrier_stats", 5), ("cell_tlas_reuse_stats", 5),
     ("mods_load", 6), ("store_ultimate", 6), ("store_vice_city", 6),
     ("spotify_title", 6), ("os_title", 6),
     ("t_ab", 7), ("t_zip", 7), ("t_logs", 7), ("t_cache", 7),
@@ -926,6 +929,13 @@ impl App {
             "CLANCY_HEAP_BATCH_RESOLVE" => Some("cell_heap_batch_resolve"),
             "CLANCY_DROPPED_REASON_STATS" => Some("cell_dropped_reason_stats"),
             "CLANCY_JOIN_WAIT_STATS" => Some("cell_join_wait_stats"),
+            "CLANCY_BARRIER_DEDUP_CONDITIONAL" => Some("cell_barrier_dedup_conditional"),
+            "CLANCY_ROUTE_LRU_SAMPLED" => Some("cell_route_lru_sampled"),
+            "CLANCY_TEX_FOOTPRINT_CACHE" => Some("cell_tex_footprint_cache"),
+            "CLANCY_DS_STORE_RESERVE" => Some("cell_ds_store_reserve"),
+            "CLANCY_EMPTY_LIST_STATS" => Some("cell_empty_list_stats"),
+            "CLANCY_FSR_BARRIER_STATS" => Some("cell_fsr_barrier_stats"),
+            "CLANCY_TLAS_REUSE_STATS" => Some("cell_tlas_reuse_stats"),
             _ => None,
         };
         match key {
@@ -4345,6 +4355,13 @@ impl App {
                 "join_wait_stats" => "cell_join_wait_stats",
                 "dropped_reason_stats" => "cell_dropped_reason_stats",
                 "heap_batch_resolve" => "cell_heap_batch_resolve",
+                "barrier_dedup_conditional" => "cell_barrier_dedup_conditional",
+                "route_lru_sampled" => "cell_route_lru_sampled",
+                "tex_footprint_cache" => "cell_tex_footprint_cache",
+                "ds_store_reserve" => "cell_ds_store_reserve",
+                "empty_list_stats" => "cell_empty_list_stats",
+                "fsr_barrier_stats" => "cell_fsr_barrier_stats",
+                "tlas_reuse_stats" => "cell_tlas_reuse_stats",
                 "pipeline_reuse_diag" => "cell_pipeline_reuse_diag",
                 "async_saves" => "cell_async_saves",
                 "fast_bcpack" => "cell_fast_bcpack",
@@ -5589,6 +5606,18 @@ impl App {
         self.toggle_card(ui, "heap_batch_resolve", "cell_heap_batch_resolve", "cell_heap_batch_resolve_note", emit_on);
         self.toggle_card(ui, "dropped_reason_stats", "cell_dropped_reason_stats", "cell_dropped_reason_stats_note", true);
         self.toggle_card(ui, "join_wait_stats", "cell_join_wait_stats", "cell_join_wait_stats_note", true);
+        // V4.25 Jaxe-audit cells: the four cuts activated
+        // on Diego's install, the three counters
+        // diagnostic (off in the playing combo, on in the
+        // measurement profile); all with the switch to
+        // turn off. No OptiScaler/AMD-NR/Frame Warp.
+        self.toggle_card(ui, "barrier_dedup_conditional", "cell_barrier_dedup_conditional", "cell_barrier_dedup_conditional_note", true);
+        self.toggle_card(ui, "route_lru_sampled", "cell_route_lru_sampled", "cell_route_lru_sampled_note", true);
+        self.toggle_card(ui, "tex_footprint_cache", "cell_tex_footprint_cache", "cell_tex_footprint_cache_note", true);
+        self.toggle_card(ui, "ds_store_reserve", "cell_ds_store_reserve", "cell_ds_store_reserve_note", true);
+        self.toggle_card(ui, "empty_list_stats", "cell_empty_list_stats", "cell_empty_list_stats_note", true);
+        self.toggle_card(ui, "fsr_barrier_stats", "cell_fsr_barrier_stats", "cell_fsr_barrier_stats_note", true);
+        self.toggle_card(ui, "tlas_reuse_stats", "cell_tlas_reuse_stats", "cell_tlas_reuse_stats_note", true);
         head(ui, self.t("grp_extra"), false);
         let mut extra = self.s.get("extra").to_owned();
         let mut extra_focused = false;

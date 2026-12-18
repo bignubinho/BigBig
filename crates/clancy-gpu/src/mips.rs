@@ -2210,21 +2210,75 @@ fn subresource(shape: &Shape, hosted: &Hosted, level: u32, slice: u32) -> Option
     (level - base < mips && slice < slices).then_some(slice * mips + level - base)
 }
 
+/// A small newest-last answer cache (V4.25, factored out
+/// of [`footprint`] so its rules are testable): a hit
+/// refreshes recency, an insert past `kept` evicts the
+/// oldest and says so. Pure.
+struct AnswerCache<K, V> {
+    entries: Vec<(K, V)>,
+}
+
+impl<K: PartialEq, V: Copy> AnswerCache<K, V> {
+    const fn new() -> Self {
+        Self { entries: Vec::new() }
+    }
+
+    fn get(&mut self, key: &K) -> Option<V> {
+        let at = self.entries.iter().rposition(|(k, _)| k == key)?;
+        let entry = self.entries.remove(at);
+        let value = entry.1;
+        self.entries.push(entry);
+        Some(value)
+    }
+
+    /// Insert; true when the oldest entry was evicted.
+    fn put(&mut self, key: K, value: V, kept: usize) -> bool {
+        let evicted = self.entries.len() >= kept && !self.entries.is_empty();
+        if evicted {
+            self.entries.remove(0);
+        }
+        self.entries.push((key, value));
+        evicted
+    }
+}
+
 /// The footprint of subresource `sub` of a texture of description `d`, its
 /// rows, the bytes of a row with no padding, and its bytes.
+///
+/// Answers are cached per thread by description and
+/// subresource (layout arithmetic only, no resource or
+/// data kept, the same on any device): 32 kept, as
+/// before. V4.25 (`CLANCY_TEX_FOOTPRINT_CACHE`): the
+/// Jaxe audit found this cache already here, so the cell
+/// only widens it to 128, refreshes recency on a hit and
+/// counts hits/misses/evictions (`tex footprint v1`)
+/// instead of duplicating it. The key is the whole
+/// description plus the subresource, checked on every
+/// hit; a miss asks D3D12 exactly as before.
 fn footprint(d: &D3D12_RESOURCE_DESC, sub: u32) -> Option<(D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, u64, u64)> {
     type Answer = (D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, u64, u64);
-    /// Answers kept, the newest last: layout arithmetic only, no resource
-    /// or data kept, and the same on any device.
     const KEPT: usize = 32;
+    const KEPT_WIDE: usize = 128;
     thread_local! {
-        /// This thread's last [`KEPT`] answers, by description and subresource.
-        static ANSWERS: std::cell::RefCell<Vec<(D3D12_RESOURCE_DESC, u32, Answer)>> =
-            const { std::cell::RefCell::new(Vec::new()) };
+        /// This thread's last answers, by description and subresource.
+        static ANSWERS: std::cell::RefCell<AnswerCache<(D3D12_RESOURCE_DESC, u32), Answer>> =
+            const { std::cell::RefCell::new(AnswerCache::new()) };
     }
-    let known = ANSWERS.with_borrow(|a| a.iter().rev().find(|(key, s, _)| key == d && *s == sub).map(|e| e.2));
-    if known.is_some() {
-        return known;
+    let wide = crate::perf_flags::tex_footprint_cache();
+    if wide {
+        let known = ANSWERS.with_borrow_mut(|a| a.get(&(*d, sub)));
+        if known.is_some() {
+            crate::v425::footprint_hit();
+            return known;
+        }
+        crate::v425::footprint_miss();
+    } else {
+        let known = ANSWERS.with_borrow(|a| {
+            a.entries.iter().rev().find(|(key, _)| key.0 == *d && key.1 == sub).map(|e| e.1)
+        });
+        if known.is_some() {
+            return known;
+        }
     }
     let host = crate::host::host()?;
     let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
@@ -2244,12 +2298,11 @@ fn footprint(d: &D3D12_RESOURCE_DESC, sub: u32) -> Option<(D3D12_PLACED_SUBRESOU
     }
     let answer = (bytes != u64::MAX && bytes > 0).then_some((footprint, rows, row_bytes, bytes));
     if let Some(answer) = answer {
-        ANSWERS.with_borrow_mut(|a| {
-            if a.len() >= KEPT {
-                a.remove(0);
-            }
-            a.push((*d, sub, answer));
-        });
+        let kept = if wide { KEPT_WIDE } else { KEPT };
+        let evicted = ANSWERS.with_borrow_mut(|a| a.put((*d, sub), answer, kept));
+        if wide && evicted {
+            crate::v425::footprint_eviction();
+        }
     }
     answer
 }
@@ -3466,6 +3519,25 @@ struct Dropped {
 /// (entries or counted bytes). Pure.
 fn trim_cap_reached(dropped: usize, counted: u64) -> bool {
     dropped >= TRIM_MAX_ENTRIES || counted >= TRIM_MAX_COUNTED
+}
+
+#[cfg(test)]
+#[test]
+fn footprint_answer_cache_refreshes_and_evicts_oldest() {
+    let mut cache: AnswerCache<(u32, u32), u64> = AnswerCache::new();
+    assert_eq!(cache.get(&(1, 0)), None);
+    assert!(!cache.put((1, 0), 10, 3));
+    assert!(!cache.put((2, 0), 20, 3));
+    assert!(!cache.put((1, 1), 11, 3));
+    // A hit refreshes recency: (1,0) is now newest, so
+    // the next insert evicts (2,0), not it.
+    assert_eq!(cache.get(&(1, 0)), Some(10));
+    assert!(cache.put((3, 0), 30, 3));
+    assert_eq!(cache.get(&(2, 0)), None);
+    assert_eq!(cache.get(&(1, 0)), Some(10));
+    assert_eq!(cache.get(&(1, 1)), Some(11));
+    // The whole key decides: another subresource misses.
+    assert_eq!(cache.get(&(1, 2)), None);
 }
 
 #[cfg(test)]

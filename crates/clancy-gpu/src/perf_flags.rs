@@ -191,6 +191,16 @@ pub(crate) const FLAGS: &[&str] = &[
     "CLANCY_HEAP_BATCH_RESOLVE",
     "CLANCY_DROPPED_REASON_STATS",
     "CLANCY_JOIN_WAIT_STATS",
+    // V4.25 Jaxe-audit cells: two algorithmic cuts, a
+    // widened footprint cache and three counters; all
+    // runtime-only, toggling never cools the manifest.
+    // (CLANCY_DS_STORE_RESERVE is read in clancy-hle.)
+    "CLANCY_BARRIER_DEDUP_CONDITIONAL",
+    "CLANCY_ROUTE_LRU_SAMPLED",
+    "CLANCY_TEX_FOOTPRINT_CACHE",
+    "CLANCY_EMPTY_LIST_STATS",
+    "CLANCY_FSR_BARRIER_STATS",
+    "CLANCY_TLAS_REUSE_STATS",
 ];
 
 fn format_flag_log(var: &str, label: &str) -> String {
@@ -259,6 +269,24 @@ v418_flag!(shader_census, "CLANCY_SHADER_CENSUS", "count replaced, refused and u
 v418_flag!(heap_batch_resolve, "CLANCY_HEAP_BATCH_RESOLVE", "hold bulk plain-owned heap copies in a plain list");
 v418_flag!(dropped_reason_stats, "CLANCY_DROPPED_REASON_STATS", "count dropped draws by reason and signature");
 v418_flag!(join_wait_stats, "CLANCY_JOIN_WAIT_STATS", "count join waits by pool cause");
+// V4.25 Jaxe 18.2 audit + the cheap defects of the second
+// V4.24 audit: barrier dedup computed only when census or
+// batch consumes it (hashed, not O(n^2)), route eviction
+// sampled with real recency (the full 8,192 scan ran under
+// two mutexes), the mips footprint cache widened 32 -> 128
+// with a hit counter (it already existed; no duplicate),
+// and three counting-only cells (empty lists, FSR barrier
+// moves, TLAS table re-uploads) whose behaviour pieces
+// stay unbuilt until the numbers show the mass. The DS
+// store key reservation is read in clancy-hle. No
+// OptiScaler/MFGUnlocker/AMD-NR is embedded (Intel licence
+// and redistribution) and no Frame Warp in this version.
+v418_flag!(barrier_dedup_conditional, "CLANCY_BARRIER_DEDUP_CONDITIONAL", "compute barrier dedup only when census or batch uses it");
+v418_flag!(route_lru_sampled, "CLANCY_ROUTE_LRU_SAMPLED", "sample route eviction and refresh recency on hits");
+v418_flag!(tex_footprint_cache, "CLANCY_TEX_FOOTPRINT_CACHE", "keep 128 texture footprint answers a thread and count hits");
+v418_flag!(empty_list_stats, "CLANCY_EMPTY_LIST_STATS", "count empty title lists at submit by guard");
+v418_flag!(fsr_barrier_stats, "CLANCY_FSR_BARRIER_STATS", "count FSR dispatch barrier moves");
+v418_flag!(tlas_reuse_stats, "CLANCY_TLAS_REUSE_STATS", "count TLAS table uploads repeated in one batch");
 
 /// Each dispatch dimension clamped to the host limit of
 /// 65,535 groups (V4.18, Tequila audit): only ever changes

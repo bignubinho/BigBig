@@ -11,6 +11,35 @@ Base: Clancy oficial v1.8.3, fork lado a lado, oficial intacto como rollback.
 Hardware de medição: RX 9070 16 GB + Ryzen 5 5600 + 32 GB DDR4-3200,
 2560×1440. Meta: tudo no full, 35 fps nativos, sem gráfico feio.
 
+## V4.25 - auditoria Jaxe: cortes baratos e contadores antes de mexer
+
+- Avisos repetidos sem conferir à toa: a conferência
+  de aviso de textura repetido só roda quando alguém
+  usa a conta, e de um jeito rápido em vez de comparar
+  todos com todos. A imagem não muda.
+- Rota lembrada sem varrer tudo: quando a lista da
+  rota enche, quem sai é escolhido olhando um pedaço
+  dela (antes varria 8.192 nomes sob trava, milhões de
+  comparações por minuto), e quem é usado de novo fica
+  mais tempo. A imagem não muda.
+- Medida da textura guardada maior: o cache já existia
+  (32 por ajudante); agora guarda 128 e conta acertos
+  no registro. Sem duplicar o que já tinha.
+- Reservar antes de copiar para o cache: pedido
+  BCPack igual ao mesmo tempo não copia o dado pronto
+  de novo para o cache em disco; duplicatas evitadas
+  contadas no registro. Só BCPack.
+- Três contadores de diagnóstico (desligados para
+  jogar, ligados no perfil de medição): listas vazias
+  no envio, avisos do FSR por quadro e tabela de
+  reflexo repetida no mesmo lote. Só contam; pular,
+  juntar ou reaproveitar só depois do número.
+- Fora, com motivo: OptiScaler/MFGUnlocker/AMD-NR
+  embutidos (licença da Intel e redistribuição) e
+  Frame Warp nesta versão (risco visual). Nenhum
+  executável de terceiro baixado. Nenhum ganho de FPS
+  declarado sem o teste na mesma área densa.
+
 ## V4.24 - centro da cidade: heap em lote, motivos de descarte e espera do join
 
 - Por que o centro cai para 16-17 FPS: a placa espera

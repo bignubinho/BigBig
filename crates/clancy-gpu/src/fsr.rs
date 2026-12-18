@@ -446,6 +446,15 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             .filter(|&i| title.resources[i].state & needs(i) == 0)
             .map(|i| (i, legacy_state(title.resources[i].state), legacy_state(needs(i))))
             .collect();
+        // V4.25 FSR barrier counter (diagnostic, off in
+        // the playing combo): how many resources move in
+        // and back out per dispatch, one transition call
+        // each today. Counting only; grouping stays
+        // unbuilt until this shows the mass.
+        if crate::perf_flags::fsr_barrier_stats() {
+            let moved_resources: Vec<usize> = moved.iter().map(|&(i, ..)| named[i] as usize).collect();
+            crate::v425::fsr_dispatch(&moved_resources);
+        }
         for &(i, from, to) in &moved {
             crate::barriers::title_transition(list, named[i] as usize, u32::MAX, from, to);
         }

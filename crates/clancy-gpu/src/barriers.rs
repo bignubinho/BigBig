@@ -1240,6 +1240,32 @@ fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Te
     // barriers take effect together. Behind the existing
     // barrier_batch switch; any field different stays. The
     // census counts the shadow either way.
+    //
+    // V4.25 (`CLANCY_BARRIER_DEDUP_CONDITIONAL`): the shadow
+    // was an unconditional O(n^2) scan whose only consumer
+    // is the census, and the batch path recomputed it
+    // inside `distinct_textures`. With the cell on, the
+    // shadow is computed only when the census is on, the
+    // batch path derives it from the one dedup it already
+    // makes, and that dedup is hashed past a small bound.
+    // Same barriers recorded either way; off is the old
+    // path byte for byte.
+    if crate::perf_flags::barrier_dedup_conditional() {
+        if (textures.len() > 1 || globals.len() > 1) && batch_on() {
+            let distinct = distinct_textures_fast(textures);
+            let deduped = textures.len() - distinct.len();
+            crate::census::barrier_call(globals.len(), textures.len(), deduped, deduped);
+            let (globals, textures) = (distinct_globals_fast(globals), texture_runs(&distinct));
+            return record_groups(list7, &globals, &textures);
+        }
+        let dup_shadow = if crate::census::on() {
+            textures.len() - distinct_textures_fast(textures).len()
+        } else {
+            0
+        };
+        crate::census::barrier_call(globals.len(), textures.len(), dup_shadow, 0);
+        return record_groups(list7, globals, textures);
+    }
     let dup_shadow = exact_texture_dups(textures);
     if (textures.len() > 1 || globals.len() > 1) && batch_on() {
         let distinct = distinct_textures(textures);
@@ -1373,6 +1399,60 @@ fn distinct_textures(textures: &[Texture]) -> std::borrow::Cow<'_, [Texture]> {
         }
     }
     Cow::Owned(once)
+}
+
+/// [`distinct_textures`] without the quadratic scan
+/// (V4.25): past a small bound (where the linear scan is
+/// cheaper than a set), eligible barriers are keyed in a
+/// hash set by every field [`same_texture_barrier`]
+/// compares. Ineligible entries (flags, split halves) are
+/// never repeats and are always kept, unkeyed. The result
+/// is entry-for-entry the old function's.
+fn distinct_textures_fast(textures: &[Texture]) -> std::borrow::Cow<'_, [Texture]> {
+    use std::borrow::Cow;
+    const LINEAR_MOST: usize = 16;
+    if textures.len() <= LINEAR_MOST {
+        return distinct_textures(textures);
+    }
+    let mut seen: std::collections::HashSet<(usize, [u32; 2], [u32; 2], [u32; 2], [u32; 6])> =
+        std::collections::HashSet::with_capacity(textures.len());
+    let mut once: Vec<Texture> = Vec::with_capacity(textures.len());
+    for t in textures {
+        let eligible = t.flags == 0 && !t.sync.contains(&SYNC_SPLIT);
+        if !eligible
+            || seen.insert((t.resource as usize, t.sync, t.access, t.layout, t.sub))
+        {
+            once.push(*t);
+        }
+    }
+    if once.len() == textures.len() {
+        Cow::Borrowed(textures)
+    } else {
+        Cow::Owned(once)
+    }
+}
+
+/// [`distinct_globals`] hashed past the same small bound
+/// (V4.25); entry-for-entry the old function's result.
+fn distinct_globals_fast(globals: &[Global]) -> std::borrow::Cow<'_, [Global]> {
+    use std::borrow::Cow;
+    const LINEAR_MOST: usize = 16;
+    if globals.len() <= LINEAR_MOST {
+        return distinct_globals(globals);
+    }
+    let mut seen: std::collections::HashSet<Global> =
+        std::collections::HashSet::with_capacity(globals.len());
+    let mut once: Vec<Global> = Vec::with_capacity(globals.len());
+    for g in globals {
+        if seen.insert(*g) {
+            once.push(*g);
+        }
+    }
+    if once.len() == globals.len() {
+        Cow::Borrowed(globals)
+    } else {
+        Cow::Owned(once)
+    }
 }
 
 /// `globals` with each barrier once, the first of each in its place.
@@ -2330,6 +2410,39 @@ mod tests {
         assert_eq!(distinct_globals(&[g, h, g, g, h]).as_ref(), [g, h]);
         assert_eq!(distinct_globals(&[FULL, FULL]).as_ref(), [FULL]);
         assert!(distinct_globals(&[]).is_empty());
+    }
+
+    #[test]
+    fn the_fast_dedup_keeps_exactly_what_the_old_one_kept() {
+        // Past the linear bound, with exact repeats, a
+        // discard and a split half (never repeats, however
+        // often they appear).
+        let mut textures: Vec<Texture> = (0..24).map(|i| ranged(1 + i % 4, [i as u32 % 3, 1], [0, 1])).collect();
+        textures.push(textures[0]);
+        textures.push(textures[5]);
+        let discard = Texture { flags: FLAG_DISCARD, ..textures[0] };
+        textures.push(discard);
+        textures.push(discard);
+        let split = Texture { sync: [SYNC_SPLIT, SYNC_COMPUTE_SHADING], ..textures[1] };
+        textures.push(split);
+        textures.push(split);
+        let old = distinct_textures(&textures);
+        let fast = distinct_textures_fast(&textures);
+        assert_eq!(shape(&fast), shape(&old));
+        assert_eq!(
+            fast.iter().map(|t| (t.flags, t.sync)).collect::<Vec<_>>(),
+            old.iter().map(|t| (t.flags, t.sync)).collect::<Vec<_>>()
+        );
+        assert_eq!(textures.len() - fast.len(), exact_texture_dups(&textures));
+        // No repeats: borrowed, like the old path.
+        let clean: Vec<Texture> = (0..24).map(|i| ranged(1, [i as u32, 1], [0, 1])).collect();
+        assert!(matches!(distinct_textures_fast(&clean), std::borrow::Cow::Borrowed(_)));
+        // Globals, past the bound.
+        let g = |n: u32| Global { sync: [n; 2], access: [ACCESS_COMMON; 2] };
+        let globals: Vec<Global> = (0..24).map(|i| g(i % 5)).collect();
+        assert_eq!(distinct_globals_fast(&globals).as_ref(), distinct_globals(&globals).as_ref());
+        let clean: Vec<Global> = (0..24).map(g).collect();
+        assert!(matches!(distinct_globals_fast(&clean), std::borrow::Cow::Borrowed(_)));
     }
 
     #[test]
