@@ -4379,6 +4379,13 @@ impl App {
                 "quality_rt" => "cell_quality_rt",
                 "quality_reflection" => "cell_quality_reflection",
                 "quality_ultra" => "ultra",
+                // V4.36 weekend combo keys, plain words in the diff.
+                "frame_generation" => "framegen",
+                "ryzen_ds" => "cell_ryzen_ds",
+                "ryzen_thin" => "cell_ryzen_thin",
+                "stream_log" => "cell_stream_log",
+                "draw_packets" => "cell_draw_packets",
+                "heap_delta" => "cell_heap_delta",
                 other => other,
             } };
             let mut ask = fmt(self.t("m_img_apply_ask"), &[&label]);
@@ -4397,7 +4404,8 @@ impl App {
         }
     }
 
-    /// V4.05 Quality cards on Inicio: Performance / Balanced
+    /// V4.05 Quality cards on Inicio: Fim de semana jogavel
+    /// (id `performance`) / Balanced
     /// (Series S) / Detail (Series X) / PS5 Pro (AMD) diagnostic /
     /// Max (Cinematic) as five equal cards in one row at the usual
     /// window, internal render and GPU cost on the card, ATIVO
@@ -4431,7 +4439,7 @@ impl App {
             Some(gb) if gb < 9.0 => "performance",
             _ => "balanced",
         };
-        // Display order: Performance, Balanced, Detail, PS5 Pro, Max.
+        // Display order: weekend, Balanced, Detail, PS5 Pro, Max.
         let order = ["performance", "balanced", "detail", "ps5pro_amd", "max"];
         let meta = |id: &str| -> (&'static str, &'static str, usize, Color32) {
             match id {

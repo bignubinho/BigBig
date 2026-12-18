@@ -38,7 +38,7 @@ Tudo medido no PC acima, com log e A/B na mesma rota. Detalhes em
 [CHANGELOG.md](CHANGELOG.md) e números em [docs/BIGBIG-LOGS.md](docs/BIGBIG-LOGS.md).
 
 - **Launcher 100% próprio** (V4.05, aprovado, congelado e mantido na
-  V4.06): hero grande com arte procedural nossa, cards Quality comparáveis em uma linha (Performance, Equilibrado,
+  V4.06): hero grande com arte procedural nossa, cards Quality comparáveis em uma linha (Fim de semana jogável, Equilibrado,
   Detalhe, PS5 Pro (AMD) diagnóstico, Máximo), prontidão real, INÍCIO,
   GRÁFICO, CONTROLES, JOGO E MOD, SUPORTE/APOIO, JOGAR único no hero,
   LivePix, Atualizações ao lado do idioma e persistência corrigida

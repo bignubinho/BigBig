@@ -42,7 +42,7 @@ Everything measured on the PC above, with logs and same-route A/B. Details in
 
 - **100% original launcher** (V4.05, approved, frozen and kept in
   V4.06): large hero with our own procedural
-  art, comparable Quality cards in one row (Performance, Balanced, Detail,
+  art, comparable Quality cards in one row (Playable weekend, Balanced, Detail,
   PS5 Pro (AMD) diagnostic, Max), real readiness, INÍCIO, GRÁFICO,
   CONTROLES, JOGO E MOD, SUPORTE/APOIO, a single PLAY in the hero, LivePix,
   Updates beside the language picker, and fixed persistence (saved settings

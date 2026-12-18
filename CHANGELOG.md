@@ -11,6 +11,31 @@ Base: Clancy oficial v1.8.3, fork lado a lado, oficial intacto como rollback.
 Hardware de medição: RX 9070 16 GB + Ryzen 5 5600 + 32 GB DDR4-3200,
 2560×1440. Meta: tudo no full, 35 fps nativos, sem gráfico feio.
 
+## V4.36 - fim de semana jogavel e build v3 separado
+
+- **Card Fim de semana jogavel** (o antigo Performance, mesmo
+  id): o combo leve completo para jogar num clique so, com o
+  diff nomeado antes e Desfazer exato. FSR Performance (~50%
+  por eixo, imagem mais leve), textura cheia, vsync desligado,
+  RT no minimo completo (nao e RT desligado), metade da
+  multidao e do trafego, leitores 4/4, XeSS 2x para jogar,
+  registro de streaming ligado e diagnosticos de teste
+  desligados (pacotes de desenho e heap rapido, so contam).
+  Sem promessa de FPS: a geracao apresenta quadros, nao sobe a
+  base. Outro card volta imagem, densidade e RT; XeSS, registro
+  e leitores ficam, e o Desfazer volta o ini anterior exato.
+- **Build x86-64-v3 separado e marcado**: o mesmo codigo
+  compilado com `target-cpu=x86-64-v3` + LTO fat sai como
+  `BIGBIG-V4.36-x86-64-v3.zip`, opcao para CPU com AVX2
+  (x86-64-v3), nunca o padrao. O zip normal
+  `BIGBIG-V4.36.zip` continua o compativel e e o unico que o
+  atualizador instala (nome exato preferido, mesmo com o v3
+  listado primeiro). Sem PGO junto e sem ganho declarado: o v3
+  so vira padrao, se virar, depois de A/B na mesma rota, sem
+  frame generation, um fator por vez.
+- Textos do card nos 11 idiomas; nenhum preset novo toca
+  resolucao de saida, `extra`, pastas ou saves.
+
 ## V4.35 - juizes da massinha, censo de pacotes e ultima sessao
 
 - **Registro de streaming com interruptor + pressao do titulo**:

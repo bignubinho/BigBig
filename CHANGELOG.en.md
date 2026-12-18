@@ -12,6 +12,30 @@ rollback. Measurement hardware: RX 9070 16 GB + Ryzen 5 5600 + 32 GB
 DDR4-3200, 2560×1440. Goal: everything on full, 35 native fps, no ugly
 picture.
 
+## V4.36 - playable weekend and separate v3 build
+
+- **Playable weekend card** (the old Performance, same id): the
+  full light combo for playing in one click, with the diff named
+  first and an exact Undo. FSR Performance (~50% per axis,
+  lighter picture), full texture, vsync off, ray tracing at its
+  full minimum (not RT off), half the crowd and traffic, readers
+  4/4, XeSS 2x for playing, streaming log on and the count-only
+  diagnostics off (draw packets and fast heap). No FPS promise:
+  frame generation presents frames, it does not raise the base.
+  Another card returns picture, density and RT; XeSS, the log
+  and the readers stay, and Undo restores the exact previous ini.
+- **Separate, marked x86-64-v3 build**: the same code compiled
+  with `target-cpu=x86-64-v3` + fat LTO ships as
+  `BIGBIG-V4.36-x86-64-v3.zip`, an option for AVX2 (x86-64-v3)
+  CPUs, never the default. The normal `BIGBIG-V4.36.zip` stays
+  the compatible one and is the only zip the updater installs
+  (exact name preferred, even with the v3 asset listed first).
+  No PGO bundled and no gain claimed: v3 only becomes default,
+  if ever, after a same-route A/B without frame generation, one
+  factor at a time.
+- Card texts in all 11 languages; no new preset touches output
+  resolution, `extra`, folders or saves.
+
 ## V4.35 - mush judges, packet census and last session
 
 - **Streaming log switch + title pressure**: the existing

@@ -253,13 +253,15 @@ pub fn find_preset(id: &str) -> Option<&'static EnginePreset> {
     ENGINE_PRESETS.iter().find(|p| p.id == id)
 }
 
-/// V4.04 image presets: the comparable Inicio cards (Performance /
+/// V4.04 image presets: the comparable Inicio cards (Fim de semana
+/// jogavel, the old Performance card with its id kept /
 /// Balanced / PS5 Pro (AMD) / Detail / Max), a separate type from
 /// [`ENGINE_PRESETS`] on purpose -- an engine preset never lowers
 /// visual quality, an image preset is the player's explicit choice
 /// of internal render scale, said on the card with its cost. Every
 /// card keeps `texture_detail = full` (a lower render with lower
-/// texture is the massinha), and none touches frame generation,
+/// texture is the massinha), and only the weekend card touches
+/// frame generation (XeSS 2x, said on the card); none touches
 /// output resolution, `extra`, folders or saves. V4.31: the
 /// Performance card is also the light combo the Bogdy session
 /// analysis named (config, not engine magic): reduced ray
@@ -270,6 +272,13 @@ pub fn find_preset(id: &str) -> Option<&'static EnginePreset> {
 /// V4.32 set 12/6 and Diego's car-route session regressed
 /// (preparing/picked/join up, GPU waiting on CPU); 12/6 stay
 /// manual pickers in Advanced for A/B, never the card default.
+/// V4.36: the card is renamed Fim de semana jogavel / Playable
+/// weekend (same id `performance`, so seals and profiles keep
+/// working) and is the whole playing combo: it also sets XeSS 2x
+/// frame generation, `stream_log` on and the two count-only
+/// diagnostics (`draw_packets`, `heap_delta`) off. Other cards do
+/// not move those four keys back; Undo restores the exact
+/// previous ini, byte for byte.
 /// so applying the card is the whole effective combo, named
 /// in the apply diff -- before, the card left them at 4/4 and
 /// the session ran a different configuration than the card
@@ -280,7 +289,8 @@ pub fn find_preset(id: &str) -> Option<&'static EnginePreset> {
 /// click on another card; the quality groups/ultra are not
 /// raised back by a card (that would invent quality nobody
 /// asked for) -- the backup/undo restores the exact choices.
-/// No card sets `rt_no_hits` or any diagnostic cell. The PS5 Pro (AMD)
+/// No card sets `rt_no_hits`; only the weekend card sets a
+/// diagnostic cell, and only to off. The PS5 Pro (AMD)
 /// card is a diagnostic pixel cell -- FSR Balanced, ~58% per axis,
 /// ~1506x847 inside 1440p -- with no Ray Reconstruction and no
 /// equivalence promise; it is never a default and never suggested
@@ -297,8 +307,8 @@ pub struct ImagePreset {
 pub const IMAGE_PRESETS: &[ImagePreset] = &[
     ImagePreset {
         id: "performance",
-        label_key: "img_performance",
-        note_key: "img_performance_note",
+        label_key: "img_weekend",
+        note_key: "img_weekend_note",
         settings: &[
             ("upscaler", "fsr performance"),
             ("fsr_version", "newest"),
@@ -314,6 +324,10 @@ pub const IMAGE_PRESETS: &[ImagePreset] = &[
             ("traffic_density", "50%"),
             ("ryzen_ds", "4"),
             ("ryzen_thin", "4"),
+            ("frame_generation", "xess 2x"),
+            ("stream_log", "on"),
+            ("draw_packets", "off"),
+            ("heap_delta", "off"),
         ],
     },
     ImagePreset {
@@ -910,14 +924,22 @@ mod tests {
     }
 
     #[test]
-    fn image_presets_never_lower_texture_or_touch_fg_resolution_extra() {
+    fn image_presets_never_lower_texture_and_only_weekend_touches_fg() {
         for preset in IMAGE_PRESETS {
             let get = |k: &str| preset.settings.iter().find(|(key, _)| *key == k).map(|(_, v)| *v);
             assert_eq!(get("texture_detail"), Some("full"), "{}", preset.id);
             assert_eq!(get("vsync"), Some("off"), "{}", preset.id);
-            for forbidden in ["frame_generation", "resolution", "extra", "game_dir", "console"] {
+            for forbidden in ["resolution", "extra", "game_dir", "console"] {
                 assert_eq!(get(forbidden), None, "{} touches {forbidden}", preset.id);
             }
+            // V4.36: only the weekend card sets frame generation,
+            // and only to XeSS 2x for playing.
+            assert_eq!(
+                get("frame_generation"),
+                if preset.id == "performance" { Some("xess 2x") } else { None },
+                "{} frame generation",
+                preset.id
+            );
         }
         // The PS5 Pro (AMD) cell is FSR Balanced and nothing else
         // claims it; no card is the default configuration either
@@ -942,15 +964,23 @@ mod tests {
             ("quality_reflection", "off"), ("quality_ultra", "off"),
             ("crowd_density", "50%"), ("traffic_density", "50%"),
             ("ryzen_ds", "4"), ("ryzen_thin", "4"),
+            ("frame_generation", "xess 2x"), ("stream_log", "on"),
+            ("draw_packets", "off"), ("heap_delta", "off"),
         ] {
             assert!(perf.settings.contains(&pair), "performance misses {pair:?}");
         }
         for preset in IMAGE_PRESETS {
             for (key, _) in preset.settings {
                 assert!(
-                    !["rt_no_hits", "cores_reserve1", "heap_delta", "ds_priority", "dred_diag", "stream_log", "draw_packets", "show_last_session"].contains(key),
+                    !["rt_no_hits", "cores_reserve1", "ds_priority", "dred_diag", "show_last_session"].contains(key),
                     "{} sets cell {key}", preset.id
                 );
+                // V4.36: only the weekend card touches the stream
+                // log and the count-only diagnostics, log on and
+                // diagnostics off, never the reverse.
+                if ["stream_log", "draw_packets", "heap_delta"].contains(key) {
+                    assert_eq!(preset.id, "performance", "{} sets cell {key}", preset.id);
+                }
                 if preset.id != "performance" {
                     assert!(
                         !["ryzen_ds", "ryzen_thin"].contains(key),
@@ -992,6 +1022,32 @@ mod tests {
         s.set("upscaler", "fsr quality");
         assert!(!image_preset_active(&s, ps5));
         assert!(image_preset_active(&s, find_image_preset("balanced").unwrap()));
+        // V4.36 weekend card: the whole playing combo in one
+        // apply, and Undo restores the exact previous choices.
+        s.set("frame_generation", "off");
+        s.set("stream_log", "off");
+        s.set("draw_packets", "shadow");
+        s.set("heap_delta", "shadow");
+        s.save(&ini).unwrap();
+        let (backup, _) = apply_image_preset(&ini, &mut s, "performance", "20261218-130000").unwrap();
+        assert!(backup.is_file());
+        assert!(image_preset_active(&s, find_image_preset("performance").unwrap()));
+        assert_eq!(s.get("upscaler"), "fsr performance");
+        assert_eq!(s.get("crowd_density"), "50%");
+        assert_eq!(s.get("traffic_density"), "50%");
+        assert_eq!(s.get("rt_reduced"), "on");
+        assert_eq!(s.get("ryzen_ds"), "4");
+        assert_eq!(s.get("ryzen_thin"), "4");
+        assert_eq!(s.get("frame_generation"), "xess 2x");
+        assert_eq!(s.get("stream_log"), "on");
+        assert_eq!(s.get("draw_packets"), "off");
+        assert_eq!(s.get("heap_delta"), "off");
+        restore_backup(&ini, &mut s, &backup, "20261218-130100").unwrap();
+        assert_eq!(s.get("upscaler"), "fsr quality", "undo is exact");
+        assert_eq!(s.get("frame_generation"), "off", "undo is exact");
+        assert_eq!(s.get("stream_log"), "off", "undo is exact");
+        assert_eq!(s.get("draw_packets"), "shadow", "undo is exact");
+        assert_eq!(s.get("heap_delta"), "shadow", "undo is exact");
         let _ = std::fs::remove_dir_all(ini.parent().unwrap());
     }
 

@@ -260,14 +260,23 @@ pub fn parse_release(json: &str) -> Result<Release> {
     // planted or renamed asset elsewhere is not an update.
     let urls: Vec<String> = asset_urls(json).into_iter().filter(|u| pinned_asset(u, &tag)).collect();
     // The BIGBIG zip, not just the first zip a release may carry; and its
-    // own checksum (`<zip>.sha256`), never another asset's.
+    // own checksum (`<zip>.sha256`), never another asset's. The exact
+    // standard name `BIGBIG-<tag>.zip` wins first, so a separately
+    // marked build asset (V4.36: `BIGBIG-<tag>-x86-64-v3.zip`, AVX2)
+    // is never picked as the compatible update, whatever the order.
     let zips: Vec<&String> = urls.iter().filter(|u| u.to_ascii_lowercase().ends_with(".zip")).collect();
+    let exact = format!("bigbig-{}.zip", tag.to_ascii_lowercase());
     let zip = zips
         .iter()
         .find(|u| {
-            u.rsplit('/').next().is_some_and(|name| {
-                let name = name.to_ascii_lowercase();
-                name.starts_with("bigbig") && name.contains(&tag.trim_start_matches(['V', 'v']).to_ascii_lowercase())
+            u.rsplit('/').next().is_some_and(|name| name.to_ascii_lowercase() == exact)
+        })
+        .or_else(|| {
+            zips.iter().find(|u| {
+                u.rsplit('/').next().is_some_and(|name| {
+                    let name = name.to_ascii_lowercase();
+                    name.starts_with("bigbig") && name.contains(&tag.trim_start_matches(['V', 'v']).to_ascii_lowercase())
+                })
             })
         })
         .map(|u| (*u).clone());
@@ -749,6 +758,16 @@ mod tests {
         let r = parse_release(json).unwrap();
         assert!(r.zip.unwrap().ends_with("BIGBIG-V2.19.zip"));
         assert!(r.sha256.unwrap().ends_with("BIGBIG-V2.19.zip.sha256"));
+    }
+
+    #[test]
+    fn the_standard_zip_wins_over_a_marked_v3_asset() {
+        // V4.36: the x86-64-v3 build is a separate, clearly marked
+        // asset; even listed first it is never the update zip.
+        let json = r#"{"tag_name":"V4.36","assets":[{"browser_download_url":"https://github.com/bignubinho/BigBig/releases/download/V4.36/BIGBIG-V4.36-x86-64-v3.zip"},{"browser_download_url":"https://github.com/bignubinho/BigBig/releases/download/V4.36/BIGBIG-V4.36-x86-64-v3.zip.sha256"},{"browser_download_url":"https://github.com/bignubinho/BigBig/releases/download/V4.36/BIGBIG-V4.36.zip"},{"browser_download_url":"https://github.com/bignubinho/BigBig/releases/download/V4.36/BIGBIG-V4.36.zip.sha256"}]}"#;
+        let r = parse_release(json).unwrap();
+        assert!(r.zip.unwrap().ends_with("/BIGBIG-V4.36.zip"));
+        assert!(r.sha256.unwrap().ends_with("/BIGBIG-V4.36.zip.sha256"));
     }
 
     #[test]

@@ -4216,7 +4216,7 @@ mod tests {
         // T1-sombra: off by default (diagnostic exception), the
         // picker writes only shadow, a hand-edited on passes
         // through for the engine to coerce, extra keeps the last
-        // word, no preset sets it.
+        // word; only the V4.36 weekend card sets it, and only off.
         let d = scratch("heapdelta");
         let layer = layer_in(&d, false, false);
         let mut s = Settings::default();
@@ -4245,8 +4245,11 @@ mod tests {
             "extra wins"
         );
         for preset in crate::profiles::IMAGE_PRESETS {
-            for (key, _) in preset.settings {
-                assert_ne!(*key, "heap_delta", "{} sets heap_delta", preset.id);
+            for (key, value) in preset.settings {
+                if *key == "heap_delta" {
+                    assert_eq!(preset.id, "performance", "{} sets heap_delta", preset.id);
+                    assert_eq!(*value, "off", "weekend heap_delta is off for playing");
+                }
             }
         }
         for preset in crate::profiles::ENGINE_PRESETS {
@@ -4265,8 +4268,9 @@ mod tests {
         // code (the census is a declared diagnostic exception),
         // show_last_session on; on/shadow write exactly their
         // flag, a hand-edited draw_packets=on passes through for
-        // the engine to coerce, extra keeps the last word, no
-        // preset sets any of them.
+        // the engine to coerce, extra keeps the last word; only
+        // the V4.36 weekend card sets stream_log (on) and
+        // draw_packets (off), and no preset sets show_last_session.
         let d = scratch("v435");
         let layer = layer_in(&d, false, false);
         let mut s = Settings::default();
@@ -4296,12 +4300,16 @@ mod tests {
         assert_eq!(get(&env, "CLANCY_STREAM_LOG").as_deref(), Some("0"), "extra wins");
         assert_eq!(get(&env, "CLANCY_DRAW_PACKETS").as_deref(), Some("off"), "extra wins");
         for preset in crate::profiles::IMAGE_PRESETS {
-            for (key, _) in preset.settings {
-                assert!(
-                    !["stream_log", "draw_packets", "show_last_session"].contains(key),
-                    "{} sets {key}",
-                    preset.id
-                );
+            for (key, value) in preset.settings {
+                assert_ne!(*key, "show_last_session", "{} sets {key}", preset.id);
+                if *key == "stream_log" || *key == "draw_packets" {
+                    assert_eq!(preset.id, "performance", "{} sets {key}", preset.id);
+                    assert_eq!(
+                        *value,
+                        if *key == "stream_log" { "on" } else { "off" },
+                        "weekend {key}"
+                    );
+                }
             }
         }
         for preset in crate::profiles::ENGINE_PRESETS {
