@@ -4722,17 +4722,24 @@ impl State {
                 sample.resolve_update_ns += b.duration_since(a).as_nanos() as u64;
             }
             if delta {
+                // Content identity for the census key: the host copy
+                // and the range read in it, not just the slot.
+                let (copy_id, copy_from, copy_to) = picks
+                    .slots
+                    .get(&index)
+                    .and_then(|picked| picked.copy.as_ref())
+                    .map_or((0, 0, 0), |(shadow, from, to)| {
+                        (shadow.id(), *from, *to)
+                    });
                 delta_notes.push(crate::heap_delta::SlotNote {
                     entry_id: index,
                     generation: crate::heap_delta::pack_generation(
                         handle.and_then(crate::descriptor::entry_generation_at),
                     ),
                     changed,
-                    copy_id: picks
-                        .slots
-                        .get(&index)
-                        .and_then(|picked| picked.copy.as_ref())
-                        .map_or(0, |(shadow, _, _)| shadow.id()),
+                    copy_id,
+                    copy_from,
+                    copy_to,
                 });
             }
             if changed {

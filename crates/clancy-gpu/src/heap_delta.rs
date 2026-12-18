@@ -33,31 +33,58 @@
 //! Honest limit of this stage: in a normal pass only named slots are
 //! resolved, so `div_missing_dirty` is structurally zero there; it
 //! can only fire on a pass that resolves unnamed slots (the
-//! diagnostics sweep, a future sampled resolve). A complete (`all`)
+//! diagnostics sweep, a future sampled resolve). The same holds for
+//! `div_identity` in a release build: without the diagnostics sweep
+//! the notes cover exactly the named slots, so a generation that
+//! moved unnamed cannot be seen either. Zero of either divergence
+//! in a release session is evidence of nothing and never authorises
+//! an enforce stage; that still needs an independent resolve source
+//! (sampled resolve or the diagnostics sweep). A complete (`all`)
 //! pass -- a heap's first, or after the event logs overflowed --
 //! resets the baseline and is counted apart, never judged, because
 //! its naming is incomplete by construction. The mass numbers this
 //! stage exists for are `dirty_ratio` (changed / named),
 //! `would_skip_copies` (copies refreshed although no changed slot
 //! reads them: an upper bound, unwatched copies must refresh every
-//! frame) and the descriptor census below.
+//! frame), `extra_dirty / named`, the census reuse/overflow below
+//! and the phase split. Session protocol: run this shadow alone --
+//! `heap_delta` counting only, with `CLANCY_HEAP_KERNEL_EMIT`,
+//! `CLANCY_HEAP_K2_SHADOW` and `CLANCY_HEAP_PROBE` off (kernel
+//! emission would feed the named set from the kernel's output, not
+//! the event logs, blinding the journal to slots the kernel omits).
+//! Counters are cumulative for the session and reported every
+//! [`WINDOW`] passes: differentiate consecutive lines, and read
+//! `dirty_ratio` as cumulative, not per-window.
 //!
 //! Descriptor census: a simulated persistent ring of fixed capacity
 //! ([`RING_CAP`] positions) fed the changed slots' `DescKey`s. Fixed
 //! capacity is the point: reuse cannot be inflated by allocating
-//! more. The same key noted again is a reuse even in flight (same
-//! content: reading it while the GPU reads it is the point of
-//! persistence; a moved generation is a different key). A new key
+//! more. The key is content, not just slot identity: heap, slot,
+//! generation, host copy and the range read in it, so a copy that
+//! moved (or a range that changed) under the same entry+generation
+//! allocs instead of counting a reuse a real persistent descriptor
+//! could not take. Notes with `generation == 0` (no view record)
+//! have no content identity at all: they stay out of the census,
+//! counted apart as `excluded_no_generation`, never as reuse. The
+//! same key noted again is a reuse even in flight (same content:
+//! reading it while the GPU reads it is the point of persistence; a
+//! moved generation is a different key). A new key
 //! takes a free or retired position; a ring with none counts
 //! `would_overflow` -- the fallback allocation a real allocator
 //! would pay, charged against reuse -- instead of rewriting a live
 //! position. `would_rewrite_inflight` is the invariant that the
 //! allocator never does that rewrite: it must stay zero, and the
 //! pressure gate that can actually fail is overflow against the
-//! fixed capacity. Retirement is fed as `frame - RETIRE_LAG_FRAMES`: an
-//! assumed in-flight window, published in the line, to be calibrated
-//! against the real fence lag in the measurement session -- not a
-//! measured fact yet. No real descriptor heap is touched.
+//! fixed capacity. Allocation pops a free list rebuilt once per
+//! pass in `retire_frame` (one ring scan per pass, trivial), so a
+//! full ring counts overflow in O(1) per note instead of scanning
+//! the whole ring per note in exactly the dense regime the session
+//! measures; `ring_scan_steps` counts the pops so the cost stays
+//! auditable. Retirement is fed as `frame - RETIRE_LAG_FRAMES`: an
+//! assumed in-flight window, published in the line as
+//! `retire_lag_assumed` only -- it is a premise, not a measurement,
+//! and no measured-lag field is published until a real fence lag
+//! feeds it. No real descriptor heap is touched.
 //!
 //! Concurrency: the journal and census live behind one mutex taken
 //! once per pass, after `HeapPass::finish`, outside `WHOLE_PASS` and
@@ -139,7 +166,9 @@ fn mode() -> Mode {
         if mode == Mode::Shadow {
             tracing::info!(
                 "heap delta v1 mode=shadow (CLANCY_HEAP_DELTA): counting only, \
-                 diagnostic CPU cost, off for playing"
+                 diagnostic CPU cost, off for playing; run alone (kernel emit, \
+                 k2 shadow and heap probe off), counters cumulative per session, \
+                 div_missing_dirty/div_identity structurally zero in release"
             );
         }
         mode
@@ -164,14 +193,20 @@ pub(crate) struct SlotKey {
 }
 
 /// A descriptor's identity for the persist census: which heap, which
-/// slot, and which generation of which table entry it shows. Two
-/// notes with the same key are the same descriptor content; a moved
-/// generation is a different descriptor, never a rewrite of the old.
+/// slot, which generation of which table entry it shows, and the
+/// host copy + range it reads. Two notes with the same key are the
+/// same descriptor content; a moved generation, a moved copy or a
+/// changed range is a different descriptor, never a reuse (a real
+/// persistent descriptor would have to be rewritten for the new
+/// address) and never a rewrite of the old position.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(crate) struct DescKey {
     pub heap_id: u64,
     pub entry_id: u32,
     pub generation: u64,
+    pub copy_id: u64,
+    pub copy_from: u64,
+    pub copy_to: u64,
 }
 
 /// Packs a view-table `(entry, generation)` into one generation
@@ -185,13 +220,16 @@ pub(crate) fn pack_generation(entry: Option<(u32, u32)>) -> u64 {
 
 /// One resolved slot as the pass hands it over: identity, the
 /// generation read from the descriptor record, whether the `Picks`
-/// record changed, and the host copy it now reads (0: none).
+/// record changed, and the host copy + range it now reads (copy 0:
+/// none). The copy/range ride along so the census key is content.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct SlotNote {
     pub entry_id: u32,
     pub generation: u64,
     pub changed: bool,
     pub copy_id: u64,
+    pub copy_from: u64,
+    pub copy_to: u64,
 }
 
 /// One pass as the journal judges it. `named` is the event-named set
@@ -213,7 +251,15 @@ pub(crate) struct PassFeed<'a> {
 #[derive(Default, Clone, Copy, Debug)]
 struct Entry {
     generation: u64,
+    /// Epoch of the pass whose event logs named this slot.
     dirty_epoch: u64,
+    /// Epoch of the pass that last saw a changed note for this slot:
+    /// the independent stamp `extra_dirty`/`reconcile_diff` count
+    /// from, so neither is defined from the other side's totals.
+    changed_epoch: u64,
+    /// Epoch of the pass that already counted this slot in the
+    /// extra-dirty recount (named lists may repeat a slot).
+    counted_epoch: u64,
 }
 
 #[derive(Default, Debug)]
@@ -230,8 +276,16 @@ pub(crate) struct Counters {
     pub div_missing_dirty: u64,
     pub div_identity: u64,
     pub div_generation_wrap: u64,
+    /// Copies refreshed in judged (non-`all`) passes: the same
+    /// regime `would_skip_copies` is counted in, so their ratio is
+    /// one regime, not two.
     pub copies_refreshed: u64,
+    /// Copies refreshed in `all` baseline passes, counted apart and
+    /// never in the skip ratio (no skip is judged there).
+    pub copies_refreshed_all: u64,
     pub would_skip_copies: u64,
+    /// Changed notes repeating a slot already changed this pass.
+    pub duplicate_notes: u64,
     pub reconcile_diff: u64,
 }
 
@@ -289,15 +343,25 @@ impl Phases {
 pub(crate) struct PersistCensus {
     ring: Vec<Option<(DescKey, u64)>>,
     placed: HashMap<DescKey, usize>,
-    cursor: usize,
+    /// Positions free or retired at the last `retire_frame`,
+    /// popped by allocation. Rebuilt once per pass (one ring scan);
+    /// a popped position is rechecked, because a reuse since the
+    /// rebuild may have made it live again.
+    free_list: Vec<usize>,
     retired: u64,
     pub noted: u64,
     pub would_reuse: u64,
     pub would_alloc: u64,
     pub would_overflow: u64,
     pub would_rewrite_inflight: u64,
+    /// Changed notes kept out of the census for `generation == 0`
+    /// (no view record, no content identity): never reuse, never
+    /// alloc, visible so the exclusion itself is measured.
+    pub excluded_no_generation: u64,
     pub high_water: usize,
-    pub retire_lag_max: u64,
+    /// Free-list pops in `note`: the per-note cost evidence. A full
+    /// ring overflows without scanning, so this stays ~1 per alloc.
+    pub scan_steps: u64,
 }
 
 impl PersistCensus {
@@ -305,23 +369,36 @@ impl PersistCensus {
         Self {
             ring: vec![None; capacity],
             placed: HashMap::new(),
-            cursor: 0,
+            free_list: (0..capacity).rev().collect(),
             retired: 0,
             noted: 0,
             would_reuse: 0,
             would_alloc: 0,
             would_overflow: 0,
             would_rewrite_inflight: 0,
+            excluded_no_generation: 0,
             high_water: 0,
-            retire_lag_max: 0,
+            scan_steps: 0,
         }
     }
 
     /// Frames up to `frame` have retired: their ring positions may
-    /// be rewritten. `now` only measures the lag actually fed.
+    /// be rewritten. Called once per pass; rebuilds the free list
+    /// with one ring scan so `note` never scans per note. The lag
+    /// (`now - frame`) is the caller's assumption, published as
+    /// `retire_lag_assumed`, never republished as a measurement.
     pub fn retire_frame(&mut self, frame: u64, now: u64) {
         self.retired = self.retired.max(frame);
-        self.retire_lag_max = self.retire_lag_max.max(now.saturating_sub(frame));
+        self.free_list.clear();
+        for (at, slot) in self.ring.iter().enumerate() {
+            let free = match slot {
+                None => true,
+                Some((_, placed_frame)) => !self.inflight(*placed_frame, now),
+            };
+            if free {
+                self.free_list.push(at);
+            }
+        }
     }
 
     fn inflight(&self, frame: u64, now: u64) -> bool {
@@ -335,14 +412,21 @@ impl PersistCensus {
     /// what `would_rewrite_inflight` invariants at zero.
     pub fn note(&mut self, key: DescKey, frame: u64) {
         self.noted += 1;
+        if key.generation == 0 {
+            // No view record: no content identity to reuse or alloc.
+            self.excluded_no_generation += 1;
+            return;
+        }
         if let Some(&at) = self.placed.get(&key) {
             self.would_reuse += 1;
             self.ring[at] = Some((key, frame));
             return;
         }
-        let capacity = self.ring.len();
-        for step in 0..capacity {
-            let at = (self.cursor + step) % capacity;
+        // Pop free/retired positions only: O(1) amortised per note,
+        // overflow included. A position a reuse made live again
+        // since the rebuild is discarded, never rewritten.
+        while let Some(at) = self.free_list.pop() {
+            self.scan_steps += 1;
             let free = match self.ring[at] {
                 None => true,
                 Some((_, placed_frame)) => !self.inflight(placed_frame, frame),
@@ -353,7 +437,6 @@ impl PersistCensus {
                 }
                 self.ring[at] = Some((key, frame));
                 self.placed.insert(key, at);
-                self.cursor = (at + 1) % capacity;
                 self.would_alloc += 1;
                 self.high_water = self.high_water.max(self.placed.len());
                 return;
@@ -363,6 +446,8 @@ impl PersistCensus {
     }
 
     pub fn reuse_ratio(&self) -> f64 {
+        // Excluded no-generation notes are in none of the three:
+        // they neither inflate nor deflate the ratio.
         let total = self.would_reuse + self.would_alloc + self.would_overflow;
         if total == 0 {
             0.0
@@ -426,7 +511,6 @@ impl Shadow {
         let counters = &mut self.counters;
         counters.frames += 1;
         *self.winner_frames.entry(feed.heap_id).or_default() += 1;
-        counters.copies_refreshed += feed.copies_refreshed;
         self.census
             .retire_frame(feed.frame.saturating_sub(RETIRE_LAG_FRAMES), feed.frame);
 
@@ -434,6 +518,9 @@ impl Shadow {
             // Baseline reset: record every slot's generation, judge
             // nothing (the naming is incomplete by construction).
             counters.all_passes += 1;
+            // Baseline copies apart: no skip is judged in an `all`
+            // pass, so they never enter the skip ratio's denominator.
+            counters.copies_refreshed_all += feed.copies_refreshed;
             for note in feed.notes {
                 let key = SlotKey {
                     heap_id: feed.heap_id,
@@ -445,7 +532,7 @@ impl Shadow {
                         key,
                         Entry {
                             generation: note.generation,
-                            dirty_epoch: 0,
+                            ..Entry::default()
                         },
                     )
                     .is_none()
@@ -485,6 +572,7 @@ impl Shadow {
 
         let mut changed: u64 = 0;
         let mut matched: u64 = 0;
+        let mut missing: u64 = 0;
         let mut changed_copies: HashSet<u64> = HashSet::new();
         let mut first_divergence = None;
         for note in feed.notes {
@@ -510,44 +598,85 @@ impl Shadow {
                 }
                 _ => {}
             }
+            let already_changed = known.is_some_and(|entry| entry.changed_epoch == epoch);
             if note.changed {
                 changed += 1;
-                if is_dirty {
-                    matched += 1;
+                if already_changed {
+                    // A second changed note for one slot in one pass:
+                    // counted, never double-judged, and it breaks the
+                    // reconciliation below instead of hiding in it.
+                    counters.duplicate_notes += 1;
                 } else {
-                    counters.div_missing_dirty += 1;
-                    first_divergence.get_or_insert((feed.heap_id, note.entry_id, note.generation));
+                    if is_dirty {
+                        matched += 1;
+                    } else {
+                        missing += 1;
+                        counters.div_missing_dirty += 1;
+                        first_divergence
+                            .get_or_insert((feed.heap_id, note.entry_id, note.generation));
+                    }
+                    if note.copy_id != 0 {
+                        changed_copies.insert(note.copy_id);
+                    }
+                    self.census.note(
+                        DescKey {
+                            heap_id: feed.heap_id,
+                            entry_id: note.entry_id,
+                            generation: note.generation,
+                            copy_id: note.copy_id,
+                            copy_from: note.copy_from,
+                            copy_to: note.copy_to,
+                        },
+                        feed.frame,
+                    );
                 }
-                if note.copy_id != 0 {
-                    changed_copies.insert(note.copy_id);
-                }
-                self.census.note(
-                    DescKey {
-                        heap_id: feed.heap_id,
-                        entry_id: note.entry_id,
-                        generation: note.generation,
-                    },
-                    feed.frame,
-                );
             }
             self.entries.insert(
                 key,
                 Entry {
                     generation: note.generation,
                     dirty_epoch: if is_dirty { epoch } else { 0 },
+                    changed_epoch: if note.changed || already_changed {
+                        epoch
+                    } else {
+                        known.map_or(0, |entry| entry.changed_epoch)
+                    },
+                    counted_epoch: known.map_or(0, |entry| entry.counted_epoch),
                 },
             );
         }
         counters.changed += changed;
         counters.dirty_matched += matched;
-        let extra = dirty.saturating_sub(matched);
+        // Extra dirty counted independently: recount the named set
+        // and take the slots no changed note stamped this epoch.
+        // Neither side is defined from the other's total, so the
+        // reconciliation can fail -- a duplicate changed note breaks
+        // the first equation, a lost stamp the second.
+        let mut extra: u64 = 0;
+        for &entry_id in feed.named {
+            let key = SlotKey {
+                heap_id: feed.heap_id,
+                entry_id,
+            };
+            if let Some(entry) = self.entries.get_mut(&key)
+                && entry.counted_epoch != epoch
+            {
+                entry.counted_epoch = epoch;
+                if entry.dirty_epoch == epoch && entry.changed_epoch != epoch {
+                    extra += 1;
+                }
+            }
+        }
         counters.extra_dirty += extra;
         // Reconciliation, both equations, every pass:
-        // changed = matched + missing; dirty = matched + extra.
-        let missing = changed.saturating_sub(matched);
+        // changed = matched + missing (+ duplicates, which fail it);
+        // dirty = matched + extra.
         let diff = (changed as i64 - matched as i64 - missing as i64).unsigned_abs()
             + (dirty as i64 - matched as i64 - extra as i64).unsigned_abs();
         counters.reconcile_diff += diff;
+        // Same regime both sides: judged passes only (`all` copies
+        // went to `copies_refreshed_all` above).
+        counters.copies_refreshed += feed.copies_refreshed;
         counters.would_skip_copies += feed
             .copies_refreshed
             .saturating_sub(changed_copies.len() as u64);
@@ -575,7 +704,8 @@ impl Shadow {
              pass_loser_frames={} heaps={} heaps_forgotten={} first_seen={} \
              named={} changed={} dirty_ratio={} dirty_matched={} extra_dirty={} \
              divergences={} div_missing_dirty={} div_identity={} \
-             div_generation_wrap={} reconcile_diff={} copies_refreshed={} \
+             div_generation_wrap={} reconcile_diff={} duplicate_notes={} \
+             copies_refreshed={} copies_refreshed_all={} \
              would_skip_copies={} latched={}",
             c.frames,
             c.all_passes,
@@ -594,7 +724,9 @@ impl Shadow {
             c.div_identity,
             c.div_generation_wrap,
             c.reconcile_diff,
+            c.duplicate_notes,
             c.copies_refreshed,
+            c.copies_refreshed_all,
             c.would_skip_copies,
             u8::from(self.latched),
         )
@@ -605,18 +737,20 @@ impl Shadow {
         format!(
             "descriptor persist v1 mode=shadow noted={} would_reuse={} \
              would_alloc={} would_overflow={} would_rewrite_inflight={} \
-             reuse_ratio={:.3} ring_cap={} ring_high_water={} \
-             retire_lag_assumed={} retire_lag_max={} latched={}",
+             excluded_no_generation={} reuse_ratio={:.3} ring_cap={} \
+             ring_high_water={} ring_scan_steps={} \
+             retire_lag_assumed={} latched={}",
             census.noted,
             census.would_reuse,
             census.would_alloc,
             census.would_overflow,
             census.would_rewrite_inflight,
+            census.excluded_no_generation,
             census.reuse_ratio(),
             census.ring.len(),
             census.high_water,
+            census.scan_steps,
             RETIRE_LAG_FRAMES,
-            census.retire_lag_max,
             u8::from(self.latched),
         )
     }
@@ -717,6 +851,25 @@ mod tests {
             generation,
             changed,
             copy_id: 0,
+            copy_from: 0,
+            copy_to: 0,
+        }
+    }
+
+    fn note_copy(
+        entry_id: u32,
+        generation: u64,
+        copy_id: u64,
+        copy_from: u64,
+        copy_to: u64,
+    ) -> SlotNote {
+        SlotNote {
+            entry_id,
+            generation,
+            changed: true,
+            copy_id,
+            copy_from,
+            copy_to,
         }
     }
 
@@ -819,6 +972,11 @@ mod tests {
         assert_eq!(shadow.counters.all_passes, 1);
         assert_eq!(shadow.counters.divergences(), 0);
         assert_eq!(shadow.counters.first_seen, 2);
+        // Denominator regime: baseline copies apart, never in the
+        // skip ratio (no skip is judged in an `all` pass).
+        assert_eq!(shadow.counters.copies_refreshed, 0);
+        assert_eq!(shadow.counters.copies_refreshed_all, 50);
+        assert_eq!(shadow.counters.would_skip_copies, 0);
         // A later unnamed resolve at the baseline generation is clean.
         assert_eq!(
             shadow.observe_pass(&feed(1, 2, &[], &[note(1, 10, false)])),
@@ -872,6 +1030,9 @@ mod tests {
             heap_id: 1,
             entry_id,
             generation: 1,
+            copy_id: 7,
+            copy_from: 0,
+            copy_to: 64,
         };
         for entry_id in 0..4 {
             census.note(key(entry_id), 10);
@@ -896,6 +1057,9 @@ mod tests {
             heap_id: 1,
             entry_id: 7,
             generation: 3,
+            copy_id: 7,
+            copy_from: 0,
+            copy_to: 64,
         };
         census.note(key, 10);
         census.note(key, 10);
@@ -931,9 +1095,144 @@ mod tests {
         let census = shadow.census_line();
         assert!(census.contains("would_rewrite_inflight=0"), "{census}");
         assert!(census.contains("ring_cap=16"), "{census}");
+        assert!(census.contains("retire_lag_assumed=3"), "{census}");
+        assert!(!census.contains("retire_lag_max"), "{census}");
+        assert!(line.contains("duplicate_notes=0"), "{line}");
         shadow.phases.record([100, 200, 50, 300, 700], 40);
         let phases = shadow.phases_line();
         assert!(phases.contains("picked_ms_total=0.700"), "{phases}");
         assert!(phases.contains("shadow_compare=0.040"), "{phases}");
+    }
+
+    #[test]
+    fn census_moved_copy_or_range_allocs_never_reuses() {
+        let mut shadow = Shadow::new(16);
+        // Same slot, same generation, same copy/range: reuse.
+        assert_eq!(
+            shadow.observe_pass(&feed(1, 1, &[4], &[note_copy(4, 10, 42, 0, 64)])),
+            None
+        );
+        assert_eq!(
+            shadow.observe_pass(&feed(1, 2, &[4], &[note_copy(4, 10, 42, 0, 64)])),
+            None
+        );
+        assert_eq!(shadow.census.would_reuse, 1);
+        // Copy moved under the same entry+generation: a real
+        // persistent descriptor would be rewritten, so alloc.
+        assert_eq!(
+            shadow.observe_pass(&feed(1, 3, &[4], &[note_copy(4, 10, 43, 0, 64)])),
+            None
+        );
+        assert_eq!(shadow.census.would_reuse, 1, "moved copy is not reuse");
+        assert_eq!(shadow.census.would_alloc, 2);
+        // Same copy, another range: also alloc, never reuse.
+        assert_eq!(
+            shadow.observe_pass(&feed(1, 4, &[4], &[note_copy(4, 10, 43, 64, 128)])),
+            None
+        );
+        assert_eq!(shadow.census.would_reuse, 1, "moved range is not reuse");
+        assert_eq!(shadow.census.would_alloc, 3);
+    }
+
+    #[test]
+    fn census_generation_zero_is_excluded_never_reuse() {
+        let mut shadow = Shadow::new(16);
+        // No view record (generation 0) changing every pass, even
+        // with a copy: outside the census, counted apart.
+        for frame in 1..=3 {
+            assert_eq!(
+                shadow.observe_pass(&feed(
+                    1,
+                    frame,
+                    &[9],
+                    &[note_copy(9, 0, 100 + frame, 0, 64)],
+                )),
+                None
+            );
+        }
+        assert_eq!(shadow.census.excluded_no_generation, 3);
+        assert_eq!(shadow.census.would_reuse, 0);
+        assert_eq!(shadow.census.would_alloc, 0);
+        assert_eq!(shadow.census.reuse_ratio(), 0.0);
+    }
+
+    #[test]
+    fn reconcile_duplicate_note_fails_and_absent_note_counts_extra() {
+        // Duplicate changed note for one named slot: reconciliation
+        // must fail, not absorb it by construction.
+        let mut shadow = Shadow::new(16);
+        let notes = [note(7, 10, true), note(7, 10, true)];
+        assert_eq!(shadow.observe_pass(&feed(1, 1, &[7], &notes)), None);
+        assert_eq!(shadow.counters.duplicate_notes, 1);
+        assert_eq!(shadow.counters.dirty_matched, 1);
+        assert_eq!(shadow.counters.extra_dirty, 0);
+        assert_eq!(shadow.counters.reconcile_diff, 1);
+        // Census judged the slot once, not twice.
+        assert_eq!(shadow.census.noted, 1);
+        // Named slot with no note at all: extra counted by the
+        // independent recount, equations still close.
+        let mut shadow = Shadow::new(16);
+        assert_eq!(
+            shadow.observe_pass(&feed(1, 1, &[7, 8], &[note(7, 10, true)])),
+            None
+        );
+        assert_eq!(shadow.counters.named, 2);
+        assert_eq!(shadow.counters.dirty_matched, 1);
+        assert_eq!(shadow.counters.extra_dirty, 1);
+        assert_eq!(shadow.counters.reconcile_diff, 0);
+    }
+
+    #[test]
+    fn census_full_ring_overflow_is_constant_per_note() {
+        // Fill the ring in flight, then flood new keys: overflow
+        // must not scan the ring per note (the dense-session hitch).
+        let mut census = PersistCensus::new(1_024);
+        let key = |entry_id| DescKey {
+            heap_id: 1,
+            entry_id,
+            generation: 1,
+            copy_id: 7,
+            copy_from: 0,
+            copy_to: 64,
+        };
+        for entry_id in 0..1_024 {
+            census.note(key(entry_id), 10);
+        }
+        assert_eq!(census.would_alloc, 1_024);
+        let steps_before = census.scan_steps;
+        for entry_id in 1_024..101_024 {
+            census.note(key(entry_id), 11);
+        }
+        assert_eq!(census.would_overflow, 100_000);
+        assert_eq!(census.would_rewrite_inflight, 0);
+        assert!(
+            census.scan_steps - steps_before <= 1_024,
+            "overflow scanned {} steps for 100k notes",
+            census.scan_steps - steps_before
+        );
+        // After retirement the free list refills once and allocs
+        // resume, still without a per-note scan.
+        census.retire_frame(10, 14);
+        census.note(key(200_000), 14);
+        assert_eq!(census.would_alloc, 1_025);
+    }
+
+    #[test]
+    fn skip_ratio_denominator_excludes_all_passes() {
+        let mut shadow = Shadow::new(16);
+        let notes = [note(1, 10, true)];
+        let mut all = feed(1, 1, &[], &notes);
+        all.all = true;
+        all.copies_refreshed = 1_000;
+        assert_eq!(shadow.observe_pass(&all), None);
+        let judged_notes = [note_copy(1, 10, 42, 0, 64)];
+        let mut judged = feed(1, 2, &[1], &judged_notes);
+        judged.copies_refreshed = 100;
+        assert_eq!(shadow.observe_pass(&judged), None);
+        // 100 judged copies, 1 read by the changed slot: skip 99 of
+        // 100, uncontaminated by the 1,000 baseline copies.
+        assert_eq!(shadow.counters.copies_refreshed, 100);
+        assert_eq!(shadow.counters.copies_refreshed_all, 1_000);
+        assert_eq!(shadow.counters.would_skip_copies, 99);
     }
 }
